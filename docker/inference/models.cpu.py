@@ -6,8 +6,8 @@
 
 r"""Models served by the local-mode inference: an embedding model, a detector, a segmenter and a tracker, on CPU.
 
-Mounted into the `pixano-inference` container by `docker-compose.inference.yml`, and passed to a
-server started by hand (docs/running-by-hand.md). It lives in this repository, not in
+Mounted into the `pixano-inference` container by `docker-compose.inference.yml`, and passed with
+`--config` to a server started by hand (last paragraph). It lives in this repository, not in
 pixano-inference, because it describes what *this* stack needs to be demonstrable on a machine
 with no GPU — a deployment's own choice of models is its own file.
 

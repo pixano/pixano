@@ -20,7 +20,8 @@ License: CECILL-C
   <p class="text-muted-foreground">
     Jobs need a PostgreSQL database, set in PIXANO_DATABASE_URL, and pixano-worker running.
     pixano-worker is not part of the pixano package or image: it comes with the repository's compose
-    stack, or is installed from a checkout (docs/running-by-hand.md). The server says:
+    stack (docker-compose.yml), or is started by hand from a checkout of the repository, as its
+    AGENTS.md says. The server says:
   </p>
   <p class="whitespace-pre-line break-words rounded bg-muted px-2 py-1">{reason}</p>
   <button
