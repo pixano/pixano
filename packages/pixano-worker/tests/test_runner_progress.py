@@ -6,8 +6,8 @@
 
 """A long chunk while it runs: the progress it reports, the cancellation it hears, the time its weight gives it.
 
-The demo kind `fake` reports a task done at a time and stops between two of them on a cancellation,
-as a kind whose chunk runs for minutes would.
+The test double `fake` reports a task done at a time and stops between two of them on a
+cancellation, as a kind whose chunk runs for minutes would.
 """
 
 import asyncio
@@ -16,8 +16,9 @@ from datetime import timedelta
 
 import psycopg
 import pytest
+from fake_kind import FakeKind
 from pixano_worker import queue, runner
-from pixano_worker.kinds import Registry, default_registry
+from pixano_worker.kinds import Registry
 from pixano_worker.schema import SCHEMA_NAME
 from pixano_worker.threads import WorkerThreads
 from psycopg.types.json import Jsonb
@@ -31,7 +32,9 @@ FAST_INTERVAL_S = 0.05
 
 @pytest.fixture
 def registry() -> Registry:
-    return default_registry(demo_kinds=True)
+    registry = Registry()
+    registry.register(FakeKind())
+    return registry
 
 
 @pytest.fixture
