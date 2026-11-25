@@ -1,6 +1,6 @@
 # Pixano — Backend Processing Architecture
 
-**Status:** Living document — records what is decided, by subject. Not a full specification of the subsystem. Step 1 is delivered and reviewed; [the review](../reviews/etape1-revue.md) keeps the findings, this document keeps the decisions.
+**Status:** Living document — records what is decided, by subject. Not a full specification of the subsystem. Step 1 is delivered and reviewed; this document keeps the decisions.
 **Scope:** the batch processing subsystem: running pre-annotation, statistics and indexing jobs over a whole dataset, in the background, while annotation continues in the interface.
 **Provenance:** the accepted plan is `pixano-plan-developpement-backend`, which defines six steps. This document records the decisions taken while implementing them, so that later work builds on them instead of reopening them. A decision is written where its subject lives, not in the order it was taken.
 
