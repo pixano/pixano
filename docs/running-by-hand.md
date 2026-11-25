@@ -27,7 +27,7 @@ export PIXANO_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano
 
 A checkout of [pixano-inference](https://github.com/pixano/pixano-inference), its CLIP
 embedding, YOLO detection and SAM 2.1 segmentation plugins, and a model list. The list the
-demo uses on CPU is in this repository:
+local stack serves on CPU is in this repository:
 
 ```sh
 git clone https://github.com/pixano/pixano-inference.git ../pixano-inference
@@ -56,8 +56,8 @@ SAM 2.1 tiny checkpoint, served for images and for videos, come from huggingface
 `HF_HOME`, `~/.cache/huggingface` unless set, not in `PIXANO_INFERENCE_WEIGHTS_DIR`. Set
 `HF_HOME` to keep them next to YOLO's, as the container does.
 
-The YOLO plugin runs Ultralytics, which is AGPL-3.0: a demonstration choice. Serve any other
-detection model instead — nothing in Pixano names this one.
+The YOLO plugin runs Ultralytics, which is AGPL-3.0: a choice for the local stack only.
+Serve any other detection model instead — nothing in Pixano names this one.
 
 The list serves one tracking model, `sam2.1-tiny-video`, SAM 2.1 tiny's video predictor, which
 the tracking job runs: it follows an object a person annotated on a frame to the video's end.
@@ -163,21 +163,6 @@ cover —, where the worker runs that job; a dataset with nothing to count needs
 A segmentation job gives a dataset that had no masks its `masks` table. The legacy app reads a
 dataset's tables once, when it opens the dataset: if it was open when that first job ran,
 reload the page to see the masks.
-
-## The demo, by hand
-
-`docs/demo-etape1.md` prepares its datasets with a script that references the damaged images
-by path. That path must be the worker's media root:
-
-```sh
-uv run --directory packages/pixano-worker python scripts/prepare_demo.py \
-  --data-dir /srv/pixano/data --media-dir /srv/pixano/data/media --media-root /srv/pixano/data/media
-```
-
-Then the demo runs as written, with `kill -9` on the worker's process where it says
-`docker compose kill`, and a restart of the worker where it says `docker compose start`.
-Empty the queue with `psql "$PIXANO_DATABASE_URL" -c 'TRUNCATE pixano_jobs.jobs CASCADE'` and
-restart the worker before each run.
 
 ## Stopping
 

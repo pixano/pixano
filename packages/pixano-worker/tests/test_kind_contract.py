@@ -52,7 +52,7 @@ CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
     "fake": {"task_count": 40, "chunk_size": 10, "seconds_per_task": 0.0, "write_to": "toy"},
     # The contract's dataset is empty, so planning produces no chunk and nothing is called on
     # the inference — which is the point: the contract exercises the shape, not the model. The
-    # real path is checked end to end on the stack, in the demo (docs/demo-etape1.md).
+    # real path is checked end to end on the running stack.
     "embeddings": {"model": "clip", "chunk_size": 8},
     "detection": {"model": "yolo", "chunk_size": 8},
     # Segments the box a person drew on each image (`_seeded_prompts`).

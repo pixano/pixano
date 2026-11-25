@@ -8,15 +8,15 @@
 
 Mounted into the `pixano-inference` container by `docker-compose.inference.yml`, and passed to a
 server started by hand (docs/running-by-hand.md). It lives in this repository, not in
-pixano-inference, because it describes what *this* stack needs to be demonstrable on a machine
-with no GPU — a deployment's own choice of models is its own file.
+pixano-inference, because it describes what *this* stack needs to run on a machine with no
+GPU — a deployment's own choice of models is its own file.
 
 MobileCLIP2-S2 is small enough to run on CPU at a usable pace, about three images per second.
 Its weights are fetched once on first load and cached in the inference's persistent volume.
 
 YOLO26n is the smallest Ultralytics detector, trained on the 80 COCO classes. Ultralytics is
-AGPL-3.0 (see docker-compose.inference.yml): a demonstration choice, which Pixano does not
-depend on — nothing in Pixano names this model.
+AGPL-3.0 (see docker-compose.inference.yml): a choice for the local stack only, which Pixano
+does not depend on — nothing in Pixano names this model.
 
 SAM 2.1 tiny serves twice. Its image predictor turns the boxes already on an image into masks;
 batch segmentation jobs and the interactive smart-segment tool share it. Its video predictor
