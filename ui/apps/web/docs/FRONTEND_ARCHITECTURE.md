@@ -286,7 +286,7 @@ set rather than being display-only: hiding a widget compacts its neighbours and
 the grid stores the result, so an ungated toggle would write the very arrangement
 the lock exists to protect.
 
-See `docs/OPEN_QUESTIONS.md` for the limitations accepted in this first version.
+See [`OPEN_QUESTIONS.md`](./OPEN_QUESTIONS.md) for the limitations accepted in this first version.
 
 ### `WorkspaceSession` (`workspace/workspaceSession.svelte.ts`)
 The record-scoped truth, replaced on every load:
@@ -476,7 +476,7 @@ thrown away — a draft deleted after its create's answer was lost, a
 reassignment lost, then changed. `reset()` forgets them all, so a Discard also
 leaves in the dataset an entity whose create had left and that nothing names
 once the queue is emptied: keeping its delete queued would show one unsaved
-item right after Discard. `docs/OPEN_QUESTIONS.md` records the ways this limit
+item right after Discard. [`OPEN_QUESTIONS.md`](./OPEN_QUESTIONS.md) records the ways this limit
 could be lifted.
 
 A failed request goes back to the head of the queue, and `upsertUpdate`
