@@ -8,6 +8,7 @@ License: CECILL-C
   import type Konva from "konva";
   import { Group, Rect, Transformer } from "svelte-konva";
 
+  import { cutRectToImage } from "./canvasGeometry";
   import { DRAFT_LINE_COLOR, DRAFT_RECT_FILL_COLOR } from "./konvaConstants";
   import LabelTag from "./LabelTag.svelte";
   import type { Reference } from "$lib/types/dataset";
@@ -19,6 +20,9 @@ License: CECILL-C
     newShape: CreateRectangleShape | SaveRectangleShape;
     viewRef: Reference;
     editable?: boolean;
+    /** The image's size, in pixels: the draft is cut at its edges while it is resized. */
+    imageWidth?: number;
+    imageHeight?: number;
     onTransformEnd?: (geometry: BoundingBox) => void;
     onDragEnd?: (position: Point2D) => void;
   }
@@ -28,6 +32,8 @@ License: CECILL-C
     newShape,
     viewRef,
     editable = false,
+    imageWidth = 0,
+    imageHeight = 0,
     onTransformEnd,
     onDragEnd,
   }: Props = $props();
@@ -47,12 +53,33 @@ License: CECILL-C
     }
   });
 
+  /**
+   * Collapse the transformer's scale into the size, and cut the draft at the image's edges so
+   * that it does not show reaching past them. The save cuts it again (`buildRectangleSaveShape`):
+   * this is what the person sees while resizing.
+   */
+  function fitToImage(rect: Konva.Rect): BoundingBox {
+    const resized = {
+      x: rect.x(),
+      y: rect.y(),
+      width: rect.width() * rect.scaleX(),
+      height: rect.height() * rect.scaleY(),
+    };
+    const inside =
+      imageWidth && imageHeight
+        ? cutRectToImage(resized, imageWidth, imageHeight, { keepOutside: true })
+        : null;
+    const geometry = inside ?? resized;
+    rect.setAttrs({ ...geometry, scaleX: 1, scaleY: 1 });
+    return geometry;
+  }
+
+  function handleTransform(e: Konva.KonvaEventObject<Event>) {
+    fitToImage(e.target as Konva.Rect);
+  }
+
   function handleTransformEnd(e: Konva.KonvaEventObject<Event>) {
-    const rect = e.target as Konva.Rect;
-    const finalWidth = rect.width() * rect.scaleX();
-    const finalHeight = rect.height() * rect.scaleY();
-    rect.setAttrs({ width: finalWidth, height: finalHeight, scaleX: 1, scaleY: 1 });
-    onTransformEnd?.({ x: rect.x(), y: rect.y(), width: finalWidth, height: finalHeight });
+    onTransformEnd?.(fitToImage(e.target as Konva.Rect));
   }
 
   function handleDragEnd(e: Konva.KonvaEventObject<DragEvent>) {
@@ -83,10 +110,16 @@ License: CECILL-C
       listening={editable}
       draggable={editable}
       ondragend={handleDragEnd}
+      ontransform={handleTransform}
       ontransformend={handleTransformEnd}
     />
     {#if editable}
-      <Transformer bind:this={trComponent} rotateEnabled={false} keepRatio={false} />
+      <Transformer
+        bind:this={trComponent}
+        rotateEnabled={false}
+        keepRatio={false}
+        flipEnabled={false}
+      />
     {/if}
     {#if x && y}
       <LabelTag

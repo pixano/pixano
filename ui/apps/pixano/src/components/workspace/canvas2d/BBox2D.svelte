@@ -10,7 +10,12 @@ License: CECILL-C
   import { Group, Rect, Transformer } from "svelte-konva";
 
   import { resolveNeutralPeekPresentation } from "./canvasEventHandlers";
-  import { clampRectToImage, getRectNormalizedCoords } from "./canvasGeometry";
+  import {
+    clampNormalizedCoords,
+    clampRectToImage,
+    cutRectToImage,
+    getRectNormalizedCoords,
+  } from "./canvasGeometry";
   import LabelTag from "./LabelTag.svelte";
   import type { AnnotationColorFn } from "$lib/coloring/colorResolver";
   import type { BBox } from "$lib/types/dataset";
@@ -108,14 +113,19 @@ License: CECILL-C
 
   function emitCoords(rect: Konva.Rect) {
     if (!imageWidth || !imageHeight) return;
-    const coords = getRectNormalizedCoords(
-      rect.x(),
-      rect.y(),
-      rect.width() * rect.scaleX(),
-      rect.height() * rect.scaleY(),
-      imageWidth,
-      imageHeight,
+    // Every edit of a saved box, of the image workspace and of a video track, leaves here:
+    // the last guard against a box the server would refuse or store past the image.
+    const coords = clampNormalizedCoords(
+      getRectNormalizedCoords(
+        rect.x(),
+        rect.y(),
+        rect.width() * rect.scaleX(),
+        rect.height() * rect.scaleY(),
+        imageWidth,
+        imageHeight,
+      ),
     );
+    if (!coords) return;
     onNewShapeChange?.({
       status: "editing",
       type: ShapeType.bbox,
@@ -148,12 +158,20 @@ License: CECILL-C
   function handleTransform(e: Konva.KonvaEventObject<Event>) {
     const rect = e.target as Konva.Rect;
     // Normalize scale into width/height
-    rect.setAttrs({
+    const resized = {
+      x: rect.x(),
+      y: rect.y(),
       width: rect.width() * rect.scaleX(),
       height: rect.height() * rect.scaleY(),
-      scaleX: 1,
-      scaleY: 1,
-    });
+    };
+    // A handle taken past an edge of the image puts the box's edge on it, during the gesture:
+    // what lies beyond is not the image's. The box keeps at least a pixel, even taken wholly
+    // past the edge it lies on.
+    const inside =
+      imageWidth && imageHeight
+        ? cutRectToImage(resized, imageWidth, imageHeight, { keepOutside: true })
+        : null;
+    rect.setAttrs({ ...(inside ?? resized), scaleX: 1, scaleY: 1 });
   }
 
   function handleTransformEnd(e: Konva.KonvaEventObject<Event>) {
@@ -188,7 +206,14 @@ License: CECILL-C
     ontransformend={handleTransformEnd}
   />
   {#if editing}
-    <Transformer bind:this={trComponent} rotateEnabled={false} keepRatio={false} />
+    <!-- No flip: Konva records one as a negative scale or a half turn, which the cut at the
+         image's edges would read as a box elsewhere. -->
+    <Transformer
+      bind:this={trComponent}
+      rotateEnabled={false}
+      keepRatio={false}
+      flipEnabled={false}
+    />
   {/if}
   <LabelTag
     id={bbox.id}

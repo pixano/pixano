@@ -302,6 +302,9 @@ License: CECILL-C
   const isSmartInferencePending = $derived(smartInferencePhase === "pending");
   const isSmartInferenceError = $derived(smartInferencePhase === "error");
 
+  /** Ends the box being drawn with the Rectangle tool, where the pointer was last seen. */
+  let endRectangleGesture: (() => void) | null = null;
+
   function clearRectangleTransformer() {
     bboxEditable = false;
   }
@@ -1032,6 +1035,8 @@ License: CECILL-C
     if (selectedTool?.type === ToolType.Brush && activeBrushViewName) {
       handleBrushPointerUp(activeBrushViewName);
     }
+    // End a box being drawn, before its listeners go: otherwise its tool stays drawing.
+    endRectangleGesture?.();
     for (const view_name of Object.keys(imagesPerView)) {
       const viewLayer = getViewLayer(view_name);
       if (viewLayer) {
@@ -1202,9 +1207,23 @@ License: CECILL-C
       });
       viewLayer.off("pointermove.rectangle");
       viewLayer.off("pointerup.rectangle");
+      let lastPos = { x: pos.x, y: pos.y };
+      const finishGesture = (position: Point2D) => {
+        endRectangleGesture = null;
+        bridge.dispatchEvent({ type: "pointerUp", position: { x: position.x, y: position.y } });
+        endViewportInteraction();
+        viewLayer.off("pointermove.rectangle");
+        viewLayer.off("pointerup.rectangle");
+      };
+      // A box being drawn when the pointer leaves the canvas ends where the pointer was last
+      // seen: released outside, the release never reaches the canvas, and the tool would stay
+      // drawing from this corner — the next box would start from it.
+      endRectangleGesture =
+        selectedTool?.type === ToolType.Rectangle ? () => finishGesture(lastPos) : null;
       viewLayer.on("pointermove.rectangle", () => {
         const movePos = viewLayer.getRelativePointerPosition();
         if (!movePos) return;
+        lastPos = { x: movePos.x, y: movePos.y };
         bridge.dispatchEvent({
           type: "pointerMove",
           position: { x: movePos.x, y: movePos.y },
@@ -1213,13 +1232,7 @@ License: CECILL-C
       viewLayer.on("pointerup.rectangle", () => {
         const upPos = viewLayer.getRelativePointerPosition();
         if (!upPos) return;
-        bridge.dispatchEvent({
-          type: "pointerUp",
-          position: { x: upPos.x, y: upPos.y },
-        });
-        endViewportInteraction();
-        viewLayer.off("pointermove.rectangle");
-        viewLayer.off("pointerup.rectangle");
+        finishGesture(upPos);
       });
     } else if (selectedTool?.type === ToolType.Polygon) {
       if (event.button !== 0) return;
@@ -2213,6 +2226,8 @@ License: CECILL-C
               newShape={draftRectangle}
               {viewRef}
               editable={bboxEditable}
+              imageWidth={currentImage?.width ?? 0}
+              imageHeight={currentImage?.height ?? 0}
               onTransformEnd={(geo: { x: number; y: number; width: number; height: number }) => {
                 if (
                   localDraftShape?.status === "creating" &&
