@@ -14,6 +14,10 @@ dependencies = [
     # The memory of the process tree, ffmpeg included.
     "psutil>=5.9",
     "numpy>=1.26",
+    # Blob v2 (lance.blob.v2, format 2.2) and take_blobs for the candidate. 2.0.x is the Lance that
+    # lancedb 0.29 bundles; a later pylance needs a lance-namespace that pixano's pin excludes, so
+    # the check against a recent Lance runs in a separate environment (candidate/checks.py).
+    "pylance>=2.0,<2.1",
 ]
 
 [tool.uv.sources]

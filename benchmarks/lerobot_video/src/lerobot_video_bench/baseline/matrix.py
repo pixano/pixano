@@ -73,6 +73,40 @@ def parse_time_output(text: str) -> dict[str, float]:
     return result
 
 
+def run_group(commands: list[list[str]], logs: list[Path], names: list[str], writer: MeasurementWriter) -> dict:
+    """Start commands side by side, each under ``/usr/bin/time``, and wait for all of them.
+
+    The process trees are sampled together for their summed peak memory. Emits the group's wall
+    time, peak memory, failures and lock errors, and each process's own peak memory.
+    """
+    processes = []
+    handles = []
+    for command, log in zip(commands, logs):
+        handle = log.open("w")
+        handles.append(handle)
+        processes.append(subprocess.Popen([*_TIME, *command], stdout=handle, stderr=subprocess.STDOUT))
+    wall0 = time.perf_counter()
+    with TreeSampler([p.pid for p in processes]) as sampler:
+        codes = [p.wait() for p in processes]
+    wall = time.perf_counter() - wall0
+    for handle in handles:
+        handle.close()
+    failures = 0
+    lock_errors = 0
+    for log, code, name in zip(logs, codes, names):
+        text = log.read_text(errors="replace")
+        for key, value in parse_time_output(text).items():
+            writer.emit(f"process.{key}", value, "s" if key.endswith("_s") else "B", name=name)
+        if code != 0:
+            failures += 1
+            lock_errors += int(bool(re.search(r"lock|busy|conflict", text, re.IGNORECASE)))
+    writer.emit("group.wall_s", wall, "s")
+    writer.emit("group.peak_tree_rss_bytes", sampler.peaks.tree_rss, "B")
+    writer.emit("group.failures", failures, "count")
+    writer.emit("group.lock_errors", lock_errors, "count")
+    return {"wall_s": wall, "failures": failures, "lock_errors": lock_errors, "codes": codes}
+
+
 def _run_id(corpus_name: str) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     host = env_module._sysctl("hw.model") or "host"
@@ -176,12 +210,8 @@ class Matrix:
             (data_dir / subdir).mkdir(parents=True, exist_ok=True)
         JobStore.for_data_dir(data_dir)
         names = [f"{mode.replace('-', '_')}_k{k}_r{repeat}_{j}" for j in range(k)]
-        processes = []
-        logs = []
-        for name in names:
-            log = self.run_dir / "logs" / f"{scenario}-{name}.log"
-            command = [
-                *_TIME,
+        commands = [
+            [
                 sys.executable,
                 "-m",
                 "lerobot_video_bench",
@@ -208,32 +238,15 @@ class Matrix:
                 "--uri-prefix",
                 self.uri_prefix,
             ]
-            handle = log.open("w")
-            logs.append((log, handle))
-            processes.append(subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT))
-        wall0 = time.perf_counter()
-        with TreeSampler([p.pid for p in processes]) as sampler:
-            codes = [p.wait() for p in processes]
-        wall = time.perf_counter() - wall0
-        for _, handle in logs:
-            handle.close()
+            for name in names
+        ]
+        logs = [self.run_dir / "logs" / f"{scenario}-{name}.log" for name in names]
         writer = self._writer(scenario, mode, repeat, k)
-        failures = 0
-        lock_errors = 0
-        for (log, _), code, name in zip(logs, codes, names):
-            text = log.read_text(errors="replace")
-            for key, value in parse_time_output(text).items():
-                writer.emit(f"process.{key}", value, "s" if key.endswith("_s") else "B", name=name)
-            if code != 0:
-                failures += 1
-                lock_errors += int(bool(re.search(r"lock|busy|conflict", text, re.IGNORECASE)))
+        group = run_group(commands, logs, names, writer)
+        wall, failures = group["wall_s"], group["failures"]
         counts = self.manifest["episodes"]
         camera_frames = sum(e["length"] for e in counts) * len(self.manifest["video_keys"]) * k
-        writer.emit("group.wall_s", wall, "s")
         writer.emit("group.camera_frames_per_s", camera_frames / wall, "frame/s")
-        writer.emit("group.peak_tree_rss_bytes", sampler.peaks.tree_rss, "B")
-        writer.emit("group.failures", failures, "count")
-        writer.emit("group.lock_errors", lock_errors, "count")
         if self.verify and scenario == "import" and k == 1 and mode not in self._verified and failures == 0:
             self._verified.add(mode)
             dataset = data_dir / "library" / names[0]
