@@ -51,6 +51,12 @@ def _downgrade_to_spec_version_1(path: Path) -> None:
     info_file.write_text(json.dumps(info_json, indent=4), encoding="utf-8")
 
 
+def _stored_windows(dataset: Dataset) -> dict[str, tuple[float, float | None]]:
+    """The video windows as the table stores them, read past the `Video` validator."""
+    rows = dataset.open_table("videos").search().select(["id", "from_timestamp", "to_timestamp"]).limit(None).to_list()
+    return {row["id"]: (row["from_timestamp"], row["to_timestamp"]) for row in rows}
+
+
 def _open_dataset(path_str: str) -> None:
     import os
 
@@ -82,7 +88,7 @@ class TestSpecVersion2Migration:
         videos = dataset.get_data("videos")
         assert len(videos) == 1
         assert videos[0].from_timestamp == 0.0
-        assert videos[0].to_timestamp == -1.0
+        assert videos[0].to_timestamp == pytest.approx(0.4)
 
     def test_migration_is_idempotent(self, tmp_path: Path):
         dataset_path = tmp_path / "video_ds"
@@ -123,7 +129,7 @@ class TestSpecVersion2Migration:
             raise_or_warn="none",
         )
         windows = {video.id: (video.from_timestamp, video.to_timestamp) for video in dataset.get_data("videos")}
-        assert windows == {"vid1": (0.0, -1.0), "vid2": (1.0, 1.2)}
+        assert windows == {"vid1": (0.0, pytest.approx(0.4)), "vid2": (1.0, 1.2)}
 
     def test_fresh_dataset_needs_no_migration(self, tmp_path: Path):
         dataset_path = tmp_path / "video_ds"
@@ -213,19 +219,20 @@ class TestSpecVersion3Migration:
 
         dataset = Dataset(dataset_path)
 
-        assert dataset.info.spec_version == 3
+        assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert "review_status" in dataset.open_table("bboxes").schema.names
         assert [box.review_status for box in dataset.get_data("bboxes")] == [""]
 
-    def test_a_version_1_dataset_goes_through_both_steps(self, tmp_path: Path):
+    def test_a_version_1_dataset_goes_through_every_step(self, tmp_path: Path):
         dataset_path = tmp_path / "video_ds"
         _make_video_dataset(dataset_path)
         _downgrade_to_spec_version_1(dataset_path)
 
         dataset = Dataset(dataset_path)
 
-        assert dataset.info.spec_version == 3
+        assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert "from_timestamp" in dataset.open_table("videos").schema.names
+        assert _stored_windows(dataset) == {"vid1": (0.0, pytest.approx(0.4))}
 
     def test_a_reviewed_box_can_be_written_after_migration(self, tmp_path: Path):
         dataset_path = tmp_path / "bbox_ds"
@@ -370,3 +377,84 @@ class TestWritesNamingAColumnTheTableLacks:
             ("ent0", "", "car"),
             ("ent1", "ent0", "car"),
         }
+
+
+def _video(id: str, duration: float, from_timestamp: float = 0.0, to_timestamp: float | None = None) -> Video:
+    return Video(
+        id=id,
+        record_id="rec1",
+        logical_name="video",
+        uri="videos/clip.mp4",
+        num_frames=int(duration * 25),
+        fps=25.0,
+        width=64,
+        height=48,
+        format="mp4",
+        duration=duration,
+        from_timestamp=from_timestamp,
+        to_timestamp=to_timestamp,
+    )
+
+
+def _make_version_3_video_dataset(path: Path) -> None:
+    """A dataset of the layout before version 4: a non-nullable end, -1.0 on every open window."""
+    dataset = _make_video_dataset(path)  # vid1: open, 0.4 s
+    dataset.add_data(
+        "videos",
+        [
+            _video("vid2", duration=0.0),  # never probed
+            _video("vid3", duration=0.2, from_timestamp=1.0, to_timestamp=1.2),
+            _video("vid4", duration=0.5, from_timestamp=2.0),
+        ],
+        raise_or_warn="none",
+    )
+    table = Dataset(path).open_table("videos")
+    table.drop_columns(["to_timestamp"])
+    table.add_columns({"to_timestamp": "-1.0"})
+    table.update(where="id = 'vid3'", values_sql={"to_timestamp": "1.2"})
+    assert not table.schema.field("to_timestamp").nullable
+    info_file = path / Dataset._INFO_FILE
+    info_json = json.loads(info_file.read_text(encoding="utf-8"))
+    info_json["spec_version"] = 3
+    info_file.write_text(json.dumps(info_json, indent=4), encoding="utf-8")
+
+
+class TestSpecVersion4Migration:
+    """A window's end is stored as a time, or null while unknown, never as -1.0 (DATA-13, DATA-51)."""
+
+    def test_open_windows_get_their_end(self, tmp_path: Path):
+        dataset_path = tmp_path / "video_ds"
+        _make_version_3_video_dataset(dataset_path)
+
+        dataset = Dataset(dataset_path)
+
+        assert dataset.info.spec_version == 4
+        info_json = json.loads((dataset_path / Dataset._INFO_FILE).read_text(encoding="utf-8"))
+        assert info_json["spec_version"] == 4
+        assert dataset.open_table("videos").schema.field("to_timestamp").nullable
+        assert _stored_windows(dataset) == {
+            "vid1": (0.0, pytest.approx(0.4)),
+            "vid2": (0.0, None),
+            "vid3": (1.0, 1.2),
+            "vid4": (2.0, pytest.approx(2.5)),
+        }
+
+    def test_the_step_is_idempotent(self, tmp_path: Path):
+        dataset_path = tmp_path / "video_ds"
+        _make_version_3_video_dataset(dataset_path)
+        dataset = Dataset(dataset_path)
+        migrated = _stored_windows(dataset)
+
+        dataset._end_open_video_windows()
+
+        assert _stored_windows(dataset) == migrated
+
+    def test_a_window_of_unknown_end_can_be_written_after_migration(self, tmp_path: Path):
+        dataset_path = tmp_path / "video_ds"
+        _make_version_3_video_dataset(dataset_path)
+
+        dataset = Dataset(dataset_path)
+        dataset.add_data("videos", [_video("vid5", duration=0.0)], raise_or_warn="none")
+
+        assert _stored_windows(dataset)["vid5"] == (0.0, None)
+        assert {video.id: video.to_timestamp for video in dataset.get_data("videos")}["vid5"] is None

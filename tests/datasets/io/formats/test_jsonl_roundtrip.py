@@ -649,3 +649,45 @@ def _embedding_rows(dataset: Dataset) -> int:
         if "embedding" in name:
             total += dataset.open_table(name).count_rows()
     return total
+
+
+def _video_track_source(tmp_path: Path, **camera: object) -> Path:
+    """The video_track corpus, its camera view given these extra fields."""
+    source = materialize_corpus("video_track", tmp_path)
+    metadata = source / "train" / "metadata.jsonl"
+    header, line = metadata.read_text(encoding="utf-8").splitlines()
+    record = json.loads(line)
+    record["views"]["camera"].update(camera)
+    metadata.write_text(f"{header}\n{json.dumps(record)}\n", encoding="utf-8")
+    return source
+
+
+def _stored_video(dataset: Dataset) -> dict:
+    """The one video row as the table stores it, read past the `Video` validator."""
+    [row] = dataset.open_table("videos").search().select(["to_timestamp", "duration"]).to_list()
+    return row
+
+
+@pytest.mark.skipif(not ffprobe_available(), reason="ffprobe not installed")
+class TestVideoWindowEnds:
+    """A video's end is imported and exported as a time, never as the -1 end-of-media marker (DATA-13)."""
+
+    @pytest.mark.parametrize("camera", [{}, {"to_timestamp": -1.0}], ids=["open", "legacy-marker"])
+    def test_an_open_window_ends_with_the_media(self, camera: dict, tmp_path: Path):
+        dataset = _import(_video_track_source(tmp_path / "src", **camera), tmp_path / "data", "video_track")
+
+        stored = _stored_video(dataset)
+        assert stored["to_timestamp"] > 0
+        assert stored["to_timestamp"] == pytest.approx(stored["duration"])
+        view = _record_line(export_dataset(dataset, tmp_path / "out", media="files"))["views"]["camera"]
+        assert view["to_timestamp"] == pytest.approx(stored["to_timestamp"])
+
+    def test_an_unprobed_window_has_no_end_and_exports_none(self, tmp_path: Path):
+        source = _video_track_source(tmp_path / "src")
+        media = {"mode": "uri", "uri_prefix": "https://cdn.example.com/video_track/"}
+        dataset = _import(source, tmp_path / "data", "video_track", {"media": media})
+
+        assert _stored_video(dataset)["to_timestamp"] is None
+        exported = export_dataset(dataset, tmp_path / "out", media="uris")
+        assert "to_timestamp" not in _record_line(exported)["views"]["camera"]
+        assert "-1" not in (exported / "train" / "metadata.jsonl").read_text(encoding="utf-8")
