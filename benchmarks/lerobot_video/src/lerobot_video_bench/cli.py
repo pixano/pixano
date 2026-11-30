@@ -121,6 +121,55 @@ def _accuracy_import(args: argparse.Namespace) -> int:
     return 1 if result.get("mismatches") or result.get("unreadable") else 0
 
 
+def _candidate_one(args: argparse.Namespace) -> int:
+    from .candidate.matrix import candidate_one
+
+    print(json.dumps(candidate_one(args), indent=2, default=str))
+    return 0
+
+
+def _candidate_matrix(args: argparse.Namespace) -> int:
+    from .candidate.matrix import CandidateMatrix
+    from .report.summarize import write_summary
+
+    matrix = CandidateMatrix(
+        args.corpus,
+        args.out_root,
+        targets=_words(args.targets),
+        parallel=tuple(_ints(args.parallel)),
+        concurrency=tuple(_ints(args.concurrency)),
+        repeats=args.repeats,
+        warmup=args.warmup,
+        seed=args.seed,
+        keep=args.keep,
+        run_id=args.run_id,
+        run_checks=not args.no_checks,
+    )
+    run_dir = matrix.run()
+    _, summary = write_summary(run_dir)
+    print(summary.read_text())
+    print(f"Run folder: {run_dir}")
+    return 0
+
+
+def _s3_serve(args: argparse.Namespace) -> int:
+    import signal
+
+    from .s3.rustfs import RustFS
+
+    server = RustFS().start()
+    print(f"RustFS {server.version()} at {server.endpoint.url}, data in {server.volume}")
+    if server.process is None:
+        print("A server was already running; leaving it alone.")
+        return 0
+    signal.signal(signal.SIGTERM, lambda *_: server.stop())
+    try:
+        server.process.wait()
+    except KeyboardInterrupt:
+        server.stop()
+    return 0
+
+
 def _report_summarize(args: argparse.Namespace) -> int:
     from .report.summarize import write_summary
 
@@ -200,6 +249,40 @@ def build_parser() -> argparse.ArgumentParser:
     imported.add_argument("--corpus", type=Path, required=True)
     imported.add_argument("--mode", required=True)
     imported.set_defaults(func=_accuracy_import)
+
+    candidate = commands.add_parser("candidate", help="Measure the Blob v2 clip prototype.").add_subparsers(
+        dest="action", required=True
+    )
+    single = candidate.add_parser("one", help="One candidate import (used by the matrix).")
+    single.add_argument("--corpus", type=Path, required=True)
+    single.add_argument("--target", choices=("local", "s3"), required=True)
+    single.add_argument("--name", required=True)
+    single.add_argument("--out", type=Path, required=True)
+    single.add_argument("--run-id", default="adhoc")
+    single.add_argument("--scenario", default="candidate")
+    single.add_argument("--repeat", type=int, default=0)
+    single.add_argument("--concurrency", type=int, default=1)
+    single.add_argument("--parallel", type=int, default=4)
+    single.add_argument("--strategy", choices=("keyframe-window", "editlist"), default="keyframe-window")
+    single.add_argument("--verify", action="store_true")
+    single.set_defaults(func=_candidate_one)
+    many = candidate.add_parser("matrix", help="Repeat the candidate import to local disk and to S3.")
+    many.add_argument("--corpus", type=Path, required=True)
+    many.add_argument("--out-root", type=Path, default=home / "runs")
+    many.add_argument("--targets", default="local,s3")
+    many.add_argument("--parallel", default="1,4")
+    many.add_argument("--concurrency", default="1")
+    many.add_argument("--repeats", type=int, default=5)
+    many.add_argument("--warmup", type=int, default=1)
+    many.add_argument("--seed", type=int, default=0)
+    many.add_argument("--run-id")
+    many.add_argument("--keep", action="store_true")
+    many.add_argument("--no-checks", action="store_true")
+    many.set_defaults(func=_candidate_matrix)
+
+    s3 = commands.add_parser("s3", help="The local S3 server.").add_subparsers(dest="action", required=True)
+    serve = s3.add_parser("serve", help="Download, verify and run RustFS until interrupted.")
+    serve.set_defaults(func=_s3_serve)
 
     report = commands.add_parser("report", help="Summarize runs.").add_subparsers(dest="action", required=True)
     summary = report.add_parser("summarize", help="Write summary.json and summary.md of a run.")
