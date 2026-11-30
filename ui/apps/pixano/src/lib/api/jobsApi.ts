@@ -67,6 +67,7 @@ export type JsonSchema = {
   anyOf?: JsonSchema[];
   items?: JsonSchema;
   minItems?: number;
+  maxItems?: number;
   /** Set on a parameter that destroys something when set: the form asks before running. */
   "x-pixano-confirm"?: string;
   /**

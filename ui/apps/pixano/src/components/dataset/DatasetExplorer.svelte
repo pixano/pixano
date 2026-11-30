@@ -11,6 +11,7 @@ License: CECILL-C
   import ConnectToServerModal from "../inference/ConnectToServerModal.svelte";
   import JobsModal from "../jobs/JobsModal.svelte";
   import DatasetOverview from "../overview/DatasetOverview.svelte";
+  import StatisticsModal from "../statistics/StatisticsModal.svelte";
   import DatasetPagination from "./DatasetPagination.svelte";
   import ExplorerEmptyState from "./ExplorerEmptyState.svelte";
   import GridSkeleton from "./GridSkeleton.svelte";
@@ -164,6 +165,7 @@ License: CECILL-C
   let computing = $state(false);
   let showConnectModal = $state(false);
   let showJobsModal = $state(false);
+  let showStatisticsModal = $state(false);
   let computeJob = $state<IoJobResponse | null>(null);
   let settingDefault = $state(false);
   // The force a computation was asked with while no inference was connected: kept for after.
@@ -192,6 +194,12 @@ License: CECILL-C
     void invalidateAll();
   }
 
+  // The statistics computed meanwhile are new columns of the explorer and new cards of the
+  // overview: closing the dialog, or a statistics job ending while it is open, reads the page again.
+  function closeStatistics() {
+    showStatisticsModal = false;
+    void invalidateAll();
+  }
 
   async function runCompute(force = false): Promise<boolean> {
     // Returns false when no embedding model is reachable (caller prompts to connect).
@@ -510,6 +518,7 @@ License: CECILL-C
         {recordsToReview}
         onReview={onOpenReview && firstRecordToReview ? openReview : undefined}
         onOpenJobs={() => (showJobsModal = true)}
+        onOpenStatistics={() => (showStatisticsModal = true)}
       />
     </div>
 
@@ -591,4 +600,15 @@ License: CECILL-C
 
 {#if showJobsModal}
   <JobsModal dataset={{ id: selectedDataset.id, name: datasetName }} onClose={closeJobs} />
+{/if}
+
+{#if showStatisticsModal}
+  <!-- Another dataset shown in place, dialog open: a dialog of its own. -->
+  {#key selectedDataset.id}
+    <StatisticsModal
+      datasetId={selectedDataset.id}
+      onComputed={() => void invalidateAll()}
+      onClose={closeStatistics}
+    />
+  {/key}
 {/if}

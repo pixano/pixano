@@ -10,6 +10,7 @@ License: CECILL-C
     ArrowsClockwise,
     ArrowsDownUp,
     CaretDown,
+    ChartBar,
     ChartBarHorizontal,
     CheckSquareOffset,
     CircleNotch,
@@ -91,6 +92,8 @@ License: CECILL-C
     onViewChange?: (view: ExplorerView) => void;
     /** Open the dataset's dashboard; none where there is no dashboard. */
     onOpenDashboard?: () => void;
+    /** Open the statistics of this dataset: compose them, compute them. */
+    onOpenStatistics?: () => void;
     /** How many records hold a model's annotation still to review. */
     recordsToReview?: number;
     /** Open the first record to review, in review. */
@@ -127,6 +130,7 @@ License: CECILL-C
     onSetDefaultSpace,
     onViewChange,
     onOpenDashboard,
+    onOpenStatistics,
     recordsToReview = 0,
     onReview,
     onOpenJobs,
@@ -757,6 +761,17 @@ License: CECILL-C
         </button>
       {/if}
 
+      {#if onOpenStatistics}
+        <button
+          type="button"
+          onclick={onOpenStatistics}
+          title="Compose statistics and compute them, to sort and filter the records on"
+          class="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-xl border border-border bg-background text-xs font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-accent shadow-sm transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <ChartBar size={15} />
+          Statistics
+        </button>
+      {/if}
 
       {#if onOpenJobs}
         <button
