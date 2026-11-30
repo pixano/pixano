@@ -126,7 +126,7 @@ class CandidateMatrix:
                 command.append("--verify")
             commands.append(command)
         logs = [self.run_dir / "logs" / f"{scenario}-{name}.log" for name in names]
-        writer = self._writer(scenario, f"clip-blob-{target}", repeat, k)
+        writer = self._writer(scenario, f"clip-blob-{target}-p{parallel}", repeat, k)
         group = run_group(commands, logs, names, writer)
         frames = sum(e["length"] for e in self.manifest["episodes"]) * len(self.manifest["video_keys"]) * k
         writer.emit("group.camera_frames_per_s", frames / group["wall_s"], "frame/s", parallel=parallel)
@@ -149,7 +149,7 @@ class CandidateMatrix:
         for target in self.targets:
             name = f"clips_{target}_p{max(self.parallel)}_k1_r{self.repeats - 1}_0"
             uri = target_uri(target, self.run_id, name)
-            writer = self._writer("checks", f"clip-blob-{target}", 0, 1)
+            writer = self._writer("checks", f"clip-blob-{target}-p{max(self.parallel)}", 0, 1)
             options = self.endpoint.storage_options() if target == "s3" else None
             results = {}
             if target == "s3":

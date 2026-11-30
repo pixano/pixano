@@ -20,7 +20,7 @@ from ..measure.stats import summarize
 
 
 #: Labels that tell two series apart; the others only describe a sample.
-_SERIES_LABELS = ("table",)
+_SERIES_LABELS = ("table", "size", "kind", "lance")
 
 
 def _key(line: dict[str, Any]) -> tuple:
@@ -83,7 +83,11 @@ def _fmt(entry, field: str = "median", scale: float = 1.0, digits: int = 2) -> s
 
 
 def render_import_tables(entries: list[dict[str, Any]]) -> str:
-    """Render the import tables (headline, phases, concurrency, overhead) as Markdown."""
+    """Render the import tables (headline, phases, concurrency, overhead) as Markdown.
+
+    The candidate's imports (scenario ``candidate``) are shown with the baseline's (``import``).
+    """
+    entries = [dict(e, scenario="import") if e["scenario"] == "candidate" else e for e in entries]
     modes = sorted({e["mode"] for e in entries if e["scenario"] == "import"})
     lines = ["## Import, one process", ""]
     lines += [
@@ -171,6 +175,21 @@ def render_import_tables(entries: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def render_checks(entries: list[dict[str, Any]]) -> str:
+    """Render the Blob v2 checks (metadata scan, byte ranges, compaction) as Markdown."""
+    rows = [e for e in entries if e["scenario"] == "checks"]
+    if not rows:
+        return ""
+    lines = ["## Blob v2 checks", "", "| Mode | Check | Labels | n | Median | p95 |", "|---|---|---|---|---|---|"]
+    for entry in rows:
+        labels = ", ".join(f"{k}={v}" for k, v in entry["labels"].items())
+        lines.append(
+            f"| {entry['mode']} | `{entry['metric']}` | {labels} | {entry['n']} | {entry['median']:.6g} "
+            f"| {entry.get('p95', entry['median']):.6g} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def render_accuracy(entries: list[dict[str, Any]]) -> str:
     """Render the accuracy checks of a run as Markdown."""
     rows = [e for e in entries if e["scenario"] == "accuracy"]
@@ -189,5 +208,12 @@ def write_summary(run_dir: Path) -> tuple[Path, Path]:
     json_path = run_dir / "summary.json"
     json_path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
     md_path = run_dir / "summary.md"
-    md_path.write_text(f"# {run_dir.name}\n\n" + render_import_tables(entries) + "\n" + render_accuracy(entries))
+    md_path.write_text(
+        f"# {run_dir.name}\n\n"
+        + render_import_tables(entries)
+        + "\n"
+        + render_checks(entries)
+        + "\n"
+        + render_accuracy(entries)
+    )
     return json_path, md_path

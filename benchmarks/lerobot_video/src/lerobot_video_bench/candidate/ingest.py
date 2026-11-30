@@ -119,7 +119,7 @@ def run_candidate(
     from pixano.datasets.io.formats.lerobot.layout import camera_view_name, parse_layout
 
     manifest = read_manifest(corpus)
-    mode = f"clip-blob-{target}"
+    mode = f"clip-blob-{target}-p{parallel}"
     writer = MeasurementWriter(
         out_dir / "measurements.jsonl",
         run_id=run_id,
@@ -207,6 +207,7 @@ def run_candidate(
         with recorder.phase("lance.write_timeseries"):
             _write_timeseries(series, series_uri, options)
         wall = time.perf_counter() - wall0
+    raw_put = _raw_put(rows, endpoint, f"{run_id}/{name}-raw/") if target == "s3" else None
     children1 = resource.getrusage(resource.RUSAGE_CHILDREN)
     self1 = resource.getrusage(resource.RUSAGE_SELF)
 
@@ -250,12 +251,27 @@ def run_candidate(
         emit("worker.wall_s", stats.wall_s, "s", phase=phase, parallel=parallel)
         emit("worker.calls", stats.calls, "count", phase=phase)
     emit("phase.unexplained_share", (wall - recorder.self_wall_total()) / wall, "ratio")
+    if raw_put is not None:
+        # The floor of the S3 write: the same clip bytes, one PutObject each, without Lance.
+        emit("s3.raw_put_s", raw_put, "s", clip_bytes=clip_total)
 
     summary: dict[str, Any] = {"uri": uri, "wall_s": wall, "rows": len(rows), "clip_bytes": clip_total}
     if verify:
         summary["accuracy"] = verify_clips(corpus, uri, options, rows, writer)
     del dataset
     return summary
+
+
+def _raw_put(rows: list[dict[str, Any]], endpoint: S3Endpoint, prefix: str) -> float:
+    from ..s3.rustfs import delete_prefix
+
+    client = endpoint.client()
+    t0 = time.perf_counter()
+    for row in rows:
+        client.put_object(Bucket="bench", Key=f"{prefix}{row['id']}.mp4", Body=row["clip"])
+    seconds = time.perf_counter() - t0
+    delete_prefix(endpoint, "bench", prefix)
+    return seconds
 
 
 def verify_clips(
