@@ -18,6 +18,7 @@ License: CECILL-C
     ListChecks,
     MagnifyingGlass,
     Plus,
+    PresentationChart,
     Rows,
     SortAscending,
     SortDescending,
@@ -88,6 +89,8 @@ License: CECILL-C
     /** Make a model, by its id, the one a search naming none reads. */
     onSetDefaultSpace?: (spaceId: string) => void;
     onViewChange?: (view: ExplorerView) => void;
+    /** Open the dataset's dashboard; none where there is no dashboard. */
+    onOpenDashboard?: () => void;
     /** How many records hold a model's annotation still to review. */
     recordsToReview?: number;
     /** Open the first record to review, in review. */
@@ -123,6 +126,7 @@ License: CECILL-C
     onSelectSpace,
     onSetDefaultSpace,
     onViewChange,
+    onOpenDashboard,
     recordsToReview = 0,
     onReview,
     onOpenJobs,
@@ -740,6 +744,19 @@ License: CECILL-C
           </span>
         </button>
       {/if}
+
+      {#if onOpenDashboard}
+        <button
+          type="button"
+          onclick={onOpenDashboard}
+          title="See how the statistics spread over the whole dataset"
+          class="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-xl border border-border bg-background text-xs font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-accent shadow-sm transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <PresentationChart size={15} />
+          Dashboard
+        </button>
+      {/if}
+
 
       {#if onOpenJobs}
         <button

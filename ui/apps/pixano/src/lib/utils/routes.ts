@@ -17,6 +17,9 @@ export const getExplorerRoute = (datasetId: string, query?: string): string => {
   return query.startsWith("?") ? `${baseRoute}${query}` : `${baseRoute}?${query}`;
 };
 
+/** The dashboard of a dataset: its views of histograms, over the whole dataset. */
+export const getDashboardRoute = (datasetId: string): string => `#/explorer/${datasetId}/dashboard`;
+
 export const getWorkspaceRoute = (datasetId: string, itemId: string, query?: string): string => {
   const baseRoute = `#/explorer/${datasetId}/workspace/${itemId}`;
   if (!query) return baseRoute;

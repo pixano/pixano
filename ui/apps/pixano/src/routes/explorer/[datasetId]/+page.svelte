@@ -11,6 +11,7 @@ License: CECILL-C
   import { page } from "$app/state";
   import { isReviewedWorkspace } from "$lib/utils/reviewStatus";
   import {
+    getDashboardRoute,
     getExplorerRoute,
     getReviewRoute,
     getRouteSearchParams,
@@ -71,6 +72,7 @@ License: CECILL-C
     onSelectItem={handleSelectItem}
     onOpenReview={isReviewedWorkspace(data.dataset.workspace) ? handleOpenReview : undefined}
     onNavigate={navigateTable}
+    onOpenDashboard={() => void goto(getDashboardRoute(data.dataset.id))}
     pagination={data.pagination}
   />
 {/if}

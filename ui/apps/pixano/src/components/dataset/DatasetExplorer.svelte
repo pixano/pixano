@@ -84,6 +84,8 @@ License: CECILL-C
      * review the dataset's annotations.
      */
     onOpenReview?: (recordId: string) => void;
+    /** Open the dataset's dashboard. */
+    onOpenDashboard?: () => void;
     onNavigate: (updates: Record<string, string | string[] | undefined>) => void;
     pagination: {
       currentPage: number;
@@ -112,6 +114,7 @@ License: CECILL-C
     bySplit = false,
     onSelectItem,
     onOpenReview,
+    onOpenDashboard,
     onNavigate,
     pagination,
   }: Props = $props();
@@ -188,6 +191,7 @@ License: CECILL-C
     showJobsModal = false;
     void invalidateAll();
   }
+
 
   async function runCompute(force = false): Promise<boolean> {
     // Returns false when no embedding model is reachable (caller prompts to connect).
@@ -502,6 +506,7 @@ License: CECILL-C
         onSelectSpace={handleSelectSpace}
         onSetDefaultSpace={handleSetDefaultSpace}
         onViewChange={handleViewChange}
+        {onOpenDashboard}
         {recordsToReview}
         onReview={onOpenReview && firstRecordToReview ? openReview : undefined}
         onOpenJobs={() => (showJobsModal = true)}
