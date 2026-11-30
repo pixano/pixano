@@ -83,6 +83,7 @@ def _import_one(args: argparse.Namespace) -> int:
         uri_prefix=args.uri_prefix,
         episodes=args.episodes,
         instrument=not args.no_instrument,
+        import_mode=args.import_mode,
     )
     print(json.dumps(summary, indent=2, default=str))
     return 0
@@ -170,6 +171,42 @@ def _s3_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _server_run(args: argparse.Namespace) -> int:
+    from .server.app import serve_forever
+
+    config = json.loads(args.config.read_text()) if args.config else {}
+    serve_forever(args.data_dir, config, args.port, args.request_log)
+    return 0
+
+
+def _browser_matrix(args: argparse.Namespace) -> int:
+    from .browser.matrix import PLAYER_SOURCES, BrowserMatrix
+    from .report.summarize import write_summary
+
+    modes = _words(args.modes) if args.modes else ("legacy", *(f"player:{s}" for s in PLAYER_SOURCES))
+    matrix = BrowserMatrix(
+        args.corpus,
+        args.out_root,
+        rounds=args.rounds,
+        seeks=args.seeks,
+        plays=args.plays,
+        play_episodes=args.play_episodes,
+        saves=args.saves,
+        modes=modes,
+        under_ingest=args.under_ingest,
+        port=args.port,
+        seed=args.seed,
+        headless=args.headless,
+        run_id=args.run_id,
+        keep=args.keep,
+    )
+    run_dir = matrix.run()
+    _, summary = write_summary(run_dir)
+    print(summary.read_text())
+    print(f"Run folder: {run_dir}")
+    return 0
+
+
 def _report_summarize(args: argparse.Namespace) -> int:
     from .report.summarize import write_summary
 
@@ -225,6 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument("--uri-prefix")
     one.add_argument("--episodes")
     one.add_argument("--no-instrument", action="store_true")
+    one.add_argument("--import-mode", choices=("create", "add"), default="create")
     one.set_defaults(func=_import_one)
     matrix = imports.add_parser("matrix", help="Repeat every mode, alone and in parallel.")
     matrix.add_argument("--corpus", type=Path, required=True)
@@ -283,6 +321,36 @@ def build_parser() -> argparse.ArgumentParser:
     s3 = commands.add_parser("s3", help="The local S3 server.").add_subparsers(dest="action", required=True)
     serve = s3.add_parser("serve", help="Download, verify and run RustFS until interrupted.")
     serve.set_defaults(func=_s3_serve)
+
+    server = commands.add_parser("server", help="The product's app with the benchmark's routes.").add_subparsers(
+        dest="action", required=True
+    )
+    run = server.add_parser("run", help="Serve a data directory, its legacy app, the media routes and the player.")
+    run.add_argument("--data-dir", type=Path, required=True)
+    run.add_argument("--config", type=Path, help="JSON: {sources: {key: {kind, ...}}, cache_control}")
+    run.add_argument("--port", type=int, default=7600)
+    run.add_argument("--request-log", type=Path)
+    run.set_defaults(func=_server_run)
+
+    browser = commands.add_parser("browser", help="Measure playback, seeks and saves in Chrome.").add_subparsers(
+        dest="action", required=True
+    )
+    sessions = browser.add_parser("matrix", help="Every representation, cold and warm, alone and under ingest.")
+    sessions.add_argument("--corpus", type=Path, required=True)
+    sessions.add_argument("--out-root", type=Path, default=home / "runs")
+    sessions.add_argument("--rounds", type=int, default=3)
+    sessions.add_argument("--seeks", type=int, default=200)
+    sessions.add_argument("--plays", type=int, default=2)
+    sessions.add_argument("--play-episodes", type=int, default=2)
+    sessions.add_argument("--saves", type=int, default=20)
+    sessions.add_argument("--modes", default="", help="legacy,player:clip-local,... (default: all)")
+    sessions.add_argument("--under-ingest", type=int, default=2, help="K background imports (0: skip)")
+    sessions.add_argument("--port", type=int, default=7600)
+    sessions.add_argument("--seed", type=int, default=0)
+    sessions.add_argument("--headless", action="store_true")
+    sessions.add_argument("--run-id")
+    sessions.add_argument("--keep", action="store_true")
+    sessions.set_defaults(func=_browser_matrix)
 
     report = commands.add_parser("report", help="Summarize runs.").add_subparsers(dest="action", required=True)
     summary = report.add_parser("summarize", help="Write summary.json and summary.md of a run.")

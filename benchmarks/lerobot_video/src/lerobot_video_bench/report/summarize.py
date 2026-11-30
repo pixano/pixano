@@ -190,6 +190,61 @@ def render_checks(entries: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_browser(entries: list[dict[str, Any]]) -> str:
+    """Render the browser sessions (first frame, seeks, playback, save and reload) as Markdown."""
+    sessions = sorted(
+        {
+            (e["scenario"], e["mode"], e["concurrency"])
+            for e in entries
+            if e["metric"].startswith(("legacy.", "player."))
+        }
+    )
+    if not sessions:
+        return ""
+    lines = [
+        "## In the browser",
+        "",
+        "Milliseconds, median / p95 over every sample of every round. Stalls per minute of playback at 1x.",
+        "",
+        "| Scenario | Mode | K | First frame | Step | Jump | Stalls/min (max) | Save | Reload "
+        "| Wrong frames | Missing boxes |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+
+    def cell(scenario, mode, k, metric, **labels):
+        entry = _find(entries, scenario, mode, metric, concurrency=k, **labels)
+        if not entry or not entry.get("n"):
+            return "—"
+        return f"{entry['median']:.0f} / {entry['p95']:.0f}"
+
+    for scenario, mode, k in sessions:
+        prefix = "legacy" if mode == "legacy" else "player"
+        stalls = _find(entries, scenario, mode, f"{prefix}.stalls_per_min", concurrency=k)
+        wrong = _find(
+            entries,
+            scenario,
+            mode,
+            "legacy.step_wrong_frames" if prefix == "legacy" else "player.wrong_frames",
+            concurrency=k,
+        )
+        missing = _find(
+            entries,
+            scenario,
+            mode,
+            "legacy.reload_missing_boxes" if prefix == "legacy" else "player.missing_boxes",
+            concurrency=k,
+        )
+        lines.append(
+            f"| {scenario} | {mode} | {k} | {cell(scenario, mode, k, f'{prefix}.first_frame_ms')} "
+            f"| {cell(scenario, mode, k, f'{prefix}.seek_ms', kind='step')} "
+            f"| {cell(scenario, mode, k, f'{prefix}.seek_ms', kind='jump')} "
+            f"| {_fmt(stalls, digits=1)} ({_fmt(stalls, 'max', digits=1)}) "
+            f"| {cell(scenario, mode, k, f'{prefix}.save_ms')} | {cell(scenario, mode, k, f'{prefix}.reload_ms')} "
+            f"| {_fmt(wrong, 'max', digits=0)} | {_fmt(missing, 'max', digits=0)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def render_accuracy(entries: list[dict[str, Any]]) -> str:
     """Render the accuracy checks of a run as Markdown."""
     rows = [e for e in entries if e["scenario"] == "accuracy"]
@@ -213,6 +268,8 @@ def write_summary(run_dir: Path) -> tuple[Path, Path]:
         + render_import_tables(entries)
         + "\n"
         + render_checks(entries)
+        + "\n"
+        + render_browser(entries)
         + "\n"
         + render_accuracy(entries)
     )

@@ -117,6 +117,39 @@ requests a random byte range costs, and the bytes a compaction writes, on the La
 bundles and on a recent one (in a separate environment, since a recent pylance cannot be installed
 next to Pixano's lancedb).
 
+## In the browser
+
+```sh
+uv run python -m lerobot_video_bench browser matrix \
+  --corpus ~/pixano-bench.noindex/corpora/bimanual-x1 --rounds 3
+```
+
+The browser measurements need the legacy app built in this checkout (`pnpm -C ui install`, then
+`pnpm -C ui/apps/pixano build`) and Google Chrome: Playwright drives the installed Chrome
+(`channel="chrome"`), because its own Chromium has no H.264 decoder.
+
+The matrix imports the corpus three times with the product (`extract`, `ref-embed`, `ref-uri`)
+and twice with the candidate (disk and S3), uploads the shards to S3, and starts one server
+(`server/app.py`): the very app `pixano server run` builds, plus a byte-range media route over
+each store (`server/media.py`) and a player page (`server/static/player.html`). The product has
+no route that serves a `Video` row, and its legacy app cannot play one, so the player stands in
+for it: four `<video>` elements, measured with `requestVideoFrameCallback`.
+
+Sessions run in a fresh Chrome profile against a freshly started server (cold), then again in the
+same profile (warm), in a shuffled order:
+
+| Session | What is measured |
+|---|---|
+| `legacy` | the served legacy app on the `extract` dataset: first frame, steps (arrow keys), jumps (timeline ruler), playback, and a box drawn, saved (`Ctrl`/`Cmd`+`s`) and found again after a reload |
+| `player:<source>` | the player on `clip-local`, `clip-s3`, `shard-local`, `shard-s3`, `ref-embed`: first frame, steps and jumps (the frame each camera presents is checked), playback, and a box saved through the product's REST routes onto the `ref-uri` dataset's video rows, then reloaded |
+
+A stall is a rise of the playback lag (display time spent minus media time played) by more than
+one frame. On the probe corpus, the barcode of the frame the browser shows is read back.
+
+Under ingest, once per round: the legacy app and the S3 clips while `K` imports keep running into
+another data directory, and the legacy app's saves while imports keep adding to the dataset it
+annotates. Every request the server answers is logged to `server_requests.jsonl`.
+
 ## A run folder
 
 ```

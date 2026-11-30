@@ -1,0 +1,261 @@
+<!doctype html>
+<!-------------------------------------
+Copyright: CEA-LIST/DIASI/SIALV/LVA
+Author : pixano@cea.fr
+License: CECILL-C
+-------------------------------------->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Benchmark player</title>
+    <style>
+      body { margin: 0; font: 13px system-ui, sans-serif; background: #111; color: #ddd; }
+      #grid { display: grid; grid-template-columns: repeat(2, 640px); gap: 4px; padding: 4px; }
+      figure { margin: 0; position: relative; }
+      video { width: 640px; height: 480px; background: #000; display: block; }
+      figcaption { position: absolute; left: 6px; top: 4px; font-size: 12px; }
+      #status { padding: 4px 8px; }
+    </style>
+  </head>
+  <body>
+    <div id="status">Benchmark player: drives one episode's cameras for the harness (window.__bench).</div>
+    <div id="grid"></div>
+    <canvas id="grab" hidden></canvas>
+    <script>
+      // The harness's player. It plays an episode's cameras from /bench/media and measures what the
+      // browser presents, with requestVideoFrameCallback: the media time of each frame shown.
+      // Frame k of an episode sits at media time from + k / fps; a seek aims at the middle of the
+      // frame, from + (k + 0.5) / fps, so rounding never lands on a neighbour.
+      "use strict";
+      const state = { cameras: [], videos: [], episode: null };
+
+      function nextFrame(video, timeoutMs) {
+        return new Promise((resolve) => {
+          let done = false;
+          const timer = setTimeout(() => {
+            if (!done) {
+              done = true;
+              resolve(null);
+            }
+          }, timeoutMs);
+          video.requestVideoFrameCallback((now, metadata) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve({ now, mediaTime: metadata.mediaTime, presentedFrames: metadata.presentedFrames });
+          });
+        });
+      }
+
+      function frameOf(camera, mediaTime) {
+        // A frame's media time is the start of its interval: from + k / fps.
+        return Math.round((mediaTime - camera.from) * camera.fps);
+      }
+
+      async function open(source, episodeIndex, startFrame = 0) {
+        const response = await fetch(`/bench/api/sources/${source}/episodes`);
+        const episodes = await response.json();
+        const episode = episodes.find((e) => e.episode_index === episodeIndex);
+        if (!episode) throw new Error(`no episode ${episodeIndex} in ${source}`);
+        const grid = document.getElementById("grid");
+        grid.replaceChildren();
+        state.episode = episode;
+        state.cameras = episode.cameras.slice().sort((a, b) => a.camera.localeCompare(b.camera));
+        const t0 = performance.now();
+        state.videos = state.cameras.map((camera) => {
+          const figure = document.createElement("figure");
+          const video = document.createElement("video");
+          video.muted = true;
+          video.playsInline = true;
+          video.preload = "auto";
+          video.src = camera.url;
+          const caption = document.createElement("figcaption");
+          caption.textContent = camera.camera;
+          figure.append(video, caption);
+          grid.append(figure);
+          return video;
+        });
+        const first = await Promise.all(
+          state.videos.map(async (video, i) => {
+            await new Promise((resolve, reject) => {
+              video.addEventListener("loadedmetadata", resolve, { once: true });
+              video.addEventListener("error", () => reject(new Error(`cannot load ${state.cameras[i].url}`)), {
+                once: true,
+              });
+            });
+            const target = state.cameras[i].from + (startFrame + 0.5) / state.cameras[i].fps;
+            const presented = nextFrame(video, 15000);
+            video.currentTime = target;
+            const frame = await presented;
+            return frame ? { ms: frame.now - t0, frame: frameOf(state.cameras[i], frame.mediaTime) } : null;
+          }),
+        );
+        return {
+          ttff_ms: Math.max(...first.map((f) => (f ? f.ms : Infinity))),
+          presented: first.map((f) => (f ? f.frame : null)),
+          cameras: state.cameras.map((c) => c.camera),
+          num_frames: Math.min(...state.cameras.map((c) => c.num_frames)),
+        };
+      }
+
+      async function seek(frame, timeoutMs = 10000) {
+        const t0 = performance.now();
+        const results = await Promise.all(
+          state.videos.map(async (video, i) => {
+            const camera = state.cameras[i];
+            const presented = nextFrame(video, timeoutMs);
+            video.currentTime = camera.from + (frame + 0.5) / camera.fps;
+            const result = await presented;
+            return result ? { ms: result.now - t0, frame: frameOf(camera, result.mediaTime) } : null;
+          }),
+        );
+        return {
+          latency_ms: Math.max(...results.map((r) => (r ? r.ms : Infinity))),
+          per_camera_ms: results.map((r) => (r ? r.ms : null)),
+          presented: results.map((r) => (r ? r.frame : null)),
+          timeouts: results.filter((r) => r === null).length,
+        };
+      }
+
+      async function play(seconds) {
+        const fps = state.cameras[0].fps;
+        const traces = state.videos.map(() => []);
+        const waiting = state.videos.map(() => 0);
+        const dropped0 = state.videos.map((v) => v.getVideoPlaybackQuality().droppedVideoFrames);
+        const total0 = state.videos.map((v) => v.getVideoPlaybackQuality().totalVideoFrames);
+        let drift = 0;
+        let running = true;
+        state.videos.forEach((video, i) => {
+          video.onwaiting = () => (waiting[i] += 1);
+          const loop = (now, metadata) => {
+            traces[i].push([metadata.expectedDisplayTime || now, metadata.mediaTime, metadata.presentedFrames]);
+            if (i === 0) {
+              const times = state.videos.map((v, j) => v.currentTime - state.cameras[j].from);
+              drift = Math.max(drift, Math.max(...times) - Math.min(...times));
+            }
+            if (running) video.requestVideoFrameCallback(loop);
+          };
+          video.requestVideoFrameCallback(loop);
+        });
+        const t0 = performance.now();
+        await Promise.all(state.videos.map((v) => v.play()));
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+        running = false;
+        state.videos.forEach((v) => v.pause());
+        const interval = 1000 / fps;
+        return {
+          seconds: (performance.now() - t0) / 1000,
+          // The lag is the display time spent minus the media time played, since the first frame. A
+          // stall is a rise of the lag by more than a frame above its lowest value so far: the video
+          // fell behind the clock. A callback the browser skipped while the frame was shown
+          // (requestVideoFrameCallback is best effort) moves both clocks, and is not a stall.
+          cameras: traces.map((trace, i) => {
+            let lowest = Infinity;
+            const stalls = [];
+            for (const sample of trace) {
+              const lag = sample[0] - trace[0][0] - 1000 * (sample[1] - trace[0][1]);
+              if (lag - lowest > interval) {
+                stalls.push(lag - lowest);
+                lowest = lag;
+              } else lowest = Math.min(lowest, lag);
+            }
+            const gaps = trace.slice(1).map((s, k) => s[0] - trace[k][0]);
+            const quality = state.videos[i].getVideoPlaybackQuality();
+            const last = trace[trace.length - 1];
+            return {
+              camera: state.cameras[i].camera,
+              frames: trace.length ? last[2] - trace[0][2] + 1 : 0,
+              callbacks: trace.length,
+              first_frame_ms: trace.length ? trace[0][0] - t0 : null,
+              stalls: stalls.length,
+              stall_ms: stalls.reduce((sum, rise) => sum + rise, 0),
+              max_gap_ms: gaps.length ? Math.max(...gaps) : null,
+              lag_ms: trace.length > 1 ? last[0] - trace[0][0] - 1000 * (last[1] - trace[0][1]) : 0,
+              waiting_events: waiting[i],
+              dropped_frames: quality.droppedVideoFrames - dropped0[i],
+              decoded_frames: quality.totalVideoFrames - total0[i],
+              media_advance_s: trace.length ? trace[trace.length - 1][1] - trace[0][1] : 0,
+            };
+          }),
+          max_drift_s: drift,
+        };
+      }
+
+      function grab(index, width = 160, height = 120) {
+        const canvas = document.getElementById("grab");
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        context.drawImage(state.videos[index], 0, 0, width, height);
+        const rgba = context.getImageData(0, 0, width, height).data;
+        const luma = new Array(width * height);
+        for (let p = 0; p < width * height; p++) {
+          luma[p] = Math.round(0.299 * rgba[4 * p] + 0.587 * rgba[4 * p + 1] + 0.114 * rgba[4 * p + 2]);
+        }
+        return { width, height, luma };
+      }
+
+      // Save one box on a video frame through the product's REST routes, as the legacy app does:
+      // one entity, one tracklet, one bounding box, one request after the other.
+      async function save(dataset, recordId, viewId, frame) {
+        const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+        const entity = newId();
+        const tracklet = newId();
+        const bbox = newId();
+        const common = { source_type: "other", source_name: "Pixano", source_metadata: "{}", record_id: recordId };
+        const post = async (table, body) => {
+          const response = await fetch(`/datasets/${dataset}/${table}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          if (!response.ok) throw new Error(`POST ${table}: ${response.status} ${await response.text()}`);
+        };
+        const t0 = performance.now();
+        await post("entities", { id: entity, parent_id: "", record_id: recordId });
+        await post("tracklets", {
+          ...common,
+          id: tracklet,
+          view_id: viewId,
+          entity_id: entity,
+          start_timestamp: -1,
+          end_timestamp: -1,
+          start_timestep: frame,
+          end_timestep: frame,
+        });
+        await post("bboxes", {
+          ...common,
+          id: bbox,
+          view_id: viewId,
+          entity_id: entity,
+          frame_id: "",
+          frame_index: frame,
+          tracklet_id: tracklet,
+          entity_dynamic_state_id: "",
+          coords: [0.3, 0.3, 0.3, 0.3],
+          format: "xywh",
+          is_normalized: true,
+          confidence: 1,
+        });
+        return { ms: performance.now() - t0, bbox };
+      }
+
+      // Load a record's annotations as the legacy workspace does on opening a record.
+      async function loadAnnotations(dataset, recordId) {
+        const t0 = performance.now();
+        const tables = ["entities", "tracklets", "bboxes", "masks", "entity-dynamic-states"];
+        const lists = await Promise.all(
+          tables.map(async (table) => {
+            const query = `record_id=${encodeURIComponent(recordId)}&limit=1000`;
+            const response = await fetch(`/datasets/${dataset}/${table}?${query}`);
+            return response.ok ? (await response.json()).items || [] : [];
+          }),
+        );
+        return { ms: performance.now() - t0, bboxes: lists[2].map((item) => item.id) };
+      }
+
+      window.__bench = { open, seek, play, grab, save, loadAnnotations, state };
+    </script>
+  </body>
+</html>

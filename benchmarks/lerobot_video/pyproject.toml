@@ -18,6 +18,9 @@ dependencies = [
     # lancedb 0.29 bundles; a later pylance needs a lance-namespace that pixano's pin excludes, so
     # the check against a recent Lance runs in a separate environment (candidate/checks.py).
     "pylance>=2.0,<2.1",
+    # Drives the installed Google Chrome (channel "chrome"): Playwright's own Chromium build has no
+    # H.264 decoder, and the lab annotates in Chrome.
+    "playwright>=1.48",
 ]
 
 [tool.uv.sources]
