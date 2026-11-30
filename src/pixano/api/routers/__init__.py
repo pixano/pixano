@@ -11,6 +11,7 @@ from pixano.api.routers.bbox3ds import router as bbox3ds_router
 from pixano.api.routers.bboxes import router as bboxes_router
 from pixano.api.routers.classification import router as classification_router
 from pixano.api.routers.conversations import router as conversations_router
+from pixano.api.routers.dashboard import router as dashboard_router
 from pixano.api.routers.data_io import legacy_router as legacy_import_router
 from pixano.api.routers.data_io import router as data_io_router
 from pixano.api.routers.datasets import router as datasets_router
@@ -70,6 +71,7 @@ API_ROUTERS: tuple[APIRouter, ...] = (
     review_router,
     statistics_router,
     dataset_statistics_router,
+    dashboard_router,
     ui_router,
     *RESOURCE_ROUTERS,
 )
