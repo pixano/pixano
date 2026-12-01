@@ -17,11 +17,22 @@ License: CECILL-C
       figcaption { position: absolute; left: 6px; top: 4px; font-size: 12px; }
       #status { padding: 4px 8px; }
       #ruler { position: relative; height: 44px; margin: 4px; background: #222; cursor: pointer; touch-action: none; }
+      canvas.overlay { position: absolute; left: 0; top: 0; width: 640px; height: 480px; cursor: crosshair; }
+      #bar { display: flex; gap: 8px; align-items: center; padding: 6px 8px; background: #1b1b1b; }
+      #bar select, #bar button { font: inherit; }
+      #info { font-variant-numeric: tabular-nums; min-width: 22em; }
+      .help { color: #888; }
       #playhead { position: absolute; top: 0; width: 1px; height: 44px; background: #4af; pointer-events: none; }
     </style>
   </head>
   <body>
-    <div id="status">Benchmark player: drives one episode's cameras for the harness (window.__bench).</div>
+    <div id="bar">
+      <select id="source" title="Where the frames come from"></select>
+      <select id="episode" title="Episode"></select>
+      <button id="save" type="button">Save (s)</button>
+      <span id="info"></span>
+      <span class="help">←/→ step · drag the timeline to scrub · Space play/pause · drag on a camera to draw a box</span>
+    </div>
     <div id="grid"></div>
     <div id="ruler"><div id="playhead"></div></div>
     <canvas id="grab" hidden></canvas>
@@ -44,13 +55,27 @@ License: CECILL-C
       const BATCH = 128; // the legacy app's chunk of frames per request (videoOperations.ts)
       const DECODED = 96; // the legacy app's decoded frames kept per view
       const PAD = 12;
-      const state = { cameras: [], views: [], episode: null, kind: null, trace: null, ruler: null, lastInput: null };
+      const state = {
+        cameras: [],
+        views: [],
+        episode: null,
+        kind: null,
+        trace: null,
+        ruler: null,
+        lastInput: null,
+        boxes: new Map(), // "<camera>|<frame>" -> [{ coords: [x, y, w, h] normalized, saved, id }]
+        targets: undefined,
+        lastDraw: null,
+        playing: null,
+      };
 
       const nextAnimationFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
 
       function emit(view, frame, now) {
         view.shown = frame;
         view.lastShownAt = now;
+        drawOverlay(view);
+        if (view.index === 0) showInfo();
         if (state.trace) state.trace.shown.push([now, view.index, frame]);
         for (const waiter of view.waiters.splice(0)) waiter({ now, frame });
       }
@@ -285,10 +310,15 @@ License: CECILL-C
         return Math.min(ruler.last, Math.max(0, frame));
       }
 
-      function seekAll(frame) {
+      function setPlayhead(frame) {
+        if (!state.ruler) return;
         state.ruler.frame = frame;
         const px = (state.ruler.width - 2 * PAD) / Math.max(state.ruler.last, 1);
         document.getElementById("playhead").style.left = `${PAD + frame * px}px`;
+      }
+
+      function seekAll(frame) {
+        setPlayhead(frame);
         for (const view of state.views) view.show(frame);
       }
 
@@ -339,12 +369,16 @@ License: CECILL-C
           { capture: true },
         );
         // Inputs are recorded before any handler, as the legacy probes record them.
-        for (const type of ["pointerdown", "pointermove", "pointerup"]) {
+        for (const type of ["pointerdown", "pointermove", "pointerup", "keydown"]) {
           window.addEventListener(
             type,
             (event) => {
+              if (type === "keydown") {
+                state.lastInput = performance.now();
+                return;
+              }
               const t = performance.now();
-              if (type === "pointerdown") state.lastInput = t;
+              if (type === "pointerdown" || type === "keydown") state.lastInput = t;
               if (state.trace) state.trace.inputs.push({ type, t, x: event.clientX, y: event.clientY });
             },
             { capture: true },
@@ -395,6 +429,293 @@ License: CECILL-C
         return { frame: null, at: null, shown: state.views.map((view) => view.shown) };
       }
 
+      // ------------------------------------------------------------------ annotation
+      // A box belongs to the frame its camera shows when the mouse goes down: what you see is what
+      // you annotate. It is saved as the legacy app saves (one request at a time: an entity, a
+      // tracklet over the frames, then one bounding box per frame) on the record and video row of
+      // the annotation dataset, so the same boxes show whatever the frames come from.
+      const boxKey = (camera, frame) => `${camera}|${frame}`;
+
+      async function annotationTargets() {
+        if (state.targets === undefined) {
+          const response = await fetch("/bench/api/annotation-targets");
+          state.targets = response.ok ? await response.json() : null;
+        }
+        return state.targets;
+      }
+
+      function drawOverlay(view) {
+        if (!view.overlay) return;
+        const context = view.overlay.getContext("2d");
+        context.clearRect(0, 0, view.overlay.width, view.overlay.height);
+        const boxes = state.boxes.get(boxKey(view.camera.camera, view.shown)) || [];
+        context.lineWidth = 2;
+        for (const box of boxes) {
+          const [x, y, w, h] = box.coords;
+          context.strokeStyle = box.saved ? "#3c6" : "#fc3";
+          context.strokeRect(x * view.overlay.width, y * view.overlay.height, w * view.overlay.width, h * view.overlay.height);
+        }
+        if (view.rubber) {
+          const r = view.rubber;
+          context.strokeStyle = "#fc3";
+          context.setLineDash([4, 3]);
+          context.strokeRect(Math.min(r.x0, r.x1), Math.min(r.y0, r.y1), Math.abs(r.x1 - r.x0), Math.abs(r.y1 - r.y0));
+          context.setLineDash([]);
+        }
+        view.overlayFrame = view.shown;
+        view.overlayBoxes = boxes.map((box) => box.coords);
+      }
+
+      function makeOverlay(view) {
+        const overlay = document.createElement("canvas");
+        overlay.className = "overlay";
+        overlay.width = 640;
+        overlay.height = 480;
+        const point = (event) => {
+          const rect = overlay.getBoundingClientRect();
+          return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+        };
+        overlay.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0 || view.shown === null) return;
+          overlay.setPointerCapture(event.pointerId);
+          const at = point(event);
+          view.rubber = { x0: at.x, y0: at.y, x1: at.x, y1: at.y, frame: view.shown };
+          drawOverlay(view);
+        });
+        overlay.addEventListener("pointermove", (event) => {
+          if (!view.rubber) return;
+          const at = point(event);
+          view.rubber.x1 = at.x;
+          view.rubber.y1 = at.y;
+          drawOverlay(view);
+        });
+        overlay.addEventListener("pointerup", (event) => {
+          const r = view.rubber;
+          if (!r) return;
+          view.rubber = null;
+          const at = point(event);
+          const [x0, x1] = [Math.min(r.x0, at.x), Math.max(r.x0, at.x)];
+          const [y0, y1] = [Math.min(r.y0, at.y), Math.max(r.y0, at.y)];
+          if (x1 - x0 >= 3 && y1 - y0 >= 3) {
+            const coords = [x0 / overlay.width, y0 / overlay.height, (x1 - x0) / overlay.width, (y1 - y0) / overlay.height];
+            const key = boxKey(view.camera.camera, r.frame);
+            state.boxes.set(key, [...(state.boxes.get(key) || []), { coords, saved: false }]);
+            state.lastDraw = { camera: view.camera.camera, frame: r.frame, coords, t: performance.now() };
+          }
+          drawOverlay(view);
+          showInfo();
+        });
+        view.overlay = overlay;
+        return overlay;
+      }
+
+      function unsaved() {
+        let count = 0;
+        for (const boxes of state.boxes.values()) count += boxes.filter((box) => !box.saved).length;
+        return count;
+      }
+
+      async function postRow(dataset, table, body) {
+        const response = await fetch(`/datasets/${dataset}/${table}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) throw new Error(`POST ${table}: ${response.status} ${await response.text()}`);
+      }
+
+      async function saveBoxes() {
+        const targets = await annotationTargets();
+        if (!targets) throw new Error("no annotation dataset configured");
+        const where = targets.episodes[String(state.episode.episode_index)];
+        const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+        const t0 = performance.now();
+        let requests = 0;
+        let saved = 0;
+        for (const camera of state.cameras.map((c) => c.camera)) {
+          const viewId = where && where.views[camera];
+          const pending = [];
+          for (const [key, boxes] of state.boxes) {
+            const [owner, frame] = key.split("|");
+            if (owner === camera) for (const box of boxes) if (!box.saved) pending.push({ frame: Number(frame), box });
+          }
+          if (!pending.length || !viewId) continue;
+          pending.sort((a, b) => a.frame - b.frame);
+          const entity = newId();
+          const tracklet = newId();
+          const common = { source_type: "other", source_name: "Pixano", source_metadata: "{}", record_id: where.record_id };
+          await postRow(targets.dataset_id, "entities", { id: entity, parent_id: "", record_id: where.record_id });
+          await postRow(targets.dataset_id, "tracklets", {
+            ...common,
+            id: tracklet,
+            view_id: viewId,
+            entity_id: entity,
+            start_timestamp: -1,
+            end_timestamp: -1,
+            start_timestep: pending[0].frame,
+            end_timestep: pending[pending.length - 1].frame,
+          });
+          requests += 2;
+          for (const { frame, box } of pending) {
+            const id = newId();
+            await postRow(targets.dataset_id, "bboxes", {
+              ...common,
+              id,
+              view_id: viewId,
+              entity_id: entity,
+              frame_id: "",
+              frame_index: frame,
+              tracklet_id: tracklet,
+              entity_dynamic_state_id: "",
+              coords: box.coords,
+              format: "xywh",
+              is_normalized: true,
+              confidence: 1,
+            });
+            box.saved = true;
+            box.id = id;
+            requests += 1;
+            saved += 1;
+          }
+        }
+        state.views.forEach(drawOverlay);
+        showInfo(`saved ${saved} boxes in ${Math.round(performance.now() - t0)} ms`);
+        return { ms: performance.now() - t0, requests, boxes: saved };
+      }
+
+      // Load the saved boxes of the open episode, every camera, every frame.
+      async function loadBoxes() {
+        const t0 = performance.now();
+        const targets = await annotationTargets();
+        const where = targets && targets.episodes[String(state.episode.episode_index)];
+        if (!where) return { ms: 0, boxes: 0 };
+        const cameraOf = Object.fromEntries(Object.entries(where.views).map(([camera, id]) => [id, camera]));
+        const items = [];
+        for (let offset = 0; ; offset += 1000) {
+          const query = `record_id=${encodeURIComponent(where.record_id)}&limit=1000&offset=${offset}`;
+          const response = await fetch(`/datasets/${targets.dataset_id}/bboxes?${query}`);
+          if (!response.ok) break;
+          const page = (await response.json()).items || [];
+          items.push(...page);
+          if (page.length < 1000) break;
+        }
+        const known = new Set([...state.boxes.values()].flat().map((box) => box.id).filter(Boolean));
+        for (const item of items) {
+          const camera = cameraOf[item.view_id];
+          if (!camera || known.has(item.id)) continue;
+          const key = boxKey(camera, item.frame_index);
+          state.boxes.set(key, [...(state.boxes.get(key) || []), { coords: item.coords, saved: true, id: item.id }]);
+        }
+        state.views.forEach(drawOverlay);
+        showInfo();
+        return { ms: performance.now() - t0, boxes: items.length };
+      }
+
+      function overlayState(index) {
+        const view = state.views[index];
+        return { frame: view.overlayFrame, shown: view.shown, boxes: view.overlayBoxes || [] };
+      }
+
+      // ------------------------------------------------------------------ controls (by hand)
+      function showInfo(message) {
+        const info = document.getElementById("info");
+        if (!info || !state.ruler) return;
+        const frame = state.views.length ? state.views[0].shown : null;
+        const here = state.views.reduce((n, v) => n + (state.boxes.get(boxKey(v.camera.camera, v.shown)) || []).length, 0);
+        const text = `${state.kind || ""} · frame ${frame} / ${state.ruler.last} · ${here} box(es) here · ${unsaved()} unsaved`;
+        info.textContent = message ? `${text} · ${message}` : text;
+      }
+
+      function step(delta) {
+        if (!state.ruler) return;
+        seekAll(Math.min(state.ruler.last, Math.max(0, state.ruler.frame + delta)));
+      }
+
+      function togglePlay() {
+        if (!state.views.length) return;
+        if (state.kind === "video") {
+          const videos = state.views.map((view) => view.element);
+          if (videos[0].paused) {
+            videos.forEach((video) => video.play());
+          } else {
+            videos.forEach((video) => video.pause());
+            state.views.forEach((view) => {
+              view.shown = view.frameOf(view.element.currentTime);
+              drawOverlay(view);
+            });
+            setPlayhead(state.views[0].shown);
+            showInfo();
+          }
+          return;
+        }
+        // JPEG frames: one frame per 1/fps, from the frames already fetched.
+        if (state.playing) {
+          state.playing = null;
+          return;
+        }
+        const fps = state.cameras[0].fps || 30;
+        const start = { t: performance.now(), frame: state.ruler.frame };
+        state.playing = start;
+        const tick = () => {
+          if (state.playing !== start) return;
+          const frame = start.frame + Math.floor(((performance.now() - start.t) / 1000) * fps);
+          if (frame > state.ruler.last) {
+            state.playing = null;
+            return;
+          }
+          if (frame !== state.ruler.frame) seekAll(frame);
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }
+
+      window.addEventListener("keydown", (event) => {
+        if (!state.views.length || event.target.tagName === "SELECT") return;
+        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          event.preventDefault();
+          step(event.key === "ArrowRight" ? 1 : -1);
+        } else if (event.key === " ") {
+          event.preventDefault();
+          togglePlay();
+        } else if (event.key === "s" && !event.metaKey && !event.ctrlKey) {
+          saveBoxes().catch((error) => showInfo(String(error)));
+        }
+      });
+
+      async function initControls() {
+        const params = new URLSearchParams(location.search);
+        const sourceSelect = document.getElementById("source");
+        const episodeSelect = document.getElementById("episode");
+        const sources = await (await fetch("/bench/api/sources")).json();
+        for (const key of Object.keys(sources)) sourceSelect.append(new Option(`${key} (${sources[key]})`, key));
+        const fillEpisodes = async () => {
+          const episodes = await (await fetch(`/bench/api/sources/${sourceSelect.value}/episodes`)).json();
+          const chosen = episodeSelect.value;
+          episodeSelect.replaceChildren(
+            ...episodes.map((e) => new Option(`episode ${e.episode_index} (${e.cameras[0].num_frames} frames)`, e.episode_index)),
+          );
+          if ([...episodeSelect.options].some((o) => o.value === chosen)) episodeSelect.value = chosen;
+        };
+        const go = async () => {
+          const url = new URL(location.href);
+          url.searchParams.set("source", sourceSelect.value);
+          url.searchParams.set("episode", episodeSelect.value);
+          history.replaceState(null, "", url);
+          const opened = await open(sourceSelect.value, Number(episodeSelect.value), 0, { fps: Number(params.get("fps")) || 30 });
+          showInfo(`first frame in ${Math.round(opened.ttff_ms)} ms`);
+        };
+        if (params.get("source") && sources[params.get("source")]) sourceSelect.value = params.get("source");
+        await fillEpisodes();
+        if (params.get("episode") !== null) episodeSelect.value = params.get("episode");
+        sourceSelect.addEventListener("change", async () => {
+          await fillEpisodes();
+          await go();
+        });
+        episodeSelect.addEventListener("change", go);
+        document.getElementById("save").addEventListener("click", () => saveBoxes().catch((e) => showInfo(String(e))));
+        if (params.get("source")) await go();
+      }
+
       // ------------------------------------------------------------------ API
       async function open(source, episodeIndex, startFrame = 0, options = {}) {
         const response = await fetch(`/bench/api/sources/${source}/episodes`);
@@ -403,6 +724,8 @@ License: CECILL-C
         if (!episode) throw new Error(`no episode ${episodeIndex} in ${source}`);
         const grid = document.getElementById("grid");
         grid.replaceChildren();
+        state.playing = null;
+        state.boxes = new Map();
         state.episode = episode;
         state.cameras = episode.cameras.slice().sort((a, b) => a.camera.localeCompare(b.camera));
         if (options.fps) for (const camera of state.cameras) camera.fps = camera.fps || options.fps;
@@ -413,7 +736,7 @@ License: CECILL-C
           const figure = document.createElement("figure");
           const caption = document.createElement("figcaption");
           caption.textContent = camera.camera;
-          figure.append(view.element, caption);
+          figure.append(view.element, makeOverlay(view), caption);
           grid.append(figure);
           return view;
         });
@@ -428,6 +751,8 @@ License: CECILL-C
             return result ? { ms: result.now - t0, frame: result.frame } : null;
           }),
         );
+        // The saved boxes come after the first frame, as the legacy workspace loads its annotations.
+        state.boxesLoaded = loadBoxes().catch(() => ({ ms: 0, boxes: 0 }));
         return {
           kind: state.kind,
           ttff_ms: Math.max(...first.map((f) => (f ? f.ms : Infinity))),
@@ -439,6 +764,12 @@ License: CECILL-C
 
       async function seek(frame, timeoutMs = 10000) {
         const t0 = performance.now();
+        setPlayhead(frame);
+        if (state.views.every((view) => view.shown === frame && !view.busy && view.pending === null)) {
+          // Already on screen: nothing new will be presented.
+          const zeros = state.views.map(() => 0);
+          return { latency_ms: 0, per_camera_ms: zeros, presented: state.views.map((v) => v.shown), timeouts: 0 };
+        }
         const results = await Promise.all(
           state.views.map(async (view) => {
             const presented = presentedAfter(view, timeoutMs);
@@ -600,6 +931,8 @@ License: CECILL-C
         return { ms: performance.now() - t0, bboxes: lists[2].map((item) => item.id) };
       }
 
+      initControls().catch((error) => console.error(error));
+
       window.__bench = {
         open,
         seek,
@@ -612,6 +945,10 @@ License: CECILL-C
         scrubStop,
         settle,
         waitShown,
+        saveBoxes,
+        loadBoxes,
+        overlayState,
+        boxesAt: (camera, frame) => (state.boxes.get(boxKey(camera, frame)) || []).map((box) => box.coords),
         bytesFetched,
         state,
       };

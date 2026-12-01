@@ -125,3 +125,8 @@ def test_jpeg_source_lists_records_the_product_route_serves(served):
     assert batch.status_code == 200 and batch.headers["x-total-frames"] == "3"
     assert batch.content.count(b"X-Frame-Index:") == 3 and b"\xff\xd8" in batch.content
     assert client.get(f"/bench/media/jpeg/{camera['item']}").status_code == 404
+    # The same camera names in every source: boxes drawn through one show through the others.
+    clips = client.get("/bench/api/sources/clip-local/episodes").json()
+    assert {c["camera"] for c in episodes[0]["cameras"]} == {c["camera"] for c in clips[0]["cameras"]}
+    targets = client.get("/bench/api/annotation-targets").json()
+    assert set(targets["episodes"]["0"]["views"]) == {c["camera"] for c in clips[0]["cameras"]}

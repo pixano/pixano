@@ -7,6 +7,7 @@
 import math
 
 import pytest
+from lerobot_video_bench.browser.annotate import BOX_H, BOX_W, TOLERANCE_PX, box_for
 from lerobot_video_bench.browser.scrub import Geometry, analyze, motions
 from lerobot_video_bench.corpus.transcode import encoder_args
 
@@ -138,3 +139,16 @@ def test_encoder_args():
     ]
     with pytest.raises(ValueError):
         encoder_args("vp9", gop=2, crf=30, preset=None)
+
+
+@pytest.mark.parametrize("num_frames", [40, 97, 299, 1879])
+def test_each_frame_has_its_own_box(num_frames):
+    corners = [box_for(frame, num_frames) for frame in range(num_frames)]
+    # Inside the image.
+    assert all(0 <= x and x + BOX_W <= 1 and 0 <= y and y + BOX_H <= 1 for x, y in corners)
+    # Two frames' boxes are further apart than twice the tolerance of the check, in x or in y.
+    cells = {(round(x * 640 / (2 * TOLERANCE_PX)), round(y * 480 / (2 * TOLERANCE_PX))) for x, y in corners}
+    assert len(cells) == num_frames
+    same_row_dx = 0.6 / 50 * 640
+    rows = (num_frames - 1) // 50 + 1
+    assert same_row_dx > 2 * TOLERANCE_PX and 0.5 / rows * 480 > 2 * TOLERANCE_PX

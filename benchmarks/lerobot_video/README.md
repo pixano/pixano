@@ -180,6 +180,29 @@ traces are kept under `traces/`.
 A stall is a rise of the playback lag (display time spent minus media time played) by more than
 one frame. On the probe corpus, the barcode of the frame the browser shows is read back.
 
+**Annotating every frame** (`browser annotate`, `browser/annotate.py`): through each source in
+turn (by default the MP4 clips on disk, the JPEG frames and the clips on S3), one camera each, the
+mouse draws a box on every frame of an episode, stepping with `ArrowRight`; the page attaches a box
+to the frame its camera shows. Each frame's box has its own place in the image. The boxes are saved
+as the legacy app saves (one request at a time) on the reference-mode dataset, the page is
+reloaded, and every frame of every annotated camera is checked from every source: the camera shows
+that frame, with that frame's box and no other. On a probe corpus the barcode of the image is read
+too. The default episode starts between two keyframes.
+
+```sh
+uv run python -m lerobot_video_bench browser annotate --corpus ~/pixano-bench.noindex/corpora/bimanual-x1
+```
+
+**By hand** (`demo`): the corpus is prepared once (kept under `datasets/demo-<corpus>`) and served;
+the command prints the pages to open, per episode: the player on every source (the timeline to
+scrub, `←`/`→` to step, `Space` to play, the mouse to draw boxes, `s` to save) and the legacy app.
+
+```sh
+uv run python -m lerobot_video_bench demo --corpus ~/pixano-bench.noindex/corpora/bimanual-x1
+```
+
+`campaign.sh` runs the measurements the report reads, in about 45 minutes.
+
 Under ingest, once per round: the legacy app and the S3 clips while `K` imports keep running into
 another data directory, and the legacy app's saves while imports keep adding to the dataset it
 annotates. Every request the server answers is logged to `server_requests.jsonl`.

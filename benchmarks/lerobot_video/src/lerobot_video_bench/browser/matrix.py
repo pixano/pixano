@@ -152,7 +152,100 @@ class BrowserMatrix:
             "cache_control": "no-store",
         }
         (self.work / "server.json").write_text(json.dumps(config, indent=2) + "\n")
-        return {"datasets": datasets, "config": config}
+        prepared = {"datasets": datasets, "config": config}
+        (self.work / "setup.json").write_text(json.dumps(prepared, indent=2) + "\n")
+        return prepared
+
+    def prepared(self) -> dict[str, Any]:
+        """The setup of an earlier run with this id, kept on disk; prepared now when there is none."""
+        if (self.work / "setup.json").is_file() and (self.work / "server.json").is_file():
+            RustFS(self.endpoint).start()
+            return json.loads((self.work / "setup.json").read_text())
+        shutil.rmtree(self.work, ignore_errors=True)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "logs").mkdir(exist_ok=True)
+        return self._prepare()
+
+    def links(self, setup: dict[str, Any]) -> list[str]:
+        """The pages to open by hand: the player on every source, and the legacy app, per episode."""
+        records, _ = self._records(setup["datasets"]["extract"]["path"])
+        lines = []
+        for record in records:
+            episode = record["episode_index"]
+            lines.append(f"episode {episode} ({record['length']} frames)")
+            for source in PLAYER_SOURCES:
+                lines.append(f"  {source:12} {self.base_url}/bench/player?source={source}&episode={episode}")
+            extract = setup["datasets"]["extract"]["id"]
+            lines.append(f"  {'legacy app':12} {self.base_url}/#/explorer/{extract}/workspace/{record['id']}")
+        return lines
+
+    def annotation(self, sources: tuple[str, ...], episode: int, frames: int | None = None) -> Path:
+        """Annotate one camera per source, every frame; then check every camera from every source."""
+        from playwright.sync_api import sync_playwright
+
+        from .annotate import annotate, verify
+
+        if len(sources) > len(self.manifest["video_keys"]):
+            raise ValueError("one camera per source: at most as many sources as cameras")
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "logs").mkdir(exist_ok=True)
+        shutil.rmtree(self.work, ignore_errors=True)
+        self._prepare()
+        environment = env_module.collect(self.corpus)
+        environment["matrix"] = {"kind": "annotation", "sources": list(sources), "episode": episode, "frames": frames}
+        (self.run_dir / "env.json").write_text(json.dumps(environment, indent=2, sort_keys=True) + "\n")
+        start = next(e["start"] for e in self.manifest["episodes"] if e["episode_index"] == episode)
+        probe_keys = self.manifest["video_keys"] if self.probe else None
+        fps = float(self.manifest["fps"])
+        results: dict[str, Any] = {"annotate": {}, "verify": {}}
+        drawn: dict[str, int] = {}
+        try:
+            self._start_server()
+            with sync_playwright() as playwright:
+                context = player.launch(playwright, self.work / "profiles" / "annotation", headless=self.headless)
+                try:
+                    page = context.new_page()
+                    page.goto(f"{self.base_url}/bench/player")
+                    page.wait_for_function("() => window.__bench !== undefined")
+                    for index, source in enumerate(sources):
+                        writer = self._writer("annotate", f"player:{source}")
+                        done = annotate(
+                            page,
+                            source,
+                            episode,
+                            index,
+                            writer,
+                            fps=fps,
+                            frames=frames,
+                            probe_keys=probe_keys,
+                            probe_start=start,
+                        )
+                        results["annotate"][source] = done
+                        drawn[done["camera"]] = done["frames"]
+                    for source in sources:
+                        writer = self._writer("annotate-verify", f"player:{source}")
+                        results["verify"][source] = verify(
+                            page, source, episode, drawn, writer, fps=fps, probe_keys=probe_keys, probe_start=start
+                        )
+                finally:
+                    context.close()
+        finally:
+            self._stop_server()
+        (self.run_dir / "logs" / "annotation.json").write_text(json.dumps(results, indent=2) + "\n")
+        if not self.keep:
+            shutil.rmtree(self.work, ignore_errors=True)
+        return self.run_dir
+
+    def _writer(self, scenario: str, mode: str) -> MeasurementWriter:
+        return MeasurementWriter(
+            self.run_dir / "measurements.jsonl",
+            run_id=self.run_id,
+            scenario=scenario,
+            mode=mode,
+            corpus=self.manifest["name"],
+            repeat=0,
+            concurrency=1,
+        )
 
     def _start_server(self) -> None:
         self._stop_server()
