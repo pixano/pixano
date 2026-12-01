@@ -13,7 +13,8 @@ table schemas to/from JSON-compatible dicts.  These are used by
 
 from base64 import b64decode, b64encode
 from datetime import datetime
-from typing import Any, get_args, get_origin
+from types import NoneType, UnionType
+from typing import Any, Optional, Union, get_args, get_origin
 
 from lancedb.pydantic import FixedSizeListMixin, LanceModel, Vector
 from pydantic import BaseModel, Field, create_model
@@ -133,7 +134,25 @@ def _field_base_annotation(annotation: Any) -> tuple[bool, Any]:
     return False, annotation
 
 
+def _split_optional(annotation: Any) -> tuple[bool, Any]:
+    """Split `X | None` into `(True, X)`; any other annotation is `(False, annotation)`."""
+    if get_origin(annotation) in (Union, UnionType):
+        args = get_args(annotation)
+        if len(args) == 2 and NoneType in args:
+            return True, next(arg for arg in args if arg is not NoneType)
+    return False, annotation
+
+
 def _serialize_annotation(annotation: Any) -> dict[str, Any]:
+    """Describe an annotation; a nullable one (`X | None`) adds `"nullable": True` to the description of `X`."""
+    nullable, value_annotation = _split_optional(annotation)
+    payload = _serialize_value_annotation(value_annotation)
+    if nullable:
+        payload["nullable"] = True
+    return payload
+
+
+def _serialize_value_annotation(annotation: Any) -> dict[str, Any]:
     collection, inner = _field_base_annotation(annotation)
     payload: dict[str, Any] = {
         "collection": collection,
@@ -168,7 +187,9 @@ def _deserialize_annotation(payload: dict[str, Any]) -> Any:
         raise ValueError(f"Type '{type_name}' not registered in schema manifest.")
 
     if payload["collection"]:
-        return list[annotation]  # type: ignore[valid-type]
+        annotation = list[annotation]  # type: ignore[valid-type]
+    if payload.get("nullable"):
+        return Optional[annotation]  # noqa: UP045 (`annotation` is a value, not a type expression)
     return annotation
 
 

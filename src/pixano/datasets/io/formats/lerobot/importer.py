@@ -328,7 +328,9 @@ class LeRobotImporter(DatasetImporter):
                         if camera is None:
                             continue
                         duration = (
-                            camera.to_timestamp - camera.from_timestamp if camera.to_timestamp > 0 else probe.duration
+                            camera.to_timestamp - camera.from_timestamp
+                            if camera.to_timestamp is not None
+                            else probe.duration - camera.from_timestamp
                         )
                         episode_frames = int(duration * layout.fps) if layout.fps else probe.num_frames
                         total_frames += min(episode_frames, cap) if cap else episode_frames
@@ -481,7 +483,7 @@ class LeRobotImporter(DatasetImporter):
         view_name: str,
         shard: Path,
         from_timestamp: float,
-        to_timestamp: float,
+        to_timestamp: float | None,
         data_rows: list[dict],
     ) -> list[LanceModel]:
         if not shard.is_file():
@@ -496,7 +498,7 @@ class LeRobotImporter(DatasetImporter):
             if from_timestamp > 0:
                 command += ["-ss", f"{from_timestamp:.6f}"]
             command += ["-i", str(shard)]
-            if to_timestamp > 0:
+            if to_timestamp is not None:
                 command += ["-t", f"{to_timestamp - from_timestamp:.6f}"]
             # Passthrough: every encoded frame, no resampling — frame k sits at
             # window time k/fps, and rows map onto frames by their own timestamps.
@@ -570,11 +572,15 @@ class LeRobotImporter(DatasetImporter):
         num_frames = 0
         duration = 0.0
         fps = layout.fps
+        to_timestamp = camera.to_timestamp
         if shard.is_file() and ffprobe_available():
             probe = probe_video(shard)
             width, height, fps = probe.width, probe.height, layout.fps or probe.fps
-            duration = camera.to_timestamp - camera.from_timestamp if camera.to_timestamp > 0 else probe.duration
-            num_frames = int(duration * fps) if fps else probe.num_frames
+            if to_timestamp is None:
+                to_timestamp, duration, num_frames = probe.open_window(camera.from_timestamp, fps)
+            else:
+                duration = to_timestamp - camera.from_timestamp
+                num_frames = int(duration * fps) if fps else probe.num_frames
         view_cls = info.views[view_name]
         return view_cls(
             id=stable_id(record_id, "view", view_name),
@@ -589,7 +595,7 @@ class LeRobotImporter(DatasetImporter):
             duration=duration,
             format=shard.suffix.removeprefix("."),
             from_timestamp=camera.from_timestamp,
-            to_timestamp=camera.to_timestamp,
+            to_timestamp=to_timestamp,
         )
 
 

@@ -212,7 +212,7 @@ class TestLayoutParsing:
         assert [episode.index for episode in layout.episodes] == [0, 1]
         camera = layout.episodes[1].cameras[CAMERA_KEY]
         assert camera.video_path.endswith("episode_000001.mp4")
-        assert camera.to_timestamp == -1.0  # whole file
+        assert camera.to_timestamp is None  # whole file: its end is probed at import
 
     def test_v3_layout_windows(self, tmp_path: Path):
         layout = parse_layout(make_v3_dataset(tmp_path / "ds"))
@@ -288,6 +288,20 @@ class TestLeRobotImport:
         import_dataset(source, tmp_path / "data", add_spec, importer=LeRobotImporter())
         assert dataset.open_table("records").count_rows() == 1
         assert dataset.open_table("sequence_frames").count_rows() == 4
+
+    @needs_ffmpeg
+    def test_v21_reference_mode_ends_each_window_with_its_file(self, tmp_path: Path):
+        source = make_v21_dataset(tmp_path / "ds")
+        spec = _spec("lr_v21_ref", frames="reference")
+        result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
+        dataset = Dataset(result.dataset_path)
+
+        videos = dataset.open_table("videos").search().select(["from_timestamp", "to_timestamp", "duration"]).to_list()
+        assert len(videos) == 2
+        for video in videos:
+            assert video["from_timestamp"] == 0.0
+            assert video["to_timestamp"] == pytest.approx(VIDEO_MP4_METADATA["duration"], abs=0.01)
+            assert video["to_timestamp"] == video["duration"]
 
     @needs_ffmpeg
     def test_reference_mode_emits_video_windows(self, tmp_path: Path):

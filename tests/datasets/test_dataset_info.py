@@ -107,7 +107,7 @@ class TestDatasetInfo:
         assert dumped["preview"] == "/preview"
         assert dumped["workspace"] == "image"
         assert dumped["storage_mode"] == "filesystem"
-        assert dumped["spec_version"] == 3
+        assert dumped["spec_version"] == 4
         assert isinstance(dumped["creation_date"], str) and dumped["creation_date"]
         assert dumped["bookmarks"] == []
         assert dumped["record"] == {"base": "Record", "fields": {}}
@@ -482,8 +482,10 @@ class TestDatasetInfo:
 
 
 class TestSpecVersion:
-    def test_defaults_to_3_for_new_infos(self):
-        assert DatasetInfo().spec_version == 3
+    def test_defaults_to_the_current_layout_for_new_infos(self):
+        from pixano.datasets import Dataset
+
+        assert DatasetInfo().spec_version == Dataset._CURRENT_SPEC_VERSION == 4
 
     def test_absent_in_json_means_version_1(self):
         temp_file = Path(tempfile.NamedTemporaryFile(suffix=".json").name)

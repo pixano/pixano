@@ -339,16 +339,17 @@ class Dataset:
     # Storage-layout migrations
     # ------------------------------------------------------------------
 
-    _CURRENT_SPEC_VERSION: int = 3
+    _CURRENT_SPEC_VERSION: int = 4
 
     @dataset_write
     def _migrate_storage(self) -> None:
         """Bring an older on-disk layout up to the current spec version.
 
-        Each version adds columns that its schemas expect, backfilled with the value the
+        Versions 2 and 3 add columns that their schemas expect, backfilled with the value the
         schema defaults to: version 2 the ``Video`` time window, version 3 the
-        ``review_status`` of entity annotations. Every step is idempotent, so a dataset opened
-        at version 1 goes through both.
+        ``review_status`` of entity annotations. Version 4 stores the real end of each
+        ``Video`` window instead of the ``-1.0`` end-of-media marker (DATA-13). Every step is
+        idempotent, so a dataset opened at version 1 goes through all three.
 
         Local openers serialize the upgrade and refresh the metadata before
         calling this method. External ``add_columns`` races converge by
@@ -359,6 +360,8 @@ class Dataset:
             self._backfill_columns(is_video, {"from_timestamp": "0.0", "to_timestamp": "-1.0"})
         if self.info.spec_version < 3:
             self._backfill_columns(is_entity_annotation, {"review_status": "''"})
+        if self.info.spec_version < 4:
+            self._end_open_video_windows()
 
         self._patch_info_json({"spec_version": self._CURRENT_SPEC_VERSION})
         self.info.spec_version = self._CURRENT_SPEC_VERSION
@@ -678,6 +681,29 @@ class Dataset:
             self._info_file.write_text(content, encoding="utf-8")
             return
         _replace_file(self._info_file, content, stat.S_IMODE(self._info_file.stat().st_mode))
+
+    def _end_open_video_windows(self) -> None:
+        """Replace the ``-1.0`` end-of-media marker of every video window with its real end.
+
+        The end becomes ``from_timestamp + duration``, or null when the duration is unknown (0),
+        which needs the column to accept nulls: a layout older than version 4 declares it
+        non-nullable. Idempotent: a nullable column is left as it is, and no row is negative once
+        the step has run.
+        """
+        for table_name, schema_cls in self.info.tables.items():
+            if not is_video(schema_cls):
+                continue
+            table = self.open_table(table_name)
+            try:
+                if not table.schema.field("to_timestamp").nullable:
+                    table.alter_columns({"path": "to_timestamp", "nullable": True})
+                table.update(
+                    where="to_timestamp < 0 AND duration > 0",
+                    values_sql={"to_timestamp": "from_timestamp + duration"},
+                )
+                table.update(where="to_timestamp < 0", values_sql={"to_timestamp": "CAST(NULL AS DOUBLE)"})
+            finally:
+                self._table_handles.pop(table_name, None)
 
     def _backfill_columns(self, applies_to: Callable[[type], bool], columns: dict[str, str]) -> None:
         """Add the columns missing from every table whose schema ``applies_to`` selects.
