@@ -44,15 +44,20 @@ MODES = ("extract", "ref-embed", "ref-uri")
 WRAPPER_PHASES = ("plan.analyze", "import.dataset", "engine.run")
 
 
-def spec_payload(mode: str, name: str, uri_prefix: str | None = None, episodes: str | None = None) -> dict[str, Any]:
-    """Return the ``dataset.yaml`` payload of a mode, as a user would write it."""
+def spec_payload(
+    mode: str, name: str, uri_prefix: str | None = None, episodes: str | None = None, import_mode: str = "create"
+) -> dict[str, Any]:
+    """Return the ``dataset.yaml`` payload of a mode, as a user would write it.
+
+    ``import_mode`` is the product's own: ``create`` a dataset, or ``add`` to an existing one.
+    """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r} (expected one of {MODES})")
     payload: dict[str, Any] = {
         "pixano": 2,
         "format": "lerobot",
         "dataset": {"name": name},
-        "mode": "create",
+        "mode": import_mode,
         "options": {"frames": "extract" if mode == "extract" else "reference"},
         "media": {"mode": "uri" if mode == "ref-uri" else "embed"},
     }
@@ -102,6 +107,7 @@ def run_one(
     uri_prefix: str | None = None,
     episodes: str | None = None,
     instrument: bool = True,
+    import_mode: str = "create",
 ) -> dict[str, Any]:
     """Import ``corpus`` into ``data_dir`` as dataset ``name``; write measurements to ``out_dir``."""
     from pixano.datasets.io.api import analyze, import_dataset
@@ -119,7 +125,7 @@ def run_one(
         repeat=repeat,
         concurrency=concurrency,
     )
-    spec = ImportSpec.model_validate(spec_payload(mode, name, uri_prefix, episodes))
+    spec = ImportSpec.model_validate(spec_payload(mode, name, uri_prefix, episodes, import_mode))
     recorder = PhaseRecorder()
     for subdir in ("library", "media", "models", ".pixano"):
         (data_dir / subdir).mkdir(parents=True, exist_ok=True)

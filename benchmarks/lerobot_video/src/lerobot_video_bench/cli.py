@@ -46,9 +46,19 @@ def _corpus_probe(args: argparse.Namespace) -> int:
 
     boundaries = _ints(args.boundaries) if args.boundaries else None
     out, manifest = make_probe_corpus(
-        args.root, frames=args.frames, boundaries=boundaries, replicas=args.replicas, overwrite=True
+        args.root, frames=args.frames, boundaries=boundaries, replicas=args.replicas, overwrite=True, codec=args.codec
     )
     print(json.dumps({"path": str(out), "name": manifest["name"], **validate(out, manifest)}, indent=2))
+    return 0
+
+
+def _corpus_transcode(args: argparse.Namespace) -> int:
+    from .corpus.transcode import transcode
+
+    record = transcode(
+        args.source, args.out, args.codec, overwrite=args.overwrite, gop=args.gop, crf=args.crf, preset=args.preset
+    )
+    print(json.dumps(record, indent=2))
     return 0
 
 
@@ -83,6 +93,7 @@ def _import_one(args: argparse.Namespace) -> int:
         uri_prefix=args.uri_prefix,
         episodes=args.episodes,
         instrument=not args.no_instrument,
+        import_mode=args.import_mode,
     )
     print(json.dumps(summary, indent=2, default=str))
     return 0
@@ -170,6 +181,80 @@ def _s3_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _server_run(args: argparse.Namespace) -> int:
+    from .server.app import serve_forever
+
+    config = json.loads(args.config.read_text()) if args.config else {}
+    serve_forever(args.data_dir, config, args.port, args.request_log)
+    return 0
+
+
+def _browser_matrix(args: argparse.Namespace) -> int:
+    from .browser.matrix import PLAYER_SOURCES, BrowserMatrix
+    from .report.summarize import write_summary
+
+    modes = _words(args.modes) if args.modes else ("legacy", *(f"player:{s}" for s in PLAYER_SOURCES))
+    matrix = BrowserMatrix(
+        args.corpus,
+        args.out_root,
+        rounds=args.rounds,
+        seeks=args.seeks,
+        plays=args.plays,
+        play_episodes=args.play_episodes,
+        saves=args.saves,
+        scrub_episodes=args.scrub_episodes,
+        scrub_passes=args.scrub_passes,
+        modes=modes,
+        under_ingest=args.under_ingest,
+        port=args.port,
+        seed=args.seed,
+        headless=args.headless,
+        run_id=args.run_id,
+        keep=args.keep,
+    )
+    run_dir = matrix.run()
+    _, summary = write_summary(run_dir)
+    print(summary.read_text())
+    print(f"Run folder: {run_dir}")
+    return 0
+
+
+def _browser_annotate(args: argparse.Namespace) -> int:
+    from .browser.matrix import BrowserMatrix
+    from .report.summarize import write_summary
+
+    matrix = BrowserMatrix(
+        args.corpus, args.out_root, port=args.port, headless=args.headless, run_id=args.run_id, keep=args.keep
+    )
+    run_dir = matrix.annotation(_words(args.sources), args.episode, args.frames)
+    _, summary = write_summary(run_dir)
+    print(summary.read_text())
+    print(f"Run folder: {run_dir}")
+    return 0
+
+
+def _demo(args: argparse.Namespace) -> int:
+    from .browser.matrix import BrowserMatrix
+    from .server.app import serve_forever
+
+    name = read_manifest_name(args.corpus)
+    matrix = BrowserMatrix(args.corpus, args.out_root, port=args.port, run_id=f"demo-{name}", keep=True)
+    setup = matrix.prepared()
+    print("Open in Google Chrome (the server runs until Ctrl-C):\n")
+    print("\n".join(matrix.links(setup)))
+    print("\nBoxes drawn in the player are saved on the reference-mode dataset (ref-uri), whatever the source.")
+    config = json.loads((matrix.work / "server.json").read_text())
+    serve_forever(matrix.data_dir, config, args.port)
+    return 0
+
+
+def read_manifest_name(corpus: Path) -> str:
+    """The corpus name, without its revision."""
+    from .corpus.manifest import read_manifest
+
+    return str(read_manifest(corpus)["name"]).split("@")[0]
+
+
 def _report_summarize(args: argparse.Namespace) -> int:
     from .report.summarize import write_summary
 
@@ -201,7 +286,17 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--frames", type=int, default=600)
     probe.add_argument("--boundaries", default="")
     probe.add_argument("--replicas", type=int, default=1)
+    probe.add_argument("--codec", choices=("h264", "av1"), default="h264")
     probe.set_defaults(func=_corpus_probe)
+    transcode = corpus.add_parser("transcode", help="Re-encode a one-episode recording with another codec.")
+    transcode.add_argument("--source", type=Path, required=True)
+    transcode.add_argument("--out", type=Path, required=True)
+    transcode.add_argument("--codec", choices=("h264", "av1"), default="av1")
+    transcode.add_argument("--gop", type=int)
+    transcode.add_argument("--crf", type=int)
+    transcode.add_argument("--preset", type=int)
+    transcode.add_argument("--overwrite", action="store_true")
+    transcode.set_defaults(func=_corpus_transcode)
     check = corpus.add_parser("verify", help="Compare a corpus with its manifest.")
     check.add_argument("corpus", type=Path)
     check.set_defaults(func=_corpus_verify)
@@ -225,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument("--uri-prefix")
     one.add_argument("--episodes")
     one.add_argument("--no-instrument", action="store_true")
+    one.add_argument("--import-mode", choices=("create", "add"), default="create")
     one.set_defaults(func=_import_one)
     matrix = imports.add_parser("matrix", help="Repeat every mode, alone and in parallel.")
     matrix.add_argument("--corpus", type=Path, required=True)
@@ -283,6 +379,55 @@ def build_parser() -> argparse.ArgumentParser:
     s3 = commands.add_parser("s3", help="The local S3 server.").add_subparsers(dest="action", required=True)
     serve = s3.add_parser("serve", help="Download, verify and run RustFS until interrupted.")
     serve.set_defaults(func=_s3_serve)
+
+    server = commands.add_parser("server", help="The product's app with the benchmark's routes.").add_subparsers(
+        dest="action", required=True
+    )
+    run = server.add_parser("run", help="Serve a data directory, its legacy app, the media routes and the player.")
+    run.add_argument("--data-dir", type=Path, required=True)
+    run.add_argument("--config", type=Path, help="JSON: {sources: {key: {kind, ...}}, cache_control}")
+    run.add_argument("--port", type=int, default=7600)
+    run.add_argument("--request-log", type=Path)
+    run.set_defaults(func=_server_run)
+
+    browser = commands.add_parser("browser", help="Measure playback, seeks and saves in Chrome.").add_subparsers(
+        dest="action", required=True
+    )
+    sessions = browser.add_parser("matrix", help="Every representation, cold and warm, alone and under ingest.")
+    sessions.add_argument("--corpus", type=Path, required=True)
+    sessions.add_argument("--out-root", type=Path, default=home / "runs")
+    sessions.add_argument("--rounds", type=int, default=3)
+    sessions.add_argument("--seeks", type=int, default=200)
+    sessions.add_argument("--plays", type=int, default=2)
+    sessions.add_argument("--play-episodes", type=int, default=2)
+    sessions.add_argument("--saves", type=int, default=20)
+    sessions.add_argument("--scrub-episodes", type=int, default=2, help="episodes scrubbed per session")
+    sessions.add_argument("--scrub-passes", type=int, default=2, help="passes of every motion per episode")
+    sessions.add_argument("--modes", default="", help="legacy,player:clip-local,... (default: all)")
+    sessions.add_argument("--under-ingest", type=int, default=2, help="K background imports (0: skip)")
+    sessions.add_argument("--port", type=int, default=7600)
+    sessions.add_argument("--seed", type=int, default=0)
+    sessions.add_argument("--headless", action="store_true")
+    sessions.add_argument("--run-id")
+    sessions.add_argument("--keep", action="store_true")
+    sessions.set_defaults(func=_browser_matrix)
+    marks = browser.add_parser("annotate", help="Draw a box on every frame, save, reload, check each frame.")
+    marks.add_argument("--corpus", type=Path, required=True)
+    marks.add_argument("--out-root", type=Path, default=home / "runs")
+    marks.add_argument("--sources", default="clip-local,jpeg,clip-s3", help="one camera each, at most 4")
+    marks.add_argument("--episode", type=int, default=2, help="default: an episode that starts between keyframes")
+    marks.add_argument("--frames", type=int, help="frames to annotate (default: all)")
+    marks.add_argument("--port", type=int, default=7600)
+    marks.add_argument("--headless", action="store_true")
+    marks.add_argument("--run-id")
+    marks.add_argument("--keep", action="store_true")
+    marks.set_defaults(func=_browser_annotate)
+
+    demo = commands.add_parser("demo", help="Prepare a corpus once and serve it, to scrub and annotate by hand.")
+    demo.add_argument("--corpus", type=Path, required=True)
+    demo.add_argument("--out-root", type=Path, default=home / "runs")
+    demo.add_argument("--port", type=int, default=7600)
+    demo.set_defaults(func=_demo)
 
     report = commands.add_parser("report", help="Summarize runs.").add_subparsers(dest="action", required=True)
     summary = report.add_parser("summarize", help="Write summary.json and summary.md of a run.")

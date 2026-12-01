@@ -1,0 +1,957 @@
+<!doctype html>
+<!-------------------------------------
+Copyright: CEA-LIST/DIASI/SIALV/LVA
+Author : pixano@cea.fr
+License: CECILL-C
+-------------------------------------->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Benchmark player</title>
+    <style>
+      body { margin: 0; font: 13px system-ui, sans-serif; background: #111; color: #ddd; }
+      #grid { display: grid; grid-template-columns: repeat(2, 640px); gap: 4px; padding: 4px; }
+      figure { margin: 0; position: relative; }
+      video, canvas.view { width: 640px; height: 480px; background: #000; display: block; }
+      figcaption { position: absolute; left: 6px; top: 4px; font-size: 12px; }
+      #status { padding: 4px 8px; }
+      #ruler { position: relative; height: 44px; margin: 4px; background: #222; cursor: pointer; touch-action: none; }
+      canvas.overlay { position: absolute; left: 0; top: 0; width: 640px; height: 480px; cursor: crosshair; }
+      #bar { display: flex; gap: 8px; align-items: center; padding: 6px 8px; background: #1b1b1b; }
+      #bar select, #bar button { font: inherit; }
+      #info { font-variant-numeric: tabular-nums; min-width: 22em; }
+      .help { color: #888; }
+      #playhead { position: absolute; top: 0; width: 1px; height: 44px; background: #4af; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <div id="bar">
+      <select id="source" title="Where the frames come from"></select>
+      <select id="episode" title="Episode"></select>
+      <button id="save" type="button">Save (s)</button>
+      <span id="info"></span>
+      <span class="help">←/→ step · drag the timeline to scrub · Space play/pause · drag on a camera to draw a box</span>
+    </div>
+    <div id="grid"></div>
+    <div id="ruler"><div id="playhead"></div></div>
+    <canvas id="grab" hidden></canvas>
+    <script>
+      // The harness's player. It shows an episode's cameras either as video (<video>, from
+      // /bench/media) or as JPEG frames (a canvas, from the product's /sframes/batch route, as the
+      // legacy app reads them), and measures what the browser presents.
+      //
+      // Video: frame k of an episode sits at media time from + k / fps; a seek aims at the middle
+      // of the frame, from + (k + 0.5) / fps, and requestVideoFrameCallback reports the media time
+      // of the frame presented. JPEG: a frame counts as presented at the animation frame after it
+      // was drawn, as the legacy probes count it.
+      //
+      // Both kinds follow the same rule while the timeline is dragged: one request in flight per
+      // camera, and when it completes the latest position wanted is requested next (positions in
+      // between are dropped). The timeline maps x to a frame as the legacy one does
+      // (timelineGeometry.ts: 12 px of padding, frames spread over the rest), and requests a seek
+      // once per animation frame, with the latest pointer position, as TimelineRuler.svelte does.
+      "use strict";
+      const BATCH = 128; // the legacy app's chunk of frames per request (videoOperations.ts)
+      const DECODED = 96; // the legacy app's decoded frames kept per view
+      const PAD = 12;
+      const state = {
+        cameras: [],
+        views: [],
+        episode: null,
+        kind: null,
+        trace: null,
+        ruler: null,
+        lastInput: null,
+        boxes: new Map(), // "<camera>|<frame>" -> [{ coords: [x, y, w, h] normalized, saved, id }]
+        targets: undefined,
+        lastDraw: null,
+        playing: null,
+      };
+
+      const nextAnimationFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+      function emit(view, frame, now) {
+        view.shown = frame;
+        view.lastShownAt = now;
+        drawOverlay(view);
+        if (view.index === 0) showInfo();
+        if (state.trace) state.trace.shown.push([now, view.index, frame]);
+        for (const waiter of view.waiters.splice(0)) waiter({ now, frame });
+      }
+
+      function presentedAfter(view, timeoutMs) {
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(null), timeoutMs);
+          view.waiters.push((value) => {
+            clearTimeout(timer);
+            resolve(value);
+          });
+        });
+      }
+
+      // ------------------------------------------------------------------ video
+      class VideoView {
+        constructor(camera, index) {
+          this.camera = camera;
+          this.index = index;
+          this.kind = "video";
+          this.shown = null;
+          this.pending = null;
+          this.busy = false;
+          this.waiters = [];
+          this.fallbacks = 0;
+          const video = document.createElement("video");
+          video.muted = true;
+          video.playsInline = true;
+          video.preload = "auto";
+          video.src = camera.url;
+          this.element = video;
+        }
+
+        frameOf(mediaTime) {
+          return Math.round((mediaTime - this.camera.from) * this.camera.fps);
+        }
+
+        async load() {
+          await new Promise((resolve, reject) => {
+            this.element.addEventListener("loadedmetadata", resolve, { once: true });
+            this.element.addEventListener("error", () => reject(new Error(`cannot load ${this.camera.url}`)), {
+              once: true,
+            });
+          });
+        }
+
+        show(frame) {
+          this.pending = frame;
+          this.pump();
+        }
+
+        pump() {
+          if (this.busy || this.pending === null) return;
+          const frame = this.pending;
+          this.pending = null;
+          if (frame === this.shown) return; // already on screen: nothing to present
+          this.busy = true;
+          let done = false;
+          const finish = (now, frameShown) => {
+            if (done) return;
+            done = true;
+            this.busy = false;
+            emit(this, frameShown, now);
+            this.pump();
+          };
+          // The time is taken when the callback runs: Chrome's own timestamp is the frame's
+          // vsync, which can come before the request.
+          this.element.requestVideoFrameCallback((now, metadata) =>
+            finish(performance.now(), this.frameOf(metadata.mediaTime)),
+          );
+          // A seek to the frame already on screen presents nothing new: finish on "seeked" then.
+          this.element.addEventListener(
+            "seeked",
+            () =>
+              setTimeout(() => {
+                if (done) return;
+                this.fallbacks += 1;
+                const time = this.element.currentTime - this.camera.from;
+                finish(performance.now(), Math.floor(time * this.camera.fps + 1e-6));
+              }, 100),
+            { once: true },
+          );
+          this.element.currentTime = this.camera.from + (frame + 0.5) / this.camera.fps;
+        }
+      }
+
+      // ------------------------------------------------------------------ JPEG
+      function indexOf(haystack, needle, from = 0) {
+        outer: for (let i = from; i <= haystack.length - needle.length; i++) {
+          for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) continue outer;
+          return i;
+        }
+        return -1;
+      }
+
+      class JpegView {
+        constructor(camera, index) {
+          this.camera = camera;
+          this.index = index;
+          this.kind = "jpeg";
+          this.shown = null;
+          this.pending = null;
+          this.busy = false;
+          this.waiters = [];
+          this.blobs = new Map();
+          this.chunks = new Map();
+          this.blobWaiters = new Map();
+          this.decoded = new Map();
+          this.bytes = 0;
+          const canvas = document.createElement("canvas");
+          canvas.className = "view";
+          canvas.width = 640;
+          canvas.height = 480;
+          this.element = canvas;
+          this.context = canvas.getContext("2d");
+        }
+
+        chunkUrl(chunk, size = BATCH) {
+          const j = this.camera.jpeg;
+          const query = new URLSearchParams({ view_name: j.view, start_frame: String(chunk * BATCH), batch_size: String(size) });
+          return `/datasets/${j.dataset_id}/records/${j.record_id}/sframes/batch?${query}`;
+        }
+
+        // Read a multipart frame batch as it arrives; each frame is usable as soon as it is whole.
+        async fetchParts(url) {
+          const response = await fetch(url);
+          if (!response.ok) throw new Error(`${url}: ${response.status}`);
+          const reader = response.body.getReader();
+          const separator = new TextEncoder().encode("\r\n\r\n");
+          let buffer = new Uint8Array(0);
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (value && value.length) {
+              const merged = new Uint8Array(buffer.length + value.length);
+              merged.set(buffer);
+              merged.set(value, buffer.length);
+              buffer = merged;
+              this.bytes += value.length;
+            }
+            for (;;) {
+              const end = indexOf(buffer, separator);
+              if (end < 0) break;
+              const head = new TextDecoder().decode(buffer.subarray(0, end));
+              const length = Number((/Content-Length: (\d+)/i.exec(head) || [])[1]);
+              const frame = Number((/X-Frame-Index: (\d+)/i.exec(head) || [])[1]);
+              const type = (/Content-Type: ([^\r\n]+)/i.exec(head) || [])[1] || "image/jpeg";
+              if (!Number.isFinite(length) || !Number.isFinite(frame)) {
+                buffer = buffer.subarray(end + separator.length);
+                continue;
+              }
+              const start = end + separator.length;
+              if (buffer.length < start + length) break;
+              this.blobs.set(frame, new Blob([buffer.slice(start, start + length)], { type }));
+              for (const waiter of this.blobWaiters.get(frame) || []) waiter();
+              this.blobWaiters.delete(frame);
+              buffer = buffer.subarray(start + length);
+            }
+            if (done) break;
+          }
+        }
+
+        fetchChunk(chunk) {
+          if (!this.chunks.has(chunk)) this.chunks.set(chunk, this.fetchParts(this.chunkUrl(chunk)));
+          return this.chunks.get(chunk);
+        }
+
+        async blob(frame) {
+          if (this.blobs.has(frame)) return this.blobs.get(frame);
+          const arrived = new Promise((resolve) => {
+            const list = this.blobWaiters.get(frame) || [];
+            list.push(resolve);
+            this.blobWaiters.set(frame, list);
+          });
+          void this.fetchChunk(Math.floor(frame / BATCH));
+          await arrived;
+          return this.blobs.get(frame);
+        }
+
+        async bitmap(frame) {
+          if (this.decoded.has(frame)) {
+            const bitmap = this.decoded.get(frame);
+            this.decoded.delete(frame);
+            this.decoded.set(frame, bitmap);
+            return bitmap;
+          }
+          const bitmap = await createImageBitmap(await this.blob(frame));
+          this.decoded.set(frame, bitmap);
+          while (this.decoded.size > DECODED) {
+            const [oldest, old] = this.decoded.entries().next().value;
+            this.decoded.delete(oldest);
+            old.close();
+          }
+          return bitmap;
+        }
+
+        // As the legacy app: the first frame alone, then its chunk, then every chunk in the background.
+        async load(startFrame) {
+          await this.fetchParts(this.chunkUrl(0, 1).replace("start_frame=0", `start_frame=${startFrame}`));
+          const chunks = Math.ceil(this.camera.num_frames / BATCH);
+          const first = Math.floor(startFrame / BATCH);
+          void (async () => {
+            await this.fetchChunk(first);
+            for (let chunk = 0; chunk < chunks; chunk++) await this.fetchChunk(chunk);
+          })();
+        }
+
+        show(frame) {
+          this.pending = frame;
+          this.pump();
+        }
+
+        async pump() {
+          if (this.busy || this.pending === null) return;
+          const frame = this.pending;
+          this.pending = null;
+          if (frame === this.shown) return; // already on screen: nothing to present
+          this.busy = true;
+          const bitmap = await this.bitmap(frame);
+          this.context.drawImage(bitmap, 0, 0, this.element.width, this.element.height);
+          await nextAnimationFrame();
+          this.busy = false;
+          emit(this, frame, performance.now());
+          this.pump();
+        }
+      }
+
+      // ------------------------------------------------------------------ timeline
+      function frameAt(clientX) {
+        const ruler = state.ruler;
+        const px = (ruler.width - 2 * PAD) / Math.max(ruler.last, 1);
+        const frame = Math.round((clientX - ruler.element.getBoundingClientRect().left - PAD) / px);
+        return Math.min(ruler.last, Math.max(0, frame));
+      }
+
+      function setPlayhead(frame) {
+        if (!state.ruler) return;
+        state.ruler.frame = frame;
+        const px = (state.ruler.width - 2 * PAD) / Math.max(state.ruler.last, 1);
+        document.getElementById("playhead").style.left = `${PAD + frame * px}px`;
+      }
+
+      function seekAll(frame) {
+        setPlayhead(frame);
+        for (const view of state.views) view.show(frame);
+      }
+
+      function setupRuler(numFrames, width) {
+        const element = document.getElementById("ruler");
+        element.style.width = `${width}px`;
+        state.ruler = { element, width, last: numFrames - 1, frame: 0, pointer: null, pendingX: null, request: 0 };
+      }
+
+      (() => {
+        const element = document.getElementById("ruler");
+        const flush = () => {
+          const ruler = state.ruler;
+          ruler.request = 0;
+          if (ruler.pendingX === null) return;
+          seekAll(frameAt(ruler.pendingX));
+          ruler.pendingX = null;
+        };
+        element.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0 || !state.ruler) return;
+          element.setPointerCapture(event.pointerId);
+          state.ruler.pointer = event.pointerId;
+          seekAll(frameAt(event.clientX));
+        });
+        element.addEventListener("pointermove", (event) => {
+          const ruler = state.ruler;
+          if (!ruler || ruler.pointer !== event.pointerId) return;
+          ruler.pendingX = event.clientX;
+          if (!ruler.request) ruler.request = requestAnimationFrame(flush);
+        });
+        const end = (event) => {
+          const ruler = state.ruler;
+          if (!ruler || ruler.pointer !== event.pointerId) return;
+          if (ruler.request) {
+            cancelAnimationFrame(ruler.request);
+            flush();
+          }
+          ruler.pointer = null;
+          if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId);
+        };
+        element.addEventListener("pointerup", end);
+        element.addEventListener("pointercancel", end);
+        window.addEventListener(
+          "lostpointercapture",
+          () => {
+            if (state.trace) state.trace.lost.push(performance.now());
+          },
+          { capture: true },
+        );
+        // Inputs are recorded before any handler, as the legacy probes record them.
+        for (const type of ["pointerdown", "pointermove", "pointerup", "keydown"]) {
+          window.addEventListener(
+            type,
+            (event) => {
+              if (type === "keydown") {
+                state.lastInput = performance.now();
+                return;
+              }
+              const t = performance.now();
+              if (type === "pointerdown" || type === "keydown") state.lastInput = t;
+              if (state.trace) state.trace.inputs.push({ type, t, x: event.clientX, y: event.clientY });
+            },
+            { capture: true },
+          );
+        }
+      })();
+
+      function geometry() {
+        const rect = state.ruler.element.getBoundingClientRect();
+        return { left: rect.left, top: rect.top, width: rect.width, height: rect.height, pad: PAD, last: state.ruler.last };
+      }
+
+      function scrubStart() {
+        state.trace = { t0: performance.now(), inputs: [], shown: [], lost: [] };
+        return state.views.map((view) => view.shown);
+      }
+
+      function scrubStop() {
+        const trace = state.trace;
+        state.trace = null;
+        return { ...trace, views: state.views.map((v) => v.camera.camera), fallbacks: state.views.map((v) => v.fallbacks || 0) };
+      }
+
+      // Wait until every view shows `target`; the time counts from `since` (default: now).
+      async function waitShown(target, timeoutMs = 15000, since = null) {
+        const start = since === null ? performance.now() : since;
+        const deadline = performance.now() + timeoutMs;
+        while (performance.now() < deadline) {
+          if (state.views.every((view) => view.shown === target && !view.busy && view.pending === null)) {
+            const last = Math.max(...state.views.map((view) => view.lastShownAt || start));
+            return { ms: Math.max(0, last - start), frame: target };
+          }
+          await nextAnimationFrame();
+        }
+        return { ms: null, frame: null, shown: state.views.map((view) => view.shown) };
+      }
+
+      // After a drag: wait until every view shows `target`; return when the last one got there
+      // (page clock). The harness counts from its own release.
+      async function settle(target, timeoutMs = 15000) {
+        const deadline = performance.now() + timeoutMs;
+        while (performance.now() < deadline) {
+          if (state.views.every((view) => view.shown === target && !view.busy && view.pending === null)) {
+            return { frame: target, at: Math.max(...state.views.map((view) => view.lastShownAt || 0)) };
+          }
+          await nextAnimationFrame();
+        }
+        return { frame: null, at: null, shown: state.views.map((view) => view.shown) };
+      }
+
+      // ------------------------------------------------------------------ annotation
+      // A box belongs to the frame its camera shows when the mouse goes down: what you see is what
+      // you annotate. It is saved as the legacy app saves (one request at a time: an entity, a
+      // tracklet over the frames, then one bounding box per frame) on the record and video row of
+      // the annotation dataset, so the same boxes show whatever the frames come from.
+      const boxKey = (camera, frame) => `${camera}|${frame}`;
+
+      async function annotationTargets() {
+        if (state.targets === undefined) {
+          const response = await fetch("/bench/api/annotation-targets");
+          state.targets = response.ok ? await response.json() : null;
+        }
+        return state.targets;
+      }
+
+      function drawOverlay(view) {
+        if (!view.overlay) return;
+        const context = view.overlay.getContext("2d");
+        context.clearRect(0, 0, view.overlay.width, view.overlay.height);
+        const boxes = state.boxes.get(boxKey(view.camera.camera, view.shown)) || [];
+        context.lineWidth = 2;
+        for (const box of boxes) {
+          const [x, y, w, h] = box.coords;
+          context.strokeStyle = box.saved ? "#3c6" : "#fc3";
+          context.strokeRect(x * view.overlay.width, y * view.overlay.height, w * view.overlay.width, h * view.overlay.height);
+        }
+        if (view.rubber) {
+          const r = view.rubber;
+          context.strokeStyle = "#fc3";
+          context.setLineDash([4, 3]);
+          context.strokeRect(Math.min(r.x0, r.x1), Math.min(r.y0, r.y1), Math.abs(r.x1 - r.x0), Math.abs(r.y1 - r.y0));
+          context.setLineDash([]);
+        }
+        view.overlayFrame = view.shown;
+        view.overlayBoxes = boxes.map((box) => box.coords);
+      }
+
+      function makeOverlay(view) {
+        const overlay = document.createElement("canvas");
+        overlay.className = "overlay";
+        overlay.width = 640;
+        overlay.height = 480;
+        const point = (event) => {
+          const rect = overlay.getBoundingClientRect();
+          return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+        };
+        overlay.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0 || view.shown === null) return;
+          overlay.setPointerCapture(event.pointerId);
+          const at = point(event);
+          view.rubber = { x0: at.x, y0: at.y, x1: at.x, y1: at.y, frame: view.shown };
+          drawOverlay(view);
+        });
+        overlay.addEventListener("pointermove", (event) => {
+          if (!view.rubber) return;
+          const at = point(event);
+          view.rubber.x1 = at.x;
+          view.rubber.y1 = at.y;
+          drawOverlay(view);
+        });
+        overlay.addEventListener("pointerup", (event) => {
+          const r = view.rubber;
+          if (!r) return;
+          view.rubber = null;
+          const at = point(event);
+          const [x0, x1] = [Math.min(r.x0, at.x), Math.max(r.x0, at.x)];
+          const [y0, y1] = [Math.min(r.y0, at.y), Math.max(r.y0, at.y)];
+          if (x1 - x0 >= 3 && y1 - y0 >= 3) {
+            const coords = [x0 / overlay.width, y0 / overlay.height, (x1 - x0) / overlay.width, (y1 - y0) / overlay.height];
+            const key = boxKey(view.camera.camera, r.frame);
+            state.boxes.set(key, [...(state.boxes.get(key) || []), { coords, saved: false }]);
+            state.lastDraw = { camera: view.camera.camera, frame: r.frame, coords, t: performance.now() };
+          }
+          drawOverlay(view);
+          showInfo();
+        });
+        view.overlay = overlay;
+        return overlay;
+      }
+
+      function unsaved() {
+        let count = 0;
+        for (const boxes of state.boxes.values()) count += boxes.filter((box) => !box.saved).length;
+        return count;
+      }
+
+      async function postRow(dataset, table, body) {
+        const response = await fetch(`/datasets/${dataset}/${table}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) throw new Error(`POST ${table}: ${response.status} ${await response.text()}`);
+      }
+
+      async function saveBoxes() {
+        const targets = await annotationTargets();
+        if (!targets) throw new Error("no annotation dataset configured");
+        const where = targets.episodes[String(state.episode.episode_index)];
+        const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+        const t0 = performance.now();
+        let requests = 0;
+        let saved = 0;
+        for (const camera of state.cameras.map((c) => c.camera)) {
+          const viewId = where && where.views[camera];
+          const pending = [];
+          for (const [key, boxes] of state.boxes) {
+            const [owner, frame] = key.split("|");
+            if (owner === camera) for (const box of boxes) if (!box.saved) pending.push({ frame: Number(frame), box });
+          }
+          if (!pending.length || !viewId) continue;
+          pending.sort((a, b) => a.frame - b.frame);
+          const entity = newId();
+          const tracklet = newId();
+          const common = { source_type: "other", source_name: "Pixano", source_metadata: "{}", record_id: where.record_id };
+          await postRow(targets.dataset_id, "entities", { id: entity, parent_id: "", record_id: where.record_id });
+          await postRow(targets.dataset_id, "tracklets", {
+            ...common,
+            id: tracklet,
+            view_id: viewId,
+            entity_id: entity,
+            start_timestamp: -1,
+            end_timestamp: -1,
+            start_timestep: pending[0].frame,
+            end_timestep: pending[pending.length - 1].frame,
+          });
+          requests += 2;
+          for (const { frame, box } of pending) {
+            const id = newId();
+            await postRow(targets.dataset_id, "bboxes", {
+              ...common,
+              id,
+              view_id: viewId,
+              entity_id: entity,
+              frame_id: "",
+              frame_index: frame,
+              tracklet_id: tracklet,
+              entity_dynamic_state_id: "",
+              coords: box.coords,
+              format: "xywh",
+              is_normalized: true,
+              confidence: 1,
+            });
+            box.saved = true;
+            box.id = id;
+            requests += 1;
+            saved += 1;
+          }
+        }
+        state.views.forEach(drawOverlay);
+        showInfo(`saved ${saved} boxes in ${Math.round(performance.now() - t0)} ms`);
+        return { ms: performance.now() - t0, requests, boxes: saved };
+      }
+
+      // Load the saved boxes of the open episode, every camera, every frame.
+      async function loadBoxes() {
+        const t0 = performance.now();
+        const targets = await annotationTargets();
+        const where = targets && targets.episodes[String(state.episode.episode_index)];
+        if (!where) return { ms: 0, boxes: 0 };
+        const cameraOf = Object.fromEntries(Object.entries(where.views).map(([camera, id]) => [id, camera]));
+        const items = [];
+        for (let offset = 0; ; offset += 1000) {
+          const query = `record_id=${encodeURIComponent(where.record_id)}&limit=1000&offset=${offset}`;
+          const response = await fetch(`/datasets/${targets.dataset_id}/bboxes?${query}`);
+          if (!response.ok) break;
+          const page = (await response.json()).items || [];
+          items.push(...page);
+          if (page.length < 1000) break;
+        }
+        const known = new Set([...state.boxes.values()].flat().map((box) => box.id).filter(Boolean));
+        for (const item of items) {
+          const camera = cameraOf[item.view_id];
+          if (!camera || known.has(item.id)) continue;
+          const key = boxKey(camera, item.frame_index);
+          state.boxes.set(key, [...(state.boxes.get(key) || []), { coords: item.coords, saved: true, id: item.id }]);
+        }
+        state.views.forEach(drawOverlay);
+        showInfo();
+        return { ms: performance.now() - t0, boxes: items.length };
+      }
+
+      function overlayState(index) {
+        const view = state.views[index];
+        return { frame: view.overlayFrame, shown: view.shown, boxes: view.overlayBoxes || [] };
+      }
+
+      // ------------------------------------------------------------------ controls (by hand)
+      function showInfo(message) {
+        const info = document.getElementById("info");
+        if (!info || !state.ruler) return;
+        const frame = state.views.length ? state.views[0].shown : null;
+        const here = state.views.reduce((n, v) => n + (state.boxes.get(boxKey(v.camera.camera, v.shown)) || []).length, 0);
+        const text = `${state.kind || ""} · frame ${frame} / ${state.ruler.last} · ${here} box(es) here · ${unsaved()} unsaved`;
+        info.textContent = message ? `${text} · ${message}` : text;
+      }
+
+      function step(delta) {
+        if (!state.ruler) return;
+        seekAll(Math.min(state.ruler.last, Math.max(0, state.ruler.frame + delta)));
+      }
+
+      function togglePlay() {
+        if (!state.views.length) return;
+        if (state.kind === "video") {
+          const videos = state.views.map((view) => view.element);
+          if (videos[0].paused) {
+            videos.forEach((video) => video.play());
+          } else {
+            videos.forEach((video) => video.pause());
+            state.views.forEach((view) => {
+              view.shown = view.frameOf(view.element.currentTime);
+              drawOverlay(view);
+            });
+            setPlayhead(state.views[0].shown);
+            showInfo();
+          }
+          return;
+        }
+        // JPEG frames: one frame per 1/fps, from the frames already fetched.
+        if (state.playing) {
+          state.playing = null;
+          return;
+        }
+        const fps = state.cameras[0].fps || 30;
+        const start = { t: performance.now(), frame: state.ruler.frame };
+        state.playing = start;
+        const tick = () => {
+          if (state.playing !== start) return;
+          const frame = start.frame + Math.floor(((performance.now() - start.t) / 1000) * fps);
+          if (frame > state.ruler.last) {
+            state.playing = null;
+            return;
+          }
+          if (frame !== state.ruler.frame) seekAll(frame);
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }
+
+      window.addEventListener("keydown", (event) => {
+        if (!state.views.length || event.target.tagName === "SELECT") return;
+        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          event.preventDefault();
+          step(event.key === "ArrowRight" ? 1 : -1);
+        } else if (event.key === " ") {
+          event.preventDefault();
+          togglePlay();
+        } else if (event.key === "s" && !event.metaKey && !event.ctrlKey) {
+          saveBoxes().catch((error) => showInfo(String(error)));
+        }
+      });
+
+      async function initControls() {
+        const params = new URLSearchParams(location.search);
+        const sourceSelect = document.getElementById("source");
+        const episodeSelect = document.getElementById("episode");
+        const sources = await (await fetch("/bench/api/sources")).json();
+        for (const key of Object.keys(sources)) sourceSelect.append(new Option(`${key} (${sources[key]})`, key));
+        const fillEpisodes = async () => {
+          const episodes = await (await fetch(`/bench/api/sources/${sourceSelect.value}/episodes`)).json();
+          const chosen = episodeSelect.value;
+          episodeSelect.replaceChildren(
+            ...episodes.map((e) => new Option(`episode ${e.episode_index} (${e.cameras[0].num_frames} frames)`, e.episode_index)),
+          );
+          if ([...episodeSelect.options].some((o) => o.value === chosen)) episodeSelect.value = chosen;
+        };
+        const go = async () => {
+          const url = new URL(location.href);
+          url.searchParams.set("source", sourceSelect.value);
+          url.searchParams.set("episode", episodeSelect.value);
+          history.replaceState(null, "", url);
+          const opened = await open(sourceSelect.value, Number(episodeSelect.value), 0, { fps: Number(params.get("fps")) || 30 });
+          showInfo(`first frame in ${Math.round(opened.ttff_ms)} ms`);
+        };
+        if (params.get("source") && sources[params.get("source")]) sourceSelect.value = params.get("source");
+        await fillEpisodes();
+        if (params.get("episode") !== null) episodeSelect.value = params.get("episode");
+        sourceSelect.addEventListener("change", async () => {
+          await fillEpisodes();
+          await go();
+        });
+        episodeSelect.addEventListener("change", go);
+        document.getElementById("save").addEventListener("click", () => saveBoxes().catch((e) => showInfo(String(e))));
+        if (params.get("source")) await go();
+      }
+
+      // ------------------------------------------------------------------ API
+      async function open(source, episodeIndex, startFrame = 0, options = {}) {
+        const response = await fetch(`/bench/api/sources/${source}/episodes`);
+        const episodes = await response.json();
+        const episode = episodes.find((e) => e.episode_index === episodeIndex);
+        if (!episode) throw new Error(`no episode ${episodeIndex} in ${source}`);
+        const grid = document.getElementById("grid");
+        grid.replaceChildren();
+        state.playing = null;
+        state.boxes = new Map();
+        state.episode = episode;
+        state.cameras = episode.cameras.slice().sort((a, b) => a.camera.localeCompare(b.camera));
+        if (options.fps) for (const camera of state.cameras) camera.fps = camera.fps || options.fps;
+        const t0 = performance.now();
+        state.kind = state.cameras[0].jpeg ? "jpeg" : "video";
+        state.views = state.cameras.map((camera, index) => {
+          const view = state.kind === "jpeg" ? new JpegView(camera, index) : new VideoView(camera, index);
+          const figure = document.createElement("figure");
+          const caption = document.createElement("figcaption");
+          caption.textContent = camera.camera;
+          figure.append(view.element, makeOverlay(view), caption);
+          grid.append(figure);
+          return view;
+        });
+        const numFrames = Math.min(...state.cameras.map((c) => c.num_frames));
+        setupRuler(numFrames, options.rulerWidth || 1100);
+        const first = await Promise.all(
+          state.views.map(async (view) => {
+            await view.load(startFrame);
+            const presented = presentedAfter(view, 15000);
+            view.show(startFrame);
+            const result = await presented;
+            return result ? { ms: result.now - t0, frame: result.frame } : null;
+          }),
+        );
+        // The saved boxes come after the first frame, as the legacy workspace loads its annotations.
+        state.boxesLoaded = loadBoxes().catch(() => ({ ms: 0, boxes: 0 }));
+        return {
+          kind: state.kind,
+          ttff_ms: Math.max(...first.map((f) => (f ? f.ms : Infinity))),
+          presented: first.map((f) => (f ? f.frame : null)),
+          cameras: state.cameras.map((c) => c.camera),
+          num_frames: numFrames,
+        };
+      }
+
+      async function seek(frame, timeoutMs = 10000) {
+        const t0 = performance.now();
+        setPlayhead(frame);
+        if (state.views.every((view) => view.shown === frame && !view.busy && view.pending === null)) {
+          // Already on screen: nothing new will be presented.
+          const zeros = state.views.map(() => 0);
+          return { latency_ms: 0, per_camera_ms: zeros, presented: state.views.map((v) => v.shown), timeouts: 0 };
+        }
+        const results = await Promise.all(
+          state.views.map(async (view) => {
+            const presented = presentedAfter(view, timeoutMs);
+            view.show(frame);
+            const result = await presented;
+            return result ? { ms: result.now - t0, frame: result.frame } : null;
+          }),
+        );
+        return {
+          latency_ms: Math.max(...results.map((r) => (r ? r.ms : Infinity))),
+          per_camera_ms: results.map((r) => (r ? r.ms : null)),
+          presented: results.map((r) => (r ? r.frame : null)),
+          timeouts: results.filter((r) => r === null).length,
+        };
+      }
+
+      async function play(seconds) {
+        if (state.kind !== "video") throw new Error("play() measures <video> playback only");
+        const videos = state.views.map((view) => view.element);
+        const fps = state.cameras[0].fps;
+        const traces = videos.map(() => []);
+        const waiting = videos.map(() => 0);
+        const dropped0 = videos.map((v) => v.getVideoPlaybackQuality().droppedVideoFrames);
+        const total0 = videos.map((v) => v.getVideoPlaybackQuality().totalVideoFrames);
+        let drift = 0;
+        let running = true;
+        videos.forEach((video, i) => {
+          video.onwaiting = () => (waiting[i] += 1);
+          const loop = (now, metadata) => {
+            traces[i].push([metadata.expectedDisplayTime || now, metadata.mediaTime, metadata.presentedFrames]);
+            if (i === 0) {
+              const times = videos.map((v, j) => v.currentTime - state.cameras[j].from);
+              drift = Math.max(drift, Math.max(...times) - Math.min(...times));
+            }
+            if (running) video.requestVideoFrameCallback(loop);
+          };
+          video.requestVideoFrameCallback(loop);
+        });
+        const t0 = performance.now();
+        await Promise.all(videos.map((v) => v.play()));
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+        running = false;
+        videos.forEach((v) => v.pause());
+        // Let the views know where the videos stopped, for the seeks that follow.
+        state.views.forEach((view) => (view.shown = view.frameOf(view.element.currentTime)));
+        const interval = 1000 / fps;
+        return {
+          seconds: (performance.now() - t0) / 1000,
+          // The lag is the display time spent minus the media time played, since the first frame. A
+          // stall is a rise of the lag by more than a frame above its lowest value so far: the video
+          // fell behind the clock. A callback the browser skipped while the frame was shown
+          // (requestVideoFrameCallback is best effort) moves both clocks, and is not a stall.
+          cameras: traces.map((trace, i) => {
+            let lowest = Infinity;
+            const stalls = [];
+            for (const sample of trace) {
+              const lag = sample[0] - trace[0][0] - 1000 * (sample[1] - trace[0][1]);
+              if (lag - lowest > interval) {
+                stalls.push(lag - lowest);
+                lowest = lag;
+              } else lowest = Math.min(lowest, lag);
+            }
+            const gaps = trace.slice(1).map((s, k) => s[0] - trace[k][0]);
+            const quality = videos[i].getVideoPlaybackQuality();
+            const last = trace[trace.length - 1];
+            return {
+              camera: state.cameras[i].camera,
+              frames: trace.length ? last[2] - trace[0][2] + 1 : 0,
+              callbacks: trace.length,
+              first_frame_ms: trace.length ? trace[0][0] - t0 : null,
+              stalls: stalls.length,
+              stall_ms: stalls.reduce((sum, rise) => sum + rise, 0),
+              max_gap_ms: gaps.length ? Math.max(...gaps) : null,
+              lag_ms: trace.length > 1 ? last[0] - trace[0][0] - 1000 * (last[1] - trace[0][1]) : 0,
+              waiting_events: waiting[i],
+              dropped_frames: quality.droppedVideoFrames - dropped0[i],
+              decoded_frames: quality.totalVideoFrames - total0[i],
+              media_advance_s: trace.length ? trace[trace.length - 1][1] - trace[0][1] : 0,
+            };
+          }),
+          max_drift_s: drift,
+        };
+      }
+
+      function grab(index, width = 160, height = 120) {
+        const canvas = document.getElementById("grab");
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        context.drawImage(state.views[index].element, 0, 0, width, height);
+        const rgba = context.getImageData(0, 0, width, height).data;
+        const luma = new Array(width * height);
+        for (let p = 0; p < width * height; p++) {
+          luma[p] = Math.round(0.299 * rgba[4 * p] + 0.587 * rgba[4 * p + 1] + 0.114 * rgba[4 * p + 2]);
+        }
+        return { width, height, luma };
+      }
+
+      function bytesFetched() {
+        return state.views.map((view) => view.bytes || 0);
+      }
+
+      // Save one box on a video frame through the product's REST routes, as the legacy app does:
+      // one entity, one tracklet, one bounding box, one request after the other.
+      async function save(dataset, recordId, viewId, frame) {
+        const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 10);
+        const entity = newId();
+        const tracklet = newId();
+        const bbox = newId();
+        const common = { source_type: "other", source_name: "Pixano", source_metadata: "{}", record_id: recordId };
+        const post = async (table, body) => {
+          const response = await fetch(`/datasets/${dataset}/${table}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          if (!response.ok) throw new Error(`POST ${table}: ${response.status} ${await response.text()}`);
+        };
+        const t0 = performance.now();
+        await post("entities", { id: entity, parent_id: "", record_id: recordId });
+        await post("tracklets", {
+          ...common,
+          id: tracklet,
+          view_id: viewId,
+          entity_id: entity,
+          start_timestamp: -1,
+          end_timestamp: -1,
+          start_timestep: frame,
+          end_timestep: frame,
+        });
+        await post("bboxes", {
+          ...common,
+          id: bbox,
+          view_id: viewId,
+          entity_id: entity,
+          frame_id: "",
+          frame_index: frame,
+          tracklet_id: tracklet,
+          entity_dynamic_state_id: "",
+          coords: [0.3, 0.3, 0.3, 0.3],
+          format: "xywh",
+          is_normalized: true,
+          confidence: 1,
+        });
+        return { ms: performance.now() - t0, bbox };
+      }
+
+      // Load a record's annotations as the legacy workspace does on opening a record.
+      async function loadAnnotations(dataset, recordId) {
+        const t0 = performance.now();
+        const tables = ["entities", "tracklets", "bboxes", "masks", "entity-dynamic-states"];
+        const lists = await Promise.all(
+          tables.map(async (table) => {
+            const query = `record_id=${encodeURIComponent(recordId)}&limit=1000`;
+            const response = await fetch(`/datasets/${dataset}/${table}?${query}`);
+            return response.ok ? (await response.json()).items || [] : [];
+          }),
+        );
+        return { ms: performance.now() - t0, bboxes: lists[2].map((item) => item.id) };
+      }
+
+      initControls().catch((error) => console.error(error));
+
+      window.__bench = {
+        open,
+        seek,
+        play,
+        grab,
+        save,
+        loadAnnotations,
+        geometry,
+        scrubStart,
+        scrubStop,
+        settle,
+        waitShown,
+        saveBoxes,
+        loadBoxes,
+        overlayState,
+        boxesAt: (camera, frame) => (state.boxes.get(boxKey(camera, frame)) || []).map((box) => box.coords),
+        bytesFetched,
+        state,
+      };
+    </script>
+  </body>
+</html>
