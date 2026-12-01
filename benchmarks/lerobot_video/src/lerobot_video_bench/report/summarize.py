@@ -15,12 +15,17 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..measure.jsonl import read_measurements
 from ..measure.stats import summarize
 
 
 #: Labels that tell two series apart; the others only describe a sample.
-_SERIES_LABELS = ("table", "size", "kind", "lance")
+_SERIES_LABELS = ("table", "size", "kind", "lance", "motion")
+
+#: The order of the scrub motions in the tables.
+_MOTIONS = ("slow-forward", "slow-backward", "fast-forward", "fast-backward", "back-and-forth")
 
 
 def _key(line: dict[str, Any]) -> tuple:
@@ -245,6 +250,95 @@ def render_browser(entries: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def scrubs(run_dir: Path) -> list[dict[str, Any]]:
+    """Gather the metrics of every scrub of a run into one row each."""
+    rows: dict[tuple, dict[str, Any]] = {}
+    for line in read_measurements(run_dir / "measurements.jsonl"):
+        if not line["metric"].startswith("scrub."):
+            continue
+        labels = line.get("labels") or {}
+        key = (
+            line["scenario"],
+            line["mode"],
+            line["concurrency"],
+            line["repeat"],
+            labels.get("episode"),
+            labels.get("motion"),
+            labels.get("pass"),
+        )
+        row = rows.setdefault(
+            key,
+            {
+                "scenario": key[0],
+                "mode": key[1],
+                "concurrency": key[2],
+                "repeat": key[3],
+                "episode": key[4],
+                "motion": key[5],
+                "pass": key[6],
+            },
+        )
+        row[line["metric"].split(".", 1)[1]] = line["value"]
+    return list(rows.values())
+
+
+def render_scrub(run_dir: Path) -> str:
+    """Render the scrubs (mouse drags on the timeline) as Markdown, one row per mode and motion.
+
+    Scrubs disturbed by a foreign pointer event are left out and counted.
+    """
+    rows = scrubs(run_dir)
+    if not rows:
+        return ""
+    groups: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+    disturbed: dict[tuple, int] = defaultdict(int)
+    for row in rows:
+        key = (row["scenario"], row["mode"], row["concurrency"], row["motion"])
+        if row.get("foreign_inputs"):
+            disturbed[key] += 1
+        else:
+            groups[key].append(row)
+    lines = [
+        "## Scrubbing the timeline",
+        "",
+        "Mouse drags at 120 moves per second. Latency: from the pointer event asking for a frame to the",
+        "frame on screen (p95 of each scrub; median and worst over the scrubs). Updates: new frames per",
+        "second on the slowest camera while the mouse moves (median). Stuck: the longest time a camera",
+        "kept one image while the cursor was on another frame (median / worst). Lag: frames the",
+        "slowest camera trails the cursor (p95 of each scrub, median). Settle: from the release to the",
+        "right frame on every camera (median / worst). Dropped: drags the page ignored entirely (then run",
+        "again). Disturbed: scrubs with a foreign pointer event, left out.",
+        "",
+        "| Scenario | Mode | K | Motion | n | Latency p95 (ms) | Updates/s | Stuck (ms) | Lag (frames) "
+        "| Settle (ms) | Wrong final | Dropped | Disturbed |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+
+    def stat(values: list, how: str) -> str:
+        values = [v for v in values if v is not None]
+        if not values:
+            return "—"
+        value = {"median": float(np.median(values)), "max": max(values)}[how]
+        return f"{value:.0f}" if abs(value) >= 10 else f"{value:.1f}"
+
+    order = {motion: index for index, motion in enumerate(_MOTIONS)}
+    keys = sorted(set(groups) | set(disturbed), key=lambda k: (k[0], k[1], k[2], order.get(k[3], 99)))
+    for key in keys:
+        group = groups.get(key, [])
+        pick = lambda name: [row.get(name) for row in group]  # noqa: E731
+        wrong = sum(1 for row in group if not row.get("final_ok"))
+        lines.append(
+            f"| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {len(group)} "
+            f"| {stat(pick('latency_p95_ms'), 'median')} / {stat(pick('latency_p95_ms'), 'max')} "
+            f"| {stat(pick('updates_per_s_min'), 'median')} "
+            f"| {stat(pick('stuck_max_ms'), 'median')} / {stat(pick('stuck_max_ms'), 'max')} "
+            f"| {stat(pick('lag_frames_p95'), 'median')} "
+            f"| {stat(pick('settle_ms'), 'median')} / {stat(pick('settle_ms'), 'max')} "
+            f"| {wrong} | {sum(int(row.get('dropped') or 0) for row in group)} | {disturbed.get(key, 0)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def render_accuracy(entries: list[dict[str, Any]]) -> str:
     """Render the accuracy checks of a run as Markdown."""
     rows = [e for e in entries if e["scenario"] == "accuracy"]
@@ -268,6 +362,8 @@ def write_summary(run_dir: Path) -> tuple[Path, Path]:
         + render_import_tables(entries)
         + "\n"
         + render_checks(entries)
+        + "\n"
+        + render_scrub(run_dir)
         + "\n"
         + render_browser(entries)
         + "\n"

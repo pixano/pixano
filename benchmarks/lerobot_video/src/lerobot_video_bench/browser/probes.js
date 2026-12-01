@@ -19,6 +19,24 @@ License: CECILL-C
   };
   window.addEventListener("keydown", record, { capture: true });
   window.addEventListener("pointerdown", record, { capture: true });
+  // While a scrub is traced, a pointer capture lost (the drag ends without a release).
+  window.addEventListener(
+    "lostpointercapture",
+    () => {
+      if (probe.scrubTrace) probe.scrubTrace.lost.push(performance.now());
+    },
+    { capture: true },
+  );
+  // While a scrub is traced, every pointer event, as the harness's player records them.
+  for (const type of ["pointerdown", "pointermove", "pointerup"]) {
+    window.addEventListener(
+      type,
+      (event) => {
+        if (probe.scrubTrace) probe.scrubTrace.inputs.push({ type, t: performance.now(), x: event.clientX, y: event.clientY });
+      },
+      { capture: true },
+    );
+  }
 
   const watchStatus = () => {
     new MutationObserver(() => {
@@ -91,6 +109,52 @@ License: CECILL-C
       samples.push([performance.now(), painted ? Math.min(...Object.values(painted)) : null]);
     }
     return samples;
+  };
+
+  // Trace a scrub: each change of the frame a view shows, at the animation frame it is drawn.
+  let traced = { views: [], last: {}, changed: {} };
+  const traceLoop = () => {
+    if (!probe.scrubTrace) return;
+    const now = performance.now();
+    const painted = probe.painted() || {};
+    traced.views.forEach((view, index) => {
+      if (painted[view] !== traced.last[view]) {
+        probe.scrubTrace.shown.push([now, index, painted[view]]);
+        traced.changed[view] = now;
+      }
+    });
+    traced.last = painted;
+    requestAnimationFrame(traceLoop);
+  };
+
+  probe.scrubStart = () => {
+    const painted = probe.painted() || {};
+    const views = probe.views();
+    traced = { views, last: painted, changed: {} };
+    probe.scrubTrace = { t0: performance.now(), inputs: [], shown: [], lost: [] };
+    requestAnimationFrame(traceLoop);
+    return views.map((view) => painted[view]);
+  };
+
+  probe.scrubStop = () => {
+    const trace = probe.scrubTrace;
+    probe.scrubTrace = null;
+    return { ...trace, views: traced.views };
+  };
+
+  // After a drag: wait until every view shows `target`; return when the last one changed to it
+  // (page clock; 0 when none changed during the trace). The harness counts from its own release.
+  probe.settle = async (target, timeoutMs = 15000) => {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      await nextAnimationFrame();
+      const painted = probe.painted() || {};
+      if (traced.views.length && traced.views.every((view) => painted[view] === target)) {
+        await nextAnimationFrame();
+        return { frame: target, at: Math.max(0, ...traced.views.map((view) => traced.changed[view] || 0)) };
+      }
+    }
+    return { frame: null, at: null, painted: probe.painted() };
   };
 
   window.__legacyBench = probe;

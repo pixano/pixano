@@ -266,10 +266,18 @@ def derive(source: Path, out: Path, params: DeriveParams, *, verify_source: bool
             "recorder_manifest": verification,
         },
         "recorder": recorder(source),
+        "transcode": _transcode_record(source),
         "files": files,
     }
     write_manifest(out, manifest)
     return manifest
+
+
+def _transcode_record(source: Path) -> dict[str, Any] | None:
+    from .transcode import TRANSCODE_NAME
+
+    path = source / TRANSCODE_NAME
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
 def _codec_summary(shard: Path) -> dict[str, Any]:

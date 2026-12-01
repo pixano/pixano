@@ -20,8 +20,13 @@ Sessions, each in a fresh Chrome profile with a freshly started server (cold), t
 same profile (warm), in an order shuffled per round:
 
 - ``legacy``: the served legacy app on the ``extract`` dataset (:mod:`.legacy`);
-- ``player:<source>``: the harness's player on ``clip-local``, ``clip-s3``, ``shard-local``,
-  ``shard-s3`` and ``ref-embed`` (:mod:`.player`), saving its boxes into the ``ref-uri`` dataset.
+- ``player:<source>``: the harness's player (:mod:`.player`) on the JPEG frames of the
+  ``extract`` dataset (``jpeg``, through the product's route), and on video from ``clip-local``,
+  ``clip-s3``, ``shard-local``, ``shard-s3`` and ``ref-embed``, saving its boxes into the
+  ``ref-uri`` dataset.
+
+Every session scrubs its first episodes (:mod:`.scrub`); the raw traces of the scrubs are kept
+under ``traces/``.
 
 Under ingest, once per round: the legacy app and the S3 clips again while ``K`` imports run into
 another data directory (seeks and playback), and the legacy app's saves while an ``add`` import
@@ -46,12 +51,13 @@ from ..candidate.ingest import run_candidate
 from ..corpus.manifest import read_manifest
 from ..measure.jsonl import MeasurementWriter
 from ..paths import bench_home
-from ..s3.rustfs import RustFS, S3Endpoint
+from ..s3.rustfs import RustFS, S3Endpoint, delete_prefix
 from ..server.media import upload_shards
 from . import legacy, player
+from .scrub import write_traces
 
 
-PLAYER_SOURCES = ("clip-local", "clip-s3", "shard-local", "shard-s3", "ref-embed")
+PLAYER_SOURCES = ("jpeg", "clip-local", "clip-s3", "shard-local", "shard-s3", "ref-embed")
 
 
 class BrowserMatrix:
@@ -67,6 +73,8 @@ class BrowserMatrix:
         plays: int = 2,
         play_episodes: int = 2,
         saves: int = 20,
+        scrub_episodes: int = 2,
+        scrub_passes: int = 2,
         modes: tuple[str, ...] = ("legacy", *(f"player:{s}" for s in PLAYER_SOURCES)),
         under_ingest: int = 2,
         port: int = 7600,
@@ -83,6 +91,8 @@ class BrowserMatrix:
         self.plays = plays
         self.play_episodes = play_episodes
         self.saves = saves
+        self.scrub_episodes = scrub_episodes
+        self.scrub_passes = scrub_passes
         self.modes = modes
         self.under_ingest = under_ingest
         self.port = port
@@ -123,6 +133,7 @@ class BrowserMatrix:
             )
             datasets[mode] = {"id": summary["dataset_id"], "path": summary["dataset_path"], "name": name}
         clips = {}
+        delete_prefix(self.endpoint, "bench", f"{self.run_id}/")  # the S3 clips of an earlier run with this id
         for target in ("local", "s3"):
             result = run_candidate(
                 self.corpus, target, self.work / "setup", run_id=self.run_id, name=f"browser_clips_{target}"
@@ -130,6 +141,7 @@ class BrowserMatrix:
             clips[target] = result["uri"]
         config = {
             "sources": {
+                "jpeg": {"kind": "jpeg", "dataset_dir": datasets["extract"]["path"]},
                 "clip-local": {"kind": "clip", "uri": clips["local"]},
                 "clip-s3": {"kind": "clip", "uri": clips["s3"]},
                 "shard-local": {"kind": "shard-local", "corpus": str(self.corpus)},
@@ -208,9 +220,12 @@ class BrowserMatrix:
             "plays": self.plays,
             "play_episodes": self.play_episodes,
             "saves": self.saves,
+            "scrub_episodes": self.scrub_episodes,
+            "scrub_passes": self.scrub_passes,
             "seed": self.seed + round_index,
             **overrides,
         }
+        traces: list[dict[str, Any]] = []
         with sync_playwright() as playwright:
             context = player.launch(playwright, profile, headless=self.headless)
             try:
@@ -228,6 +243,7 @@ class BrowserMatrix:
                         writer,
                         views=views,
                         fps=float(self.manifest["fps"]),
+                        traces=traces,
                         **options,
                     )
                 else:
@@ -241,6 +257,7 @@ class BrowserMatrix:
                         writer,
                         video_keys=self.manifest["video_keys"],
                         probe=self.probe,
+                        traces=traces,
                         **options,
                     )
                 if scenario == "cold":
@@ -248,8 +265,10 @@ class BrowserMatrix:
                     writer.emit("browser.version", 1, "count", version=browser_version)
             finally:
                 context.close()
-        name = f"{scenario}-{mode.replace(':', '_')}-r{round_index}.json"
-        (self.run_dir / "logs" / name).write_text(json.dumps(result, indent=2, default=str) + "\n")
+        name = f"{scenario}-{mode.replace(':', '_')}-r{round_index}"
+        (self.run_dir / "logs" / f"{name}.json").write_text(json.dumps(result, indent=2, default=str) + "\n")
+        if traces:
+            write_traces(self.run_dir / "traces" / f"{name}.json.gz", traces)
 
     def _background_imports(self, k: int, mode: str, data_dir: Path, name: str, import_mode: str) -> list:
         processes = []
@@ -276,6 +295,8 @@ class BrowserMatrix:
             "plays": self.plays,
             "play_episodes": self.play_episodes,
             "saves": self.saves,
+            "scrub_episodes": self.scrub_episodes,
+            "scrub_passes": self.scrub_passes,
             "modes": list(self.modes),
             "under_ingest": self.under_ingest,
             "seed": self.seed,
@@ -362,5 +383,7 @@ class BrowserMatrix:
                 self.data_dir,
                 extract["name"],
                 "add",
-                lambda: self._session("legacy", "saves-under-add", round_index, profile, setup, seeks=0, plays=0),
+                lambda: self._session(
+                    "legacy", "saves-under-add", round_index, profile, setup, seeks=0, plays=0, scrub_passes=0
+                ),
             )

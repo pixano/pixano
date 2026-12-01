@@ -53,6 +53,24 @@ every frame shows a barcode of its index and camera, so frame accuracy is checke
 
 ```sh
 uv run python -m lerobot_video_bench corpus probe
+uv run python -m lerobot_video_bench corpus probe --codec av1   # corpora/probe-av1
+```
+
+Two more corpora answer whether the scrubbing results hold beyond the sample as it is:
+
+- **one long episode**: the whole 63 s recording, cut nowhere (`--boundaries 0,1879`);
+- **AV1**, the codec LeRobot v3 writes by default: `corpus transcode` re-encodes every shard of the
+  recording (`libsvtav1`, a keyframe every 2 frames, CRF 30, `yuv420p`, same frames and time
+  base), and the copy is derived like the original. The recorder's manifests are left out, since
+  they describe the original bytes.
+
+```sh
+uv run python -m lerobot_video_bench corpus derive --boundaries 0,1879 --name bimanual-long \
+  --source /path/to/bimanual --out ~/pixano-bench.noindex/corpora/bimanual-long
+uv run python -m lerobot_video_bench corpus transcode --codec av1 \
+  --source /path/to/bimanual --out ~/pixano-bench.noindex/sources/bimanual-av1
+uv run python -m lerobot_video_bench corpus derive --no-verify-source --name bimanual-av1 \
+  --source ~/pixano-bench.noindex/sources/bimanual-av1 --out ~/pixano-bench.noindex/corpora/bimanual-av1-x1
 ```
 
 ## Import measurements
@@ -133,15 +151,31 @@ and twice with the candidate (disk and S3), uploads the shards to S3, and starts
 (`server/app.py`): the very app `pixano server run` builds, plus a byte-range media route over
 each store (`server/media.py`) and a player page (`server/static/player.html`). The product has
 no route that serves a `Video` row, and its legacy app cannot play one, so the player stands in
-for it: four `<video>` elements, measured with `requestVideoFrameCallback`.
+for it: four `<video>` elements, measured with `requestVideoFrameCallback`. The same page also
+shows the `extract` dataset's JPEG frames on four canvases, fetched through the product's own
+route (`/sframes/batch`, 128 frames per request, as the legacy app reads them), so that JPEG and
+MP4 are compared in one page, with one timeline and one rule for drags; the legacy app's numbers
+are the experience of today, not the comparison.
 
 Sessions run in a fresh Chrome profile against a freshly started server (cold), then again in the
 same profile (warm), in a shuffled order:
 
 | Session | What is measured |
 |---|---|
-| `legacy` | the served legacy app on the `extract` dataset: first frame, steps (arrow keys), jumps (timeline ruler), playback, and a box drawn, saved (`Ctrl`/`Cmd`+`s`) and found again after a reload |
-| `player:<source>` | the player on `clip-local`, `clip-s3`, `shard-local`, `shard-s3`, `ref-embed`: first frame, steps and jumps (the frame each camera presents is checked), playback, and a box saved through the product's REST routes onto the `ref-uri` dataset's video rows, then reloaded |
+| `legacy` | the served legacy app on the `extract` dataset: first frame, scrubs, steps (arrow keys), jumps (timeline ruler), playback, and a box drawn, saved (`Ctrl`/`Cmd`+`s`) and found again after a reload |
+| `player:<source>` | the player on `jpeg` (the `extract` dataset's frames) and on video from `clip-local`, `clip-s3`, `shard-local`, `shard-s3`, `ref-embed`: first frame, scrubs, steps and jumps (the frame each camera presents is checked), playback (video), and a box saved through the product's REST routes onto the `ref-uri` dataset's video rows, then reloaded |
+
+**Scrubs** (`browser/scrub.py`) are real mouse drags on the timeline, the question this benchmark
+turns on: one move per 60 Hz tick, slow (one frame per tick) and fast (across the episode in a
+second), forward and backward, and back and forth around the middle, right after an episode opens
+and again. Both pages map x to a frame as the legacy timeline does, and ask for a frame once per
+animation frame with the latest pointer position; a camera has one request in flight, and the
+latest position wanted comes next. From the page's trace of pointer events and frames shown:
+latency from asking for a frame to showing it, new frames per second, the longest time a camera
+stays behind the cursor, how many frames it trails, and the time from the release to the right
+frame. Only the harness's own pointer events count: one from the real mouse (a click ends a drag)
+marks the scrub disturbed, and the tables leave it out. Do not touch the mouse during a run. Raw
+traces are kept under `traces/`.
 
 A stall is a rise of the playback lag (display time spent minus media time played) by more than
 one frame. On the probe corpus, the barcode of the frame the browser shows is read back.
@@ -159,6 +193,7 @@ runs/<run-id>/
   measurements.jsonl  one number per line: run, scenario, mode, corpus, repeat, concurrency,
                       metric, phase, value, unit, labels
   logs/               each import's output, /usr/bin/time, accuracy results
+  traces/             the raw pointer and frame traces of every scrub (browser runs)
   summary.json        statistics per series (n, median, IQR, p95 with a bootstrap interval)
   summary.md          the tables
 ```

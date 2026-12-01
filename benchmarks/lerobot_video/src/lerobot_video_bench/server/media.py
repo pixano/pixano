@@ -18,6 +18,11 @@ play a reference-mode import or the candidate. This module is the prototype rout
 
 Each source also lists its episodes: per camera, the URL to play, the window inside the file
 (seconds), the frame rate and the frame count.
+
+One more source, ``jpeg``, serves nothing itself: it lists the records of an ``extract`` import,
+whose JPEG frames the player fetches through the product's own route
+(``/datasets/{ds}/records/{record}/sframes/batch``), as the legacy app does. Both formats then go
+through the same page.
 """
 
 import json
@@ -153,6 +158,51 @@ class RefEmbedSource(Source):
         return Opened(len(data), read)
 
 
+class JpegSource(Source):
+    """The JPEG frames of an ``extract`` import, read by the page through the product's route."""
+
+    kind = "jpeg"
+
+    def __init__(self, dataset_dir: Path) -> None:
+        """List the records and views of a product dataset with ``sequence_frames``."""
+        import lancedb
+
+        info = json.loads((dataset_dir / "info.json").read_text(encoding="utf-8"))
+        self.dataset_id = info["id"]
+        db = lancedb.connect(str(dataset_dir / "db"))
+        records = db.open_table("records").to_arrow().select(["id", "episode_index", "length"]).to_pylist()
+        frames = db.open_table("sequence_frames").search().select(["logical_name"]).limit(100_000_000)
+        self.views = sorted({row["logical_name"] for row in frames.to_arrow().to_pylist()})
+        self.records = sorted(records, key=lambda row: int(row["episode_index"]))
+        self.fps = float(info.get("fps") or 0) or None
+
+    def episodes(self) -> list[dict[str, Any]]:
+        """List the records per episode; each camera names its view and the frame route."""
+        return [
+            {
+                "episode_index": int(record["episode_index"]),
+                "record_id": record["id"],
+                "cameras": [
+                    {
+                        "camera": view,
+                        "item": f"{record['id']}:{view}",
+                        "jpeg": {"dataset_id": self.dataset_id, "record_id": record["id"], "view": view},
+                        "from": 0.0,
+                        "to": None,
+                        "fps": self.fps,
+                        "num_frames": int(record["length"]),
+                    }
+                    for view in self.views
+                ],
+            }
+            for record in self.records
+        ]
+
+    def open(self, item: str) -> Opened:
+        """JPEG frames are served by the product's route, not by this one."""
+        raise KeyError(item)
+
+
 class _ShardSource(Source):
     def __init__(self, corpus: Path) -> None:
         self.corpus = corpus
@@ -258,6 +308,8 @@ def build_source(config: dict[str, Any]) -> Source:
         return ClipSource(config["uri"], options)
     if kind == "ref-embed":
         return RefEmbedSource(Path(config["dataset_dir"]))
+    if kind == "jpeg":
+        return JpegSource(Path(config["dataset_dir"]))
     if kind == "shard-local":
         return ShardLocalSource(Path(config["corpus"]))
     if kind == "shard-s3":

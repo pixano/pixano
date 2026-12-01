@@ -150,7 +150,10 @@ def bench_router(sources: dict[str, Source], cache_control: str = "no-store", an
     def media(key: str, item: str, request: Request):
         if key not in sources:
             raise HTTPException(404, f"unknown source {key}")
-        opened = sources[key].open(item)
+        try:
+            opened = sources[key].open(item)
+        except KeyError as error:
+            raise HTTPException(404, f"no item {item} in {key}") from error
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": cache_control,

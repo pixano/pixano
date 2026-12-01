@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 
 from ..accuracy.barcode import encode
 from .derive import DeriveParams, _stat_values, derive
+from .transcode import DEFAULTS, encoder_args
 
 
 DEFAULT_CAMERAS = (
@@ -38,7 +39,9 @@ _STATS = ["min", "max", "mean", "std", "count", "q01", "q10", "q50", "q90", "q99
 _DIM = 14
 
 
-def _encode_video(path: Path, frames: int, camera: int, fps: int, width: int, height: int) -> None:
+def _encode_video(
+    path: Path, frames: int, camera: int, fps: int, width: int, height: int, codec: str = "h264"
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     command = [
         "ffmpeg",
@@ -56,20 +59,7 @@ def _encode_video(path: Path, frames: int, camera: int, fps: int, width: int, he
         str(fps),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-profile:v",
-        "baseline",
-        "-g",
-        "2",
-        "-keyint_min",
-        "2",
-        "-sc_threshold",
-        "0",
-        "-bf",
-        "0",
-        "-crf",
-        "18",
+        *encoder_args(codec, **{k: v for k, v in DEFAULTS[codec].items() if k in ("gop", "crf", "preset")}),
         "-pix_fmt",
         "yuv420p",
         "-video_track_timescale",
@@ -96,6 +86,7 @@ def make_probe_source(
     height: int = 480,
     cameras: tuple[str, ...] = DEFAULT_CAMERAS,
     seed: int = 0,
+    codec: str = "h264",
 ) -> Path:
     """Write a one-episode LeRobot v3 recording with barcoded frames to ``out``."""
     if len(cameras) > 4:
@@ -105,7 +96,13 @@ def make_probe_source(
     data_path = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
     for ordinal, key in enumerate(cameras):
         _encode_video(
-            out / video_path.format(video_key=key, chunk_index=0, file_index=0), frames, ordinal, fps, width, height
+            out / video_path.format(video_key=key, chunk_index=0, file_index=0),
+            frames,
+            ordinal,
+            fps,
+            width,
+            height,
+            codec,
         )
 
     rng = np.random.default_rng(seed)
@@ -176,7 +173,7 @@ def make_probe_source(
             "dtype": "video",
             "shape": [height, width, 3],
             "names": ["height", "width", "channels"],
-            "info": {"video.height": height, "video.width": width, "video.codec": "h264", "video.fps": fps},
+            "info": {"video.height": height, "video.width": width, "video.codec": codec, "video.fps": fps},
         }
     for key, dtype in (
         ("timestamp", "float32"),
@@ -213,10 +210,15 @@ def make_probe_corpus(
     width: int = 640,
     height: int = 480,
     overwrite: bool = False,
+    codec: str = "h264",
 ) -> tuple[Path, dict]:
-    """Write a probe recording under ``root/probe-source`` and derive it into ``root/probe``."""
-    source = make_probe_source(root / "probe-source", frames=frames, width=width, height=height)
-    out = root / "probe"
-    params = DeriveParams(boundaries=boundaries or list(DEFAULT_PROBE_BOUNDARIES), replicas=replicas, name="probe")
+    """Write a probe recording under ``root/probe[-<codec>]-source``, derived into ``root/probe[-<codec>]``.
+
+    H.264 keeps the plain names, so that the probe corpus of earlier runs keeps its revision.
+    """
+    stem = "probe" if codec == "h264" else f"probe-{codec}"
+    source = make_probe_source(root / f"{stem}-source", frames=frames, width=width, height=height, codec=codec)
+    out = root / stem
+    params = DeriveParams(boundaries=boundaries or list(DEFAULT_PROBE_BOUNDARIES), replicas=replicas, name=stem)
     manifest = derive(source, out, params, verify_source=False, overwrite=overwrite)
     return out, manifest

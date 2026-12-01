@@ -4,17 +4,22 @@
 # License: CECILL-C
 # =====================================
 
-"""Drive the harness's player in Chrome: time to first frame, seeks, playback, frame identity.
+"""Drive the harness's player in Chrome: time to first frame, scrubs, seeks, playback, frame identity.
 
 The question: once video stays video, how fast does a browser show the frame an annotator asks
 for, and does it show the right one? For every store the server reads from (the candidate's clips
-on disk or on S3, an embedded shard, the shard by URI), one session opens episodes, then:
+on disk or on S3, an embedded shard, the shard by URI), and for the JPEG frames of an ``extract``
+import read through the product's route (the same page, so that the formats compare like for
+like), one session opens episodes, then:
 
-- seeks: half single-frame steps, half random jumps, seeded; latency from setting
-  ``currentTime`` until every camera has presented a frame, and the frame each one presented;
+- scrubs: mouse drags on the page's timeline (:mod:`.scrub`), right after the episode opens and
+  again;
+- seeks: half single-frame steps, half random jumps, seeded; latency from the request until every
+  camera has presented a frame, and the frame each one presented;
 - plays the episode at 1x and counts stalls (a gap between two frames longer than two frame
-  intervals), ``waiting`` events, dropped frames and the drift between cameras;
-- on the probe corpus, reads the barcode of the frame drawn from the ``<video>`` element.
+  intervals), ``waiting`` events, dropped frames and the drift between cameras (video only: the
+  legacy app's playback is the JPEG one);
+- on the probe corpus, reads the barcode of the frame drawn.
 
 Chrome runs as the lab's browser (``channel="chrome"``): Playwright's own Chromium has no H.264.
 A fresh profile makes a cold run; reusing it makes a warm one.
@@ -29,7 +34,10 @@ import numpy as np
 
 from ..accuracy.barcode import decode
 from ..measure.jsonl import MeasurementWriter
+from .scrub import Geometry, run_scrubs
 
+
+PRESS_WAIT = "t => window.__bench.waitShown(t, 15000, window.__bench.state.lastInput)"
 
 CHROME_ARGS = [
     "--disable-background-timer-throttling",
@@ -56,7 +64,7 @@ def _check_barcodes(page, cameras: list[str], keys: list[str], start: int, targe
         grabbed = page.evaluate("i => window.__bench.grab(i)", index)
         image = np.asarray(grabbed["luma"], dtype=np.uint8).reshape(grabbed["height"], grabbed["width"])
         found = decode(image)
-        ordinal = next(i for i, key in enumerate(keys) if key.rsplit(".", 1)[-1] == camera)
+        ordinal = next(i for i, key in enumerate(keys) if key.rsplit(".", 1)[-1] == camera.rsplit(".", 1)[-1])
         if found != (start + target, ordinal):
             issues.append(f"{camera} frame {target}: barcode {found}, expected {(start + target, ordinal)}")
     return issues
@@ -75,26 +83,56 @@ def run_session(
     plays: int = 2,
     play_episodes: int = 2,
     saves: int = 0,
+    scrub_episodes: int = 2,
+    scrub_passes: int = 2,
+    traces: list[dict[str, Any]] | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
     """Run one session of the player on ``source`` for the given manifest episodes.
 
-    With ``saves``, each episode also saves boxes on frame 0 of its first camera and reloads the
-    page each time: the reload counts until the episode shows its first frame again and the
-    record's annotations, the saved box among them, are loaded.
+    The first ``scrub_episodes`` episodes are scrubbed ``scrub_passes`` times, right after they
+    open; the raw traces are appended to ``traces``. With ``saves``, each episode also saves boxes
+    on frame 0 of its first camera and reloads the page each time: the reload counts until the
+    episode shows its first frame again and the record's annotations, the saved box among them,
+    are loaded.
     """
+    traces = traces if traces is not None else []
     rng = random.Random(seed)
     page.goto(f"{base_url}/bench/player")
     page.wait_for_function("() => window.__bench !== undefined")
     totals = {"seeks": 0, "wrong_frames": 0, "timeouts": 0, "barcode_issues": 0, "saves": 0, "missing_boxes": 0}
+    totals.update(
+        {"scrubs": 0, "scrub_not_settled": 0, "scrub_wrong_final": 0, "scrub_disturbed": 0, "scrub_dropped": 0}
+    )
     targets = page.request.get(f"{base_url}/bench/api/annotation-targets").json() if saves else None
     issues: list[str] = []
     per_episode = -(-seeks // len(episodes))
     for position, episode in enumerate(episodes):
-        opened = page.evaluate("([s, e]) => window.__bench.open(s, e)", [source, episode["episode_index"]])
+        opened = page.evaluate(
+            "([s, e, f]) => window.__bench.open(s, e, 0, {fps: f})", [source, episode["episode_index"], episode["fps"]]
+        )
         writer.emit("player.first_frame_ms", opened["ttff_ms"], "ms", episode=episode["episode_index"])
         frames = int(opened["num_frames"])
         current = 0
+        if position < scrub_episodes and scrub_passes:
+            mapping = Geometry(**page.evaluate("() => window.__bench.geometry()"))
+            scrubbed = run_scrubs(
+                page,
+                "window.__bench",
+                mapping,
+                writer,
+                press_wait=PRESS_WAIT,
+                passes=scrub_passes,
+                labels={"episode": episode["episode_index"]},
+                traces=traces,
+            )
+            for key, value in scrubbed.items():
+                totals[key] += value
+            if probe:
+                found_issues = _check_barcodes(page, opened["cameras"], video_keys, episode["start"], _shown(page))
+                totals["barcode_issues"] += len(found_issues)
+                issues.extend(found_issues)
+            current = _shown(page)
         for index in range(per_episode):
             kind = "step" if index % 2 == 0 else "jump"
             if kind == "step":
@@ -124,7 +162,7 @@ def run_session(
                 totals["barcode_issues"] += len(found)
                 issues.extend(found)
             current = target
-        for _ in range(plays if position < play_episodes else 0):
+        for _ in range(plays if position < play_episodes and opened["kind"] == "video" else 0):
             page.evaluate("f => window.__bench.seek(f)", 1 if current == 0 else 0)
             page.evaluate("f => window.__bench.seek(f)", 0)
             played = page.evaluate("s => window.__bench.play(s)", frames / episode_fps(episode, opened))
@@ -171,6 +209,11 @@ def run_session(
     for issue in issues[:30]:
         writer.emit("player.issue", 1, "count", issue=issue)
     return {**totals, "issues": issues[:30]}
+
+
+def _shown(page) -> int:
+    shown = page.evaluate("() => window.__bench.state.views.map(v => v.shown)")
+    return min(shown)
 
 
 def episode_fps(episode: dict[str, Any], opened: dict[str, Any]) -> float:

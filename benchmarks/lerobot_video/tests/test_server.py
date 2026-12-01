@@ -47,7 +47,7 @@ def served(probe_corpus, tmp_path_factory):
 def _serve(root, manifest, work):
     data = work / "data"
     datasets = {}
-    for mode in ("ref-embed", "ref-uri"):
+    for mode in ("extract", "ref-embed", "ref-uri"):
         summary = run_one(
             root, data, mode, f"s_{mode.replace('-', '_')}", work / "run", run_id="t", uri_prefix="s3://b/p/"
         )
@@ -58,6 +58,7 @@ def _serve(root, manifest, work):
             "clip-local": {"kind": "clip", "uri": clips["uri"]},
             "shard-local": {"kind": "shard-local", "corpus": str(root)},
             "ref-embed": {"kind": "ref-embed", "dataset_dir": datasets["ref-embed"]["dataset_path"]},
+            "jpeg": {"kind": "jpeg", "dataset_dir": datasets["extract"]["dataset_path"]},
         },
         "annotations": datasets["ref-uri"]["dataset_path"],
     }
@@ -105,3 +106,22 @@ def test_annotation_targets_and_legacy_page(served):
     assert client.get("/bench/player").status_code == 200
     redirect = client.get("/explorer/x", follow_redirects=False)
     assert redirect.status_code == 307 and redirect.headers["location"].endswith("/#/explorer/x")
+
+
+@needs_ffmpeg
+def test_jpeg_source_lists_records_the_product_route_serves(served):
+    client, _, manifest, datasets, _ = served
+    episodes = client.get("/bench/api/sources/jpeg/episodes").json()
+    assert [e["episode_index"] for e in episodes] == [e["episode_index"] for e in manifest["episodes"]]
+    lengths = {e["episode_index"]: e["length"] for e in manifest["episodes"]}
+    camera = episodes[2]["cameras"][0]
+    assert camera["num_frames"] == lengths[episodes[2]["episode_index"]]
+    jpeg = camera["jpeg"]
+    assert jpeg["dataset_id"] == datasets["extract"]["dataset_id"]
+    batch = client.get(
+        f"/datasets/{jpeg['dataset_id']}/records/{jpeg['record_id']}/sframes/batch",
+        params={"view_name": jpeg["view"], "start_frame": 0, "batch_size": 3},
+    )
+    assert batch.status_code == 200 and batch.headers["x-total-frames"] == "3"
+    assert batch.content.count(b"X-Frame-Index:") == 3 and b"\xff\xd8" in batch.content
+    assert client.get(f"/bench/media/jpeg/{camera['item']}").status_code == 404

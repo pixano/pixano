@@ -46,9 +46,19 @@ def _corpus_probe(args: argparse.Namespace) -> int:
 
     boundaries = _ints(args.boundaries) if args.boundaries else None
     out, manifest = make_probe_corpus(
-        args.root, frames=args.frames, boundaries=boundaries, replicas=args.replicas, overwrite=True
+        args.root, frames=args.frames, boundaries=boundaries, replicas=args.replicas, overwrite=True, codec=args.codec
     )
     print(json.dumps({"path": str(out), "name": manifest["name"], **validate(out, manifest)}, indent=2))
+    return 0
+
+
+def _corpus_transcode(args: argparse.Namespace) -> int:
+    from .corpus.transcode import transcode
+
+    record = transcode(
+        args.source, args.out, args.codec, overwrite=args.overwrite, gop=args.gop, crf=args.crf, preset=args.preset
+    )
+    print(json.dumps(record, indent=2))
     return 0
 
 
@@ -192,6 +202,8 @@ def _browser_matrix(args: argparse.Namespace) -> int:
         plays=args.plays,
         play_episodes=args.play_episodes,
         saves=args.saves,
+        scrub_episodes=args.scrub_episodes,
+        scrub_passes=args.scrub_passes,
         modes=modes,
         under_ingest=args.under_ingest,
         port=args.port,
@@ -238,7 +250,17 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--frames", type=int, default=600)
     probe.add_argument("--boundaries", default="")
     probe.add_argument("--replicas", type=int, default=1)
+    probe.add_argument("--codec", choices=("h264", "av1"), default="h264")
     probe.set_defaults(func=_corpus_probe)
+    transcode = corpus.add_parser("transcode", help="Re-encode a one-episode recording with another codec.")
+    transcode.add_argument("--source", type=Path, required=True)
+    transcode.add_argument("--out", type=Path, required=True)
+    transcode.add_argument("--codec", choices=("h264", "av1"), default="av1")
+    transcode.add_argument("--gop", type=int)
+    transcode.add_argument("--crf", type=int)
+    transcode.add_argument("--preset", type=int)
+    transcode.add_argument("--overwrite", action="store_true")
+    transcode.set_defaults(func=_corpus_transcode)
     check = corpus.add_parser("verify", help="Compare a corpus with its manifest.")
     check.add_argument("corpus", type=Path)
     check.set_defaults(func=_corpus_verify)
@@ -343,6 +365,8 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument("--plays", type=int, default=2)
     sessions.add_argument("--play-episodes", type=int, default=2)
     sessions.add_argument("--saves", type=int, default=20)
+    sessions.add_argument("--scrub-episodes", type=int, default=2, help="episodes scrubbed per session")
+    sessions.add_argument("--scrub-passes", type=int, default=2, help="passes of every motion per episode")
     sessions.add_argument("--modes", default="", help="legacy,player:clip-local,... (default: all)")
     sessions.add_argument("--under-ingest", type=int, default=2, help="K background imports (0: skip)")
     sessions.add_argument("--port", type=int, default=7600)
