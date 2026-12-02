@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-26
+**Last agreed change:** 2026-12-02
 **Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/`
 
 ## Purpose and concepts
@@ -11,7 +11,7 @@ Pixano is an open-source data engine for physical AI: robots, vehicles and other
 
 This spec says what Pixano is made of, and how its parts reach each other.
 
-**Most of this spec is a target.** A rule marked `(target)` says where the code goes, and the line `_Today:_` under it says where the code is ([SPEC-14](./README.md#rules)). A rule without the mark is true in the code today. The section [The repository today](#the-repository-today) describes the code as it is.
+**Most of this spec is a target.** A rule marked `(target)` says where the code goes, and the line `_Today:_` under it says where the code is ([SPEC-14](../README.md#rules)). A rule without the mark is true in the code today. The section [The repository today](#the-repository-today) describes the code as it is.
 
 The words this spec uses:
 
@@ -542,3 +542,4 @@ Details that this spec leaves to the spec of a part:
 - 2026-11-22: first version. The target architecture in six planes, with the rules that the code already follows, and the target rules marked (`ARCH-1` to `ARCH-58`) ([#866](https://github.com/pixano/pixano/pull/866)).
 - 2026-11-22: `pixano.schemas` holds schemas only, Pydantic and Lance models (ARCH-48). `pixano-api` starts, is ready and serves what needs no model when the inference cannot be reached (ARCH-59) ([#867](https://github.com/pixano/pixano/pull/867)).
 - 2026-11-26: every export and training view records the source snapshot and the user's selection for replay (ARCH-18) ([#876](https://github.com/pixano/pixano/pull/876)).
+- 2026-12-02: moved from `specs/architecture.md` to `specs/architecture/overview.md`, next to the other specs of the parts. No rule changes ([#PRNUM](https://github.com/pixano/pixano/pull/PRNUM)).
