@@ -199,4 +199,4 @@ How to fill it:
 
 ## Decision log
 
-- 2026-12-02: first version: the stories, their statuses, the kinds of pull request that change them, their acceptance tests, and the checks that enforce them (`STORY-1` to `STORY-21`) ([#PRNUM](https://github.com/pixano/pixano/pull/PRNUM)).
+- 2026-12-02: first version: the stories, their statuses, the kinds of pull request that change them, their acceptance tests, and the checks that enforce them (`STORY-1` to `STORY-21`) ([#884](https://github.com/pixano/pixano/pull/884)).

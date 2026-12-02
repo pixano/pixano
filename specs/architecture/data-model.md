@@ -628,4 +628,4 @@ flowchart TB
 - 2026-11-24: first draft of the data model and database spec (`DATA-1` to `DATA-53`), recording current rules verified against the code and target rules for production-grade, large-scale storage prioritizing lossless support for LeRobot v3.0, 123D (`py123d`), COCO, and Pixano JSONL v2 ([#874](https://github.com/pixano/pixano/pull/874)).
 - 2026-11-26: split and annotation review status can be selected independently when reading a pinned snapshot (DATA-38) ([#876](https://github.com/pixano/pixano/pull/876)).
 - 2026-11-30: layout version `4` stores a `Video` window's real end, or `null`, instead of `-1.0` (DATA-13, DATA-51); the snapshot layout moves to version `5` (DATA-33) ([#879](https://github.com/pixano/pixano/pull/879)).
-- 2026-12-02: moved to `specs/architecture/`. Its links to the ARCH spec follow that spec's new name, `overview.md`. No rule changes ([#PRNUM](https://github.com/pixano/pixano/pull/PRNUM)).
+- 2026-12-02: moved to `specs/architecture/`. Its links to the ARCH spec follow that spec's new name, `overview.md`. No rule changes ([#884](https://github.com/pixano/pixano/pull/884)).
