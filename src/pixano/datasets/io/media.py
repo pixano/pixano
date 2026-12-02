@@ -48,6 +48,21 @@ class VideoProbe:
     codec: str
     format: str
 
+    def open_window(self, from_timestamp: float, fps: float) -> tuple[float, float, int]:
+        """The end, duration and frame count of a window from `from_timestamp` to the end of the media.
+
+        Args:
+            from_timestamp: Window start inside the media, in seconds.
+            fps: Frame rate to count the window's frames at, when it starts after the media does.
+
+        Returns:
+            The window's end (the media's duration), its duration and its number of frames.
+        """
+        if from_timestamp <= 0:
+            return self.duration, self.duration, self.num_frames
+        duration = max(self.duration - from_timestamp, 0.0)
+        return self.duration, duration, int(round(duration * fps))
+
 
 @dataclass(frozen=True)
 class ResolvedMedia:

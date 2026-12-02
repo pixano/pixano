@@ -318,7 +318,8 @@ class TestRawVideos:
         dataset, _ = case.run_import(tmp_path / "data")
         case.assert_counts(dataset)
         video = dataset.get_data("videos")[0]
-        assert video.fps > 0 and video.to_timestamp == -1.0
+        assert video.fps > 0
+        assert video.to_timestamp == pytest.approx(video.duration)  # the whole file's end, never -1
 
 
 def _seed_layout(root: Path, rel_files: list[str]) -> None:

@@ -589,7 +589,7 @@ class PixanoJsonlImporter(DatasetImporter):
                             self._text_row(context, record_id, view_name, SimpleNamespace(content=None, uri=relative))
                         ]
                     elif kind == "video":
-                        payload = SimpleNamespace(uri=relative, fps=None, from_timestamp=0.0, to_timestamp=-1.0)
+                        payload = SimpleNamespace(uri=relative, fps=None, from_timestamp=0.0, to_timestamp=None)
                         rows = [self._video_row(context, record_id, view_name, payload)]
                     elif kind == "sequence_frames":
                         if folders:
@@ -798,16 +798,21 @@ class PixanoJsonlImporter(DatasetImporter):
         width = height = 0
         num_frames = 0
         duration = 0.0
+        to_timestamp = payload.to_timestamp
         video_format = Path(payload.uri).suffix.removeprefix(".")
         if resolved.raw_bytes:
             probe = probe_video(context.resolver.local_path(payload.uri))
             fps = payload.fps or probe.fps
             width, height = probe.width, probe.height
-            duration = probe.duration if payload.to_timestamp < 0 else payload.to_timestamp - payload.from_timestamp
-            num_frames = probe.num_frames if payload.to_timestamp < 0 else int(round(duration * fps))
+            if to_timestamp is None:
+                to_timestamp, duration, num_frames = probe.open_window(payload.from_timestamp, fps)
+            else:
+                duration = to_timestamp - payload.from_timestamp
+                num_frames = int(round(duration * fps))
             video_format = probe.format
-        elif payload.to_timestamp >= 0 and fps:
-            duration = payload.to_timestamp - payload.from_timestamp
+        elif to_timestamp is not None and fps:
+            # A media referenced by URI is not probed: an open window keeps an unknown end (None).
+            duration = to_timestamp - payload.from_timestamp
             num_frames = int(round(duration * fps))
         view_cls = context.info.views[view_name]
         return view_cls(
@@ -823,7 +828,7 @@ class PixanoJsonlImporter(DatasetImporter):
             duration=duration,
             format=video_format,
             from_timestamp=payload.from_timestamp,
-            to_timestamp=payload.to_timestamp,
+            to_timestamp=to_timestamp,
         )
 
     def _sequence_rows(

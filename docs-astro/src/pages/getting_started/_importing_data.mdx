@@ -250,13 +250,13 @@ With bbox defaults declared, annotations can omit `format`/`is_normalized`. With
 
 Views are declared in `dataset.yaml` (name + kind) and referenced by name on each line. The payload shape depends on the declared kind:
 
-| Kind              | Payload                                                                                              |
-| ----------------- | ---------------------------------------------------------------------------------------------------- |
-| `image`           | `"path.jpg"` shorthand, or `{"uri": …, "width": …, "height": …}`                                     |
-| `video`           | `{"uri": …, "fps": …, "from_timestamp": …, "to_timestamp": …}` — a **time window** into a media file |
-| `sequence_frames` | `{"frames": [{"uri": …, "frame_index": …}, …]}` or `{"frame_pattern": "frames/x/*.jpg", "fps": 24}`  |
-| `text`            | `{"content": "inline text"}` or `{"uri": "doc.txt"}` — exactly one                                   |
-| `point_cloud`     | `{"uri": "scan.ply"}`                                                                                |
+| Kind              | Payload                                                                                                                                                      |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `image`           | `"path.jpg"` shorthand, or `{"uri": …, "width": …, "height": …}`                                                                                             |
+| `video`           | `{"uri": …, "fps": …, "from_timestamp": …, "to_timestamp": …}` — a **time window** into a media file; leave `to_timestamp` out to run to the end of the file |
+| `sequence_frames` | `{"frames": [{"uri": …, "frame_index": …}, …]}` or `{"frame_pattern": "frames/x/*.jpg", "fps": 24}`                                                          |
+| `text`            | `{"content": "inline text"}` or `{"uri": "doc.txt"}` — exactly one                                                                                           |
+| `point_cloud`     | `{"uri": "scan.ply"}`                                                                                                                                        |
 
 #### Annotation kinds
 

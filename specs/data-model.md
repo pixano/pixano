@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-26
+**Last agreed change:** 2026-11-30
 **Covers:** `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`
 
 ## Purpose and concepts
@@ -35,7 +35,7 @@ The words this spec uses:
 - A **snapshot** is an immutable point-in-time coordinate across all tables of a dataset: a map of `table_name -> (lance_version, lance_tag)` plus its complete metadata.
 - A **snapshot manifest** is an immutable, self-describing JSON file written beside the Lance tables of a snapshot so training loaders can read it without PostgreSQL and the catalogue can be rebuilt from storage.
 - A **write lease** is a time-bounded exclusive right to commit mutations to one dataset, issued by `pixano-api` (backed by PostgreSQL) with a strictly monotonic **fencing token**.
-- A **spec version** (`spec_version`) is the integer version of a dataset's on-disk layout (currently `3`).
+- A **spec version** (`spec_version`) is the integer version of a dataset's on-disk layout (currently `4`).
 
 ## Rules
 
@@ -111,7 +111,7 @@ _Today:_ `Dataset._override_blob_columns_schema` upgrades only `raw_bytes` and `
 
 _Why:_ sentinel values distort numeric aggregations and histograms (such as `confidence = -1.0`), break window arithmetic (`to_timestamp - from_timestamp`), bloat SQL filters, and force every reader, importer, and training loader to remember custom sentinel conventions.
 
-_Today:_ schemas encode absent or open-ended values as `""`, `-1`, and `-1.0` (`src/pixano/schemas/views/video.py`, `src/pixano/schemas/annotations/bbox.py`, `src/pixano/schemas/annotations/per_frame_annotation.py`, `src/pixano/schemas/annotations/tracklet.py`, `src/pixano/schemas/timeseries.py`); importers still persist `Video.to_timestamp = -1.0` for whole-file videos even after probing duration (`src/pixano/datasets/io/formats/lerobot/importer.py`, `src/pixano/datasets/io/formats/pixano_jsonl/importer.py`); and several annotation classes expose `.none()` placeholder factories.
+_Today:_ schemas encode absent or open-ended values as `""`, `-1`, and `-1.0` (`src/pixano/schemas/annotations/bbox.py`, `src/pixano/schemas/annotations/per_frame_annotation.py`, `src/pixano/schemas/annotations/tracklet.py`, `src/pixano/schemas/timeseries.py`), and several annotation classes expose `.none()` placeholder factories. A `Video` window's end already follows the rule, in float seconds (`to_timestamp`, `DATA-11`) (`src/pixano/schemas/views/video.py`).
 
 ### Annotations, provenance and review
 
@@ -225,7 +225,7 @@ _Why:_ filesystem globbing does not scale on S3 or large libraries and cannot pr
 
 _Today:_ `DatasetInfo.load_directory`, `DatasetInfo.load_id`, `Dataset.list`, and `Dataset.find` scan the library directory with `directory.glob("*/info.json")` (`src/pixano/datasets/dataset_info.py`, `src/pixano/datasets/dataset.py`).
 
-**DATA-33 (target).** For datasets at the snapshot layout version, the seven per-dataset sidecar files (`info.json`, `embeddings.json`, `features_values.json`, `stats.json`, `preview.png`, `previews/dataset_preview.jpg`, `.pixano-mutation`) MUST be replaced by the single immutable Snapshot Manifest and PostgreSQL catalogue, while keeping read-only compatibility for legacy `spec_version <= 3` datasets.
+**DATA-33 (target).** For datasets at the snapshot layout version, the seven per-dataset sidecar files (`info.json`, `embeddings.json`, `features_values.json`, `stats.json`, `preview.png`, `previews/dataset_preview.jpg`, `.pixano-mutation`) MUST be replaced by the single immutable Snapshot Manifest and PostgreSQL catalogue, while keeping read-only compatibility for legacy `spec_version <= 4` datasets.
 
 _Why:_ seven independently written files cannot be updated atomically, causing torn state and drift between processes and on object storage.
 
@@ -287,7 +287,7 @@ _Today:_ `dataset_mutation_lock` fails immediately (`timeout=0`) (`src/pixano/da
 
 _Why:_ reads that write fail on read-only mounts and object storage, and create destructive races when mixed versions of the API, CLI, and workers inspect the same library.
 
-_Today:_ `Dataset.__init__` auto-migrates `spec_version < 3` (`src/pixano/datasets/dataset.py`); `DatasetInfo.load_directory` and `load_id` open datasets and write `previews/dataset_preview.jpg` (`src/pixano/datasets/dataset_info.py`); `BaseService.resolve_table` creates missing annotation/entity tables and rewrites `info.json` on `GET` requests (`src/pixano/api/service.py`); and `JobStore.__init__` creates/alters `jobs.sqlite` on read paths (`src/pixano/datasets/io/jobs.py`).
+_Today:_ `Dataset.__init__` auto-migrates `spec_version < 4` (`src/pixano/datasets/dataset.py`); `DatasetInfo.load_directory` and `load_id` open datasets and write `previews/dataset_preview.jpg` (`src/pixano/datasets/dataset_info.py`); `BaseService.resolve_table` creates missing annotation/entity tables and rewrites `info.json` on `GET` requests (`src/pixano/api/service.py`); and `JobStore.__init__` creates/alters `jobs.sqlite` on read paths (`src/pixano/datasets/io/jobs.py`).
 
 ### Embeddings, statistics, queries and lifecycle hygiene
 
@@ -335,7 +335,7 @@ _Today:_ `check_table_integrity` materializes the full table into Pydantic model
 
 ### Layout versioning and migrations (`spec_version`)
 
-**DATA-51.** Every dataset MUST declare an integer `spec_version` describing its on-disk layout (currently `3`: version `1` baseline for datasets predating the field, version `2` adding `Video.{from_timestamp, to_timestamp}`, version `3` adding `EntityAnnotation.review_status`). Additive columns introduced in a new version MUST carry well-defined defaults (`src/pixano/datasets/dataset_info.py`, `src/pixano/datasets/dataset.py`).
+**DATA-51.** Every dataset MUST declare an integer `spec_version` describing its on-disk layout (currently `4`: version `1` baseline for datasets predating the field, version `2` adding `Video.{from_timestamp, to_timestamp}`, version `3` adding `EntityAnnotation.review_status`, version `4` making `Video.to_timestamp` nullable and replacing its `-1.0` end-of-media marker with the real end, `from_timestamp + duration`, or `null` when `duration` is unknown). Additive columns introduced in a new version MUST carry well-defined defaults (`src/pixano/datasets/dataset_info.py`, `src/pixano/datasets/dataset.py`).
 
 _Why:_ an explicit layout version lets Pixano detect older datasets reliably and apply deterministic, idempotent upgrades.
 
@@ -366,7 +366,7 @@ This section records the code as it stands today. It changes as target rules los
 └── library/
     ├── .<dataset>.pixano-write.lock # POSIX FileLock (skipped on S3Path)
     └── <dataset>/
-        ├── info.json               # Metadata, spec_version (3), slots, views, computed statistics
+        ├── info.json               # Metadata, spec_version (4), slots, views, computed statistics
         ├── embeddings.json         # v2 multi-model embedding space registry
         ├── features_values.json    # Field value constraints (legacy 'item' + 'records', ...)
         ├── stats.json              # Legacy chart histograms (optional)
@@ -412,6 +412,7 @@ This section records the code as it stands today. It changes as target rules los
 | `1` | Baseline layout (datasets without `spec_version` in `info.json`) | All tables | — |
 | `2` | `from_timestamp = 0.0`, `to_timestamp = -1.0` | `is_video` tables | Backfilled automatically in `Dataset.__init__` |
 | `3` | `review_status = ''` | `is_entity_annotation` tables | Backfilled automatically in `Dataset.__init__` |
+| `4` | `to_timestamp` nullable; `-1.0` becomes `from_timestamp + duration` when `duration > 0`, else `null` | `is_video` tables | Rewritten automatically in `Dataset.__init__` |
 
 ### Measurement: what is flattened today (`ARCH-16`)
 
@@ -425,7 +426,7 @@ Audited against `origin/main` on 2026-11-24 (answering the open question in [`sp
 
 ### Inventory: read paths that mutate storage today (`ARCH-15`)
 
-1. `Dataset.__init__` (`src/pixano/datasets/dataset.py`): acquires lock and runs `_migrate_storage()` when `spec_version < 3`.
+1. `Dataset.__init__` (`src/pixano/datasets/dataset.py`): acquires lock and runs `_migrate_storage()` when `spec_version < 4`.
 2. `DatasetInfo.load_directory` and `DatasetInfo.load_id` (`src/pixano/datasets/dataset_info.py`): open datasets missing `previews/dataset_preview.jpg` (triggering #1) and write `previews/dataset_preview.jpg`.
 3. `BaseService.resolve_table` (`src/pixano/api/service.py`): creates missing `ANNOTATION`/`ENTITY` tables and rewrites `info.json` on `GET` list/get requests.
 4. `JobStore.__init__` (`src/pixano/datasets/io/jobs.py`): creates/alters `jobs.sqlite` on `GET /io/jobs`, `POST /io/analyze`, and `pixano data jobs list` (which also updates interrupted jobs).
@@ -535,7 +536,7 @@ flowchart TB
   "tier": "published",
   "fencing_token": 107,
   "created_at": "2026-11-24T18:30:00.000000Z",
-  "spec_version": 4,
+  "spec_version": 5,
   "metadata": {
     "name": "pickplace_fleet_v3",
     "description": "Multi-camera manipulation episodes",
@@ -626,3 +627,4 @@ flowchart TB
 
 - 2026-11-24: first draft of the data model and database spec (`DATA-1` to `DATA-53`), recording current rules verified against the code and target rules for production-grade, large-scale storage prioritizing lossless support for LeRobot v3.0, 123D (`py123d`), COCO, and Pixano JSONL v2 ([#874](https://github.com/pixano/pixano/pull/874)).
 - 2026-11-26: split and annotation review status can be selected independently when reading a pinned snapshot (DATA-38) ([#876](https://github.com/pixano/pixano/pull/876)).
+- 2026-11-30: layout version `4` stores a `Video` window's real end, or `null`, instead of `-1.0` (DATA-13, DATA-51); the snapshot layout moves to version `5` (DATA-33) ([#879](https://github.com/pixano/pixano/pull/879)).

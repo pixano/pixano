@@ -203,7 +203,9 @@ class PixanoJsonlExporter:
         if table_name == "images":
             payload.update(width=row.width, height=row.height)
         elif table_name == "videos":
-            payload.update(fps=row.fps, from_timestamp=row.from_timestamp, to_timestamp=row.to_timestamp)
+            payload.update(fps=row.fps, from_timestamp=row.from_timestamp)
+            if row.to_timestamp is not None:  # left out, the window runs to the end of the media
+                payload["to_timestamp"] = row.to_timestamp
         return payload
 
     def _media_ref(self, row: LanceModel, split_dir: Path, logical_name: str) -> str:
