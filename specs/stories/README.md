@@ -51,7 +51,7 @@ _Why:_ a tool reads the frontmatter and the criteria of every story, so they hav
 
 **STORY-4.** Each criterion MUST be checkable by an automated test that CI runs, with the tools the repository has when the story is written. It MUST describe something that Pixano does not do yet. A story with a criterion that breaks this MUST NOT be `ready`: the criterion is rewritten as a measurable one, moved to a story of its own, or the story waits.
 
-_Why:_ a story is validated by code only (STORY-10). A criterion that no test can check would be accepted on someone's word. A criterion that Pixano already meets has tests that pass before the code, so they cannot be locked (STORY-12). For example, "the records list loads fast" is not a criterion. "`GET /datasets/{id}/records` answers within one second for 10,000 records" is one.
+_Why:_ a story is validated by code only (STORY-10). A criterion that no test can check would be accepted on someone's word. A criterion that Pixano already meets has tests that pass before the code, so they cannot be locked (STORY-12). For example, "the error is clear" is not a criterion. "The answer has the status `404`, and its message names the missing dataset" is one.
 
 **STORY-5.** A story MUST list in `specs` the IDs of the rules it relies on. It MAY fix the interface of its own feature, as its clients see it: a route, a payload, a status code, a command and what it prints. That interface MUST follow the rules that apply to it, and the tech lead MUST approve it. A story MUST NOT state a rule that binds other code: such a rule goes to a spec first (SPEC-1, SPEC-11).
 
@@ -63,7 +63,7 @@ _Why:_ the cited rules tell whoever writes the tests and the code what else to r
 
 | Kind              | Status change                           | What it may change, and nothing else                                                                                                                                      |
 | ----------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Story PR          | None. A new story starts `ready`.       | New and `ready` stories, but not their status. The `allowed_paths` of a `tests_locked` story.                                                                             |
+| Story PR          | None. A new story starts `ready`.       | New stories. `ready` stories, but not their status. The `allowed_paths` of a `tests_locked` story.                                                                        |
 | Tests PR          | One story, `ready` → `tests_locked`.    | In that story, `status` and `allowed_paths`. Its test folders, which it creates. The shared helpers. The tests of the stories that its `replaces` names, as STORY-8 says. |
 | Implementation PR | One story, `tests_locked` → `verified`. | In that story, `status`. The paths that STORY-19 allows. In the stories that its `replaces` names, what STORY-8 says.                                                     |
 | Unlock PR         | One story, `tests_locked` → `ready`.    | In that story, `status`. It deletes the test folders of the story.                                                                                                        |
@@ -91,7 +91,7 @@ _Why:_ a session that wrote the tests would write the code to fit them, and a se
 
 _Why:_ what the product owner asked for holds as far as something checks it. A test runs on every pull request, and a manual check runs once.
 
-**STORY-11.** Each live criterion MUST be checked by at least one acceptance test that names it. Each acceptance test MUST name the criteria it checks, and only criteria of its own story: a pytest test with the marker `@pytest.mark.criterion("AC-<n>")` on its function, one marker per criterion, and a browser test with the tag `@AC-<n>`. The IDs MUST be written as literal strings.
+**STORY-11.** Each live criterion MUST be checked by at least one acceptance test that names it. Each acceptance test MUST name the criteria it checks, and only criteria of its own story: a pytest test with the marker `@pytest.mark.criterion("AC-<n>")` on its function, one marker per criterion; a browser test with the tag `@AC-<n>`. The IDs MUST be written as literal strings.
 
 _Why:_ a criterion that no test names is not validated, and a test that names no criterion checks something that nobody asked for. Literal IDs let a tool check this without running the tests.
 
