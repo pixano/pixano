@@ -1,0 +1,3 @@
+# Downloaded tools and measurement runs: neither belongs in the repository.
+.tools/
+runs/
