@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-11-25
+**Last agreed change:** 2026-12-02
 **Covers:** `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`
 
 ## Purpose and concepts
@@ -11,9 +11,9 @@ Pixano runs long work over a whole dataset as jobs: embeddings, detection, segme
 
 This spec covers the queue of jobs in PostgreSQL, the worker process, the routes of the app that submit and follow jobs, what the follow-ups of an import become on the queue (`src/pixano/api/jobs/follow_ups.py`), each job kind, and the contract every kind follows. It also covers how a statistic is composed (`src/pixano/statistics/`), since the statistics job computes it.
 
-Other specs cover the rest. What the rows of a dataset hold, and the values `review_status` takes, belong to [`data-model.md`](./data-model.md) (`DATA`). What a person's edit or review does to a model's row, the explorer, the overview and the statistics routes belong to the REST API spec, [`rest-api.md`](./rest-api.md) (`API`). The Jobs panel and the other screens belong to the legacy app spec (`UI`). How a model server serves a model belongs to the inference spec (`INF`). The import engine belongs to the import and export spec (`IO`), and so do when and how an import asks for its follow-ups, from the command line or the API, with the settings that decide it; this spec takes them from the moment they are fitted to the dataset the import wrote.
+Other specs cover the rest. What the rows of a dataset hold, and the values `review_status` takes, belong to [`data-model.md`](./data-model.md) (`DATA`). What a person's edit or review does to a model's row, the explorer, the overview and the statistics routes belong to the REST API spec, [`rest-api.md`](./rest-api.md) (`API`). Choosing among the proposals of several models, merging them, and deleting an annotation or an entity belong to a person's review and to other processes, never to a job (JOB-84, target). The Jobs panel and the other screens belong to the legacy app spec (`UI`). How a model server serves a model belongs to the inference spec (`INF`). The import engine belongs to the import and export spec (`IO`), and so do when and how an import asks for its follow-ups, from the command line or the API, with the settings that decide it; this spec takes them from the moment they are fitted to the dataset the import wrote.
 
-This spec obeys every rule of [`architecture.md`](./architecture.md) ([ARCH-1](./architecture.md#between-the-specs)). Several of its target rules are about this part of Pixano: PostgreSQL owned by `pixano-api` (ARCH-5, ARCH-6), versioned migrations (ARCH-7), a pool of connections (ARCH-10), write leases with fencing tokens (ARCH-14, ARCH-27), every long operation as a job (ARCH-23), a worker that gets its work from the API (ARCH-24), kinds found as plug-ins (ARCH-25), a registry of live workers (ARCH-26), fair sharing and a cap per model (ARCH-28), media in Lance and never as base64 in JSON (ARCH-12, ARCH-21), health routes and graceful stops (ARCH-55, ARCH-58), providers stored in the control plane (ARCH-29). Targets of [`data-model.md`](./data-model.md) are about it too: run-level provenance (DATA-16), videos stored as video (DATA-23), compaction and indexes as maintenance jobs (DATA-49). This spec decides nothing against them. Where a rule describes today's code in a way one of these targets will change, it says so with "until" and the target, and binds only until that target is reached; it also has its own target rules, each with its `_Today:_` line.
+This spec obeys every rule of [`architecture.md`](./architecture.md) ([ARCH-1](./architecture.md#between-the-specs)). Several of its target rules are about this part of Pixano: PostgreSQL owned by `pixano-api` (ARCH-5, ARCH-6), versioned migrations (ARCH-7), a pool of connections (ARCH-10), write leases with fencing tokens (ARCH-14, ARCH-27), every long operation as a job (ARCH-23), a worker that gets its work from the API (ARCH-24), kinds found as plug-ins (ARCH-25), a registry of live workers (ARCH-26), fair sharing and a cap per model (ARCH-28), media in Lance and never as base64 in JSON (ARCH-12, ARCH-21), health routes and graceful stops (ARCH-55, ARCH-58), providers stored in the control plane (ARCH-29). Targets of [`data-model.md`](./data-model.md) are about it too: row identifiers derived from the job (DATA-15), run-level provenance (DATA-16), videos stored as video (DATA-23), compaction and indexes as maintenance jobs (DATA-49), the canonical Lance tables a person or a job writes into, created with the dataset and at the startup of `pixano-api` (DATA-54). This spec decides nothing against them. Where a rule describes today's code in a way one of these targets will change, it says so with "until" and the target, and binds only until that target is reached; it also has its own target rules, each with its `_Today:_` line.
 
 The words this spec uses:
 
@@ -23,6 +23,8 @@ The words this spec uses:
 - The **final chunk** is the chunk that runs a kind's closing step, `finalize`, once every other chunk of its job is done. It holds no task.
 - A **job kind**, or **kind**, is a plug-in of the worker: it brings its parameters, splits a job into chunks, processes a chunk and writes its result.
 - The **engine** is what the worker does whatever the kind: claiming, leases, retries, recovery, progress, cancellation.
+- A **Lance table** is a table of a dataset in LanceDB: its records, its views, its time series, its entities, its annotations, its embeddings or its statistics. Every Lance table of a dataset but the per-model embeddings tables (`embeddings_<space_id>`) is **canonical**, named after its family of rows ([DATA-2](./data-model.md)). The library's `statistic_definitions` is a Lance table too (JOB-131). A kind reaches a Lance table only through the reader and the writer (JOB-81).
+- A **queue table** is a PostgreSQL table of the queue. The queue tables live in the **queue's schema**, the PostgreSQL schema `pixano_jobs` (JOB-3). The engine and the app read and write them; a kind never does. Pixano's schemas (`pixano.schemas`) are another thing: they say what the rows of a Lance table hold. So is a kind's parameter schema, the JSON schema of its parameters (JOB-143).
 - **Planning** is the split of a job into chunks, by its kind, in the worker. **Preparing** is the kind's `prepare` step, run once per job after planning.
 - A **lease** is the time during which one worker holds a chunk, or a job it plans. A lease that is not refreshed expires, and another worker can take the work.
 - An **attempt** is one claim of a chunk. The count of attempts, `attempts`, is also the chunk's **fencing token**: a write about a chunk carries the attempt it was claimed at, and is refused once the chunk was claimed again.
@@ -32,27 +34,29 @@ The words this spec uses:
 - A chunk's **weight** says how many times the worker's time limit it may run.
 - A **follow-up** is a job an import queues once its data is in: the embeddings job, the statistics job.
 - A **medium** is one view of a record: an image, a video, a point cloud, a text. Its **designation** is how a medium is named to the inference: a path, a URL, or its bytes.
+- A kind's **key** is the item its output is about: an image for detection and segmentation, a video and an entity for tracking. The identifiers of its rows derive from it (JOB-83), and a rerun is decided key by key (JOB-161).
+- A kind's **prompt** is what it sends the inference about a key, beside the medium and the parameters: nothing for detection, the boxes of the image for segmentation, the entity's annotation on its keyframe for tracking.
 - A **model's row** is a row whose `source_type` is `model`. A row is **reviewed** when a person accepted it ([DATA-14](./data-model.md)).
-- **A person's work** is a row no model produced, a model's row a person accepted, or an entity that has a child entity.
+- **A person's work** is a row no model produced, or a model's row a person accepted. A tracking job that names no entity starts from it (JOB-115, JOB-117).
 - A **workflow** is a chain of jobs. Pixano has none yet: two jobs that depend on each other are run one after the other, by hand.
 
 ## Rules
 
 ### Between the worker and the app
 
-**JOB-1.** `pixano-worker` MUST NOT import `pixano.api`, and `pixano` MUST NOT import `pixano_worker`. The worker MAY import the rest of the `pixano` package (its schemas, its dataset layer, its statistics). Until a registry of live workers exists ([ARCH-26](./architecture.md#execution-plane), target), the table `job_kinds` MUST be the only way the app learns what a worker runs.
+**JOB-1.** `pixano-worker` MUST NOT import `pixano.api`, and `pixano` MUST NOT import `pixano_worker`. The worker MAY import the rest of the `pixano` package (its schemas in `pixano.schemas`, its dataset layer, its statistics). Until a registry of live workers exists ([ARCH-26](./architecture.md#execution-plane), target), the queue table `job_kinds` MUST be the only way the app learns what a worker runs.
 
-_Why:_ the worker runs on a machine of its own, and needs the schemas and the dataset layer to write rows, not the web app. The weight of `pixano` is in the dependencies of LanceDB, which the worker needs anyway: a package shared apart would save 7 % of it.
+_Why:_ the worker runs on a machine of its own, and needs Pixano's schemas and the dataset layer to write rows, not the web app. The weight of `pixano` is in the dependencies of LanceDB, which the worker needs anyway: a package shared apart would save 7 % of it.
 
-**JOB-2.** The queue MUST be Pixano's own, on its own schema. A queue library that owns the worker's loop MUST NOT replace it.
+**JOB-2.** The queue MUST be Pixano's own, on its own PostgreSQL schema. A queue library that owns the worker's loop MUST NOT replace it.
 
-_Why:_ a cap on the calls in flight per model, which [ARCH-28](./architecture.md#execution-plane) (target) gives the control plane, needs a claim that hands out a chunk only when a slot of its model is free. Procrastinate, evaluated, owns that loop, adds four tables to ours, and has no notion of a job made of N chunks.
+_Why:_ a cap on the calls in flight per model, which [ARCH-28](./architecture.md#execution-plane) (target) gives the control plane, needs a claim that hands out a chunk only when a slot of its model is free. Procrastinate, evaluated, owns that loop, adds four PostgreSQL tables to the queue tables, and has no notion of a job made of N chunks.
 
 ### The queue and its schema
 
 **JOB-3.** The queue, the state of each job and its events MUST live in PostgreSQL, in the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`).
 
-_Why:_ a worker that restarts needs no replay: the pending work is in the database. A schema of its own keeps the queue apart from what the control plane adds later ([ARCH-5](./architecture.md#control-plane), target). Today it holds six tables: `schema_version`, `job_kinds`, `jobs`, `job_chunks`, `job_items` and `job_events`.
+_Why:_ a worker that restarts needs no replay: the pending work is in the database. A schema of its own keeps the queue apart from what the control plane adds later ([ARCH-5](./architecture.md#control-plane), target). Today it holds six queue tables: `schema_version`, `job_kinds`, `jobs`, `job_chunks`, `job_items` and `job_events`.
 
 **JOB-4.** While the worker owns the schema, until [ARCH-6](./architecture.md#control-plane) (target) gives it to `pixano-api`, the worker MUST install it at startup, from `schema.sql`, a file that takes no parameter and can be applied again, and the app MUST NOT create or alter anything in it. Where the schema does not exist, the app MUST answer that the queue does not exist yet.
 
@@ -60,13 +64,13 @@ _Why:_ one owner of the schema at a time.
 
 **JOB-5.** While the worker installs the schema (JOB-4), a change to the DDL of `schema.sql` MUST bump `SCHEMA_VERSION` (`packages/pixano-worker/src/pixano_worker/schema.py`) in the same commit. A change to its comments alone MUST NOT.
 
-_Why:_ `CREATE TABLE IF NOT EXISTS` creates a missing table and never alters an existing one. Without the version, a worker would run on tables that are no longer its own, and fail far from the cause.
+_Why:_ `CREATE TABLE IF NOT EXISTS` creates a missing queue table and never alters an existing one. Without the version, a worker would run on queue tables that are no longer its own, and fail far from the cause.
 
 **JOB-6.** Until versioned migrations exist ([ARCH-7](./architecture.md#control-plane), target), a worker MUST refuse to start when the database holds another version of the schema, and its message MUST give the `psql` command that drops the schema, then its Compose form.
 
 _Why:_ the failure is loud and at startup. Today there is no migration engine: the queue holds nothing that cannot be rebuilt, so a changed schema is dropped and recreated empty.
 
-**JOB-7.** While the worker installs the schema (JOB-4), two workers that install it at the same moment MUST both start: the one that meets a duplicate schema, table or index MUST try again, and find the schema installed.
+**JOB-7.** While the worker installs the schema (JOB-4), two workers that install it at the same moment MUST both start: the one that meets a duplicate schema, queue table or index MUST try again, and find the schema installed.
 
 _Why:_ `IF NOT EXISTS` is not atomic against a concurrent creator. PostgreSQL rolls the failed transaction back, so trying again is safe.
 
@@ -150,7 +154,7 @@ _Why:_ killing the worker made nothing more visible than its trace. A defect tha
 
 _Why:_ as the process 1 of its container without a handler, the worker ignored `SIGTERM` until Docker killed it, its chunks with it. [ARCH-58](./architecture.md#observability) (target) asks the same of every component.
 
-**JOB-27.** A supervisor that runs the worker MUST restart it whenever it exits on its own, whatever its exit code; today the Compose file does (`restart: unless-stopped`). A worker that refuses a stale schema then restarts in a loop, with its message in every turn of the log, and that is accepted.
+**JOB-27.** A supervisor that runs the worker MUST restart it whenever it exits on its own, whatever its exit code; today the Compose file does (`restart: unless-stopped`). A worker that refuses a stale queue schema (JOB-6) then restarts in a loop, with its message in every turn of the log, and that is accepted.
 
 _Why:_ the decision was to refuse to start with a clear message, not to stay down for good. `on-failure:N` never resets its count, so the third incident of a long life left the worker down.
 
@@ -180,9 +184,9 @@ _Why:_ a planner that dies lets its lease expire. Two planners that overlap cann
 
 _Why:_ saying it at once is better than leaving the job waiting with no explanation. Today a worker claims any job in `planning` and any pending chunk, whatever its kind, so in a fleet whose workers run different kinds this fails a job another live worker could run ([Known limits](#known-limits)). Restricting the claim to the kinds a worker runs would leave waiting, without a word, a job no live worker runs: ARCH-26 gives a piece of work only to a live worker that can do it, and settles both.
 
-**JOB-34.** Planning MUST run the kind's `plan` first, then its `prepare`, and only when `plan` produced work. For a job over an existing dataset, planning MUST read the dataset opened again outside the worker's cache. A plan that raises, a plan with no chunk and chunks the schema refuses MUST fail the job with their reason, and the worker MUST go on.
+**JOB-34.** Planning MUST run the kind's `plan` first, then its `prepare`, and only when `plan` produced work. For a job over an existing dataset, planning MUST read the dataset opened again outside the worker's cache. A plan that raises, a plan with no chunk and chunks the constraints of the queue tables refuse (JOB-9) MUST fail the job with their reason, and the worker MUST go on.
 
-_Why:_ everything that can refuse a job refuses it before `prepare` destroys anything. A dataset recreated under the worker is seen as it is now. A refused plan used to kill the worker and leave the job in planning.
+_Why:_ everything that can refuse a job refuses it before `prepare` changes the dataset. A dataset recreated under the worker is seen as it is now. A refused plan used to kill the worker and leave the job in planning.
 
 **JOB-35.** A planning that meets a busy dataset (`DatasetBusyError`, or its subclass `DatasetReplacedError`) MUST leave the job in `planning`, with no error and no event, and cut its lease to a short delay (`PLANNING_RETRY_DELAY`), so that any worker plans it again. Nothing MUST bound these postponements.
 
@@ -198,7 +202,7 @@ _Why:_ a ceiling far above the work, so that only a planning stuck in its reads 
 
 **JOB-38.** A kind that runs a model MUST ask the inference, in `plan`, whether it serves the model for the kind's capability (`InferenceServer.require_served`, `GET /v1/models`). A model it does not list MUST fail the job, the models it serves named. So MUST an answer of 401, 403, 404 or 405, and an answer the worker cannot read. A server that cannot be reached, or that answers anything else, MUST NOT fail the job.
 
-_Why:_ without the check, such a job passed planning, `prepare` cleared what it was to replace, and every chunk failed on the same answer. A server that restarts is not a refusal: the chunks wait for it. Today the embeddings, detection, segmentation and tracking kinds all ask.
+_Why:_ without the check, such a job passed planning, `prepare` changed the dataset for nothing, and every chunk failed on the same answer. A server that restarts is not a refusal: the chunks wait for it. Today the embeddings, detection, segmentation and tracking kinds all ask.
 
 ### Chunks and their failures
 
@@ -358,7 +362,7 @@ _Why:_ a filter on "greater than the last" threw away for good an event that com
 
 **JOB-73.** For every terminal event its listener receives, each process of the app MUST drop its cached copy of the job's dataset, whether or not a stream is open.
 
-_Why:_ the worker writes tables, an embeddings table above all, that a dataset opened before the job never sees: a search reported embeddings absent until a restart. A listener that reconnects does not catch up the events it missed, so that process keeps its copy until another job of the dataset ends or it restarts; [ARCH-20](./architecture.md#media-cache-and-the-way-to-the-inference) (target) brings every stale cache to every replica.
+_Why:_ a dataset opened before the job never sees what the worker wrote into its Lance tables, nor an embeddings table the worker created (JOB-106): a search reported embeddings absent until a restart. A listener that reconnects does not catch up the events it missed, so that process keeps its copy until another job of the dataset ends or it restarts; [ARCH-20](./architecture.md#media-cache-and-the-way-to-the-inference) (target) brings every stale cache to every replica.
 
 ### The jobs routes
 
@@ -368,7 +372,7 @@ _Why:_ it is a state of the deployment, not a client's error or a bug. A stream 
 
 **JOB-75.** A job identifier that is not a `uuid` MUST be answered 404 on every route, the event stream included, before the stream opens. A route other than the streams MUST answer an unavailable queue (JOB-74) first; a stream route MUST check the identifier first.
 
-_Why:_ the schema types it as `uuid`: any other string made the query fail, a 500, or a stream that broke after its headers. A route other than the streams connects before it reads the job; a stream checks what it can before its headers.
+_Why:_ the queue table `jobs` types it as `uuid`: any other string made the query fail, a 500, or a stream that broke after its headers. A route other than the streams connects before it reads the job; a stream checks what it can before its headers.
 
 **JOB-76 (target).** A 503 for a queue that cannot be reached MUST name what to configure or start, and MUST NOT carry the database's own message, which goes to the log.
 
@@ -380,7 +384,7 @@ _Today:_ connecting to the queue puts psycopg's message into the error (`src/pix
 
 _Why:_ as JOB-74 says for the other routes, it is a state of the deployment, and a 200 that breaks tells the client nothing.
 
-_Today:_ a stream route checks only that a queue is configured. When the queue cannot be reached or is not installed, `GET /jobs/{id}/events` answers 200 and then breaks while it reads the job's past events. `GET /jobs/events` answers 200 and sends only keepalives. When the queue cannot be reached, its listener tries again meanwhile; when it is not installed, the listener connects, since `LISTEN` needs no table, and no event comes until a worker installs the queue (`src/pixano/api/jobs/events.py`).
+_Today:_ a stream route checks only that a queue is configured. When the queue cannot be reached or is not installed, `GET /jobs/{id}/events` answers 200 and then breaks while it reads the job's past events. `GET /jobs/events` answers 200 and sends only keepalives. When the queue cannot be reached, its listener tries again meanwhile; when it is not installed, the listener connects, since `LISTEN` needs no queue table, and no event comes until a worker installs the queue (`src/pixano/api/jobs/events.py`).
 
 **JOB-78.** A submission of a kind that runs over an existing dataset MUST resolve its dataset first, a 404 when there is none. It MUST answer 422 to a kind no worker declared, and to parameters that do not validate against the JSON schema the kind declared. It MUST answer 202 with the job.
 
@@ -404,35 +408,39 @@ _Why:_ one door into LanceDB is where a cache, or a coordination of writers acro
 
 _Why:_ results go to LanceDB and progress to PostgreSQL. Two stores share no transaction, so a chunk runs at least once, and may run twice.
 
-**JOB-83.** A row that `JobWriter.replace` writes MUST take an identifier derived from the work, never from the job, as [DATA-15](./data-model.md) says: a digest of the kind, the model and the key, then the row's rank. A replace MUST delete exactly the pending rows a previous run of the same kind, model and key left beyond what it wrote, found by that prefix.
+**JOB-83 (target).** A row a job writes into an annotation or entity Lance table MUST take an identifier derived from the job and its work, as [DATA-15](./data-model.md) (target) says: a digest of the job and the key, then the row's rank, with the table's slot added to the key for tracking's boxes and tracklets (JOB-122). A write MUST add only the rows whose identifier the Lance table does not hold yet, and MUST NOT update or delete a row. Entities MUST be written before the rows that name them ([DATA-3](./data-model.md)), the same way.
 
-_Why:_ a rerun replaces the previous run's rows, and another model's rows add beside them. Found by prefix, the clean-up is exact however much an output shrinks.
+_Why:_ a replayed chunk writes the same identifiers, and so does a job run again through `POST /jobs/{id}/retry` (JOB-51): a replay adds nothing twice, and never writes over a row a person reviewed between two attempts. A later job writes identifiers of its own, so what it finds adds beside what every earlier job wrote, its own model's included; JOB-161 says when it runs at all. Embeddings and statistics rows keep their own identifiers (JOB-103, JOB-136).
 
-**JOB-84.** A rerun MUST replace only the rows no person reviewed (`NOT_REVIEWED_STATUSES`, [DATA-14](./data-model.md)), as this worker's dataset holds them when `write` runs (JOB-86). A row a person accepted MUST keep its rank, and the new rows take the ranks left free. A previous row that a write's `covers` leaves out MUST keep its rank the same way.
+_Today:_ the identifier is a digest of the kind, the model and the key, then the rank, never the job (`derive_prefix` and `JobWriter.replace`, `packages/pixano-worker/src/pixano_worker/writer.py`). The write upserts by identifier (`Dataset.update_data`, `merge_insert("id").when_matched_update_all().when_not_matched_insert_all()`, `src/pixano/datasets/dataset.py`), so a rerun of the same kind, model and key writes over the earlier run's rows at the ranks it takes again. It then deletes the pending rows the earlier run left beyond what it wrote, found by that prefix, but those whose rank it keeps (JOB-84, JOB-85), and, when the write carries entities, the entities of that prefix the same way.
 
-_Why:_ an accepted row is a person's decision. `covers` is how a detection asked for dogs leaves the cars it found before.
+**JOB-84 (target).** A job MUST NOT delete an annotation or an entity, nor write over one, whoever made it: a person, another model, or an earlier job of the same kind and model. A kind MUST NOT have a parameter that asks it to.
 
-**JOB-85.** When a write carries the entities its rows name, an entity MUST keep its rank when a person's work names it (`is_a_persons_work`), as this worker's dataset holds that work when `write` runs (JOB-86): a row of any table that names it by `entity_id`, or an entity whose `parent_id` it is. A model's row nobody reviewed MUST hold nothing, whatever its kind: a tracklet, a dynamic state, a mask. A row of the statistics tables MUST hold nothing either.
+_Why:_ a person runs several models, then chooses which proposals to keep, or merges them. Choosing, merging and deleting belong to a person's review and to other processes, never to a job (decided on 2026-12-02). Derived data is neither an annotation nor an entity, and keeps its own rules: the vectors and tables of the embeddings (JOB-103, JOB-107), the rows and columns of the statistics (JOB-136).
 
-_Why:_ reassigning an entity a person worked on to whatever the model finds at the same rank would contradict them without a word. That an accepted row counts was decided on 2026-11-04: accepting is the person's choice to keep the row.
+_Today:_ a rerun replaces the rows no person reviewed (`NOT_REVIEWED_STATUSES`, [DATA-14](./data-model.md)) that the same kind, model and key wrote (`JobWriter.replace`, `packages/pixano-worker/src/pixano_worker/writer.py`). A row a person accepted keeps its rank, and so does a row that a write's `covers` leaves out; the new rows take the ranks left free, and the other rows are written over or deleted (JOB-83). Before a write rewrites an entity at its rank, or sweeps it, it deletes every model's row nobody reviewed that names it by `entity_id`, in every Lance table but the statistics ones, whatever its kind or its model (`_attached_work`, `_delete_derived`): a message (`entity_ids`) or a relation (`subject_id`, `object_id`) that names it otherwise stays. `JobWriter.drop_pending` deletes, from a `prepare` asked for it, every model's row the kind wrote that nobody reviewed, whatever its model: detection's and segmentation's `replace_previous` (JOB-111, JOB-146). With entities, it finds what names them the same way (`_attached_work`): it spares a row whose entity a person's work names, or whose entity has a child entity, and deletes first the models' unreviewed rows naming the other entities, then those entities, then the rows. These reads go through the Lance table handles this worker caches, which stay on the version they opened until this worker's next `Dataset.write_lock` (`src/pixano/datasets/dataset.py`): a row a person accepts through the app since the worker's last write can be written over as pending, or deleted as stale, a window of seconds for detection and of a whole video for tracking, which writes at the video's end only (JOB-122). The kinds delete more on their own (JOB-113, JOB-124, JOB-125), and the demonstration kinds `fake` and `label` write over and sweep their rows, which no review keeps (JOB-30, target).
 
-**JOB-86 (target).** A write MUST read the rows that protect a person's work after refreshing its view of the tables, under the dataset's write lock, so that a review or a save made through the app since the worker's last write protects as well.
+**JOB-85 (target).** A job MUST write every result its inference gave for its request, whatever the dataset holds: it MUST NOT compare a result with the annotations and entities of the dataset, nor leave one out because of them. Only a row that would name an entity deleted since the job read it MUST NOT be written.
 
-_Why:_ an acceptance is a person's decision, and it must not go back to pending, or vanish, because a worker read an older version of the table.
+_Why:_ a job runs the inference, and everything it finds is kept: a person's review, or another process, chooses among the proposals (decided on 2026-12-02). The request is no such comparison: the classes asked for and the thresholds sent to the model (JOB-111). Nor is setting a malformed result aside (JOB-114, JOB-121, a box the image's edges reduce to nothing), nor the input a kind chooses: the entities a track follows, and the annotation that prompts it (JOB-115, JOB-117, JOB-118). A row naming a deleted entity would name nothing.
 
-_Today:_ `JobWriter.replace` reads the previous rows, and decides which are frozen, through the table handles the worker caches (`packages/pixano-worker/src/pixano_worker/writer.py`). A cached handle stays on the table version it opened until this worker's next `Dataset.write_lock` (`src/pixano/datasets/dataset.py`). A row a person accepts between the worker's last write and this read is not frozen: the new pending row is written over its identifier, or it is deleted as stale. The window lasts seconds for detection, and a whole video for tracking, which writes at the video's end only (JOB-122).
+_Today:_ when a write carries the entities its rows name, an entity that a person's work names by `entity_id` in a Lance table other than the statistics ones, or that has a child entity, keeps its rank, and the new rows take the ranks left free (`is_a_persons_work`, `_attached_work` and `JobWriter.replace`, `packages/pixano-worker/src/pixano_worker/writer.py`). Detection asks the writer which pending boxes' entities carry a person's work or have a child entity, protects those boxes like a person's own (`writer.entities_with_a_persons_work`, `_protected_boxes`, `kinds/detection.py`), and leaves out a detection that overlaps a protected box (JOB-112). Segmentation leaves out masks because of a person's (JOB-113), and tracking leaves out a frame where a person drew (JOB-125). These reads go through the Lance table handles this worker caches (JOB-84).
 
-**JOB-87.** When a write rewrites an entity at its rank, or sweeps it, every model's row nobody reviewed that names it, as this worker's dataset holds those rows when `write` runs (JOB-86), MUST be deleted first, whatever its kind or its model. `drop_pending` with entities MUST do the same.
+**JOB-161 (target).** A kind that writes annotations or entities MUST NOT run its inference again on a key that an earlier job of the same kind already processed with the same model, the same parameters and the same prompt, and MUST count it as skipped (JOB-48). With another model, other parameters or another prompt, it MUST run, and add what it finds beside what the earlier job wrote (JOB-83). Processed means produced or skipped, not quarantined. The model is the one its `model` parameter names, by its name. The parameters are those its provenance records (JOB-95, JOB-152): for detection, `classes`, `box_threshold` and `media`, never `chunk_size`, `max_retries`, `request_timeout_s`, nor a selection of items.
 
-_Why:_ left behind, such a row would name whatever the rank holds next, or an entity that is gone. Holding the entity, it would freeze its rank, and every rerun would write the same entities again at the next ranks. Deleted first, a crash never leaves a mask on what is now another entity.
+_Why:_ the same model, asked the same thing about the same key, would only propose again what it proposed, beside it. Another model, other parameters or another prompt make another proposal, which a person compares with the first and chooses from (decided on 2026-12-02). A moved box, or a track started again from a corrected keyframe, is another prompt, so the job runs. A quarantined key got no answer, so it runs again. Embeddings and statistics are derived data, which every job computes again (JOB-103, JOB-136).
 
-**JOB-88.** `JobWriter.drop_pending` MUST delete only a model's rows (`source_type = 'model'`) written under the kind's name and not reviewed, whatever their model. It MUST run only from a `prepare`, on an explicit parameter. With entities, it MUST spare the entities a person's work names, and delete the entities before the rows.
+_Today:_ a job runs its inference on every key it planned, whatever an earlier job computed there (`media_chunks`, `packages/pixano-worker/src/pixano_worker/kinds/base.py`; `TrackingKind.plan`, `kinds/tracking.py`), and a rerun of the same kind, model and key writes over what the earlier run wrote and nobody reviewed (JOB-83, JOB-84). How a job would know what an earlier one processed is open ([Open questions](#open-questions)).
 
-_Why:_ "replace the previous proposals" means the pending ones, and a person's row carrying the kind's name stays. Entities first: a crash leaves rows naming nothing, which the next attempt finds again as pending.
+**JOB-86.** Removed on 2026-12-02 ([#878](https://github.com/pixano/pixano/pull/878)).
+
+**JOB-87.** Removed on 2026-12-02 ([#878](https://github.com/pixano/pixano/pull/878)).
+
+**JOB-88.** Removed on 2026-12-02 ([#878](https://github.com/pixano/pixano/pull/878)).
 
 **JOB-89.** Within a worker, the writes to one dataset MUST be serialised by one lock per dataset, held around a kind's whole `write`, its reads included, and around `prepare` and `finalize`. `process` MUST run outside it.
 
-_Why:_ LanceDB is not made for concurrent writes on a table, and the dataset's own lock never waits: two writes of one worker would fail one of them. A kind reads, decides and writes inside `write`, so the reads belong to the same serialisation. Across processes nothing serialises writes today; [ARCH-14](./architecture.md#data-plane) (target) gives every writer a lease.
+_Why:_ LanceDB is not made for concurrent writes on a table, and the dataset's own lock never waits: two writes of one worker would fail one of them. What a kind reads inside `write`, such as whether an entity its rows name still exists (JOB-85), belongs to the same serialisation. Across processes nothing serialises writes today; [ARCH-14](./architecture.md#data-plane) (target) gives every writer a lease.
 
 **JOB-90.** Every wait for that lock MUST be bounded: a planning waits `PLANNING_WRITE_LOCK_WAIT_S` (JOB-36), and a chunk waits `CHUNK_WRITE_LOCK_WAIT_S`, then is handed back as transient.
 
@@ -442,23 +450,29 @@ _Why:_ the lock lives at module level, so renewing the pool cannot release it, a
 
 _Why:_ the result is in memory, and its inference is the costly part, while a person's save lasts a fraction of a second. Past that wait, something longer holds the dataset, an import, and the chunk waits its turn in the queue rather than in a slot. On S3 nothing refuses a write ([Known limits](#known-limits)); [ARCH-14](./architecture.md#data-plane) and [DATA-39](./data-model.md) (targets) give every writer a lease.
 
-**JOB-92.** Until compaction is a maintenance job ([DATA-49](./data-model.md), target), the writer MUST compact a table after every `COMPACT_EVERY_WRITES` writes to it in a dataset, counted within a worker since it started, in the chunk that triggers it and under the write lock, and clean the versions older than `KEEP_OLD_VERSIONS_FOR`. A compaction that fails MUST be logged, and MUST NOT fail the chunk.
+**JOB-92.** Until compaction is a maintenance job ([DATA-49](./data-model.md), target), the writer MUST compact a Lance table after every `COMPACT_EVERY_WRITES` writes to it in a dataset, counted within a worker since it started, in the chunk that triggers it and under the write lock, and clean the versions older than `KEEP_OLD_VERSIONS_FOR`. A compaction that fails MUST be logged, and MUST NOT fail the chunk.
 
 _Why:_ each write makes a Lance version, 6 250 of them for a job of 50 000 images, and a fragmented table slows every read. The delay protects a reader that holds an older version. DATA-49 takes the compaction out of the chunks' write lock.
 
 **JOB-93.** A worker MUST keep a bounded number of datasets open, and, on a local dataset, open again a cached dataset whose `info.json`, `embeddings.json` or folder another process changed (`Dataset.is_stale`). Planning and the final chunk MUST open the dataset again outside the cache. A dataset whose files cannot be examined MUST be served as it was opened.
 
-_Why:_ a chunk must not read a space another worker created, or write into one it deleted, from what this worker read before. Opening again a dataset that cannot be examined would fail the same way. A change to a table's rows alone does not make a dataset stale (JOB-86), and on S3 nothing does ([Known limits](#known-limits)).
+_Why:_ a chunk must not read a space another worker created, or write into one it deleted, from what this worker read before. Opening again a dataset that cannot be examined would fail the same way. A change to a Lance table's rows alone does not make a dataset stale, and on S3 nothing does ([Known limits](#known-limits)).
 
-**JOB-94.** The writer MUST answer a table the dataset already declares from the dataset's metadata (`JobWriter.ensure_table`), and statistics columns it already holds from the table's own schema (`JobWriter.ensure_statistics`), both without the dataset's lock. Only adding a table or a column MUST take the lock.
+**JOB-94.** The writer MUST answer, without the dataset's lock, statistics columns a dataset already holds from the statistics table's own schema (`JobWriter.ensure_statistics`), and, until JOB-162 (target) is reached, a Lance table the dataset already declares from the dataset's metadata (`JobWriter.ensure_table`). Only adding a column, or a canonical Lance table until then, MUST take the lock.
 
 _Why:_ that lock never waits. Taken by every job for nothing, it refused the job whenever someone else was writing the dataset.
 
+**JOB-162 (target).** A job MUST NOT create a canonical Lance table in a dataset that exists, nor declare one in its `info.json`. A kind MUST refuse at planning a dataset that lacks a canonical Lance table it writes into, and name the table, as detection does for `bboxes` and `entities` (JOB-110). The one exception: the embeddings job MAY create its model's Lance table (`embeddings_<space_id>`), which is not canonical ([DATA-43](./data-model.md)), and a job MAY add a column to a Lance table, a statistic's column (JOB-136) or the text field `category` that detection gives entities that have none (JOB-109).
+
+_Why:_ Pixano knows every canonical table a person or a job can write into, and creates them all, empty, with the dataset and at the startup of `pixano-api` ([DATA-54](./data-model.md), target): every dataset is ready for every job and for a person's annotation, and no job changes a dataset's tables (decided on 2026-12-02). An embeddings table takes its width from the model alone (JOB-106), a statistic's column takes its name from a statistic composed later (JOB-129), and a detection's class needs a text field the entities may lack (JOB-109): none of them can be made in advance. The layout migration that opening a dataset runs today (`Dataset.__init__`) is the dataset layer's ([DATA-52](./data-model.md), target), not a job's own act.
+
+_Today:_ segmentation and tracking create the `masks`, `bboxes` and `tracklets` Lance tables they write into when the dataset lacks them, in `prepare` and again in `write`, and declare them in `info.json` (`JobWriter.ensure_table`, then `Dataset.ensure_annotation_table`, `src/pixano/datasets/dataset.py`). Segmentation's planning accepts a dataset without `masks`, and a tracking job creates `tracklets` and the tables of the output it was asked for only: one asked for boxes alone creates no masks table. The statistics job creates the statistics Lance table of each level it computes, `record_statistics` or `entity_statistics`, when the dataset lacks it (`JobWriter.ensure_statistics`, then `Dataset.ensure_statistic_columns`; JOB-136).
+
 **JOB-95.** Until runs are recorded once ([DATA-16](./data-model.md), target), every row written with `writer.provenance()` MUST carry the `source_type` its kind declares, the kind's name as `source_name`, and in `source_metadata` a JSON object: `job_id`, `kind`, `model` and `model_version` when the kind runs a model, and `params`, the job's parameters minus the engine's. A kind whose `source_type` is `model` MUST get `review_status = "pending"` from the writer, and a kind MUST NOT set `review_status` itself.
 
-_Why:_ the jobs are cleaned by truncating their tables, so the job identifier is kept as an opaque label of the run, and the rest says how the row was made without any table to look up. A model's row arrives to be reviewed ([DATA-14](./data-model.md)). [DATA-16](./data-model.md) (target) records the run once and has rows name it.
+_Why:_ the jobs are cleaned by truncating the queue tables, so the job identifier is kept as an opaque label of the run, and the rest says how the row was made without a queue table to look up. A model's row arrives to be reviewed ([DATA-14](./data-model.md)). [DATA-16](./data-model.md) (target) records the run once and has rows name it.
 
-**JOB-96.** A kind that runs no model MUST NOT declare `source_type = "model"`. `source_type` MUST take the vocabulary of the schemas: `model`, `human`, `ground_truth` or `other`.
+**JOB-96.** A kind that runs no model MUST NOT declare `source_type = "model"`. `source_type` MUST take the vocabulary of Pixano's schemas (`pixano.schemas`): `model`, `human`, `ground_truth` or `other`.
 
 _Why:_ what matters to a reviewer is whether a model made the row. A count measured by a rule is not a prediction, and `job` is refused at write time.
 
@@ -478,11 +492,11 @@ _Why:_ checked on the text of the path, a link under the root to a file outside 
 
 **JOB-100.** A chunk MUST carry what designates its work, identifiers, never the data itself.
 
-_Why:_ encoded images in payloads would swell the chunk table by the weight of the dataset.
+_Why:_ encoded images in payloads would swell the queue table `job_chunks` by the weight of the dataset.
 
 ### The embeddings kind
 
-**JOB-101.** The embeddings kind MUST write one vector per medium, with its `view_id`, into the table of its model ([DATA-43](./data-model.md)). Its task MUST be a medium, of the types the job chose; it sends images only. Its chunk MUST name the media table, the media and the checkpoint planning read, and its media MUST be sent to the inference in one call; a batch the inference refuses MUST be split in two until the media refused on their own are isolated.
+**JOB-101.** The embeddings kind MUST write one vector per medium, with its `view_id`, into the embeddings table of its model ([DATA-43](./data-model.md)). Its task MUST be a medium, of the types the job chose; it sends images only. Its chunk MUST name the media table, the media and the checkpoint planning read, and its media MUST be sent to the inference in one call; a batch the inference refuses MUST be split in two until the media refused on their own are isolated.
 
 _Why:_ a nuScenes record holds six camera images and a lidar sweep: by record, a chunk held six images or none. By medium, a chunk's cost is its number of calls.
 
@@ -492,11 +506,11 @@ _Why:_ its default, 8 today, was measured on the CPU stack: bigger batches were 
 
 **JOB-103.** An embedding's identifier MUST be a digest of the kind and its medium, without the model (`derive_id(kind, view_id)`), and an embedding row MUST carry no provenance. Vectors written one per record, under the identifiers of an earlier version, MUST stay until a job of their model runs with `replace_existing_embeddings`.
 
-_Why:_ a table holds one model, so a rerun overwrites a medium's vector. The model and its checkpoint name the space a vector goes to.
+_Why:_ an embeddings table holds one model, so a rerun overwrites a medium's vector. The model and its checkpoint name the space a vector goes to.
 
 **JOB-104.** The embeddings kind MUST refuse at planning a dataset whose `embeddings.json` it cannot read entirely. Another model's vectors MUST NOT refuse a job.
 
-_Why:_ rewritten, the description would lose what this build left out, and the vectors it names. Each model has a table of its own.
+_Why:_ rewritten, the description would lose what this build left out, and the vectors it names. Each model has an embeddings table of its own.
 
 **JOB-105.** A chunk MUST write its vectors under the checkpoint the inference serves right after the chunk's call, else under the one planning read, and never under one remembered from another job. Planning MUST read the checkpoint again, and forget it when the server cannot be asked. Planning MUST refuse a job when the server names no checkpoint and the dataset holds several checkpoints of the model. A chunk that cannot tell its checkpoint among several spaces MUST be handed back as transient, and one whose checkpoint matches several spaces recorded without theirs MUST fail. A chunk that cannot tell its checkpoint, on a dataset holding one space of the name, MUST write into that space and say so in the log.
 
@@ -506,7 +520,7 @@ _Why:_ the server does not say which weights answered a call, so the closest is 
 
 _Why:_ on a local dataset, a space another worker created meanwhile is found, not created twice; one it deleted is created again, never written into from what this worker read before. On S3 the lock does nothing ([Known limits](#known-limits)); [ARCH-14](./architecture.md#data-plane) (target) gives every writer a lease.
 
-**JOB-107.** `replace_existing_embeddings` MUST empty, in `prepare`, the table of the job's model and checkpoint in place, keeping its space's identifier, its place and the default, the other models' tables kept. A job whose checkpoint is not told MUST empty only a space recorded without one, and MUST be refused rather than empty a space whose checkpoint is told.
+**JOB-107.** `replace_existing_embeddings` MUST empty, in `prepare`, the embeddings table of the job's model and checkpoint in place, keeping its space's identifier, its place and the default, the other models' tables kept. A job whose checkpoint is not told MUST empty only a space recorded without one, and MUST be refused rather than empty a space whose checkpoint is told.
 
 _Why:_ accepted under conditions: the vectors are dropped once, under the planning lease, and the form asks for confirmation. A space of a told checkpoint may hold other weights' vectors.
 
@@ -516,27 +530,33 @@ _Why:_ an index is trained on the whole table, which no chunk sees, and would be
 
 ### The detection kind
 
-**JOB-109.** The detection kind MUST write each box into `bboxes`, pending, in normalised `xywh`, with the model's score as `confidence`, brought within [0, 1], and the entity it names into `entities`, sharing the box's identifier. The class MUST go in the field `label_field_of` chooses, and an entity schema with no text field MUST gain `category`. Its key MUST be the image, with one call per image.
+**JOB-109.** The detection kind MUST write each box into `bboxes`, pending, in normalised `xywh`, with the model's score as `confidence`, brought within [0, 1], and the entity it names into `entities`, sharing the box's identifier. The class MUST go in the field `label_field_of` chooses, and entities whose schema has no text field MUST gain `category`, a column JOB-162 lets a job add. Its key MUST be the image, with one call per image.
 
-_Why:_ the shared identifier is how the writer keeps an entity with a frozen box and deletes it with a stale one. The class goes where the interface reads a class. The inference's detection endpoint takes one image.
+_Why:_ the box and its entity share one identifier, derived as JOB-83 says, so a replay writes the same entity, never a second one. The class goes where the interface reads a class. The inference's detection endpoint takes one image.
 
 **JOB-110.** Planning MUST refuse a dataset without a `bboxes` or an `entities` table, and one whose entities hold no text field and a `category` field of another type. An image whose size the dataset does not record MUST be measured from its header, and quarantined when it cannot be.
 
 _Why:_ every write would fail on such a dataset, chunk after chunk. A dataset imported by URI records no size.
 
-**JOB-111.** A detection job asked for `classes` MUST replace only the pending boxes of those classes, case aside; without classes, every pending box the same model wrote on the image. `replace_previous`, confirmed in the form, MUST delete at planning the kind's pending boxes, whatever their model, with their entities: every one of them for a job without classes.
+**JOB-111 (target).** A detection job asked for `classes` MUST keep only the boxes of those classes that the model answered, case aside, and a job asked for none every class. It MUST write what it keeps beside the boxes the dataset holds, whatever their class or model.
 
-_Why:_ asked for dogs, then for bicycles, a job keeps the dogs (decided 2026-10-20). Which boxes `replace_previous` deletes for a job asked for classes is open ([Open questions](#open-questions)): today, only those of the classes asked for.
+_Why:_ the classes are the person's request, not a comparison with the dataset (JOB-85). Asked for dogs, then for bicycles, a job keeps the dogs (decided 2026-10-20), and every earlier box with them (decided 2026-12-02). No parameter deletes a box (JOB-84), so `replace_previous` goes.
 
-**JOB-112.** A detection MUST NOT be written when its intersection over union with a box a person drew or accepted, of the same class, case aside, reaches `overlap_threshold` (0.5 by default), as this worker's dataset holds that box when `write` runs (JOB-86). A person's box without a class MUST stand for any class. A pending box whose entity carries a person's work MUST be protected like a person's box.
+_Today:_ the job keeps the classes asked for (`placed`, `kinds/boxes.py`), but replaces the pending boxes of those classes the same model wrote on the image, and without classes every pending box the same model wrote there (`_classes_covered`, the `covers` it gives `JobWriter.replace`, `kinds/detection.py`). `replace_previous`, confirmed in the form, deletes at planning the kind's pending boxes, whatever their model, with their entities: only those of the classes asked for when there are some (`JobWriter.drop_pending`, from `DetectionKind.prepare`).
 
-_Why:_ the person already said what is there. A rejected box is deleted, so nothing keeps the model from proposing it again, which was accepted with that decision.
+**JOB-112 (target).** A detection MUST be written whatever box it overlaps on the image: a person's, an accepted one, another model's or its own model's.
+
+_Why:_ a person, or another process, chooses between a model's box and the boxes already there, or merges them, never the job (JOB-85). The parameter `overlap_threshold` goes with the filter.
+
+_Today:_ a detection is not written when its intersection over union with a box a person drew or accepted, of the same class, case aside, reaches `overlap_threshold` (0.5 by default). A person's box without a class stands for any class, and a pending box whose entity carries a person's work, or has a child entity, is protected like a person's box (`_protected_boxes`, `kinds/detection.py`; `covered`, `kinds/boxes.py`). The boxes are read through the Lance table handles this worker caches (JOB-84).
 
 ### The segmentation kind
 
-**JOB-113.** A segmentation MUST NOT write a mask whose intersection over union with a mask a person drew or accepted, on an entity of the same class, case aside, reaches `overlap_threshold` (0.5 by default), counted pixel by pixel when both masks are on one grid, and between their bounding boxes when the grids differ, as this worker's dataset holds that mask when `write` runs (JOB-86). A person's mask whose entity has no class MUST stand for any class.
+**JOB-113 (target).** A segmentation MUST prompt every box of the image whose entity exists, and write every mask the model answers, whatever masks the dataset holds: a person's, an accepted one, another model's.
 
-_Why:_ the person already said what is there, as JOB-112 says of a box (the threshold decided 2026-10-20). The rest of how the kind writes its masks, and what else a person's mask protects, is provisional ([Open questions](#open-questions)).
+_Why:_ as JOB-112 says of a box: a person, or another process, chooses among the masks, never the job (JOB-85). The parameter `overlap_threshold` goes with the filter. The rest of how the kind writes its masks is provisional ([Open questions](#open-questions)).
+
+_Today:_ segmentation prompts no box whose entity holds a mask a person drew or accepted on that image, skips an image left with no box to prompt, and then deletes the same model's pending masks on that image (`SegmentationKind.process` and `SegmentationKind.write`, `kinds/segmentation.py`). At write, it reads the boxes and a person's masks again, and leaves out a mask whose box moved, went or names another entity, a mask on an entity that holds a person's mask on that image, and a mask whose intersection over union with such a mask, on an entity of the same class or of none, case aside, reaches `overlap_threshold` (0.5 by default), counted pixel by pixel on one grid and between bounding boxes otherwise (`covered`, `kinds/masks.py`). These reads go through the Lance table handles this worker caches (JOB-84).
 
 **JOB-114.** Every mask MUST be checked (`packages/pixano-worker/src/pixano_worker/kinds/masks.py`) before pycocotools reads it. The kind MUST NOT invent a score for a mask.
 
@@ -572,21 +592,27 @@ _Why:_ no entity can be carried across a missing frame.
 
 _Why:_ a malformed mask must not be written, and a box drawn around it would be wrong.
 
-**JOB-122.** Nothing MUST be written before a video's end. The rows MUST be keyed by kind, model, video and entity, the boxes and the tracklet with their table's slot added to the key, and replace those of an earlier attempt or run.
+**JOB-122 (target).** Nothing MUST be written before a video's end. The rows MUST be keyed by job, video and entity, the boxes and the tracklet with their Lance table's slot added to the key (JOB-83): a replayed video MUST add nothing twice, and a later job MUST add its rows beside those of an earlier one.
 
 _Why:_ an interrupted video is tracked again from its start, and its rows must not double or mix. Each table numbers a key's rows from zero, and the interface finds an annotation by its identifier, whatever its table.
 
-**JOB-123.** `output` MUST choose what the job proposes on each frame an entity is followed to: `masks`, the default, `boxes` or `both`, with one tracklet per entity and video spanning them. A box MUST be the bounding box of the model's mask on its frame, in normalised `xywh`, and carry no score: today the schema's mark for none, `confidence` -1; [DATA-13](./data-model.md) (target) makes it null. A job asked for boxes alone MUST NOT give the dataset a masks table. The rows MUST carry the video's first frame as `view_id`, the frame's `frame_id` and `frame_index`, and the tracklet's `tracklet_id`, with every model row's provenance, `output` included and the entities pointed at left out.
+_Today:_ the rows are keyed by kind, model, video and entity, never the job, and replace those of an earlier attempt or run (`_keyed` and `TrackingKind.write`, `kinds/tracking.py`; JOB-83).
 
-_Why:_ boxes were asked for on 2026-11-19, as a choice of the job, masks by default so that nothing changes without it. The choices of this rule and of the next two were made while implementing, and confirmed on 2026-11-24. SAM 2's video predictor answers masks and no score. The rows sit where the legacy workspace's interactive tracking puts its own.
+**JOB-123.** `output` MUST choose what the job proposes on each frame an entity is followed to: `masks`, the default, `boxes` or `both`, with one tracklet per entity and video spanning them. A box MUST be the bounding box of the model's mask on its frame, in normalised `xywh`, and carry no score: today the mark for none of the `bboxes` schema, `confidence` -1; [DATA-13](./data-model.md) (target) makes it null. The rows MUST carry the video's first frame as `view_id`, the frame's `frame_id` and `frame_index`, and the tracklet's `tracklet_id`, with every model row's provenance, `output` included and the entities pointed at left out.
 
-**JOB-124.** A track from a later frame MUST replace only the model's rows after its keyframe, and on the keyframe when a person's annotation prompted it, and only in the tables of the output it was asked for. The tracklet MUST span every mask that names it and every box this kind wrote that names it, a person's box not counted, and go only when nothing names it any more.
+_Why:_ boxes were asked for on 2026-11-19, as a choice of the job, masks by default so that nothing changes without it. The choices of this rule were made while implementing, and confirmed on 2026-11-24. SAM 2's video predictor answers masks and no score. The rows sit where the legacy workspace's interactive tracking puts its own.
 
-_Why:_ a person who draws the box where the model drifted, and tracks again from there, keeps what the first track proposed before. A job must not delete proposals nobody asked it to replace.
+**JOB-124 (target).** A track from a later frame MUST add its own rows and its own tracklet beside those of the earlier tracks of the entity, and delete nothing (JOB-84). The tracklet MUST span the masks and boxes this job wrote.
 
-**JOB-125.** `write` MUST read again what a person did, as this worker's dataset holds it when `write` runs (JOB-86): a frame on which the entity holds a mask a person drew or accepted gets no model mask, and one on which it holds such a box gets no model box, each table on its own. An entity deleted meanwhile MUST get nothing, and lose the model's masks and boxes, whatever the job was asked for. The keyframe's annotation MUST stay as it is.
+_Why:_ a person who draws the box where the model drifted, and tracks again from there, keeps all the first track proposed, and chooses. A tracklet that spans this job's rows alone says what this track proposed.
 
-_Why:_ `process` ran outside the write lock. Each table protects a person's work on its own so that a job asked for masks writes what it wrote before boxes existed. Nothing will track a deleted entity again to clean what the other output left.
+_Today:_ a track from a later frame replaces the same model's pending rows after its keyframe, and on the keyframe when a person's annotation prompted it, only in the Lance tables of the output it was asked for (`_after`, `_from` and `TrackingKind.write`, `kinds/tracking.py`). The tracklet spans every mask that names it and every box this kind wrote that names it, a person's box not counted: it is written again when that span changes, and deleted when nothing names it any more. A tracklet a person's edit of the entity accepted keeps its span, and the later track gets a tracklet of its own beside it.
+
+**JOB-125 (target).** `write` MUST write what the model answered on every frame the entity was followed to, whatever a person drew there. An entity deleted meanwhile MUST get nothing written, and lose nothing.
+
+_Why:_ a person's mask or box on a frame is no reason to leave out the model's: a person, or another process, chooses (JOB-85). `process` ran outside the write lock, and rows written for an entity deleted meanwhile would name nothing (JOB-85). The keyframe's annotation stays as it is, as every row does (JOB-84).
+
+_Today:_ `write` reads again what a person did, through the Lance table handles this worker caches (JOB-84): a frame on which the entity holds a mask a person drew or accepted gets no model mask, and one on which it holds such a box gets no model box, each table on its own (`_persons_frames` and `TrackingKind.write`, `kinds/tracking.py`). An entity deleted meanwhile gets nothing, and loses the same model's pending masks, boxes and tracklet in that video, whatever the job was asked for.
 
 **JOB-126.** A tracking chunk MUST report its progress after each window, in frames, hear a cancellation between two windows, and declare a weight that grows with its windows.
 
@@ -612,11 +638,11 @@ _Why:_ new values must not be written over the old ones without a word.
 
 **JOB-131.** The library's statistics MUST be kept in a LanceDB table, `statistic_definitions`, in the library's `.pixano` folder, one row per statistic with its choices as JSON. Within one process of the app, composing the same choices at the same version MUST answer the statistic stored, its name and label included, and a name another statistic took MUST end with a hash of its choices, then a number when that is taken too. A row that no longer reads as a statistic MUST be left out and logged once. Only the app MUST read and write this registry.
 
-_Why:_ a name, once stored, is its column for good. A new choice must not change the table's columns. A rule added since must not keep the library from opening. The registry is guarded by a lock of one process: two replicas of the app can store the same name, which [ARCH-8](./architecture.md#control-plane) (target) rules out.
+_Why:_ a name, once stored, is its column for good. A new choice must not change the columns of `statistic_definitions`. A rule added since must not keep the library from opening. The registry is guarded by a lock of one process: two replicas of the app can store the same name, which [ARCH-8](./architecture.md#control-plane) (target) rules out.
 
 **JOB-132.** A statistics job MUST receive the definitions it computes in its parameters, a bounded number of them (`MAX_STATISTICS_PER_JOB`), each once, and compute them as they were composed. Each definition MUST agree with its own choices, its level, its type and its unit, or be refused (`StatisticDefinition._agrees_with_its_choices`). The worker MUST NOT open the registry. The kind's parameter schema MUST carry `x-pixano-own-form`.
 
-_Why:_ a job replayed computes what it was submitted with, whatever the registry became. The generic form cannot build definitions: the app sends them itself. Anybody can send a job's parameters: a definition with another level would write into the other level's table, and one with another type would make a column the right values can never go to.
+_Why:_ a job replayed computes what it was submitted with, whatever the registry became. The generic form cannot build definitions: the app sends them itself. Anybody can send a job's parameters: a definition with another level would write into the other level's statistics table, and one with another type would make a column the right values can never go to.
 
 **JOB-133 (target).** A statistics job MUST refuse a definition whose name is neither the one its choices give nor that name suffixed as JOB-131 says.
 
@@ -626,25 +652,25 @@ _Today:_ `_agrees_with_its_choices` (`src/pixano/statistics/definitions.py`) che
 
 **JOB-134.** The statistics kind MUST call no inference, and declare `source_type = "other"`. Planning MUST refuse, naming them, a statistic whose measure took another version since it was composed, one that measures a mask's area or share, and one that measures what the dataset does not hold or filters on an attribute its entities lack. Every chunk MUST refuse the first two again. A chunk MUST be a batch of at most 1 000 records.
 
-_Why:_ a measure computed otherwise would land in the column of the previous computation. Masks' areas are not measured yet. A worker updated since the plan must refuse as well. A chunk's records are read in one query per table, and 1 000 is the most identifiers one query names.
+_Why:_ a measure computed otherwise would land in the column of the previous computation. Masks' areas are not measured yet. A worker updated since the plan must refuse as well. A chunk's records are read in one query per Lance table, and 1 000 is the most identifiers one query names. Today what the dataset holds is what it declares a Lance table for (`statistic_applies`, `src/pixano/datasets/statistic_choices.py`); once every dataset holds every annotation and entity Lance table ([DATA-54](./data-model.md), target), what it means is open ([Open questions](#open-questions)).
 
 **JOB-135.** The computation (`pixano.statistics.compute`) MUST give: a count as a whole number, 0 when nothing is kept; an aggregation of areas, no value when there is none, a sum of nothing kept 0. Per record, every annotation of the record counts, and the entities counted are those with no `parent_id`; per entity, the annotations that name it. An entity whose attribute does not hold the value a statistic filters on MUST get no value, not 0. A box MUST be measured against the view it is drawn on, its frame when it names one, without being cut at the view's edges; a box whose measure needs its view's size (an area of normalised coordinates, a share of pixel coordinates) and whose view has no known size, or whose area is not a finite number, MUST be left out.
 
 _Why:_ a record without boxes has no mean box area. A statistic that filters on an attribute value does not apply to an entity without it.
 
-**JOB-136.** The statistics job's `prepare` MUST add the tables and columns missing. Every chunk MUST write only its own columns, on rows whose identifier is the record's or the entity's, and, when the job computes a statistic per entity, delete the rows of the entities its records no longer hold. `finalize` MUST record in the dataset what the job computed (`writer.record_computed_statistics`). Statistics rows MUST carry no provenance.
+**JOB-136.** The statistics job's `prepare` MUST add the statistics columns missing (JOB-162), and, until every dataset holds its statistics Lance tables ([DATA-54](./data-model.md), target), the statistics Lance table of each level it computes, `record_statistics` or `entity_statistics`, when the dataset lacks it. Every chunk MUST write only its own columns, on rows whose identifier is the record's or the entity's, and, when the job computes a statistic per entity, delete the rows of the entities its records no longer hold. `finalize` MUST record in the dataset what the job computed (`writer.record_computed_statistics`). Statistics rows MUST carry no provenance.
 
-_Why:_ the other statistics of a row keep their values, and a replay writes the same values over the same rows. The dataset says which job computed each column last.
+_Why:_ the other statistics of a row keep their values, and a replay writes the same values over the same rows. The dataset says which job computed each column last. Statistics rows are derived data, which JOB-84 leaves to this rule.
 
 **JOB-137.** The default statistics MUST be the four of `pixano.statistics.defaults`: per record, how many entities, boxes and masks it holds; per entity, the mean share of its image its boxes cover. They MUST be composed as any statistic.
 
-_Why:_ they are what a dataset's overview counts and cannot read from a table as it is. A person composing the same choices gets the same column.
+_Why:_ they are what a dataset's overview counts and cannot read from a Lance table as it is. A person composing the same choices gets the same column.
 
 ### Follow-ups after an import
 
 **JOB-138.** An embeddings follow-up asked for explicitly with no model to name MUST queue nothing, the dataset's own models included, and MUST say so at once.
 
-_Why:_ decided on 2026-11-10: a request with nothing to name is told at once, as before the dataset kept one table per model, rather than turned into jobs it did not name.
+_Why:_ decided on 2026-11-10: a request with nothing to name is told at once, as before the dataset kept one embeddings table per model, rather than turned into jobs it did not name.
 
 **JOB-139.** Fitted to the dataset the import wrote, the embeddings follow-up MUST become one job per model name: the model the import named, first, then every model the dataset holds. A model the deployment chose MUST stand in only for a dataset without embeddings. A dataset with no still image, or whose `embeddings.json` cannot be read entirely, MUST get no job, with the reason.
 
@@ -676,15 +702,15 @@ _Why:_ it makes the published schema say `additionalProperties: false`, so a mis
 
 _Why:_ a chunk with no task takes a turn and advances nothing. A job planned again after an outage must not describe something else than what was partly done.
 
-**JOB-146.** `prepare` MUST be idempotent, and MUST destroy nothing unless an explicit parameter asks for it. It MUST stay far below the planning's time limit (JOB-37) on the largest dataset it will meet, and MUST let a `DatasetBusyError` through.
+**JOB-146.** `prepare` MUST be idempotent, and MUST destroy nothing unless an explicit parameter asks for it, as `replace_existing_embeddings` empties a model's vectors (JOB-107). Once JOB-84 (target) is reached, it deletes no annotation and no entity, whatever its parameters; until then, `replace_previous` does: detection's deletes the kind's pending boxes with their entities, and first every model's row nobody reviewed that names those entities, whatever its kind (JOB-84, JOB-111), and segmentation's the kind's pending masks. `prepare` MUST stay far below the planning's time limit (JOB-37) on the largest dataset it will meet, and MUST let a `DatasetBusyError` through.
 
-_Why:_ a planner that dies after `prepare` lets its lease expire, and the next one does both again. A job with default parameters must never lose what the dataset holds. The runner postpones a busy planning; any other error fails the job.
+_Why:_ a planner that dies after `prepare` lets its lease expire, and the next one does both again. A job with default parameters must never lose what the dataset holds, and annotations and entities are never a job's to delete (JOB-84, target). The runner postpones a busy planning; any other error fails the job.
 
 **JOB-147.** `finalize` MUST be idempotent, MUST delete no row, and MUST read the dataset, never the chunks. It MAY rebuild what derives from the rows, as an index. It MUST raise `TransientError` for a failure of circumstance.
 
 _Why:_ a worker that dies while finalizing lets the final chunk run again, maybe elsewhere. The chunks' payloads and results are gone, and other workers wrote part of them.
 
-**JOB-148.** `process` MUST write nothing. `write` MUST write everything a chunk produces, through the writer, and read through the writer what it decides on.
+**JOB-148.** `process` MUST write nothing. `write` MUST write everything a chunk produces, through the writer, and read through the writer anything it reads. From what it reads, the `write` of a kind that writes annotations or entities MUST decide only whether an entity its rows name still exists (JOB-85). Until JOB-83, JOB-84 and JOB-85 (targets) are reached, with the kind rules that follow from them (JOB-111 to JOB-113, JOB-124 and JOB-125, targets), it also decides which earlier rows it writes over or deletes, which results it leaves out because of what the dataset holds, and, for tracking, a tracklet's span from the rows that name it. Their `_Today:_` lines say how.
 
 _Why:_ they fail differently: an inference call can be retried, a write must never be half done. The reads inside `write` belong to the serialisation of the write (JOB-89).
 
@@ -704,7 +730,7 @@ _Why:_ the checkpoint is what identifies the weights that answered. A server tha
 
 _Why:_ the provenance says what was computed, not how the engine ran it. A selection would copy every identifier into every row.
 
-**JOB-153.** A kind that sends media to the inference MUST declare the types it can send (`supported_media`), take the person's choice as a `media` parameter, and call `refuse_unsupported_media` first in `plan`, so that a job choosing another type is refused whole, the types named. It MUST plan by medium, and a chunk MUST NOT mix tables. `media_chunks` does this for still media; the tracking kind plans one video per chunk (JOB-116).
+**JOB-153.** A kind that sends media to the inference MUST declare the types it can send (`supported_media`), take the person's choice as a `media` parameter, and call `refuse_unsupported_media` first in `plan`, so that a job choosing another type is refused whole, the types named. It MUST plan by medium, and a chunk MUST NOT mix media tables. `media_chunks` does this for still media; the tracking kind plans one video per chunk (JOB-116).
 
 _Why:_ a job that ran on the images and skipped the point clouds would look finished while doing less than asked. Two media types never go to the same model.
 
@@ -728,11 +754,9 @@ _Why:_ a kind must not know about the deployment.
 
 _Why:_ adding a kind must never mean touching another. A change to the reader or the writer is a change of this contract, made on purpose.
 
-**JOB-159.** A kind that proposes entities MUST ask `writer.entities_with_a_persons_work` before it proposes again an entity a person worked on.
+**JOB-159.** Removed on 2026-12-02 ([#878](https://github.com/pixano/pixano/pull/878)).
 
-_Why:_ the writer keeps that entity at its rank, so the same model would write a second entity beside it.
-
-**JOB-160.** A kind MUST write the model's own score in the score field its schema declares ([DATA-14](./data-model.md)), and MUST NOT invent one.
+**JOB-160.** A kind MUST write the model's own score in the score field of the Lance table it writes into ([DATA-14](./data-model.md)), and MUST NOT invent one.
 
 _Why:_ a person's edit keeps the model's score, which must be the model's. The detection kind brings it within [0, 1], the range of `confidence` (JOB-109).
 
@@ -819,8 +843,8 @@ A stream sends a comment every 15 s while it is silent, so that intermediaries k
 
 What the code does today that a reader must keep in mind. A bullet may name the rules it relates to; it decides nothing itself.
 
-- **What a worker's write sees of a person's saves.** `write` reads through the worker's cached dataset, which sees this worker's writes and the planning of a job, not a save through the app meanwhile. A detection, a segmentation or a track can land beside a mask or a box saved during the job, or name an entity deleted then. Worse, a row a person accepts during the job can go back to pending, overwritten under its identifier, or be deleted as stale (JOB-86, target). Review what a job proposed once it is done.
-- **A narrow window in segmentation.** Ensuring an existing masks table takes no lock, so the start of `write` does not refresh the table handles: a planning that opens the dataset again while another job's chunk still writes misses that chunk's last write until its own next write.
+- **What a worker's write sees of a person's saves.** `write` reads through the worker's cached dataset, which sees this worker's writes and the planning of a job, not a save through the app meanwhile. A segmentation or a track can name an entity deleted then (JOB-85). Until JOB-83 and JOB-84 (targets) are reached, a row a person accepts during the job can also go back to pending, overwritten under its identifier, or be deleted as stale; until JOB-85 (target), what `write` reads to keep a result out misses a mask or a box saved during the job. Review what a job proposed once it is done.
+- **A narrow window in segmentation.** The start of `write` does not refresh the Lance table handles: ensuring an existing masks table takes no lock, until JOB-162 (target) removes `JobWriter.ensure_table`, and nothing before the first write does. A planning that opens the dataset again while another job's chunk still writes misses that chunk's last write until its own next write.
 - **Each worker holds a PostgreSQL role allowed to create a schema** (JOB-8), and the Compose file gives it the database's own superuser (`docker-compose.yml`). [ARCH-6](./architecture.md#control-plane) (target) takes the worker's credentials away.
 - **The app learns of a worker's writes at a job's end** (JOB-73). During a job, what the worker wrote is not visible to a search. A change to `info.json` is the exception on a local dataset (`Dataset.is_stale`).
 - **A write that never returns** holds its dataset's write lock in that worker until the worker restarts. That dataset's jobs are postponed at planning, and its chunks, after their inference, wait `CHUNK_WRITE_LOCK_WAIT_S` each in a slot before they are handed back.
@@ -828,13 +852,13 @@ What the code does today that a reader must keep in mind. A bullet may name the 
 - **A medium designated by a path outside the worker's media root** is looked up as bytes in the dataset, which holds none for such a view: it goes to the quarantine as `media not found`.
 - **Workers that run different kinds.** A worker that claims the planning or a chunk of a kind it does not run fails it (JOB-33), even when another live worker runs that kind: during a rolling deployment, or with a GPU worker that runs tracking beside a CPU worker that does not, a job can fail with `unknown job kind`.
 - **A declaration outlives its kind.** A declaration in `job_kinds` is never withdrawn (JOB-143): a kind no worker registers any more stays offered in the forms and accepted at submission, and every worker fails its jobs, until an operator deletes its row.
-- **What holds a detected entity** is read in `entity_id` and `parent_id` only: a message (`entity_ids`) or a relation (`subject_id`, `object_id`) a person made about it does not keep its rank. The tables are listed from the worker's cached metadata: a table another process added since is missed by one write.
-- **A detection rerun takes the pending masks of the entities it rewrites**, even when the same entity comes back at the same rank, so a segmentation runs again after every detection.
+- **What holds a detected entity**, until JOB-85 (target) removes the hold, is read in `entity_id` and `parent_id` only: a message (`entity_ids`) or a relation (`subject_id`, `object_id`) a person made about it does not keep its rank. The Lance tables are listed from the worker's cached metadata: a table another process added since is missed by one write.
+- **A detection rerun takes the pending masks of the entities it rewrites**, with every other model's row nobody reviewed that names them, even when the same entity comes back at the same rank, so a segmentation runs again after every detection, until JOB-84 (target) is reached.
 - **Detection writes each image on its own**: the entities, then the boxes, each a Lance commit, about a tenth of a chunk's time on CPU.
 - **Building a vector index** holds the worker's write lock of its dataset for tens of seconds at 50 000 to 100 000 vectors.
 - **A statistics chunk holds every annotation of its records in memory**; on a video dataset, a smaller `chunk_size` keeps it bounded.
 - **On S3**, `Dataset.write_lock` and `dataset_mutation_lock` do nothing and `Dataset.is_stale` always answers false. No job writes an S3 dataset today, since the worker opens a local library only.
-- **Tracking.** The masks and boxes appear at the video's end only, all at once. An interrupted video pays its windows again. A call outlives the worker that asked for it, and the replica answers one call at a time, so the next attempt and the legacy workspace's interactive tracking wait behind it. Dozens of entities in one video may outlast the half hour a call has. A worker whose machine sleeps loses its running chunks, whose leases expire meanwhile. A missing frame is found when its window comes. A tracklet a person's edit of the entity accepted keeps its span, and a later track gets a tracklet of its own beside it.
+- **Tracking.** The masks and boxes appear at the video's end only, all at once. An interrupted video pays its windows again. A call outlives the worker that asked for it, and the replica answers one call at a time, so the next attempt and the legacy workspace's interactive tracking wait behind it. Dozens of entities in one video may outlast the half hour a call has. A worker whose machine sleeps loses its running chunks, whose leases expire meanwhile. A missing frame is found when its window comes. Until JOB-124 (target) gives every later track a tracklet of its own, a later track of the same model rewrites the earlier tracklet, unless a person's edit of the entity accepted it: that tracklet keeps its span, and the later track gets one of its own beside it.
 - **The jobs routes check no caller.** Anybody who reaches the app can submit, cancel or run again any job; `x-pixano-confirm` is a prompt of the form, not an access control. [ARCH-35](./architecture.md#security) (target) authenticates every route.
 - **The streams connect without a bound.** Neither connection of a stream has the bound of JOB-80: they wait for psycopg's default. A stream reaches the queue after its headers (JOB-77, target).
 - **A database that fails after a route connected** is answered 500, not 503 (JOB-74).
@@ -844,17 +868,17 @@ What the code does today that a reader must keep in mind. A bullet may name the 
 
 How to add a kind, in the order of the work. The rules of [The job-kind contract](#the-job-kind-contract) say what it must do; this section says how.
 
-1. **Write its parameters**: a model that inherits `JobParams`, with `Field` constraints. Give a model parameter `MODEL_TASK_MARKER` and no default, a destructive flag `CONFIRM_MARKER`, a kind the generic form cannot drive `OWN_FORM_MARKER` (all in `kinds/base.py`).
-2. **Write `plan(reader, params)`**: check everything that can refuse the job (media types, the tables it needs, `require_served` for its model), then yield `Chunk(payload=…, task_count=…, weight=…)`. For media, `media_chunks(reader, params.media, chunk_size)` does the split.
+1. **Write its parameters**: a model that inherits `JobParams`, with `Field` constraints. Give a model parameter `MODEL_TASK_MARKER` and no default, a destructive flag `CONFIRM_MARKER`, a kind the generic form cannot drive `OWN_FORM_MARKER` (all in `kinds/base.py`). Once JOB-84 (target) is reached, no flag deletes an annotation or an entity: `replace_existing_embeddings` empties a model's vectors (JOB-155). Detection's and segmentation's `replace_previous` carry `CONFIRM_MARKER` to delete annotations today, until JOB-84 (target) removes them: a new kind MUST NOT use it so.
+2. **Write `plan(reader, params)`**: check everything that can refuse the job (media types, the canonical Lance tables it writes into, whose absence refuses the job (JOB-162, target), `require_served` for its model), then yield `Chunk(payload=…, task_count=…, weight=…)`. For media, `media_chunks(reader, params.media, chunk_size)` does the split.
 3. **Write `process(reader, payload, params)`**: read what the payload designates, call the inference, and return a result. Find and designate media with `chunk_media(reader, table, view_ids)`; classify a failed call with `classify`; when every still medium is refused, call `blame_the_server_or_the_media` (JOB-45).
 4. **Write `outcome(result, payload, task_count)`** when the kind skips or quarantines items. Build each item with `quarantined_item(item_id, reason, record_id, **detail)`.
-5. **Write `write(writer, result, payload, params)`**: build rows with `writer.table_schema(table)`, spread `writer.provenance()` into each, and write with `writer.replace(table, key, rows, entities, covers)`.
+5. **Write `write(writer, result, payload, params)`**: build rows with `writer.table_schema(table)`, spread `writer.provenance()` into each, and write with `writer.replace(table, key, rows, entities)`. Until JOB-83 and JOB-84 (targets) are reached, `replace` also writes over and deletes what the same kind, model and key wrote before: a new kind MUST NOT pass `covers`, nor count on a write that deletes.
 6. **Add `prepare` or `finalize`** only when the kind needs them, and `model_identity` when it runs a model (`InferenceServer.model_identity`).
 7. **Register it** in `default_registry`, and add its example to `CONTRACT_EXAMPLES`.
 
-**Choosing the key.** The key of `replace` is the smallest thing the output is about: an image for detection and segmentation, a video and an entity for tracking. A key that does not depend on the chunking lets one item be processed again alone.
+**Choosing the key.** The key of a write is the smallest thing the output is about: an image for detection and segmentation, a video and an entity for tracking. The identifiers of its rows derive from it (JOB-83), and a rerun is decided on it (JOB-161). A key that does not depend on the chunking lets one item be processed again alone.
 
-**What the reader offers** (`packages/pixano-worker/src/pixano_worker/reader.py`):
+**What the reader offers** (`packages/pixano-worker/src/pixano_worker/reader.py`), every `table` a Lance table of the dataset:
 
 - `reader.dataset` and `reader.media`: the dataset, opened when first used, and the media resolver.
 - `reader.ids(table, where)`: a table's identifiers, by pages of 2 000, for planning. `reader.count(table, where)` counts.
@@ -865,19 +889,19 @@ How to add a kind, in the order of the work. The rules of [The job-kind contract
 - `reader.resolve_media(table, view)` and `reader.open_media(table, view)`: a medium designated for the inference, and the medium itself, its file else its bytes.
 - `reader.progress`: where a long chunk reports and hears a cancellation. The reader given to `plan` has no chunk: its progress counts nothing.
 
-**What the writer offers** (`packages/pixano-worker/src/pixano_worker/writer.py`):
+**What the writer offers** (`packages/pixano-worker/src/pixano_worker/writer.py`), every `table` a Lance table of the dataset:
 
 - `writer.provenance()`: the provenance fields of a row (JOB-95).
-- `writer.replace(table, key, rows, entities, covers)`: rows with, optionally, one entity each, sharing its identifier; `covers(row, entity)` says which previous rows the write is about.
-- `writer.drop_pending(table, with_entities, covers)`: for a `prepare` asked to replace the previous proposals.
-- `writer.ensure_label_field()`: the entity field a class goes into, `category` added when there is no text field.
-- `writer.ensure_table(slot)`: the canonical table of an annotation slot, added when missing. Call it from `prepare`, and again before writing, for a worker whose cached dataset predates the table.
-- `writer.table_schema(table)` and `writer.read(table, where)`: the schema to build rows with, and rows to check outputs against.
-- `writer.entities_with_a_persons_work(entity_ids, own_table)`, and `is_a_persons_work(row)` beside it.
-- For embeddings: `writer.write_media_embeddings(...)`, `writer.empty_embeddings(model, checkpoint)`, `writer.index_embeddings(model)`.
+- `writer.replace(table, key, rows, entities, covers)`: rows with, optionally, one entity each, sharing its identifier. Until JOB-83 and JOB-84 (targets) are reached, it also writes over and deletes the earlier rows of the same kind, model and key, which `covers(row, entity)` narrows: a new kind MUST NOT pass `covers`.
+- `writer.drop_pending(table, with_entities, covers)`: for a `prepare` asked to replace the previous proposals, until JOB-84 (target) removes it: a new kind MUST NOT call it.
+- `writer.ensure_label_field()`: the entity field a class goes into, `category` added when there is no text field (JOB-162).
+- `writer.ensure_table(slot)`: the canonical Lance table of an annotation slot, added when missing. Segmentation and tracking call it from `prepare`, and again before writing, until JOB-162 (target) removes it: a new kind MUST NOT call it, and refuses at planning a dataset without its table instead.
+- `writer.table_schema(table)` and `writer.read(table, where)`: the table's schema to build rows with, and rows a kind reads, such as whether the entities its rows name still exist (JOB-85).
+- `writer.entities_with_a_persons_work(entity_ids, own_table)`: the entities a person's work names, or that have a child entity, for detection's protection, until JOB-85 (target) removes it: a new kind MUST NOT call it. `is_a_persons_work(row)` beside it tells a person's work, which tracking starts from (JOB-117).
+- For embeddings: `writer.write_media_embeddings(...)`, which creates the model's embeddings table with its first vectors (JOB-106), `writer.empty_embeddings(model, checkpoint)`, `writer.index_embeddings(model)`.
 - For statistics: `writer.ensure_statistics(definitions)`, `writer.write_statistics(level, rows, columns)`, `writer.forget_object_statistics(record_ids, kept)`, `writer.record_computed_statistics(definitions)`.
 
-**Geometry** shared by kinds lives in `kinds/boxes.py` (where a box lands in pixels, how much two boxes overlap) and `kinds/masks.py` (how much two masks overlap, the checks a mask passes before pycocotools reads it).
+**Geometry** shared by kinds lives in `kinds/boxes.py` (where a box lands in pixels, and how much two boxes overlap, for the filter JOB-112 (target) removes) and `kinds/masks.py` (how much two masks overlap, for the filter JOB-113 (target) removes, and the checks a mask passes before pycocotools reads it).
 
 **When the reader or the writer lacks something**, add it there, for every kind, and document it here.
 
@@ -889,14 +913,21 @@ How to add a kind, in the order of the work. The rules of [The job-kind contract
 - **What does a fresh client see of a job's history?** The stream of one job replays its whole history on its first connection, 6 250 events for a job of 50 000 images. The options: a bound, or a `since` parameter.
 - **Should a write's wait for a busy dataset grow with the chunk's weight?** Today it does not: a dataset held past `CHUNK_DATASET_BUSY_WAIT_S` sends a whole video back to the queue (JOB-91), which then pays its windows again. The options: a fixed wait, as today, so that the chunk waits its turn in the queue rather than in a slot; or a wait that grows with the weight.
 - **Listing jobs reads five correlated subqueries per row** (the outcome's three, `finalizing`, the progress of running chunks): 168 to 281 ms for 50 jobs at 256 000 chunks with the first three. The options: counters written when a chunk completes, which amends JOB-50, or a covering index on `(job_id, state)`.
-- **What an import's follow-ups cost.** Each embeddings job and the statistics job compute the whole dataset again (JOB-139, JOB-140): an add import of a few images into a dataset of 10 000 holding three models runs about two hours of inference on the CPU stack. Two add imports in a row queue the same jobs twice, embeddings and statistics. The options: a mode of each job that computes only what the import added (the media a model's table lacks, the records with no value), and skipping a follow-up whose job is still to run.
+- **What an import's follow-ups cost.** Each embeddings job and the statistics job compute the whole dataset again (JOB-139, JOB-140): an add import of a few images into a dataset of 10 000 holding three models runs about two hours of inference on the CPU stack. Two add imports in a row queue the same jobs twice, embeddings and statistics. The options: a mode of each job that computes only what the import added (the media a model's embeddings table lacks, the records with no value), a job that skips what the same model already computed, as JOB-161 (target) does for annotations, and skipping a follow-up whose job is still to run.
 - **How a chunk's weight becomes its time limit** (JOB-65, chosen while implementing, not decided). Today a kind weighs a chunk in inference calls, and the worker gives it its weight times `PIXANO_WORKER_CHUNK_TIMEOUT_S`: a deployment that lowers the setting to fit its fast kinds sends back long chunks the inference would still have answered. The options: the weight multiplies the deployment's limit, as today, so that a slower deployment raises one number for every kind; or the kind gives the chunk a duration of its own, computed from its own timeouts, exact for each kind but out of the deployment's hands.
 - **A refused medium designated by URL** (JOB-47). Refused with the rest of its chunk, it goes to the quarantine today. The options: the quarantine, or a retry of the chunk with a reason that names what to check, a host missing from the inference's allowlist or a presigned URL expired.
-- **Which boxes `replace_previous` deletes for a detection job asked for classes** (JOB-111, chosen while implementing, not decided). The options: only the pending boxes of the classes asked for, as today, so that a job asked for dogs touches nothing but dogs; or every pending box of the kind, so that the parameter means what its confirmation says, and the classes restrict only what the job writes.
-- **How the segmentation kind writes its masks** (provisional, still to be confirmed). Today it writes one mask per box already on an image, a detection's or a person's, of any model and status, naming an entity that exists. One call per image carries all its boxes, sorted by identifier, in whole pixels, rounded and cut at the image's edges, asking one mask per box (`multimask_output` false). The mask names the box's entity, pending, with no entity of its own, keyed by kind, model and image. An image with no box left is skipped with no call, and its pending masks are replaced by nothing. An answer that is not exactly one readable mask per box, of the image's height and width, quarantines the image, which keeps its masks, and an empty mask is not written. `prepare` gives the dataset a masks table when it has none. Planning refuses a dataset without a table of boxes or of entities, and one with no box to segment unless `replace_previous` is set, which clears every pending mask of the kind, whatever its model, and leaves the boxes and the entities. No mask is written on an entity that holds, on that image, a mask a person drew or accepted, nor, as JOB-113 says, one that overlaps such a mask of the same class or of none past `overlap_threshold`; another model's pending mask blocks nothing, and a person's mask protects its entity on its own view only. `write` reads the boxes and the person's masks again, and drops a mask whose box moved, went or changed entity. To confirm or change: a mask carried by its box's entity, or by an entity of its own; a skipped image whose masks are replaced by nothing, or left as they are; what `replace_previous` clears. Beside it, entities are left named by nothing: a box rejected while its entity keeps a model's pending mask leaves the entity named by nothing after a segmentation rerun, and so do a segmentation with `replace_previous`, a box moved to another entity, and a person's box deleted under a model's pending mask. The proposal: segmentation's write, and `drop_pending` on masks, delete the entities their dropped masks were the last to name. And a box rejected while its entity holds a person's mask comes back on a second entity: should detection be protected by the bounds of a person's mask too?
+- **How the segmentation kind writes its masks** (provisional, still to be confirmed). One call per image carries every box on it that names an entity that exists, a detection's or a person's, of any model and status, sorted by identifier, in whole pixels, rounded and cut at the image's edges, asking one mask per box (`multimask_output` false). Each mask names its box's entity, pending, with no entity of its own, under the image as its key (JOB-83). An image with no such box is skipped with no call. An answer that is not exactly one readable mask per box, of the image's height and width, quarantines the image, and an empty mask is not written. Planning refuses a dataset without a Lance table of boxes or of entities, and one with no box to segment, but, until JOB-84 (target) removes `replace_previous`, not when the job sets it: the job then only clears the kind's pending masks (`SegmentationKind.plan`). To confirm or change: a mask carried by its box's entity, or by an entity of its own. Until JOB-84, JOB-113 and JOB-162 (targets) are reached, the kind also creates the masks table, deletes and writes over pending masks, and leaves masks out because of a person's: their `_Today:_` lines say how.
+- **How a job knows which keys an earlier job processed** with the same kind, model, parameters and prompt (JOB-161, target). The rows' provenance cannot tell: a key where the model found nothing leaves no row, and neither does one whose proposals a person all rejected. The queue tables are not kept for good, nor with the dataset. The options: a Lance table of the keys each run covered, beside the runs of [DATA-16](./data-model.md) (`provenance_runs`, target); or the rows' provenance, accepting that such keys run again.
+- **Whether a model whose checkpoint changed under the same name is still the same model** (JOB-161, target). Today a job names its model by its name, and the checkpoint is in the provenance only (JOB-95, JOB-151).
+- **A replay whose inference answers otherwise** (JOB-82; JOB-83, target). A write that only adds keeps the rows an earlier attempt wrote at the ranks both attempts share, and adds the later attempt's rows past them: an attempt that finds six boxes where the first found five, after the model was deployed again for instance, leaves six rows, one of which may repeat another, so the replay does not leave the same rows (JOB-82). Today it does, since a replay writes over the earlier attempt's rows and deletes those past its own (JOB-83). The options: accept it, a person's review removing the repeat; or ask more of a replay than JOB-83 gives.
+- **What a Lance table's presence says** once every dataset holds every annotation and entity Lance table ([DATA-54](./data-model.md), target): no longer that the dataset holds such annotations. The statistics job's planning reads that presence (JOB-134), and so do API-12, API-13 and API-66. [`rest-api.md`](./rest-api.md#open-questions) asks whether they list or check every table, or the kinds holding rows.
 
 ## Decision log
 
 - 2026-11-24: the six choices of the tracking job's boxes (JOB-123 to JOB-125), made while implementing on 2026-11-19, confirmed by @vmulet-benzo; the approval of this spec PR confirms them ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-11-25: the worker registers no demonstration kind (JOB-30, target), decided by the team ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-11-25: first version, moved from docs/specs/backend-processing.md and docs/specs/writing-a-job-kind.md, where these decisions were written from 2026-09-14 on, with the job entries of docs/OPEN_QUESTIONS.md. The job-kind contract is a section of this spec, not a spec of its own ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-02: a job never deletes or writes over an annotation or an entity, whoever made it, and keeps every result its inference found, comparing none with the dataset: choosing, merging and deleting belong to a person's review and to other processes (JOB-84, JOB-85, JOB-111 to JOB-113, JOB-124 and JOB-125, targets; JOB-86, JOB-87, JOB-88 and JOB-159 removed; JOB-146 and JOB-148 amended). `replace_previous` and `overlap_threshold` go. This reverses the decision of 2026-10-20 that a rerun of the same model replaces its own rows. Decided by @vmulet-benzo ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-02: a kind that writes annotations or entities does not run its inference again on a key an earlier job of the same kind processed with the same model, parameters and prompt, and runs and adds beside otherwise (JOB-161, target). A row's identifier derives from the job and its key, and a write adds only the rows the Lance table lacks, updating and deleting none (JOB-83 and JOB-122, targets). Decided by @vmulet-benzo ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-02: no job creates a canonical Lance table, which the import and the startup of `pixano-api` create ([DATA-54](./data-model.md), target), and a kind refuses at planning a dataset that lacks one. The embeddings job's own table, a statistic's column and detection's `category` are the one exception (JOB-162, target; JOB-94, JOB-109, JOB-123 and JOB-136 amended). Decided by @vmulet-benzo, on a teammate's proposal ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-02: this spec says which table it means, a Lance table or a queue table in PostgreSQL, and which schema ([#878](https://github.com/pixano/pixano/pull/878)).

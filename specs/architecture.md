@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-26
+**Last agreed change:** 2026-12-02
 **Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/`
 
 ## Purpose and concepts
@@ -19,10 +19,15 @@ The words this spec uses:
 - A **plane** is a group of components with one role. Pixano has six, listed below.
 - A **provider** is a server of models that Pixano calls: a `pixano-inference` server, or an external one (vLLM, OpenAI, Gemini, Ollama, any HTTP endpoint).
 - A **snapshot** is one version of a dataset. It never changes once it is published.
-- A **manifest** is a file written beside the tables of a snapshot. It describes the snapshot, so that a program can read it without PostgreSQL.
+- A **manifest** is a file written beside the Lance tables of a snapshot. It describes the snapshot, so that a program can read it without PostgreSQL.
 - A **write lease** is the right to write to one dataset. One writer holds it at a time, for a limited time.
 - A **fencing token** is a number that only grows. Each lease gets a higher one, and a write that carries an old one is refused. A writer that lost its lease can then no longer write.
 - A **read-through cache** keeps a copy of what was read, to answer faster the next time. It can be lost at any moment.
+- A **Lance table** is a table stored in Lance (ARCH-11). A dataset is a set of Lance tables: its records, its views, its entities, its annotations, its time series, its embeddings and its statistics. The library keeps one Lance table of its own, `statistic_definitions`, with the statistics people compose.
+- A **PostgreSQL table** is a table of the control plane (ARCH-5). Today PostgreSQL holds only the tables of the queue of jobs, in the schema `pixano_jobs`. A PostgreSQL table never holds the rows of a dataset.
+- A **SQLite table** is a table of the store of import and export jobs, `<data_dir>/.pixano/jobs.sqlite`, or of a temporary file that a large import spills to. ARCH-5 (target) moves the import and export jobs to PostgreSQL.
+
+Every spec uses these three words in the sense given here.
 
 The six planes:
 
@@ -125,7 +130,7 @@ _Why:_ a file lock fails on NFS and does not exist on S3, so two writers corrupt
 
 _Today:_ a file lock beside the dataset, skipped for an S3 path (`dataset_mutation_lock`, `src/pixano/datasets/locking.py`). In a worker, one thread lock per dataset (`docs/specs/backend-processing.md` §12).
 
-**ARCH-15 (target).** Opening, listing or reading a dataset MUST NOT write to it: no change of schema, no migration of the storage layout, no table created. Each of these is an explicit write, under a write lease.
+**ARCH-15 (target).** Opening, listing or reading a dataset MUST NOT write to it: no change of the dataset's schema, no migration of its storage layout, no Lance table created. Each of these is an explicit write, under a write lease.
 
 _Why:_ a read that writes creates races when an API, a command line and a worker of different versions open the same storage, and it fails on read-only storage.
 
@@ -195,7 +200,7 @@ _Today:_ the kinds are registered in code (`default_registry`, `packages/pixano-
 
 _Why:_ in a pool of different machines, a worker that claims a job it cannot run blocks that job.
 
-_Today:_ a worker declares its kinds at startup, in the table `job_kinds`, and claims the pending chunks in the order of their ids, whatever their kind (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`, `packages/pixano-worker/src/pixano_worker/queue.py`). There is no registry of workers.
+_Today:_ a worker declares its kinds at startup, in the PostgreSQL table `job_kinds`, and claims the pending chunks in the order of their ids, whatever their kind (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`, `packages/pixano-worker/src/pixano_worker/queue.py`). There is no registry of workers.
 
 **ARCH-27 (target).** The planning of a job and the execution of each of its chunks MUST be fenced by tokens that only grow.
 
@@ -542,3 +547,4 @@ Details that this spec leaves to the spec of a part:
 - 2026-11-22: first version. The target architecture in six planes, with the rules that the code already follows, and the target rules marked (`ARCH-1` to `ARCH-58`) ([#866](https://github.com/pixano/pixano/pull/866)).
 - 2026-11-22: `pixano.schemas` holds schemas only, Pydantic and Lance models (ARCH-48). `pixano-api` starts, is ready and serves what needs no model when the inference cannot be reached (ARCH-59) ([#867](https://github.com/pixano/pixano/pull/867)).
 - 2026-11-26: every export and training view records the source snapshot and the user's selection for replay (ARCH-18) ([#876](https://github.com/pixano/pixano/pull/876)).
+- 2026-12-02: the words of this spec define a Lance table, a PostgreSQL table and a SQLite table, for every spec, and the manifest, ARCH-15 and the `_Today:_` line of ARCH-26 say which kind of table they mean. No rule changes its meaning ([#878](https://github.com/pixano/pixano/pull/878)).
