@@ -176,6 +176,76 @@ function clampUnitSpan(start: number, size: number): [number, number] {
   return [low, high - low];
 }
 
+/** A point of a view, in image pixels, kept on the image: past an edge, it is put on it. */
+export function clampPointToImage(
+  point: Point2D,
+  imageWidth: number,
+  imageHeight: number,
+): Point2D {
+  return {
+    x: Math.min(imageWidth, Math.max(0, point.x)),
+    y: Math.min(imageHeight, Math.max(0, point.y)),
+  };
+}
+
+/**
+ * A box cut at the image's edges, both given in the same coordinates — the absolute ones a
+ * Konva Transformer hands its `boundBoxFunc`, where a width or height may be negative while a
+ * handle crosses the opposite edge. A box taken wholly past an edge keeps `minSize` against it.
+ *
+ * @returns The box on the image, with any other field it carries (a Transformer's rotation)
+ *   kept; the box unchanged when its numbers are not finite.
+ */
+export function boundBoxToImage<T extends BoundingBox>(
+  box: T,
+  image: BoundingBox,
+  minSize: number,
+): T {
+  const cut = cutRectToImage(
+    { x: box.x - image.x, y: box.y - image.y, width: box.width, height: box.height },
+    image.width,
+    image.height,
+    { minSize, keepOutside: true },
+  );
+  if (!cut) return box;
+  return { ...box, x: cut.x + image.x, y: cut.y + image.y, width: cut.width, height: cut.height };
+}
+
+/** What `imageBoundBoxFunc` needs of a Konva node: the absolute transform of its parent. */
+export interface AbsolutelyPlaced {
+  getAbsoluteTransform(): { point(point: Point2D): Point2D };
+}
+
+/**
+ * A Konva Transformer's `boundBoxFunc` that stops the box at the image's edges while a handle
+ * goes past them: the box shown is the box saved. Konva applies it before it resizes the node,
+ * then puts the handles back on the bounded box.
+ *
+ * @param parent Gives the parent of the transformed node, whose coordinates are image pixels.
+ * @param imageSize Gives the image's size in pixels; no bound while it is unknown.
+ */
+export function imageBoundBoxFunc<T extends BoundingBox>(
+  parent: () => AbsolutelyPlaced | null | undefined,
+  imageSize: () => { width: number; height: number },
+): (oldBox: T, newBox: T) => T {
+  return (_oldBox, newBox) => {
+    const node = parent();
+    const { width, height } = imageSize();
+    if (!node || !width || !height) return newBox;
+    const transform = node.getAbsoluteTransform();
+    const topLeft = transform.point({ x: 0, y: 0 });
+    const bottomRight = transform.point({ x: width, y: height });
+    const image = {
+      x: topLeft.x,
+      y: topLeft.y,
+      width: bottomRight.x - topLeft.x,
+      height: bottomRight.y - topLeft.y,
+    };
+    // At least one image pixel, in absolute units.
+    return boundBoxToImage(newBox, image, image.width / width);
+  };
+}
+
 // --- View transform helpers ---
 
 export interface ViewTransform {

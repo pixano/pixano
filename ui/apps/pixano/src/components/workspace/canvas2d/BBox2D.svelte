@@ -6,6 +6,7 @@ License: CECILL-C
 
 <script lang="ts">
   import type Konva from "konva";
+  import type { Box } from "konva/lib/shapes/Transformer";
   import { onDestroy } from "svelte";
   import { Group, Rect, Transformer } from "svelte-konva";
 
@@ -13,8 +14,8 @@ License: CECILL-C
   import {
     clampNormalizedCoords,
     clampRectToImage,
-    cutRectToImage,
     getRectNormalizedCoords,
+    imageBoundBoxFunc,
   } from "./canvasGeometry";
   import LabelTag from "./LabelTag.svelte";
   import type { AnnotationColorFn } from "$lib/coloring/colorResolver";
@@ -158,21 +159,21 @@ License: CECILL-C
   function handleTransform(e: Konva.KonvaEventObject<Event>) {
     const rect = e.target as Konva.Rect;
     // Normalize scale into width/height
-    const resized = {
-      x: rect.x(),
-      y: rect.y(),
+    rect.setAttrs({
       width: rect.width() * rect.scaleX(),
       height: rect.height() * rect.scaleY(),
-    };
-    // A handle taken past an edge of the image puts the box's edge on it, during the gesture:
-    // what lies beyond is not the image's. The box keeps at least a pixel, even taken wholly
-    // past the edge it lies on.
-    const inside =
-      imageWidth && imageHeight
-        ? cutRectToImage(resized, imageWidth, imageHeight, { keepOutside: true })
-        : null;
-    rect.setAttrs({ ...(inside ?? resized), scaleX: 1, scaleY: 1 });
+      scaleX: 1,
+      scaleY: 1,
+    });
   }
+
+  // A handle taken past an edge of the image stops the box there while the pointer goes on:
+  // the box shown is the box saved. Konva bounds the box before it resizes the node, then puts
+  // the handles back on it.
+  const keepBoxOnImage = imageBoundBoxFunc<Box>(
+    () => rectComponent?.node.getParent(),
+    () => ({ width: imageWidth, height: imageHeight }),
+  );
 
   function handleTransformEnd(e: Konva.KonvaEventObject<Event>) {
     setInteracting(false);
@@ -207,12 +208,15 @@ License: CECILL-C
   />
   {#if editing}
     <!-- No flip: Konva records one as a negative scale or a half turn, which the cut at the
-         image's edges would read as a box elsewhere. -->
+         image's edges would read as a box elsewhere. ignoreStroke: the bounded box is the box's
+         geometry, not its outline, so it stops on the image's edge and not half a stroke short. -->
     <Transformer
       bind:this={trComponent}
       rotateEnabled={false}
       keepRatio={false}
       flipEnabled={false}
+      ignoreStroke={true}
+      boundBoxFunc={keepBoxOnImage}
     />
   {/if}
   <LabelTag

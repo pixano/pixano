@@ -7,7 +7,7 @@ License: CECILL-C
 <script lang="ts">
   // Imports
   import Konva from "konva";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { Circle, Group, Image as KonvaImage, Layer, Rect, Stage } from "svelte-konva";
 
   import BBox2D from "./BBox2D.svelte";
@@ -35,7 +35,7 @@ License: CECILL-C
     shouldHideAnnotationsForToolMode,
     shouldRenderAnnotationWhileToolHidden,
   } from "./canvasEventHandlers";
-  import { zoomViewTransform } from "./canvasGeometry";
+  import { clampPointToImage, zoomViewTransform } from "./canvasGeometry";
   import { resolveCanvasViewRef } from "./canvasViewRefs";
   import { createChipHoverIntent } from "./chipHoverIntent";
   import CreateMultiPath from "./CreateMultiPath.svelte";
@@ -45,6 +45,7 @@ License: CECILL-C
   import { INTERACTION_COOLDOWN_MS, PAN_DRAG_DISTANCE_PX } from "./konvaConstants";
   import Mask from "./Mask.svelte";
   import MultiPathShape from "./MultiPathShape.svelte";
+  import { clampClientPointToRect, trackPointerGesture } from "./pointerGesture";
   import {
     buildPolygonSaveShape,
     buildPolylineSaveShape,
@@ -302,8 +303,9 @@ License: CECILL-C
   const isSmartInferencePending = $derived(smartInferencePhase === "pending");
   const isSmartInferenceError = $derived(smartInferencePhase === "error");
 
-  /** Ends the box being drawn with the Rectangle tool, where the pointer was last seen. */
-  let endRectangleGesture: (() => void) | null = null;
+  /** Stops following the pointer gesture in progress (Rectangle, InteractiveSegmenter, VOS). */
+  let stopPointerGesture: (() => void) | null = null;
+  onDestroy(() => stopPointerGesture?.());
 
   function clearRectangleTransformer() {
     bboxEditable = false;
@@ -405,13 +407,15 @@ License: CECILL-C
     }
 
     smartPromptPreview = null;
+    // The right way round, whichever way the box was drawn: the draft can then be moved and
+    // resized, and kept on the image, as any box.
     localDraftShape = {
       status: "creating",
       type: ShapeType.bbox,
-      x: preview.origin.x,
-      y: preview.origin.y,
-      width: preview.current.x - preview.origin.x,
-      height: preview.current.y - preview.origin.y,
+      x: Math.min(preview.origin.x, preview.current.x),
+      y: Math.min(preview.origin.y, preview.current.y),
+      width: Math.abs(preview.current.x - preview.origin.x),
+      height: Math.abs(preview.current.y - preview.origin.y),
       viewRef,
     };
 
@@ -1035,16 +1039,8 @@ License: CECILL-C
     if (selectedTool?.type === ToolType.Brush && activeBrushViewName) {
       handleBrushPointerUp(activeBrushViewName);
     }
-    // End a box being drawn, before its listeners go: otherwise its tool stays drawing.
-    endRectangleGesture?.();
-    for (const view_name of Object.keys(imagesPerView)) {
-      const viewLayer = getViewLayer(view_name);
-      if (viewLayer) {
-        viewLayer.off("pointermove.rectangle");
-        viewLayer.off("pointerup.rectangle");
-      }
-    }
-    endViewportInteraction();
+    // A box being drawn goes on past the canvas: leaving it does not end the gesture.
+    if (!stopPointerGesture) endViewportInteraction();
   }
 
   function handleClickOnImageRelease(event: MouseEvent) {
@@ -1199,41 +1195,37 @@ License: CECILL-C
       bridge.setCanvasContext(viewRef.name, viewRef.id, stageWidth, stageHeight);
       const pos = viewLayer.getRelativePointerPosition();
       if (!pos) return;
-      beginViewportInteraction();
-      bridge.dispatchEvent({
-        type: "pointerDown",
-        position: { x: pos.x, y: pos.y },
-        button: event.button,
-      });
-      viewLayer.off("pointermove.rectangle");
-      viewLayer.off("pointerup.rectangle");
-      let lastPos = { x: pos.x, y: pos.y };
-      const finishGesture = (position: Point2D) => {
-        endRectangleGesture = null;
-        bridge.dispatchEvent({ type: "pointerUp", position: { x: position.x, y: position.y } });
-        endViewportInteraction();
-        viewLayer.off("pointermove.rectangle");
-        viewLayer.off("pointerup.rectangle");
+      const image = getCurrentImage(viewRef.name);
+      const onImage = (point: Point2D): Point2D =>
+        image ? clampPointToImage(point, image.width, image.height) : { x: point.x, y: point.y };
+      // Where the pointer is, in the view's image pixels: kept inside the visible canvas — the
+      // toolbar above it and the panels beside it are a limit —, then on the image, so that the
+      // box drawn is the box saved. The gesture itself goes on over the toolbar and the panels.
+      const toViewPoint = (e: Event): Point2D | null => {
+        if (!stage || !stageContainer) return null;
+        stage.setPointersPositions(
+          clampClientPointToRect(e as PointerEvent, stageContainer.getBoundingClientRect()),
+        );
+        const point = viewLayer.getRelativePointerPosition();
+        return point ? onImage(point) : null;
       };
-      // A box being drawn when the pointer leaves the canvas ends where the pointer was last
-      // seen: released outside, the release never reaches the canvas, and the tool would stay
-      // drawing from this corner — the next box would start from it.
-      endRectangleGesture =
-        selectedTool?.type === ToolType.Rectangle ? () => finishGesture(lastPos) : null;
-      viewLayer.on("pointermove.rectangle", () => {
-        const movePos = viewLayer.getRelativePointerPosition();
-        if (!movePos) return;
-        lastPos = { x: movePos.x, y: movePos.y };
-        bridge.dispatchEvent({
-          type: "pointerMove",
-          position: { x: movePos.x, y: movePos.y },
-        });
-      });
-      viewLayer.on("pointerup.rectangle", () => {
-        const upPos = viewLayer.getRelativePointerPosition();
-        if (!upPos) return;
-        finishGesture(upPos);
-      });
+      const start = onImage(pos);
+      beginViewportInteraction();
+      bridge.dispatchEvent({ type: "pointerDown", position: start, button: event.button });
+      stopPointerGesture?.();
+      stopPointerGesture = trackPointerGesture(
+        window,
+        toViewPoint,
+        {
+          onMove: (position) => bridge.dispatchEvent({ type: "pointerMove", position }),
+          onEnd: (position) => {
+            stopPointerGesture = null;
+            bridge.dispatchEvent({ type: "pointerUp", position });
+            endViewportInteraction();
+          },
+        },
+        start,
+      );
     } else if (selectedTool?.type === ToolType.Polygon) {
       if (event.button !== 0) return;
       const bridge = activeToolBridge;
