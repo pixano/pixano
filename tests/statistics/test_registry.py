@@ -52,6 +52,14 @@ class TestRegistry:
         assert StatisticRegistry(tmp_path).definitions() == [definition]
         assert StatisticRegistry(tmp_path).get(StatisticLevel.RECORD, "bbox_count") == definition
 
+    def test_a_table_left_half_made_is_made_again(self, tmp_path: Path) -> None:
+        """Lance writes a transaction first: a process stopped then leaves a folder that does not open."""
+        (tmp_path / LIBRARY_STORE_DIR / f"{DEFINITIONS_TABLE}.lance" / "_transactions").mkdir(parents=True)
+
+        StatisticRegistry(tmp_path).ensure_table()
+
+        assert StatisticRegistry(tmp_path).definitions() == []
+
     def test_the_store_is_no_dataset_of_the_library(self, tmp_path: Path) -> None:
         Dataset.create(tmp_path / "ds", DatasetInfo(id="ds", name="ds", record=Record))
         StatisticRegistry(tmp_path).add(define_statistic(_count()))

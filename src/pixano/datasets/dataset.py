@@ -59,7 +59,7 @@ from pixano.schemas import (
     statistics_slot,
     validate_canonical_table_map,
 )
-from pixano.schemas.table_names import canonical_family_spec_for_slot
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET, canonical_family_spec_for_slot
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import COLUMN_NAME_PATTERN, MAX_COLUMN_NAME_LENGTH, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list, unique_list
@@ -813,6 +813,33 @@ class Dataset:
         info.to_json(path / cls._INFO_FILE)
 
         return cls(path)
+
+    @dataset_write
+    def create_missing_tables(self) -> None:
+        """Create the tables every dataset holds and this one lacks, with their indexes, and declare them (DATA-54).
+
+        For a dataset an older Pixano made. A table that is there but not declared keeps its rows: a
+        request on the keypoints leaves one, and so does a crash of this method.
+        """
+        missing = [family for family in FAMILIES_OF_EVERY_DATASET if getattr(self.info, family.slot_name) is None]
+        # A dataset of Pixano 0.6 declares no records: `DatasetInfo` would no longer read it with tables.
+        if not missing or self.info.record is None:
+            return
+        tables = [family.table_name for family in missing]
+        for family in missing:
+            try:
+                self._db_connection.open_table(family.table_name)
+            except ValueError:  # it is not there, or a process stopped while it made it
+                self._db_connection.create_table(
+                    name=family.table_name, schema=family.base_schema, embedding_functions=None
+                )
+        self.info = self.info.with_tables_of_every_dataset()
+        # A table nobody declared missed the migration that gave this column to the others.
+        annotations = [family.base_schema for family in missing if is_entity_annotation(family.base_schema)]
+        self._backfill_columns(lambda schema: schema in annotations, {"review_status": "''"})
+        self.create_scalar_indexes(tables=tables)
+        self._patch_info_json({family.slot_name: _serialize_table_schema(family.base_schema) for family in missing})
+        logger.info("Dataset %s: created the tables it lacked: %s", self.id, ", ".join(tables))
 
     @property
     def id(self) -> str:
@@ -1923,6 +1950,7 @@ class Dataset:
         "split": "BITMAP",
         "status": "BITMAP",
         "source_type": "BITMAP",
+        "review_status": "BITMAP",
     }
 
     @dataset_write
