@@ -77,14 +77,17 @@ export function trackPointerGesture(
     handlers.onEnd(position);
   };
 
+  // Capture given as an object, not as `true`: Node 23's EventTarget, which the tests run on,
+  // does not read a boolean when it removes a listener, and would never remove these.
+  const options = { capture: true };
   const stop = () => {
-    target.removeEventListener("pointermove", move, true);
-    target.removeEventListener("pointerup", end, true);
-    target.removeEventListener("pointercancel", end, true);
+    target.removeEventListener("pointermove", move, options);
+    target.removeEventListener("pointerup", end, options);
+    target.removeEventListener("pointercancel", end, options);
   };
 
-  target.addEventListener("pointermove", move, true);
-  target.addEventListener("pointerup", end, true);
-  target.addEventListener("pointercancel", end, true);
+  target.addEventListener("pointermove", move, options);
+  target.addEventListener("pointerup", end, options);
+  target.addEventListener("pointercancel", end, options);
   return stop;
 }
