@@ -160,9 +160,8 @@ def acceptances_of_entity_edit(dataset: Dataset, entity_id: str) -> dict[str, li
     the object it names. A person who fixes the class edits the entity and leaves the annotation
     as the model wrote it. That is an edit of what the annotation says all the same, saved by the
     person, and it follows the rule of a saved edit of the row itself: a pending row becomes
-    ``accepted``. Left pending, the next run of the model would write its own class back over the
-    person's, and the queue and the export by status would read the row as never reviewed. An
-    accepted row is already a person's work and is not rewritten.
+    ``accepted``. Left pending, the queue and the export by status would read the row as never
+    reviewed. An accepted row is already a person's work and is not rewritten.
 
     Every table of entity annotations is searched, whatever its kind. A table that lacks the
     status column is skipped: a dataset whose migration to the review layout failed, a read-only

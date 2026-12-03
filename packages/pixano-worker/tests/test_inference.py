@@ -38,9 +38,9 @@ from pixano_worker.kinds import Chunk, DetectionKind, EmbeddingsKind, JobKind, S
 from pixano_worker.kinds.detection import BBOX_TABLE, DETECTION_CAPABILITY
 from pixano_worker.kinds.embeddings import EMBEDDING_CAPABILITY
 from pixano_worker.kinds.inference import REFUSED_BY_THE_SERVER, Failure, chunk_media, classify, witness_image
-from pixano_worker.kinds.segmentation import MASK_TABLE, SEGMENTATION_CAPABILITY
+from pixano_worker.kinds.segmentation import SEGMENTATION_CAPABILITY
 from pixano_worker.media import MediaResolver
-from pixano_worker.writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, derive_id
+from pixano_worker.writer import ENTITY_TABLE, derive_id
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
@@ -205,37 +205,16 @@ class _Kind:
     Attributes:
         make: The kind, bound to the simulated server with an API key.
         model: The model it asks for, among those the server serves.
-        replace: The parameter that makes its `prepare` destroy what it wrote before.
-        written: How many of the rows it wrote a dataset holds — what `prepare` would destroy.
     """
 
     make: Callable[[str], JobKind]
     model: str
-    replace: str
-    written: Callable[[Dataset], int]
-
-
-def _model_rows(table: str) -> Callable[[Dataset], int]:
-    """The rows a model wrote in a table: those a kind's `prepare` would destroy."""
-    return lambda dataset: (
-        dataset.count_rows_where(table, f"source_type = '{MODEL_SOURCE}'") if table in dataset.info.tables else 0
-    )
-
-
-def _vectors(dataset: Dataset) -> int:
-    """The vectors of the model the embeddings kind asks for: those its `prepare` would destroy."""
-    space = dataset.record_embedding_space(CLIP)
-    return dataset.count_rows_where(space["table"]) if space is not None else 0
 
 
 KINDS = {
-    "embeddings": _Kind(lambda key: EmbeddingsKind(INFERENCE_URL, key), CLIP, "replace_existing_embeddings", _vectors),
-    "detection": _Kind(
-        lambda key: DetectionKind(INFERENCE_URL, key), YOLO, "replace_previous", _model_rows(BBOX_TABLE)
-    ),
-    "segmentation": _Kind(
-        lambda key: SegmentationKind(INFERENCE_URL, key), SAM, "replace_previous", _model_rows(MASK_TABLE)
-    ),
+    "embeddings": _Kind(lambda key: EmbeddingsKind(INFERENCE_URL, key), CLIP),
+    "detection": _Kind(lambda key: DetectionKind(INFERENCE_URL, key), YOLO),
+    "segmentation": _Kind(lambda key: SegmentationKind(INFERENCE_URL, key), SAM),
 }
 
 
@@ -363,32 +342,32 @@ class TestAModelCheckTheServerRefuses:
     cannot have passed planning, `prepare` destroyed what the job was to replace, then every chunk
     failed on the same answer."""
 
-    @pytest.fixture
-    def written(self, scene: _Scene, case: _Kind) -> int:
-        """A first job of the kind ran: the dataset holds what a replacing job's `prepare` clears."""
-        kind = case.make(API_KEY)
-        scene.run(kind, _params(kind, case), "job-1")
-        written = case.written(scene.dataset())
-        assert written > 0, "the first job wrote nothing a replacing job could destroy"
-        return written
+    def test_a_refused_job_keeps_the_vectors_it_was_to_replace(self, scene: _Scene) -> None:
+        """`prepare` empties them, when asked to: nothing else of a dataset is a job's to destroy."""
+        kind = KINDS["embeddings"].make(API_KEY)
+        scene.run(kind, _params(kind, KINDS["embeddings"]), "job-1")
+        replacing = _params(kind, KINDS["embeddings"], replace_existing_embeddings=True)
 
-    def test_a_served_model_lets_prepare_clear_what_the_job_replaces(
-        self, scene: _Scene, case: _Kind, written: int
-    ) -> None:
-        """What the refusals below keep from happening, on the same dataset."""
-        kind = case.make(API_KEY)
+        def vectors() -> int:
+            dataset = scene.dataset()
+            space = dataset.record_embedding_space(CLIP)
+            assert space is not None
+            return dataset.count_rows_where(space["table"])
 
-        assert scene.plan(kind, _params(kind, case, **{case.replace: True}), "job-2")
+        scene.server.models_answer = _refusal(404, "not_found", "Not Found.")
+        with pytest.raises(ValueError, match="refuses to list the models"):
+            scene.plan(kind, replacing, "job-2")
+        assert vectors() == len(VIEWS)
 
-        assert case.written(scene.dataset()) == 0
+        scene.server.models_answer = None
+        assert scene.plan(kind, replacing, "job-2")
+        assert vectors() == 0
 
-    def test_a_model_the_server_does_not_serve_refuses_the_job(self, scene: _Scene, case: _Kind, written: int) -> None:
+    def test_a_model_the_server_does_not_serve_refuses_the_job(self, scene: _Scene, case: _Kind) -> None:
         kind = case.make(API_KEY)
 
         with pytest.raises(ValueError, match="serves no .* model named 'not-served'"):
-            scene.plan(kind, _params(kind, case, model="not-served", **{case.replace: True}), "job-2")
-
-        assert case.written(scene.dataset()) == written
+            scene.plan(kind, _params(kind, case, model="not-served"))
 
     @pytest.mark.parametrize(
         ("key", "answer", "status"),
@@ -399,22 +378,14 @@ class TestAModelCheckTheServerRefuses:
             pytest.param(API_KEY, _refusal(405, "method_not_allowed", "Method Not Allowed."), 405, id="wrong method"),
         ],
     )
-    def test_refuses_the_job_before_prepare_destroys_anything(
-        self,
-        scene: _Scene,
-        case: _Kind,
-        written: int,
-        key: str,
-        answer: httpx.Response | None,
-        status: int,
+    def test_a_server_that_denies_the_question_refuses_the_job(
+        self, scene: _Scene, case: _Kind, key: str, answer: httpx.Response | None, status: int
     ) -> None:
         scene.server.models_answer = answer
         kind = case.make(key)
 
         with pytest.raises(ValueError, match=rf"inference at {INFERENCE_URL} refuses .*\[{status} "):
-            scene.plan(kind, _params(kind, case, **{case.replace: True}), "job-2")
-
-        assert case.written(scene.dataset()) == written
+            scene.plan(kind, _params(kind, case))
 
     @pytest.mark.parametrize(
         "answer",
@@ -434,18 +405,14 @@ class TestAModelCheckTheServerRefuses:
 
         assert scene.plan(kind, _params(kind, case))
 
-    def test_an_answer_it_cannot_read_fails_the_planning_with_its_detail(
-        self, scene: _Scene, case: _Kind, written: int
-    ) -> None:
+    def test_an_answer_it_cannot_read_fails_the_planning_with_its_detail(self, scene: _Scene, case: _Kind) -> None:
         """Not a state of the server — a client and a server of different versions, say: said as it
         is, rather than taken for an outage while `prepare` clears the dataset."""
         kind = case.make(API_KEY)
         scene.server.models_answer = httpx.Response(200, json=[{"model": case.model}])
 
         with pytest.raises(ValueError, match="in a form this worker cannot read.*invalid_response"):
-            scene.plan(kind, _params(kind, case, **{case.replace: True}), "job-2")
-
-        assert case.written(scene.dataset()) == written
+            scene.plan(kind, _params(kind, case))
 
 
 class TestTheWitness:
@@ -682,7 +649,7 @@ class TestTwoCheckpointsOfTheModel:
         # The identifiers a job of the model derives: its rows replace these, where they land.
         rows = [
             {
-                "id": derive_id("embeddings", view, 0),
+                "id": derive_id("embeddings", view),
                 "record_id": record_id,
                 "view_id": view,
                 "vector": [self.STORED] * DIM,
@@ -785,7 +752,7 @@ class TestTwoCheckpointsOfTheModel:
         dataset = scene.dataset()
         rows = [
             {
-                "id": derive_id("embeddings", view, 0),
+                "id": derive_id("embeddings", view),
                 "record_id": record_id,
                 "view_id": view,
                 "vector": [self.STORED] * DIM,

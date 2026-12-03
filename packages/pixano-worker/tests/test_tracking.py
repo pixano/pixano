@@ -5,7 +5,7 @@
 # =====================================
 
 """The tracking kind: which objects it follows from which frame, how it carries them from one window to
-the next, and what it writes — masks, the boxes around them, or both —, leaving a person's work alone.
+the next, and what it writes — masks, the boxes around them, or both —, beside what the video holds.
 
 The dataset is a real one, read and written through the runner's own reader and writer; only the
 inference is a stand-in. It answers each prompted object with a car that moves right by a few pixels a
@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
+from conftest import rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -98,6 +99,8 @@ class _Inference:
         self.lost_after: int | None = None
         # The frame after which one object, by its track, is lost; the others go on.
         self.lost_after_for: dict[int, int] = {}
+        # A frame the objects are not found on, though they are after it.
+        self.missed: int | None = None
         # SAM 2 answers every object from the window's first frame, before its prompt too.
         self.from_the_first_frame = False
         self.status: int | None = None
@@ -130,7 +133,7 @@ class _Inference:
                 if relative < prompted_at and not self.from_the_first_frame:
                     continue
                 lost_after = self.lost_after_for.get(track_id, self.lost_after)
-                lost = lost_after is not None and index > lost_after
+                lost = (lost_after is not None and index > lost_after) or index == self.missed
                 corners = (0, 0, 0, 0) if lost else _car(index)
                 objects.append(SimpleNamespace(track_id=track_id, mask=SimpleNamespace(**_rle(corners))))
             frames.append(SimpleNamespace(frame_index=relative, objects=objects))
@@ -169,6 +172,13 @@ class _Scene:
     def masks(self, entity_id: str = "car") -> list[Any]:
         rows = self.dataset().get_data("masks", where=f"entity_id = '{entity_id}'")
         return sorted(rows, key=lambda row: row.frame_index)
+
+    def tracklets(self, entity_id: str = "car") -> list[Any]:
+        rows = self.dataset().get_data("tracklets", where=f"entity_id = '{entity_id}'")
+        return sorted(rows, key=lambda row: (row.start_timestep, row.end_timestep))
+
+    def rows(self) -> set[tuple[str, str]]:
+        return rows_of(self.library / DATASET_ID)
 
     def boxes(self, entity_id: str = "car", source_type: str = "model") -> list[Any]:
         """An object's boxes from one source: the model's by default, without the box a person started from."""
@@ -476,14 +486,15 @@ class TestTrack:
         # The object pointed at is the row's own: not copied into its provenance.
         assert "objects" not in json.loads(mask.source_metadata)["params"]
 
-    def test_one_tracklet_spans_the_keyframe_to_the_last_mask(self, scene: _Scene) -> None:
+    def test_one_tracklet_spans_the_masks_the_job_wrote(self, scene: _Scene) -> None:
+        # From the first frame the object was followed to: its keyframe holds a person's annotation.
         _annotate(scene, frame_index=2)
 
         scene.run(_params(objects=[_target(frame_index=2)]))
 
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (2, 6)
-        assert (tracklet.start_timestamp, tracklet.end_timestamp) == pytest.approx((0.2, 0.6))
+        [tracklet] = scene.tracklets()
+        assert (tracklet.start_timestep, tracklet.end_timestep) == (3, 6)
+        assert (tracklet.start_timestamp, tracklet.end_timestamp) == pytest.approx((0.3, 0.6))
         assert {mask.tracklet_id for mask in scene.masks()} == {tracklet.id}
 
     def test_a_mask_of_the_keyframe_prompts_before_a_box(self, scene: _Scene) -> None:
@@ -502,6 +513,21 @@ class TestTrack:
 
         box = scene.inference.calls[0].keyframes[0].prompts.box
         assert (box.x, box.y, box.width, box.height) == (20, 30, 40, 40)
+
+    def test_an_object_drawn_since_the_worker_opened_the_dataset_is_followed(self, scene: _Scene) -> None:
+        # Another worker planned the job: this one holds the dataset as its last job left it.
+        _annotate(scene, "bus", "r2")
+        scene.run(_params(objects=[_target("bus", "r2")], output="boxes"))
+        opened = runner._open_dataset(scene.library, DATASET_ID)
+        _annotate(scene)
+        params = _params(objects=[_target()])
+        [chunk] = scene.plan(params)
+        runner._open_datasets[(scene.library, DATASET_ID)] = opened
+
+        reader = runner._reader_for(scene.library, DATASET_ID, scene.media)
+        result = scene.kind.process(reader, chunk.payload, params)
+
+        assert scene.kind.outcome(result, chunk.payload, chunk.task_count).produced == 6
 
     def test_an_object_starting_later_joins_on_its_window(self, scene: _Scene) -> None:
         _annotate(scene, "car", "r1", 0)
@@ -632,15 +658,43 @@ class TestFailures:
 
 
 class TestWrite:
-    def test_a_rerun_replaces_the_masks_rather_than_doubling_them(self, scene: _Scene) -> None:
+    def test_a_video_tracked_again_by_its_job_doubles_nothing(self, scene: _Scene) -> None:
+        # Its worker died after it wrote, and a person accepted a mask before another tracked it again.
+        _annotate(scene)
+        scene.run(_params(objects=[_target()], output="both"))
+        accepted = next(mask for mask in scene.masks() if mask.frame_index == 3)
+        scene.dataset().update_data("masks", [accepted.model_copy(update={"review_status": "accepted"})])
+        reviewed = scene.rows()
+
+        scene.run(_params(objects=[_target()], output="both"))
+
+        assert scene.rows() == reviewed
+
+    def test_a_video_tracked_again_adds_only_the_frames_it_had_missed(self, scene: _Scene) -> None:
+        # A model does not answer alike twice. A frame keeps its mask, whichever frames are found with it.
+        _annotate(scene)
+        scene.inference.missed = 3
+        scene.run(_params(objects=[_target()], output="both"))
+        first = scene.rows()
+        scene.inference.missed = None
+
+        scene.run(_params(objects=[_target()], output="both"))
+
+        assert first < scene.rows()
+        assert [mask.frame_index for mask in scene.masks()] == list(range(1, 7))
+        assert [box.frame_index for box in scene.boxes()] == list(range(1, 7))
+
+    def test_a_later_job_adds_its_own_track_beside(self, scene: _Scene) -> None:
         _annotate(scene)
         scene.run(_params(objects=[_target()]))
-        first = [mask.id for mask in scene.masks()]
+        before = scene.rows()
+        [first] = scene.tracklets()
 
         scene.run(_params(objects=[_target()]), job_id="job-2")
 
-        assert [mask.id for mask in scene.masks()] == first
-        assert len(scene.dataset().get_data("tracklets", where="entity_id = 'car'")) == 1
+        assert before < scene.rows()
+        [other] = [tracklet for tracklet in scene.tracklets() if tracklet.id != first.id]
+        assert [mask.frame_index for mask in scene.masks() if mask.tracklet_id == other.id] == list(range(1, 7))
 
     def test_no_tracklet_shares_its_identifier_with_a_mask(self, scene: _Scene) -> None:
         # The interface finds an annotation by its identifier, whatever its table.
@@ -648,49 +702,52 @@ class TestWrite:
 
         scene.run(_params(objects=[_target()]))
 
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
+        [tracklet] = scene.tracklets()
         masks = scene.masks()
         assert masks and tracklet.id not in {mask.id for mask in masks}
         assert {mask.tracklet_id for mask in masks} == {tracklet.id}
 
-    def test_a_frame_holding_a_persons_mask_gets_no_model_mask(self, scene: _Scene) -> None:
+    def test_a_frame_holding_a_persons_mask_gets_the_models_beside(self, scene: _Scene) -> None:
         _annotate(scene)
         _annotate(scene, frame_index=4, as_mask=True)
+        before = scene.rows()
 
         scene.run(_params(objects=[_target()]))
 
+        assert before < scene.rows()
         on_frame_4 = [mask for mask in scene.masks() if mask.frame_index == 4]
-        assert [(mask.id, mask.source_type) for mask in on_frame_4] == [("m-car-4", "human")]
+        assert sorted(mask.source_type for mask in on_frame_4) == ["human", "model"]
+        assert [mask.frame_index for mask in scene.masks() if mask.source_type == "model"] == list(range(1, 7))
 
-    def test_a_mask_a_person_accepted_stays_and_is_not_doubled(self, scene: _Scene) -> None:
+    def test_an_object_lost_at_once_gets_no_tracklet(self, scene: _Scene) -> None:
+        # There is nothing for it to span.
         _annotate(scene)
+        scene.inference.lost_after = 0
+
         scene.run(_params(objects=[_target()]))
-        accepted = next(mask for mask in scene.masks() if mask.frame_index == 3)
-        accepted.review_status = "accepted"
-        scene.dataset().update_data("masks", [accepted])
 
-        scene.run(_params(objects=[_target()]), job_id="job-2")
+        assert (scene.masks(), scene.tracklets()) == ([], [])
 
-        on_frame_3 = [mask for mask in scene.masks() if mask.frame_index == 3]
-        assert [(mask.id, mask.review_status) for mask in on_frame_3] == [(accepted.id, "accepted")]
-        assert len(scene.masks()) == 6
-
-    def test_an_object_deleted_meanwhile_gets_nothing(self, scene: _Scene) -> None:
-        _annotate(scene)
-        params = _params(objects=[_target()])
+    def test_an_object_deleted_meanwhile_gets_nothing_and_loses_nothing(self, scene: _Scene) -> None:
+        # Deleted through the application, which the worker's open handles do not see. What an earlier job
+        # proposed is not this one's to clean, and the other object of the video gets its track.
+        _annotate(scene, "car")
+        _annotate(scene, "van")
+        scene.run(_params(objects=[_target("car")], output="boxes"))
+        params = _params(objects=[_target("car"), _target("van")], output="both")
         [chunk] = scene.plan(params)
         reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
         result = scene.kind.process(reader, chunk.payload, params)
-        # Deleted through the worker's own dataset: `write` sees what this worker wrote, not what
-        # a person saved through the application meanwhile (backend-processing §18).
-        runner._open_dataset(scene.library, DATASET_ID).delete_data("entities", ["car"])
+        scene.dataset().delete_data("entities", ["car"])
+        before = scene.rows()
 
         scene.kind.write(
-            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params), result, chunk.payload, params
+            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-2", params), result, chunk.payload, params
         )
 
-        assert scene.masks() == []
-        assert scene.dataset().get_data("tracklets", where="entity_id = 'car'") == []
+        assert before < scene.rows()
+        assert (len(scene.masks("car")), len(scene.boxes("car")), len(scene.tracklets("car"))) == (0, 6, 1)
+        assert (len(scene.masks("van")), len(scene.boxes("van")), len(scene.tracklets("van"))) == (6, 6, 1)
 
 
 class TestVideos:
@@ -733,38 +790,64 @@ class TestVideos:
 
 
 class TestTrackAgain:
-    def test_a_track_from_a_later_frame_keeps_what_an_earlier_one_proposed_before_it(self, scene: _Scene) -> None:
+    @pytest.mark.parametrize("output", ["masks", "boxes"])
+    def test_a_track_from_a_later_frame_adds_its_own_beside_the_first(self, scene: _Scene, output: str) -> None:
         _annotate(scene, frame_index=0)
-        scene.run(_params(objects=[_target(frame_index=0)]))
-        before = {mask.frame_index: mask.id for mask in scene.masks()}
-        # The model's mask drifted on frame 3: a person draws the box there, then tracks again from it.
+        scene.run(_params(objects=[_target(frame_index=0)], output=output))
+        # The model drifted on frame 3: a person draws the box there, then tracks again from it.
         _annotate(scene, frame_index=3)
+        before = scene.rows()
 
-        scene.run(_params(objects=[_target(frame_index=3)]), job_id="job-2")
+        scene.run(_params(objects=[_target(frame_index=3)], output=output), job_id="job-2")
 
-        # The person's box prompts, not the model's mask on that frame, which gives way to it.
+        # The person's box prompts, not what the model proposed on that frame, which stays.
         prompts = scene.inference.calls[-2].keyframes[0].prompts
         assert prompts.box is not None and prompts.mask is None
-        masks = scene.masks()
-        assert [mask.frame_index for mask in masks] == [1, 2, 4, 5, 6]
-        kept = {mask.frame_index: mask.id for mask in masks if mask.frame_index < 3}
-        assert kept == {index: before[index] for index in (1, 2)}
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (1, 6)
-        assert {mask.tracklet_id for mask in masks} == {tracklet.id}
+        assert before < scene.rows()
+        followed = scene.masks() if output == "masks" else scene.boxes()
+        assert [row.frame_index for row in followed] == [1, 2, 3, 4, 4, 5, 5, 6, 6]
+        # Each track has its own tracklet, which spans what it proposed and nothing else.
+        assert [
+            (
+                tracklet.start_timestep,
+                tracklet.end_timestep,
+                [row.frame_index for row in followed if row.tracklet_id == tracklet.id],
+            )
+            for tracklet in scene.tracklets()
+        ] == [(1, 6, [1, 2, 3, 4, 5, 6]), (4, 6, [4, 5, 6])]
 
-    def test_a_track_from_a_models_mask_keeps_it(self, scene: _Scene) -> None:
-        # Pointed at a frame where only the model's mask is: it prompts, and stays.
+    @pytest.mark.parametrize("output", ["masks", "boxes"])
+    def test_a_models_annotation_prompts_a_track_pointed_at_it(self, scene: _Scene, output: str) -> None:
+        # Pointed at a frame where only a model's mask is, or only its box: it prompts, and stays.
         _annotate(scene, frame_index=0)
-        scene.run(_params(objects=[_target(frame_index=0)]))
-        on_frame_3 = next(mask.id for mask in scene.masks() if mask.frame_index == 3)
+        scene.run(_params(objects=[_target(frame_index=0)], output=output))
+        before = scene.rows()
 
-        scene.run(_params(objects=[_target(frame_index=3)]), job_id="job-2")
+        scene.run(_params(objects=[_target(frame_index=3)], output=output), job_id="job-2")
 
         prompts = scene.inference.calls[-2].keyframes[0].prompts
-        assert prompts.mask is not None and prompts.box is None
-        assert [mask.frame_index for mask in scene.masks()] == [1, 2, 3, 4, 5, 6]
-        assert next(mask.id for mask in scene.masks() if mask.frame_index == 3) == on_frame_3
+        assert (prompts.mask is None, prompts.box is None) == (output == "boxes", output == "masks")
+        assert before < scene.rows()
+
+    def test_of_several_models_masks_one_prompts_whatever_their_order_in_the_table(self, scene: _Scene) -> None:
+        # Each job leaves its own on the frame. A video tracked again must be prompted alike.
+        _annotate(scene, frame_index=0)
+        for mask_id, drawn_at in (("z", 6), ("a", 3)):
+            mask = CompressedRLE(
+                id=mask_id,
+                record_id="r1",
+                entity_id="car",
+                view_id=_frame_id("r1", 0),
+                frame_index=3,
+                source_type="model",
+                review_status="pending",
+                **_rle(_car(drawn_at)),
+            )
+            scene.dataset().add_data("masks", [mask])
+
+        scene.run(_params(objects=[_target(frame_index=3)]))
+
+        assert _left_of(scene.inference.calls[0].keyframes[0].prompts.mask) == _car(3)[0]
 
     def test_a_persons_box_prompts_before_a_models_mask_from_the_jobs_panel(self, scene: _Scene) -> None:
         _annotate(scene, frame_index=1)
@@ -774,38 +857,6 @@ class TestTrackAgain:
 
         prompts = scene.inference.calls[0].keyframes[0].prompts
         assert prompts.box is not None and prompts.mask is None
-
-    def test_the_tracklet_spans_the_masks_a_person_accepted(self, scene: _Scene) -> None:
-        _annotate(scene)
-        scene.run(_params(objects=[_target()]))
-        accepted = [mask for mask in scene.masks() if mask.frame_index >= 5]
-        for mask in accepted:
-            mask.review_status = "accepted"
-        scene.dataset().update_data("masks", accepted)
-        # The model now loses the car after frame 2.
-        scene.inference.lost_after = 2
-
-        scene.run(_params(objects=[_target()]), job_id="job-2")
-
-        assert [mask.frame_index for mask in scene.masks()] == [1, 2, 5, 6]
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
-        assert {mask.tracklet_id for mask in scene.masks()} == {tracklet.id}
-
-    def test_a_tracklet_is_kept_while_masks_a_person_accepted_name_it(self, scene: _Scene) -> None:
-        _annotate(scene)
-        scene.run(_params(objects=[_target()]))
-        accepted = scene.masks()
-        for mask in accepted:
-            mask.review_status = "accepted"
-        scene.dataset().update_data("masks", accepted)
-        scene.inference.lost_after = 0
-
-        scene.run(_params(objects=[_target()]), job_id="job-2")
-
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
-        assert {mask.tracklet_id for mask in scene.masks()} == {tracklet.id}
 
 
 class TestBoxes:
@@ -868,8 +919,8 @@ class TestBoxes:
 
         scene.run(_params(objects=[_target(frame_index=2)], output="both"))
 
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (2, 6)
+        [tracklet] = scene.tracklets()
+        assert (tracklet.start_timestep, tracklet.end_timestep) == (3, 6)
         masks, boxes = scene.masks(), scene.boxes()
         assert {row.tracklet_id for row in masks + boxes} == {tracklet.id}
         identifiers = [tracklet.id, *(mask.id for mask in masks), *(box.id for box in boxes)]
@@ -882,8 +933,8 @@ class TestBoxes:
 
         assert "masks" not in boxes_only.dataset().info.tables
         assert [box.frame_index for box in boxes_only.boxes()] == list(range(1, 7))
-        [tracklet] = boxes_only.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
+        [tracklet] = boxes_only.tracklets()
+        assert (tracklet.start_timestep, tracklet.end_timestep) == (1, 6)
 
     def test_boxes_add_their_table_to_a_video_of_masks(self, masks_only: _Scene) -> None:
         _annotate(masks_only, as_mask=True)
@@ -901,154 +952,25 @@ class TestBoxes:
         assert "masks" in boxes_only.dataset().info.tables
         assert boxes_only.boxes() == []
 
-    def test_a_frame_holding_a_persons_box_gets_no_model_box(self, scene: _Scene) -> None:
+    def test_a_frame_holding_a_persons_box_gets_the_models_beside(self, scene: _Scene) -> None:
         _annotate(scene)
         _annotate(scene, frame_index=4)
+        before = scene.rows()
 
-        scene.run(_params(objects=[_target()], output="both"))
+        scene.run(_params(objects=[_target()], output="boxes"))
 
-        assert [box.frame_index for box in scene.boxes()] == [1, 2, 3, 5, 6]
-        # The person's box holds the frame's box only: the model's mask goes there.
-        assert [mask.frame_index for mask in scene.masks()] == list(range(1, 7))
-
-    def test_a_frame_holding_a_persons_mask_gets_no_model_mask_but_its_box(self, scene: _Scene) -> None:
-        _annotate(scene)
-        _annotate(scene, frame_index=4, as_mask=True)
-
-        scene.run(_params(objects=[_target()], output="both"))
-
+        assert before < scene.rows()
         assert [box.frame_index for box in scene.boxes()] == list(range(1, 7))
-        on_frame_4 = [mask for mask in scene.masks() if mask.frame_index == 4]
-        assert [(mask.id, mask.source_type) for mask in on_frame_4] == [("m-car-4", "human")]
 
-    def test_a_rerun_replaces_the_boxes_rather_than_doubling_them(self, scene: _Scene) -> None:
-        _annotate(scene)
-        scene.run(_params(objects=[_target()], output="boxes"))
-        first = [box.id for box in scene.boxes()]
-
-        scene.run(_params(objects=[_target()], output="boxes"), job_id="job-2")
-
-        assert [box.id for box in scene.boxes()] == first
-        assert len(scene.dataset().get_data("tracklets", where="entity_id = 'car'")) == 1
-
-    def test_a_box_a_person_accepted_stays_and_is_not_doubled(self, scene: _Scene) -> None:
-        _annotate(scene)
-        scene.run(_params(objects=[_target()], output="boxes"))
-        accepted = next(box for box in scene.boxes() if box.frame_index == 3)
-        accepted.review_status = "accepted"
-        scene.dataset().update_data("bboxes", [accepted])
-
-        scene.run(_params(objects=[_target()], output="boxes"), job_id="job-2")
-
-        on_frame_3 = [box for box in scene.boxes() if box.frame_index == 3]
-        assert [(box.id, box.review_status) for box in on_frame_3] == [(accepted.id, "accepted")]
-        assert len(scene.boxes()) == 6
-
-    def test_an_object_deleted_meanwhile_loses_what_a_run_of_the_other_output_proposed(self, scene: _Scene) -> None:
-        # Nothing tracks a deleted object again: its boxes would stay for good.
-        _annotate(scene)
-        scene.run(_params(objects=[_target()], output="boxes"))
-        assert scene.boxes()
-        params = _params(objects=[_target()])
-        [chunk] = scene.plan(params)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
-        result = scene.kind.process(reader, chunk.payload, params)
-        runner._open_dataset(scene.library, DATASET_ID).delete_data("entities", ["car"])
-
-        scene.kind.write(
-            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params), result, chunk.payload, params
-        )
-
-        assert scene.boxes() == [] and scene.masks() == []
-        assert scene.dataset().get_data("tracklets", where="entity_id = 'car'") == []
-
-    def test_a_track_from_a_later_frame_replaces_the_boxes_after_it_only(self, scene: _Scene) -> None:
-        _annotate(scene, frame_index=0)
-        scene.run(_params(objects=[_target(frame_index=0)], output="boxes"))
-        before = {box.frame_index: box.id for box in scene.boxes()}
-        # The model's box drifted on frame 3: a person draws the box there, then tracks again from it.
-        _annotate(scene, frame_index=3)
-
-        scene.run(_params(objects=[_target(frame_index=3)], output="boxes"), job_id="job-2")
-
-        # The drifted box on frame 3 gives way to the person's; those before it stay.
-        boxes = scene.boxes()
-        assert [box.frame_index for box in boxes] == [1, 2, 4, 5, 6]
-        assert {box.frame_index: box.id for box in boxes if box.frame_index < 3} == {
-            index: before[index] for index in (1, 2)
-        }
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (1, 6)
-
-    def test_a_track_from_a_models_box_keeps_it_and_prompts_with_it(self, scene: _Scene) -> None:
-        _annotate(scene, frame_index=0)
-        scene.run(_params(objects=[_target(frame_index=0)], output="boxes"))
-        on_frame_3 = next(box.id for box in scene.boxes() if box.frame_index == 3)
-
-        scene.run(_params(objects=[_target(frame_index=3)], output="boxes"), job_id="job-2")
-
-        prompts = scene.inference.calls[-2].keyframes[0].prompts
-        assert prompts.box is not None and prompts.mask is None
-        assert [box.frame_index for box in scene.boxes()] == [1, 2, 3, 4, 5, 6]
-        assert next(box.id for box in scene.boxes() if box.frame_index == 3) == on_frame_3
-
-    def test_a_run_for_boxes_leaves_the_masks_an_earlier_run_proposed(self, scene: _Scene) -> None:
+    @pytest.mark.parametrize(("first", "second"), [("masks", "boxes"), ("boxes", "masks")])
+    def test_a_job_for_the_other_output_adds_its_own_track(self, scene: _Scene, first: str, second: str) -> None:
         _annotate(scene)
         scene.inference.lost_after = 3
-        scene.run(_params(objects=[_target()]))
-        masks = [mask.id for mask in scene.masks()]
+        scene.run(_params(objects=[_target()], output=first))
+        before = scene.rows()
         scene.inference.lost_after = None
 
-        scene.run(_params(objects=[_target()], output="boxes"), job_id="job-2")
+        scene.run(_params(objects=[_target()], output=second), job_id="job-2")
 
-        assert [mask.id for mask in scene.masks()] == masks
-        assert [box.frame_index for box in scene.boxes()] == list(range(1, 7))
-        # One tracklet, which the masks and the boxes name, spanning both.
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
-        assert {row.tracklet_id for row in scene.masks() + scene.boxes()} == {tracklet.id}
-
-    def test_a_run_for_masks_leaves_the_boxes_an_earlier_run_proposed(self, scene: _Scene) -> None:
-        _annotate(scene)
-        scene.inference.lost_after = 3
-        scene.run(_params(objects=[_target()], output="boxes"))
-        boxes = [box.id for box in scene.boxes()]
-        scene.inference.lost_after = None
-
-        scene.run(_params(objects=[_target()]), job_id="job-2")
-
-        assert [box.id for box in scene.boxes()] == boxes
-        assert [mask.frame_index for mask in scene.masks()] == list(range(1, 7))
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
-        assert {row.tracklet_id for row in scene.masks() + scene.boxes()} == {tracklet.id}
-
-    def test_a_persons_box_joined_to_the_tracklet_leaves_its_span_as_masks_alone_set_it(self, scene: _Scene) -> None:
-        # The legacy workspace joins a box drawn within a tracklet's span to it: counted, it would
-        # change what a job asked for masks writes.
-        _annotate(scene)
-        scene.run(_params(objects=[_target()]))
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        _annotate(scene, frame_index=6)
-        [joined] = scene.dataset().get_data("bboxes", ids=["b-car-6"])
-        joined.tracklet_id = tracklet.id
-        scene.dataset().update_data("bboxes", [joined])
-        scene.inference.lost_after = 3
-
-        scene.run(_params(objects=[_target()]), job_id="job-2")
-
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 3)
-
-    def test_a_tracklet_is_kept_while_an_earlier_runs_masks_name_it(self, scene: _Scene) -> None:
-        _annotate(scene)
-        scene.run(_params(objects=[_target()]))
-        # The model now loses the car at once: the run for boxes proposes none.
-        scene.inference.lost_after = 0
-
-        scene.run(_params(objects=[_target()], output="boxes"), job_id="job-2")
-
-        assert scene.boxes() == []
-        [tracklet] = scene.dataset().get_data("tracklets", where="entity_id = 'car'")
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
-        assert {mask.tracklet_id for mask in scene.masks()} == {tracklet.id}
+        assert before < scene.rows()
+        assert [(tracklet.start_timestep, tracklet.end_timestep) for tracklet in scene.tracklets()] == [(1, 3), (1, 6)]

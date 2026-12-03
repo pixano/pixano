@@ -4,8 +4,8 @@
 # License: CECILL-C
 # =====================================
 
-"""What several suites share: a live PostgreSQL for the tests that need one, and someone else
-writing a dataset while the worker plans or writes."""
+"""What several suites share: a live PostgreSQL for the tests that need one, someone else writing a
+dataset while the worker plans or writes, and what a dataset holds, before and after a job."""
 
 import os
 import threading
@@ -124,3 +124,17 @@ def _writing(path: Path, dataset_id: str | None = None) -> Iterator[threading.Ev
 def writing() -> Callable[..., AbstractContextManager[threading.Event]]:
     """Someone else writing a dataset for the length of a block (`_writing`)."""
     return _writing
+
+
+def rows_of(path: Path) -> set[tuple[str, str]]:
+    """Every annotation and entity of the dataset at `path`, with its table and everything it holds.
+
+    Read through an instance opened now: whichever one wrote them.
+    """
+    dataset = Dataset(path)
+    return {
+        (table, row.model_dump_json())
+        for table in ("entities", "bboxes", "masks", "tracklets")
+        if table in dataset.info.tables
+        for row in dataset.get_data(table, limit=None)
+    }

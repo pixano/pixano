@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import io
 import json
@@ -1084,6 +1085,20 @@ class Dataset:
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
         return self._db_connection.open_table(name)
+
+    def latest(self) -> Dataset:
+        """This dataset with table handles of its own, which see what other processes wrote until now.
+
+        Each table is opened at its latest version when it is first read, and stays on it. This
+        instance keeps the handles it had (:meth:`open_table`): another thread can write through it
+        while one reads through the dataset returned.
+        """
+        dataset = copy.copy(self)
+        # What this instance read of its tables, and the write another thread may be making through it.
+        dataset._table_handles = {}
+        dataset._num_rows_cache = None
+        dataset._write_depth = 0
+        return dataset
 
     @overload
     def get_data(

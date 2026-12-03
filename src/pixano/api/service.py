@@ -613,9 +613,9 @@ def _as_human_edit_of(existing: LanceModel, data: dict[str, Any]) -> dict[str, A
       ``pending``, which no person gives. A client that edits by sending back every field of the
       row it read sends the status back too.
     - a person saving a change of a model row's content accepts it, from pending or accepted:
-      the person chose to store that annotation. Left pending, the next run of the model would
-      replace the person's work, since a rerun replaces pending rows only. A body that changes
-      nothing accepts nothing.
+      the person chose to store that annotation. Left pending, it would stay in the review queue
+      as if nobody had looked at it, and out of an export of the accepted rows. A body that
+      changes nothing accepts nothing.
     - a request carrying a change and ``accepted`` stores both. The empty status and any value
       other than ``pending`` and ``accepted`` are refused.
     - a person's row takes no status.
