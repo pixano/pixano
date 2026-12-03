@@ -4,10 +4,9 @@
 # License: CECILL-C
 # =====================================
 
-"""The geometry of detected boxes: where a detection lands, and whether a person's box covers it.
+"""The geometry of boxes: where a detection lands, and the corners of a stored box.
 
-Pure functions, no dataset and no inference: the detection kind decides what to do, these say
-where things are.
+Pure functions, no dataset and no inference: a kind decides what to do, these say where things are.
 """
 
 from typing import Any, Sequence
@@ -68,36 +67,3 @@ def normalized_corners(row: Any, width: int, height: int) -> Box:
         x, a = x / width, a / width
         y, b = y / height, b / height
     return x, y, a, b
-
-
-def covered(coords: Sequence[float], name: str, protected: Sequence[tuple[Box, str]], threshold: float) -> bool:
-    """Whether a person's box already says what this detection says.
-
-    Args:
-        coords: The detection, as normalised `xywh`.
-        name: Its class.
-        protected: The boxes it must not contradict, as normalised corners, with their class —
-            empty for a box without one, which stands for any class.
-        threshold: The intersection over union from which a box covers the detection.
-    """
-    x, y, w, h = coords
-    box = (x, y, x + w, y + h)
-    return any(
-        (not other_class or other_class.casefold() == name.casefold()) and iou(box, other) >= threshold
-        for other, other_class in protected
-    )
-
-
-def iou(first: Box, second: Box) -> float:
-    """Intersection over union of two boxes given as corners."""
-    width = min(first[2], second[2]) - max(first[0], second[0])
-    height = min(first[3], second[3]) - max(first[1], second[1])
-    if width <= 0 or height <= 0:
-        return 0.0
-    intersection = width * height
-    union = _area(first) + _area(second) - intersection
-    return intersection / union if union > 0 else 0.0
-
-
-def _area(box: Box) -> float:
-    return (box[2] - box[0]) * (box[3] - box[1])

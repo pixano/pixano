@@ -39,28 +39,6 @@ Options:
 declaring it in `pyproject.toml` also removes the current manual `pip install`
 step. Tested against `tri3d 0.2.2`.
 
-## `replace_previous` with classes clears only the pending boxes of those classes
-
-**Status:** open (chosen while implementing, not decided).
-
-A rerun of the same model replaces its own pending rows, and a detection job
-asked for some `classes` replaces only the pending boxes of those classes: asked
-for dogs, then for bicycles, it keeps the dogs (backend-processing §19). A job
-that also sets `replace_previous` clears, before detecting, only the pending
-boxes of the classes it was asked for, whatever their model
-(`DetectionKind.prepare` and `_classes_covered` in
-`packages/pixano-worker/src/pixano_worker/kinds/detection.py`, through
-`JobWriter.drop_pending`). That second scope was chosen while implementing, by
-analogy with the first; nobody decided it.
-
-Options:
-
-- **Clear only the pending boxes of the classes asked for**, as today: a job
-  asked for dogs touches nothing but dogs.
-- **Clear every pending box of the kind, whatever the classes asked for**: the
-  parameter then means what its confirmation says without a condition, and the
-  classes restrict only what the job writes.
-
 ## The embeddings health check reads every row's view
 
 **Status:** open (an accepted cost; a cache is the proposed fix).
@@ -203,32 +181,3 @@ Options:
 - **The kind gives the chunk a duration of its own**, computed from its own
   timeouts: exact for each kind, but out of the deployment's hands, and every
   kind must know its worst case.
-
-## Tracking boxes: choices made while implementing
-
-**Status:** decided. Chosen while implementing the boxes the tracking job proposes (2026-11-19),
-and confirmed by the user on 2026-11-24.
-
-The user decided on 2026-11-19 that the tracking job proposes boxes as an option of the job —
-masks, boxes or both —, masks by default, so that nothing changes without it
-(backend-processing §23.3). These were chosen while implementing it, without being asked:
-
-- **Decided.** **The parameter is `output`, its values `masks`, `boxes` and `both`**, a closed list of strings
-  rather than an enumeration, whose choices the forms read where the parameter stands without
-  depending on the change that inlines an enumeration's choices.
-- **Decided.** **Each table protects a person's work on its own**: a person's box keeps the model's box off its
-  frame, a person's mask the model's mask, as for masks before boxes. A person's mask does not
-  keep the model's box off its frame, nor a person's box the model's mask; the other choice would
-  change what a job asked for masks writes, which the decision rules out.
-- **Decided.** **A job replaces only what it was asked for**: a job asked for boxes leaves the masks an earlier
-  one proposed, and the other way round. The other choice — a job replaces the model's masks and
-  boxes after its keyframe, whatever it proposes in their place — would keep a video from holding
-  boxes of one track and masks of another, at the cost of deleting proposals nobody asked to
-  delete.
-- **Decided.** **The tracklet counts every mask that names it, and only the boxes the job wrote**: a box a
-  person drew, which the legacy workspace joins to a tracklet whose span it falls in, is left out,
-  as a job asked for masks always left it. Counting it would keep the tracklet over every
-  person's box joined to it, at the cost of changing what a job asked for masks writes.
-- **Decided.** **An object deleted loses the model's masks and boxes alike**, whatever the job was asked for:
-  nothing will track it again to clean what the other output left.
-- **Decided.** **A box carries no score** (`confidence` -1): SAM 2's video predictor answers none.

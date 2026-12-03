@@ -26,14 +26,14 @@ from pixano_worker.writer import ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io.testing import catalogue_of, create_dataset
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
     DatasetNotFoundError,
     DatasetReplacedError,
     LibraryMissingError,
 )
-from pixano.schemas import Record
+from pixano.schemas import Classification, Record
 
 
 FAST = {"task_count": 200, "chunk_size": 20, "seconds_per_task": 0.0}
@@ -713,6 +713,43 @@ class TestRecovery:
 
         state, done, total = _state(declared, job)
         assert (state, done) == ("done", total)
+
+    async def test_a_chunk_a_dead_worker_had_written_adds_and_changes_nothing(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The dataset is written before the queue hears of it: a worker that dies between the two has its
+        chunk run again, on rows a person may have changed since."""
+        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+        info = DatasetInfo(id="ds", name="ds", record=Record, classification=Classification)
+        library = tmp_path / "library"
+        create_dataset(library / "ds", info).add_records({"records": [Record(id=f"task-{n}") for n in range(20)]})
+        catalogue = catalogue_of(library)
+        job = _submit(declared, {"task_count": 20, "seconds_per_task": 0.0, "write_to": "classifications"})
+        await runner.plan_one(adb, registry, catalogue)
+
+        async def dies(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        with monkeypatch.context() as dying:
+            dying.setattr(queue, "finish", dies)
+            await runner.run_batch(adb, registry, "worker-dead", 1, catalogue)
+        person = open_dataset(library / "ds")
+        (changed, *others) = person.get_data("classifications")
+        person.update_data("classifications", [changed.model_copy(update={"labels": ["a person's"]})])
+        left = open_dataset(library / "ds").get_data("classifications")
+        assert len(others) == 19
+
+        await queue.release_own(adb, "worker-dead")
+        while await runner.run_batch(adb, registry, "worker-alive", 8, catalogue):
+            pass
+
+        assert _state(declared, job) == ("done", 20, 20)
+        assert open_dataset(library / "ds").get_data("classifications") == left
 
 
 class TestAbandonedChunk:
