@@ -4,7 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-"""The geometry of masks: where a box prompts a model, the box around a mask, whether a person's covers a model's.
+"""The geometry of masks: where a box prompts a model, whether a mask is one, and the box around it.
 
 Pure functions, no dataset and no inference, beside `boxes`: a kind decides what to do, these say
 where things are.
@@ -15,10 +15,10 @@ the inference answers and how both annotation interfaces write it: `size` is its
 first, written as a string. Here a mask is any object carrying `size` and `counts` — a dataset
 row, an inference answer — or a mapping with those two keys.
 
-pycocotools computes the overlaps, but it trusts what it is given: on a string whose runs do not
-fill the grid exactly, its intersection over union loops forever (measured with pycocotools
-2.0.11, holding the GIL — the whole worker freezes). Masks a person wrote reach these functions,
-so every mask is read and checked here before pycocotools sees it.
+pycocotools trusts what it is given: on a string whose runs do not fill the grid exactly, it reads
+another mask, and its intersection over union loops forever (measured with pycocotools 2.0.11,
+holding the GIL — the whole worker freezes). So every mask, whoever wrote it, is read and checked here
+before pycocotools sees it.
 """
 
 import functools
@@ -30,7 +30,7 @@ from typing import Any, Sequence
 
 from pycocotools import mask as mask_api
 
-from .boxes import Box, iou, normalized_corners
+from .boxes import Box, normalized_corners
 
 
 # The compressed string, as pycocotools writes it (`rleToString`, maskApi.c) and both interfaces
@@ -50,14 +50,10 @@ _DELTA_STRIDE = 2
 # pycocotools reads a grid as [height, width].
 _GRID_DIMENSIONS = 2
 
-# pycocotools compares masks to masks, not to crowd regions.
-_NOT_A_CROWD = [0]
-
-# How many masks stay read from one call to the next. Each of a view's new masks is compared with
-# every protected mask of the view, so the same masks are read over and over; kept, each is
-# decoded once — measured on a 1920 × 1080 mask: half a millisecond for a clean outline, two and a
-# half for a ragged one, 900 comparisons for 30 masks against 30. Enough for several views' masks
-# at once, a few kilobytes of string each.
+# How many masks stay read from one call to the next. A mask is asked about several times in a row:
+# whether it is one, whether it is empty, the box around it. Kept, it is decoded once — measured on a
+# 1920 × 1080 mask: half a millisecond for a clean outline, two and a half for a ragged one. Enough for
+# several views' masks at once, a few kilobytes of string each.
 _MASKS_KEPT_READ = 256
 
 
@@ -116,7 +112,7 @@ def is_empty(mask: Any) -> bool:
     """Whether a mask paints no pixel.
 
     An unreadable mask (see `is_readable`) counts as empty: no pixel of it can be relied on, so
-    nothing should be written or compared from it.
+    nothing should be written from it.
     """
     read = _read(mask)
     return read is None or read.area == 0
@@ -129,59 +125,8 @@ def normalized_bounds(mask: Any) -> Box | None:
     around it.
     """
     read = _read(mask)
-    return None if read is None or read.area == 0 else _normalized_bounds(read)
-
-
-def mask_iou(first: Any, second: Any) -> float:
-    """Intersection over union of two masks.
-
-    Pixel by pixel when both lie on the same grid. On different grids — a mask drawn on a
-    resized copy of the image, an import — no pixel matches another, and pycocotools answers -1:
-    the masks' bounding boxes, each relative to its own grid, are compared instead.
-
-    An empty or unreadable mask overlaps nothing: 0.
-    """
-    read_first, read_second = _read(first), _read(second)
-    if read_first is None or read_second is None:
-        return 0.0
-    return _iou(read_first, read_second)
-
-
-def covered(mask: Any, name: str, protected: Sequence[tuple[Any, str]], threshold: float) -> bool:
-    """Whether a person's mask already says what this model's mask says.
-
-    The rule detection follows for boxes (`boxes.covered`), on masks.
-
-    Args:
-        mask: The model's mask.
-        name: The class of the object it names.
-        protected: The masks it must not contradict, with the class of their object — empty for
-            an object without one, which stands for any class.
-        threshold: The intersection over union from which a mask covers the model's.
-    """
-    read = _read(mask)
-    if read is None:
-        return False
-    for other, other_class in protected:
-        if other_class and other_class.casefold() != (name or "").casefold():
-            continue
-        read_other = _read(other)
-        if read_other is not None and _iou(read, read_other) >= threshold:
-            return True
-    return False
-
-
-def _iou(first: _Read, second: _Read) -> float:
-    """Intersection over union of two masks already read."""
-    if first.area == 0 or second.area == 0:
-        return 0.0
-    if (first.height, first.width) == (second.height, second.width):
-        return float(mask_api.iou([first.rle], [second.rle], _NOT_A_CROWD)[0][0])
-    return iou(_normalized_bounds(first), _normalized_bounds(second))
-
-
-def _normalized_bounds(read: _Read) -> Box:
-    """A mask's bounding box as corners relative to its own grid."""
+    if read is None or read.area == 0:
+        return None
     x, y, width, height = (float(value) for value in mask_api.toBbox(read.rle))
     return x / read.width, y / read.height, (x + width) / read.width, (y + height) / read.height
 

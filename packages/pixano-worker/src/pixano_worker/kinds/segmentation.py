@@ -13,19 +13,16 @@ chained by hand until workflows exist. An image without such a box is skipped; n
 about it.
 
 Each mask names the object of the box that prompted it: the object carries its box and its mask,
-and a person who fixes its class fixes both. Masks arrive pending review, and a rerun of the same
-model replaces only those still pending; another model's masks add to them.
-
-A person's work is never contradicted. An object that already holds a mask someone drew or
-accepted gets none, from any model; and a mask that mostly covers such a mask on another object,
-of the same class, is not written: the person has already said what is there.
+and a person who fixes its class fixes both. Masks arrive pending review, beside those the object
+holds already: a person's, another model's, or this model's own from an earlier job. A person compares
+what several models propose and chooses, or merges them; a job never does.
 """
 
 import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import httpx
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
@@ -33,14 +30,12 @@ from pixano_inference.schemas import SegmentationRequest
 from pydantic import Field
 
 from pixano.inference.types import TASK_TO_CAPABILITY, InferenceTask
-from pixano.schemas import label_field_of
 from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.utils.python import to_sql_list
 
 from ..reader import JobReader, MediaType
-from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity, is_a_persons_work
+from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity
 from .base import (
-    CONFIRM_MARKER,
     MODEL_TASK_MARKER,
     Chunk,
     JobKind,
@@ -60,7 +55,7 @@ from .inference import (
     quarantined_item,
     refusal_detail,
 )
-from .masks import covered, is_empty, is_readable, pixel_prompt
+from .masks import is_empty, is_readable, pixel_prompt
 
 
 log = logging.getLogger("pixano-worker")
@@ -71,9 +66,8 @@ log = logging.getLogger("pixano-worker")
 SEGMENTATION_TASK = InferenceTask.MASK_GENERATION
 SEGMENTATION_CAPABILITY = TASK_TO_CAPABILITY[SEGMENTATION_TASK]
 
-# The dataset slot masks are declared under, and the canonical tables this kind reads and writes.
+# The dataset slot masks are declared under, and the canonical table of the boxes that prompt them.
 MASK_SLOT = "mask"
-MASK_TABLE = canonical_table_name_for_slot(MASK_SLOT)
 BBOX_TABLE = canonical_table_name_for_slot("bbox")
 
 # One mask per box. Asked for several, SAM 2 answers three per box, and refuses any other count.
@@ -98,11 +92,9 @@ MAX_RETRIES = 10
 # chunk is replayed. Twice that here, so that the server's answer always arrives before the client
 # gives up on it.
 DEFAULT_REQUEST_TIMEOUT_S = 120.0
-# As detection's: a mask covering a person's by half or more says the same thing.
-DEFAULT_OVERLAP_THRESHOLD = 0.5
 
-# How many identifiers a filter names at most when reading the objects a chunk's boxes and masks
-# name: a long filter is slow to parse. A chunk of eight images rarely names more than a few dozen.
+# How many identifiers a filter names at most when reading the objects a chunk's boxes name: a long
+# filter is slow to parse. A chunk of eight images rarely names more than a few dozen.
 IDS_PER_READ = 1_000
 
 # Why an image goes to quarantine, as its record in the queue says it.
@@ -122,13 +114,6 @@ class SegmentationParams(JobParams):
         model: The model name as the inference declares it.
         media: The media types to run the model on. Only images can be sent today; another type
             refuses the whole job.
-        overlap_threshold: A mask whose overlap (intersection over union) with a mask a person
-            drew or accepted, on another object of the same class, reaches this value is not
-            written. At 1, only an exact duplicate is dropped.
-        replace_previous: Delete, before segmenting, every mask this kind wrote that is still
-            pending review, whatever its model. Without it, a rerun of the same model replaces its
-            own masks and another model's stay. Done once, at planning; the form asks for
-            confirmation. The boxes and their objects stay.
         chunk_size: Images per chunk — as many calls to the inference, one per image.
         max_retries: Short retries of a call that failed transiently, done by the inference
             client before handing back. Beyond that, the chunk is handed back to the queue.
@@ -141,14 +126,6 @@ class SegmentationParams(JobParams):
     # A plain default rather than a factory, so that pydantic publishes it and the form starts
     # from it. Pydantic copies a mutable default, so no instance shares the list.
     media: list[MediaType] = Field(default=["image"], min_length=1)
-    overlap_threshold: float = Field(default=DEFAULT_OVERLAP_THRESHOLD, gt=0, le=1)
-    replace_previous: bool = Field(
-        default=False,
-        json_schema_extra={
-            CONFIRM_MARKER: "This deletes every mask a segmentation job wrote on this dataset that is still "
-            "pending review, whatever its model, before segmenting again. The boxes and their objects stay."
-        },
-    )
     chunk_size: int = Field(default=DEFAULT_CHUNK_SIZE, ge=1, le=MAX_CHUNK_SIZE)
     max_retries: int = Field(default=DEFAULT_MAX_RETRIES, ge=0, le=MAX_RETRIES)
     request_timeout_s: float = Field(default=DEFAULT_REQUEST_TIMEOUT_S, gt=0)
@@ -173,12 +150,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
     source_type = MODEL_SOURCE
 
     #: How the engine runs the job, not what it computes: absent from the provenance.
-    params_not_in_provenance = JobKind.params_not_in_provenance | {
-        "request_timeout_s",
-        "max_retries",
-        # What the job did to the dataset before segmenting, not how a mask was found.
-        "replace_previous",
-    }
+    params_not_in_provenance = JobKind.params_not_in_provenance | {"request_timeout_s", "max_retries"}
 
     def __init__(self, inference_url: str = "", api_key: str = "") -> None:
         """Bind this kind to the inference server the worker knows."""
@@ -189,24 +161,18 @@ class SegmentationKind(JobKind[SegmentationParams]):
         return self.server.model_identity(params.model)
 
     def prepare(self, writer: JobWriter, params: SegmentationParams) -> None:
-        """Give the dataset a masks table if it has none, and clear the pending masks when asked.
+        """Give the dataset a masks table, if it has none.
 
-        A dataset built with boxes only has no table to hold masks; the job adds
-        the canonical one rather than refusing. Both steps are idempotent: the table is added
-        once, and a second clearing finds nothing left. Destructive only on the explicit
-        parameter, as the contract requires — and then only masks: the boxes and their objects
-        belong to whoever made them.
+        A dataset built with boxes only has no table to hold masks; the job adds the canonical one
+        rather than refusing.
         """
-        table = writer.ensure_table(MASK_SLOT)
-        if params.replace_previous:
-            writer.drop_pending(table, with_entities=False)
+        writer.ensure_table(MASK_SLOT)
 
     def plan(self, reader: JobReader, params: SegmentationParams) -> Iterable[Chunk]:
         """Split the chosen images into batches, after checking the job can run at all.
 
         A dataset without a masks table is not refused: `prepare` gives it one. A dataset where no
-        box could prompt a mask is, unless the job only clears the previous masks — then there is
-        nothing to segment, and clearing is still what was asked.
+        box could prompt a mask is.
 
         Raises:
             ValueError: A chosen media type cannot be processed, the dataset has no table of
@@ -217,7 +183,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
         for table in (BBOX_TABLE, ENTITY_TABLE):
             if table not in tables:
                 raise ValueError(f"this dataset has no '{table}' table to take the boxes to segment from")
-        if not params.replace_previous and not reader.count(BBOX_TABLE, "entity_id != ''"):
+        if not reader.count(BBOX_TABLE, "entity_id != ''"):
             raise ValueError(NO_BOX_TO_SEGMENT)
         self.server.require_served(params.model, SEGMENTATION_CAPABILITY)
         yield from media_chunks(reader, params.media, params.chunk_size)
@@ -226,11 +192,10 @@ class SegmentationKind(JobKind[SegmentationParams]):
         """Segment the boxes of each image of a batch, and return the masks, with the fate of each image.
 
         One call per image, with all its boxes: the model encodes the image once and answers each
-        box from that. An image without a box to segment — none, or only objects a person already
-        outlined — is **skipped**, with no call. One that cannot be found, whose size cannot be
-        known — its boxes could not be placed in pixels — or that the inference refuses goes to
-        **quarantine**, its record in the detail; so does one whose answer does not fit it: not
-        one mask per box, or masks of another size than the image.
+        box from that. An image without a box to segment is **skipped**, with no call. One that
+        cannot be found, whose size cannot be known — its boxes could not be placed in pixels — or
+        that the inference refuses goes to **quarantine**, its record in the detail; so does one
+        whose answer does not fit it: not one mask per box, or masks of another size than the image.
         Otherwise it is **produced**, even when every mask came back empty.
 
         Raises:
@@ -242,25 +207,20 @@ class SegmentationKind(JobKind[SegmentationParams]):
         found = chunk_media(reader, table, payload["view_ids"])
         quarantined = found.quarantined
         view_ids = [view.id for view, _ in found.media]
-        boxes, _ = _prompting_boxes(reader.read, view_ids)
-        outlined = (
-            _persons_masks(reader.read, view_ids) if MASK_TABLE in reader.dataset.info.tables else defaultdict(list)
-        )
-        skipped: list[dict[str, Any]] = []
+        boxes = _prompting_boxes(reader, view_ids)
+        skipped = 0
         calls: list[tuple[Any, str, tuple[int, int], list[tuple[Any, list[int]]]]] = []
         for view, reference in found.media:
-            held = {mask.entity_id for mask in outlined[view.id]}
-            to_segment = [box for box in boxes[view.id] if box.entity_id not in held]
-            if not to_segment:
-                skipped.append({"view_id": view.id, "record_id": view.record_id})
+            if not boxes[view.id]:
+                skipped += 1
                 continue
             size = reader.image_size(table, view)
             if size is None:
                 quarantined.append(quarantined_item(view.id, IMAGE_SIZE_UNKNOWN, view.record_id))
                 continue
-            prompts = [(box, corners) for box in to_segment if (corners := pixel_prompt(box, *size)) is not None]
+            prompts = [(box, corners) for box in boxes[view.id] if (corners := pixel_prompt(box, *size)) is not None]
             if not prompts:
-                skipped.append({"view_id": view.id, "record_id": view.record_id})
+                skipped += 1
                 continue
             calls.append((view, reference, size, prompts))
         read_s = time.perf_counter() - started
@@ -294,21 +254,13 @@ class SegmentationKind(JobKind[SegmentationParams]):
                     {
                         "view_id": view.id,
                         "record_id": view.record_id,
-                        "width": width,
-                        "height": height,
-                        # An empty mask outlines nothing: there is nothing to review, so nothing
-                        # to write.
-                        "masks": [
-                            {
-                                "box_id": box.id,
-                                "entity_id": box.entity_id,
-                                "prompt": corners,
-                                "size": list(mask.size),
-                                "counts": _text(mask.counts),
-                            }
-                            for (box, corners), mask in zip(prompts, masks, strict=True)
+                        # Each under the box that prompted it. An empty mask outlines nothing: there is
+                        # nothing to review, so nothing to write.
+                        "masks": {
+                            box.id: {"entity_id": box.entity_id, "size": list(mask.size), "counts": _text(mask.counts)}
+                            for (box, _), mask in zip(prompts, masks, strict=True)
                             if not is_empty(mask)
-                        ],
+                        },
                     }
                 )
             inference_s = time.perf_counter() - started
@@ -337,94 +289,36 @@ class SegmentationKind(JobKind[SegmentationParams]):
         """What `process` observed for each image."""
         return Outcome(
             produced=len(result["media"]),
-            skipped=len(result["skipped"]),
+            skipped=result["skipped"],
             quarantined=[QuarantinedItem.model_validate(item) for item in result["quarantined"]],
         )
 
     def write(
         self, writer: JobWriter, result: dict[str, Any], payload: dict[str, Any], params: SegmentationParams
     ) -> None:
-        """Write each image's masks on their objects, replacing what the same model wrote there.
-
-        The boxes and the masks a person made are read again first: `process` ran outside the
-        write lock. A mask whose box is gone (deleted, or rejected, which deletes it), moved, or
-        now names another object or one that is gone is dropped — it outlines what the box no
-        longer says. So is a mask on an object a person outlined meanwhile, or over a person's
-        mask of the same class. This sees what this worker wrote meanwhile — a detection rerun of
-        the same dataset; a review saved through the application during the job may go unseen,
-        which is why reviews wait for the job's end (backend-processing §18).
-
-        Every image the chunk read is replaced, the skipped ones with no mask: the pending mask of
-        an image whose only box a person deleted (or rejected) since goes with it.
-        """
+        """Write each image's masks on the objects of their boxes, beside the masks the dataset holds."""
         started = time.perf_counter()
         # Again here and not only at planning: a worker whose dataset was opened before the table
         # was added holds metadata without it.
         table = writer.ensure_table(MASK_SLOT)
         schema = writer.table_schema(table)
         provenance = writer.provenance()
-        field = label_field_of(writer.table_schema(ENTITY_TABLE))
-        view_ids = [medium["view_id"] for medium in result["media"]] + [view["view_id"] for view in result["skipped"]]
-        boxes, entities = _prompting_boxes(writer.read, view_ids)
-        outlined = _persons_masks(writer.read, view_ids)
-        entities.update(
-            _read_by_ids(
-                writer.read,
-                ENTITY_TABLE,
-                {mask.entity_id for on_view in outlined.values() for mask in on_view} - entities.keys(),
-            )
-        )
-
-        def class_of(entity_id: str) -> str:
-            entity = entities.get(entity_id)
-            return str(getattr(entity, field, "") or "") if entity is not None and field is not None else ""
-
-        written = changed = left = 0
+        written = 0
         for medium in result["media"]:
-            current = {box.id: box for box in boxes[medium["view_id"]]}
-            persons = outlined[medium["view_id"]]
-            held = {mask.entity_id for mask in persons}
-            protected = [(mask, class_of(mask.entity_id)) for mask in persons]
-            rows = []
-            for mask in medium["masks"]:
-                box = current.get(mask["box_id"])
-                if (
-                    box is None
-                    or box.entity_id != mask["entity_id"]
-                    or pixel_prompt(box, medium["width"], medium["height"]) != mask["prompt"]
-                ):
-                    changed += 1
-                    continue
-                if box.entity_id in held or covered(
-                    mask, class_of(box.entity_id), protected, params.overlap_threshold
-                ):
-                    left += 1
-                    continue
-                rows.append(
-                    schema(
-                        id="",
-                        record_id=medium["record_id"],
-                        view_id=medium["view_id"],
-                        entity_id=box.entity_id,
-                        size=mask["size"],
-                        counts=mask["counts"],
-                        **provenance,
-                    )
-                )
-            written += len(writer.replace(table, medium["view_id"], rows))
-        for view in result["skipped"]:
-            writer.replace(table, view["view_id"], [])
+            rows = [
+                schema(id="", record_id=medium["record_id"], view_id=medium["view_id"], **mask, **provenance)
+                for mask in medium["masks"].values()
+            ]
+            # Ranked by box: when the chunk runs again, a person may have drawn, moved or deleted some.
+            written += len(writer.add(table, medium["view_id"], rows, ranks=list(medium["masks"])))
         phases = result.get("phases_s", {})
         log.info(
-            "job %s: phases read %.3f s, inference %.3f s, write %.3f s "
-            "(%d mask(s), %d left to a person's mask, %d whose box changed)",
+            "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d mask(s))",
             writer.job_id,
             phases.get("read", 0.0),
             phases.get("inference", 0.0),
             time.perf_counter() - started,
             written,
-            left,
-            changed,
         )
 
     @staticmethod
@@ -474,43 +368,26 @@ def _text(counts: bytes | str) -> str:
     return counts.decode() if isinstance(counts, (bytes, bytearray)) else str(counts)
 
 
-def _prompting_boxes(
-    read: Callable[[str, str], list[Any]], view_ids: Sequence[str]
-) -> tuple[defaultdict[str, list[Any]], dict[str, Any]]:
-    """The boxes that prompt a mask on each view, by identifier, with the objects they name.
+def _prompting_boxes(reader: JobReader, view_ids: Sequence[str]) -> defaultdict[str, list[Any]]:
+    """The boxes that prompt a mask on each view.
 
     A box prompts when it names an object that exists, whoever made it: a person's, or a model's,
-    pending or accepted. Sorted by identifier, so that the masks of a rerun take the same ranks.
-    """
-    by_view: defaultdict[str, list[Any]] = defaultdict(list)
-    if not view_ids:
-        return by_view, {}
-    boxes = [box for box in read(BBOX_TABLE, f"view_id IN {to_sql_list(list(view_ids))}") if box.entity_id]
-    entities = _read_by_ids(read, ENTITY_TABLE, {box.entity_id for box in boxes})
-    for box in sorted(boxes, key=lambda box: box.id):
-        if box.entity_id in entities:
-            by_view[box.view_id].append(box)
-    return by_view, entities
-
-
-def _persons_masks(read: Callable[[str, str], list[Any]], view_ids: Sequence[str]) -> defaultdict[str, list[Any]]:
-    """The masks a person drew or accepted on each view, whatever their model.
-
-    A model's mask nobody reviewed is no one's word: another model's pending mask never keeps
-    this one from proposing its own.
+    pending or accepted. Sorted by identifier, so that a chunk run again on the same boxes asks the model
+    the same question.
     """
     by_view: defaultdict[str, list[Any]] = defaultdict(list)
     if not view_ids:
         return by_view
-    for mask in read(MASK_TABLE, f"view_id IN {to_sql_list(list(view_ids))}"):
-        if is_a_persons_work(mask):
-            by_view[mask.view_id].append(mask)
+    boxes = [box for box in reader.read(BBOX_TABLE, f"view_id IN {to_sql_list(list(view_ids))}") if box.entity_id]
+    existing = {
+        entity.id
+        for batch in _batched({box.entity_id for box in boxes})
+        for entity in reader.read(ENTITY_TABLE, f"id IN {to_sql_list(batch)}")
+    }
+    for box in sorted(boxes, key=lambda box: box.id):
+        if box.entity_id in existing:
+            by_view[box.view_id].append(box)
     return by_view
-
-
-def _read_by_ids(read: Callable[[str, str], list[Any]], table: str, ids: Iterable[str]) -> dict[str, Any]:
-    """Rows of a table by identifier, a bounded number per filter."""
-    return {row.id: row for batch in _batched(ids) for row in read(table, f"id IN {to_sql_list(batch)}")}
 
 
 def _batched(ids: Iterable[str]) -> Iterator[list[str]]:

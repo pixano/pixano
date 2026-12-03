@@ -67,8 +67,8 @@ class LabelKind(JobKind[LabelParams]):
     def write(self, writer: JobWriter, result: dict[str, Any], payload: dict[str, Any], params: LabelParams) -> None:
         """Write one classification per record.
 
-        One key per record, unlike the fake kind which uses one per chunk: relabelling a single
-        record must not depend on the splitting that processed it the first time.
+        One key per record, unlike the fake kind which uses one per chunk: the label a record gets
+        must not depend on how the selection was split.
         """
         if not params.write_to:
             return
@@ -80,4 +80,4 @@ class LabelKind(JobKind[LabelParams]):
                 confidences=[1.0],
                 **writer.provenance(),
             )
-            writer.replace(params.write_to, key=record_id, rows=[row])
+            writer.add(params.write_to, key=record_id, rows=[row])

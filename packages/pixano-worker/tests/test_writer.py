@@ -4,23 +4,27 @@
 # License: CECILL-C
 # =====================================
 
-"""Tests of the idempotent writing of job results."""
+"""Tests of the writing of job results: a job only adds, and a chunk run again adds nothing twice."""
 
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from conftest import rows_of
 from pixano_worker.reader import JobReader
-from pixano_worker.writer import JobWriter, ModelIdentity, derive_id
+from pixano_worker.writer import JobWriter, ModelIdentity, derive_id, derive_row_id, is_a_persons_work
 
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
-from pixano.datasets.utils.errors import DatasetAccessError
+from pixano.datasets.utils.errors import DatasetAccessError, DatasetBusyError
+from pixano.utils.python import IDS_PER_QUERY
 
 
 class _Vector:
@@ -38,18 +42,8 @@ class _FakeRow:
         self.payload = payload
 
 
-def _matching(rows: dict[str, Any], ids: list[str] | None, where: str | None) -> list[Any]:
-    """The two reads the writer makes: by identifiers, or by the prefix filter of a cleanup."""
-    if ids is not None:
-        return [rows[i] for i in ids if i in rows]
-    prefix = re.fullmatch(r"id LIKE '([^']*)%'", where or "")
-    assert prefix is not None, f"unexpected filter in a test double: {where!r}"
-    return [row for row_id, row in rows.items() if row_id.startswith(prefix.group(1))]
-
-
 class _FakeDataset:
-    """An in-memory dataset, which behaves like LanceDB on the only two operations the writer
-    uses: upsert by identifier and deletion by identifiers."""
+    """An in-memory dataset, which behaves like LanceDB on the operations the writer uses."""
 
     def __init__(self) -> None:
         self.compactions: list[str] = []
@@ -58,18 +52,20 @@ class _FakeDataset:
         # The embeddings spaces, kept by the real description: the stand-in decides nothing of its own.
         self.spaces = EmbeddingSpaces()
 
-    def update_data(self, table_name: str, data: list[Any]) -> None:
+    def write_lock(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    def add_missing_data(self, table_name: str, data: list[Any]) -> list[Any]:
         table = self.tables.setdefault(table_name, {})
-        for row in data:
-            table[row.id] = row
+        missing = [row for row in data if row.id not in table]
+        table.update({row.id: row for row in missing})
+        return missing
 
     def delete_data(self, table_name: str, ids: list[str]) -> None:
-        table = self.tables.setdefault(table_name, {})
-        for row_id in ids:
-            table.pop(row_id, None)
+        raise NotImplementedError("only a statistics job deletes rows: those of objects that are gone")
 
-    def get_data(self, table_name: str, ids: list[str] | None = None, *, where: str | None = None) -> list[Any]:
-        return _matching(self.tables.get(table_name, {}), ids, where)
+    def get_data(self, table_name: str, *, where: str) -> list[Any]:
+        raise NotImplementedError("these rows name no object for the writer to look for")
 
     def open_table(self, name: str) -> Any:
         self.compactions.append(name)
@@ -104,7 +100,7 @@ class _FakeDataset:
         elif checkpoint and not space.checkpoint:
             self.spaces = self.spaces.with_checkpoint(space, checkpoint)
             space = self.spaces.get(space.id) or space
-        self.update_data(space.table, [_Vector(**row) for row in rows])
+        self.tables.setdefault(space.table, {}).update({row["id"]: _Vector(**row) for row in rows})
         return space.as_document()
 
     def empty_model_record_embeddings(
@@ -135,11 +131,9 @@ class _FakeDataset:
         self.tables.setdefault(table_name, {})
         return table_name
 
-    def checksum(self, table_name: str) -> str:
-        """A fingerprint of the content, insensitive to the write order."""
-        table = self.tables.get(table_name, {})
-        material = json.dumps(sorted((row_id, row.payload) for row_id, row in table.items()))
-        return hashlib.sha256(material.encode()).hexdigest()
+    def payloads(self, table_name: str) -> list[str]:
+        """What a table's rows hold, whatever the order they were written in."""
+        return sorted(row.payload for row in self.tables.get(table_name, {}).values())
 
 
 def _space(dataset: Any, model: str) -> dict[str, Any]:
@@ -205,124 +199,95 @@ def _writer(dataset: _FakeDataset, job_id: str = "job-1") -> JobWriter:
     return JobWriter(lambda: dataset, kind="fake", job_id=job_id)
 
 
-class TestDeriveId:
-    """Identity comes from the work, not from the execution that produced it."""
+class TestIdentifiers:
+    def test_an_embedding_keeps_the_identifier_it_is_stored_under(self) -> None:
+        """Datasets hold vectors under these: derived otherwise, every one would be written a second time."""
+        assert derive_id("embeddings", "v-r1") == "e74597c7ec10038e-0"
+        assert derive_id("embeddings", "img-0") == "8fc3820114f4ec86-0"
 
-    def test_is_stable_across_calls(self) -> None:
-        assert derive_id("fake", "item-1", 0) == derive_id("fake", "item-1", 0)
+    def test_a_row_run_again_keeps_its_identifier(self) -> None:
+        assert derive_row_id("job-1", "img-1", 0) == derive_row_id("job-1", "img-1", 0)
 
-    def test_separates_outputs_of_one_key(self) -> None:
-        assert derive_id("fake", "item-1", 0) != derive_id("fake", "item-1", 1)
+    @pytest.mark.parametrize(
+        "other", [("job-2", "img-1", 0), ("job-1", "img-2", 0), ("job-1", "img-1", 1)], ids=["job", "key", "rank"]
+    )
+    def test_another_job_key_or_rank_is_another_row(self, other: tuple[str, str, int]) -> None:
+        assert derive_row_id("job-1", "img-1", 0) != derive_row_id(*other)
 
-    def test_separates_keys(self) -> None:
-        assert derive_id("fake", "item-1", 0) != derive_id("fake", "item-2", 0)
+    def test_an_identifier_given_as_a_rank_is_digested(self) -> None:
+        """A mask's box, which an import may have given any character, and any length."""
+        box_id = "l'été/☀ \n" * 100
 
-    def test_separates_kinds(self) -> None:
-        """Two processings on the same item must not overwrite each other."""
-        assert derive_id("fake", "item-1", 0) != derive_id("embeddings", "item-1", 0)
+        row_id = derive_row_id("job-1", "img-1", box_id)
 
-    def test_does_not_depend_on_the_job(self) -> None:
-        """The central property: resubmitting replaces instead of duplicating.
-
-        An identifier that carried the job would produce new rows on every submission, and
-        the same processing rerun would double the dataset's content.
-        """
-        first = _writer(_FakeDataset(), job_id="job-1").ids_for("item-1", 3)
-        second = _writer(_FakeDataset(), job_id="job-2").ids_for("item-1", 3)
-
-        assert first == second
+        assert re.fullmatch("[0-9a-f]{16}-[0-9a-f]{16}", row_id)
+        assert row_id != derive_row_id("job-1", "img-1", f"{box_id}2")
 
 
-class TestReplay:
-    """The same job run twice."""
+class TestAdding:
+    """The same chunk run twice, and the jobs after it."""
 
-    def test_a_second_run_changes_nothing(self, dataset: _FakeDataset) -> None:
-        rows = lambda: [_FakeRow("a"), _FakeRow("b"), _FakeRow("c")]  # noqa: E731
+    def test_a_chunk_run_again_adds_nothing(self, dataset: _FakeDataset) -> None:
+        first = _writer(dataset).add("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
 
-        _writer(dataset).replace("toy", "item-1", rows())
-        first = (len(dataset.tables["toy"]), dataset.checksum("toy"))
-        _writer(dataset).replace("toy", "item-1", rows())
+        again = _writer(dataset).add("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
 
-        assert (len(dataset.tables["toy"]), dataset.checksum("toy")) == first
+        assert (len(first), again) == (2, [])
+        assert dataset.payloads("toy") == ["a", "b"]
 
-    def test_a_different_job_does_not_duplicate(self, dataset: _FakeDataset) -> None:
-        """A resubmission is a different job, and must not double the content."""
-        _writer(dataset, "job-1").replace("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
-        before = dataset.checksum("toy")
+    def test_a_row_an_earlier_attempt_wrote_is_not_written_over(self, dataset: _FakeDataset) -> None:
+        (written,) = _writer(dataset).add("toy", "item-1", [_FakeRow("a")])
+        dataset.tables["toy"][written].payload = "a, as a person left it"
 
-        _writer(dataset, "job-2").replace("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
+        _writer(dataset).add("toy", "item-1", [_FakeRow("a")])
 
-        assert len(dataset.tables["toy"]) == 2
-        assert dataset.checksum("toy") == before
+        assert dataset.payloads("toy") == ["a, as a person left it"]
 
-    def test_a_changed_result_replaces_the_old_one(self, dataset: _FakeDataset) -> None:
-        _writer(dataset).replace("toy", "item-1", [_FakeRow("before")])
+    def test_another_job_adds_beside(self, dataset: _FakeDataset) -> None:
+        """Even of the same kind: a person compares what both found."""
+        _writer(dataset, "job-1").add("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
 
-        _writer(dataset).replace("toy", "item-1", [_FakeRow("after")])
+        _writer(dataset, "job-2").add("toy", "item-1", [_FakeRow("a")])
 
-        assert [row.payload for row in dataset.tables["toy"].values()] == ["after"]
+        assert dataset.payloads("toy") == ["a", "a", "b"]
 
-    def test_a_shorter_result_leaves_nothing_behind(self, dataset: _FakeDataset) -> None:
-        """The case that plain replacement does not cover.
+    def test_a_job_that_finds_nothing_leaves_what_the_others_found(self, dataset: _FakeDataset) -> None:
+        _writer(dataset, "job-1").add("toy", "item-1", [_FakeRow("a")])
 
-        A model that detected five objects and now sees only two would leave three orphan
-        rows that nothing would ever clean up.
-        """
-        _writer(dataset).replace("toy", "item-1", [_FakeRow(str(n)) for n in range(5)])
+        assert _writer(dataset, "job-2").add("toy", "item-1", []) == []
 
-        _writer(dataset).replace("toy", "item-1", [_FakeRow("0"), _FakeRow("1")])
+        assert dataset.payloads("toy") == ["a"]
 
-        assert len(dataset.tables["toy"]) == 2
+    def test_finding_nothing_takes_no_lock(self, dataset: _FakeDataset, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The dataset's lock never waits: taken for nothing, it would refuse the chunk during a person's save."""
 
-    def test_a_result_that_shrinks_by_more_than_a_window_leaves_nothing_behind(self, dataset: _FakeDataset) -> None:
-        """The cleanup probed 32 ranks; a hundred boxes going to twenty kept 48."""
-        _writer(dataset).replace("toy", "item-1", [_FakeRow(str(n)) for n in range(100)])
+        def taken() -> AbstractContextManager[None]:
+            raise AssertionError("the dataset's lock was taken with nothing to write")
 
-        _writer(dataset).replace("toy", "item-1", [_FakeRow(str(n)) for n in range(20)])
+        monkeypatch.setattr(dataset, "write_lock", taken)
 
-        assert len(dataset.tables["toy"]) == 20
+        assert _writer(dataset).add("toy", "item-1", []) == []
 
-    def test_another_model_adds_and_the_same_model_replaces(self, dataset: _FakeDataset) -> None:
-        """The replacement is scoped by (kind, model, key)."""
-        yolo = JobWriter(lambda: dataset, "detection", "job-1", model=ModelIdentity("yolo"))
-        detr = JobWriter(lambda: dataset, "detection", "job-2", model=ModelIdentity("detr"))
-        yolo.replace("toy", "item-1", [_FakeRow(str(n)) for n in range(5)])
-        detr.replace("toy", "item-1", [_FakeRow(str(n)) for n in range(3)])
-        assert len(dataset.tables["toy"]) == 8, "two models, two sets of rows"
 
-        JobWriter(lambda: dataset, "detection", "job-3", model=ModelIdentity("yolo")).replace(
-            "toy", "item-1", [_FakeRow("0"), _FakeRow("1")]
-        )
+@pytest.mark.parametrize(
+    ("source_type", "review_status", "a_persons"),
+    [
+        ("human", "", True),
+        ("ground_truth", "", True),
+        ("other", "", True),
+        ("", "", True),
+        ("model", "accepted", True),
+        ("model", "pending", False),
+        ("model", "", False),
+    ],
+)
+def test_a_persons_work_is_what_no_model_made_or_a_person_accepted(
+    source_type: str, review_status: str, a_persons: bool
+) -> None:
+    """What a track follows when it is not told what to, and what prompts it first."""
+    row = SimpleNamespace(source_type=source_type, review_status=review_status)
 
-        assert len(dataset.tables["toy"]) == 5, "yolo replaced its five by two, detr's three are untouched"
-
-    def test_a_row_without_a_rank_under_the_prefix_is_left_alone(self, dataset: _FakeDataset) -> None:
-        """Written by hand under a derived prefix: skipped, never a failure of every attempt."""
-        writer = JobWriter(lambda: dataset, "fake", "j")
-        stray_id = writer.ids_for("item-1", 1)[0].rsplit("-", 1)[0] + "-by-hand"
-        dataset.tables.setdefault("toy", {})[stray_id] = _FakeRow("stray")
-        dataset.tables["toy"][stray_id].id = stray_id
-
-        writer.replace("toy", "item-1", [_FakeRow("a")])
-
-        assert stray_id in dataset.tables["toy"]
-
-    def test_an_empty_result_clears_the_key(self, dataset: _FakeDataset) -> None:
-        _writer(dataset).replace("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
-
-        _writer(dataset).replace("toy", "item-1", [])
-
-        assert dataset.tables["toy"] == {}
-
-    def test_other_keys_are_untouched(self, dataset: _FakeDataset) -> None:
-        """Cleanup is scoped to the key: erasing one item's outputs must not touch those of
-        another, nor those of another chunk of the same job."""
-        _writer(dataset).replace("toy", "item-1", [_FakeRow("a"), _FakeRow("b")])
-        _writer(dataset).replace("toy", "item-2", [_FakeRow("c")])
-
-        _writer(dataset).replace("toy", "item-1", [])
-
-        assert [row.payload for row in dataset.tables["toy"].values()] == ["c"]
+    assert is_a_persons_work(row) is a_persons
 
 
 class TestProvenance:
@@ -373,7 +338,7 @@ class TestProvenance:
 class TestAgainstRealLance:
     """The previous tests go through a stand-in; these write into a real LanceDB.
 
-    The stand-in reproduces the two operations the writer uses, but not Pixano's integrity
+    The stand-in reproduces the operations the writer uses, but not Pixano's integrity
     checks — and those are what revealed that a job output cannot invent the records it
     attaches to.
     """
@@ -417,122 +382,14 @@ class TestAgainstRealLance:
 
         assert self._fingerprint(toy) == first
 
-    def test_a_shrinking_output_is_cleaned_exactly_by_the_real_store(self, toy) -> None:
-        """The prefix filter must be one LanceDB understands: `id LIKE 'prefix-%'`."""
-        from pixano.schemas.annotations.classification import Classification
-
-        writer = JobWriter(lambda: toy, "detection", "job-1", "model", model=ModelIdentity("yolo"))
-
-        def boxes(count: int) -> list[Classification]:
-            return [
-                Classification(id="", record_id="task-0", labels=["x"], confidences=[1.0], **writer.provenance())
-                for _ in range(count)
-            ]
-
-        writer.replace("classifications", "task-0", boxes(100))
-        assert len(toy.get_data("classifications", limit=None)) == 100
-
-        writer.replace("classifications", "task-0", boxes(20))
-
-        assert len(toy.get_data("classifications", limit=None)) == 20
-
-    def test_a_model_output_arrives_pending_and_an_accepted_row_survives_a_rerun(self, toy) -> None:
-        """A rerun replaces what is still pending, never what a person accepted."""
-        from pixano.schemas.annotations.classification import Classification
-
-        writer = JobWriter(lambda: toy, "detection", "job-1", "model", model=ModelIdentity("yolo"))
-
-        def boxes(labels: list[str]) -> list[Classification]:
-            return [
-                Classification(id="", record_id="task-0", labels=[label], confidences=[1.0], **writer.provenance())
-                for label in labels
-            ]
-
-        first = writer.replace("classifications", "task-0", boxes(["cat", "dog", "cow"]))
-        assert {row.review_status for row in toy.get_data("classifications", limit=None)} == {"pending"}
-
-        # A person accepts the second box; the two others stay pending.
-        accepted = toy.get_data("classifications", ids=[first[1]])[0]
-        accepted.review_status = "accepted"
-        toy.update_data("classifications", [accepted])
-
-        writer.replace("classifications", "task-0", boxes(["horse"]))
-
-        rows = {row.labels[0]: row.review_status for row in toy.get_data("classifications", limit=None)}
-        assert rows == {"dog": "accepted", "horse": "pending"}
-
-    @staticmethod
-    def _review(toy, row_id: str, status: str) -> None:
-        row = toy.get_data("classifications", ids=[row_id])[0]
-        row.review_status = status
-        toy.update_data("classifications", [row])
-
-    def _detections(self, toy):
-        from pixano.schemas.annotations.classification import Classification
-
-        writer = JobWriter(lambda: toy, "detection", "job-1", "model", model=ModelIdentity("yolo"))
-
-        def run(labels: list[str]) -> list[str]:
-            rows = [
-                Classification(id="", record_id="task-0", labels=[label], confidences=[1.0], **writer.provenance())
-                for label in labels
-            ]
-            return writer.replace("classifications", "task-0", rows)
-
-        return run
-
-    def _statuses(self, toy) -> dict[str, tuple[str, str]]:
-        return {row.id: (row.labels[0], row.review_status) for row in toy.get_data("classifications", limit=None)}
-
-    def test_an_accepted_row_is_frozen(self, toy) -> None:
-        run = self._detections(toy)
-        first = run(["cat", "dog"])
-        self._review(toy, first[0], "accepted")
-
-        run([])
-
-        assert self._statuses(toy) == {first[0]: ("cat", "accepted")}
-
-    def test_a_model_row_stored_without_a_status_is_replaced(self, toy) -> None:
-        """Re-imported from JSONL, whose grammar carries no status: nobody reviewed it, as the
-        application reads it (`NOT_REVIEWED_STATUSES`), so a rerun replaces it like a pending one."""
-        run = self._detections(toy)
-        first = run(["cat", "dog"])
-        self._review(toy, first[0], "")
-
-        written = run(["cow"])
-
-        assert self._statuses(toy) == {written[0]: ("cow", "pending")}
-
-    def test_new_rows_skip_the_ranks_accepted_rows_hold(self, toy) -> None:
-        """A frozen rank 0 and more new rows than frozen ones: the new rows go around it."""
-        run = self._detections(toy)
-        first = run(["cat"])
-        self._review(toy, first[0], "accepted")
-
-        written = run(["a", "b", "c"])
-
-        assert first[0] not in written
-        assert sorted(label for label, _ in self._statuses(toy).values()) == ["a", "b", "c", "cat"]
-
-    def test_rerunning_with_frozen_rows_is_idempotent(self, toy) -> None:
-        run = self._detections(toy)
-        first = run(["cat", "dog", "cow"])
-        self._review(toy, first[1], "accepted")
-        run(["x", "y"])
-        once = self._statuses(toy)
-
-        run(["x", "y"])
-
-        assert self._statuses(toy) == once
-
-    def test_resubmitting_does_not_duplicate(self, toy) -> None:
+    def test_another_job_writes_rows_of_its_own(self, toy) -> None:
         self._run(toy, "job-1", 60)
-        first = self._fingerprint(toy)
 
         self._run(toy, "job-2", 60)
 
-        assert self._fingerprint(toy) == first
+        rows = toy.get_data("classifications", limit=None)
+        jobs = [json.loads(row.source_metadata)["job_id"] for row in rows]
+        assert (jobs.count("job-1"), jobs.count("job-2"), len({row.id for row in rows})) == (60, 60, 120)
 
     def test_every_row_says_where_it_came_from(self, toy) -> None:
         self._run(toy, "job-1", 20)
@@ -586,18 +443,13 @@ MASK_COUNTS = b"24"
 
 
 class TestDetectedObjects:
-    """A detected box comes with the object it names, in the entities table.
-
-    Other kinds annotate those objects — a mask on the object of the box that prompted it. Only a
-    person's work on an object holds it; a model's unreviewed rows go with it when the detection
-    rewrites or sweeps it.
-    """
+    """A detected box comes with the object it names, in the entities table."""
 
     @pytest.fixture
     def scene(self, tmp_path):
         from pixano.datasets import Dataset
         from pixano.datasets.dataset_info import DatasetInfo
-        from pixano.schemas import BBox, CompressedRLE, Entity, EntityDynamicState, Image, Record, Tracklet
+        from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 
         dataset = Dataset.create(
             tmp_path / "scene",
@@ -606,10 +458,8 @@ class TestDetectedObjects:
                 name="Scene",
                 record=Record,
                 entity=Entity,
-                entity_dynamic_state=EntityDynamicState,
                 bbox=BBox,
                 mask=CompressedRLE,
-                tracklet=Tracklet,
                 views={"image": Image},
             ),
         )
@@ -617,10 +467,18 @@ class TestDetectedObjects:
         return dataset
 
     @staticmethod
-    def _detect(scene, classes: list[str], job_id: str = "job-1", covers: Any = None) -> list[str]:
+    def _as_a_person(scene):
+        """The dataset as the application opens it: an instance of its own, whose writes the worker's
+        handles do not see."""
+        from pixano.datasets import Dataset
+
+        return Dataset(scene.path)
+
+    @staticmethod
+    def _detect(scene, classes: list[str], job_id: str = "job-1", model: str = "yolo") -> list[str]:
         from pixano.schemas import BBox
 
-        writer = JobWriter(lambda: scene, "detection", job_id, "model", model=ModelIdentity("yolo"))
+        writer = JobWriter(lambda: scene, "detection", job_id, "model", model=ModelIdentity(model))
         field = writer.ensure_label_field()
         boxes = [
             BBox(
@@ -635,19 +493,36 @@ class TestDetectedObjects:
             for _ in classes
         ]
         entities = [writer.table_schema("entities")(id="", record_id="r1", **{field: name}) for name in classes]
-        return writer.replace("bboxes", "v1", boxes, entities, covers)
+        return writer.add("bboxes", "v1", boxes, entities)
 
     @staticmethod
-    def _objects(scene) -> dict[str, tuple[str, str]]:
+    def _segment(scene, entity_ids: list[str]) -> list[str]:
+        """What a segmentation writes: one mask per detected box, ranked by the box, which shares its object's id."""
+        writer = JobWriter(lambda: scene, "segmentation", "job-seg", "model", model=ModelIdentity("sam"))
+        schema = writer.table_schema("masks")
+        masks = [
+            schema(
+                id="",
+                record_id="r1",
+                view_id="v1",
+                entity_id=entity_id,
+                size=MASK_SIZE,
+                counts=MASK_COUNTS,
+                **writer.provenance(),
+            )
+            for entity_id in entity_ids
+        ]
+        return writer.add("masks", "v1", masks, ranks=entity_ids)
+
+    def _objects(self, scene) -> dict[str, tuple[str, str]]:
         """Each box's class, through the entity it points to, and its review status."""
-        entities = {entity.id: entity.category for entity in scene.get_data("entities", limit=None)}
-        return {box.id: (entities[box.entity_id], box.review_status) for box in scene.get_data("bboxes", limit=None)}
+        stored = self._as_a_person(scene)
+        entities = {entity.id: entity.category for entity in stored.get_data("entities", limit=None)}
+        return {box.id: (entities[box.entity_id], box.review_status) for box in stored.get_data("bboxes", limit=None)}
 
-    @staticmethod
-    def _review(scene, box_id: str, status: str) -> None:
-        box = scene.get_data("bboxes", ids=[box_id])[0]
-        box.review_status = status
-        scene.update_data("bboxes", [box])
+    def _masks(self, scene) -> list[str]:
+        """The object of each mask."""
+        return sorted(mask.entity_id for mask in self._as_a_person(scene).get_data("masks", limit=None))
 
     def test_a_dataset_whose_entities_hold_no_class_gains_one(self, scene) -> None:
         """nuScenes, a dataset imported with boxes only: entities are bare identifiers until a detection names them."""
@@ -664,497 +539,117 @@ class TestDetectedObjects:
 
         assert self._objects(scene) == {written[0]: ("cat", "pending"), written[1]: ("dog", "pending")}
 
-    def test_a_rerun_leaves_no_orphan_entity(self, scene) -> None:
-        self._detect(scene, ["cat", "dog", "cow"])
-
-        self._detect(scene, ["horse"])
-
-        assert len(scene.get_data("entities", limit=None)) == 1
-        assert list(self._objects(scene).values()) == [("horse", "pending")]
-
-    def test_the_entity_of_a_reviewed_box_stays_with_it(self, scene) -> None:
-        first = self._detect(scene, ["cat", "dog"])
-        self._review(scene, first[1], "accepted")
-
-        self._detect(scene, [])
-
-        assert self._objects(scene) == {first[1]: ("dog", "accepted")}
-        assert [entity.id for entity in scene.get_data("entities", limit=None)] == [first[1]]
-
-    def test_rerunning_is_idempotent(self, scene) -> None:
-        first = self._detect(scene, ["cat", "dog"])
-        self._review(scene, first[0], "accepted")
-        self._detect(scene, ["x", "y"])
-        once = self._objects(scene)
-
-        self._detect(scene, ["x", "y"], job_id="job-2")
-
-        assert self._objects(scene) == once
-        assert len(scene.get_data("entities", limit=None)) == len(once)
-
-    def test_entities_left_by_a_crash_are_swept_by_the_next_attempt(self, scene) -> None:
-        """The stale boxes were deleted, the worker died before
-        their entities, and the next attempt, looking in bboxes only, never found them."""
-        first = self._detect(scene, ["car", "dog", "cow"])
-        scene.delete_data("bboxes", first[1:])
-
-        self._detect(scene, ["car"])
-
-        assert [entity.id for entity in scene.get_data("entities", limit=None)] == [first[0]]
-
-    def test_dropping_the_pending_rows_keeps_what_a_person_accepted(self, scene) -> None:
-        """Clearing a kind's previous proposals: what is still pending goes, whatever model wrote it."""
-        first = self._detect(scene, ["cat", "dog"])
-        self._review(scene, first[0], "accepted")
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("other"))
-
-        dropped = writer.drop_pending("bboxes", with_entities=True)
-
-        assert dropped == 1
-        assert self._objects(scene) == {first[0]: ("cat", "accepted")}
-        assert len(scene.get_data("entities", limit=None)) == 1
-
-    def test_dropping_clears_a_model_row_stored_without_a_status(self, scene) -> None:
-        """A model's row re-imported from JSONL comes back without a status (the grammar carries
-        none). Nobody reviewed it, as the application reads it: left behind, the record would end
-        with the old model's boxes and the new one's, all pending."""
-        first = self._detect(scene, ["cat", "dog"])
-        for box_id in first:
-            self._review(scene, box_id, "")
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("other"))
-
-        assert writer.drop_pending("bboxes", with_entities=True) == len(first)
-        assert self._objects(scene) == {}
-        assert scene.get_data("entities", limit=None) == []
-
-    @pytest.mark.parametrize("source_type", ["human", "ground_truth"])
-    def test_dropping_leaves_a_row_no_model_produced_under_the_kind_name(self, scene, source_type: str) -> None:
-        """Not reviewed covers the empty status, which every row no model produced carries too: only
-        the source keeps such a row out. Its name is free text, which an import's default source can
-        set to the kind's."""
-        from pixano.schemas import BBox
-
-        detected = self._detect(scene, ["cat"])
-        entity_schema = scene.info.tables["entities"]
-        scene.add_data("entities", [entity_schema(id="person-object", record_id="r1", category="person")])
-        scene.add_data(
-            "bboxes",
-            [
-                BBox(
-                    id="person-box",
-                    record_id="r1",
-                    view_id="v2",
-                    entity_id="person-object",
-                    coords=[0.5, 0.5, 0.1, 0.1],
-                    format="xywh",
-                    is_normalized=True,
-                    source_type=source_type,
-                    source_name="detection",
-                    review_status="",
-                )
-            ],
-        )
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("other"))
-
-        assert writer.drop_pending("bboxes", with_entities=True) == len(detected)
-        assert [box.id for box in scene.get_data("bboxes", limit=None)] == ["person-box"]
-        assert [entity.id for entity in scene.get_data("entities", limit=None)] == ["person-object"]
-
-    def test_dropping_leaves_another_kind_alone(self, scene) -> None:
-        self._detect(scene, ["cat"])
-        writer = JobWriter(lambda: scene, "segmentation", "job-2", "model", model=ModelIdentity("sam"))
-
-        assert writer.drop_pending("bboxes", with_entities=True) == 0
-        assert len(self._objects(scene)) == 1
-
-    def test_dropping_many_rows_names_them_in_bounded_batches(self, scene, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Clearing a dataset's pending boxes named all of them in one
-        filter — hundreds of thousands on a large dataset."""
-        import pixano_worker.writer as writer_module
-
-        monkeypatch.setattr(writer_module, "IDS_PER_QUERY", 2)
-        self._detect(scene, ["car", "dog", "cow", "cat", "bird"])
-        longest: list[int] = []
-        real_get, real_delete = scene.get_data, scene.delete_data
-
-        def get_data(table_name: str, ids: list[str] | None = None, **kwargs: Any) -> Any:
-            # The identifiers a filter names: those of its lists on an identifier column (id,
-            # entity_id, parent_id). The status list of `drop_pending` names statuses, not rows.
-            named_lists = re.findall(r"\b\w*id IN \(([^)]*)\)", kwargs.get("where") or "")
-            longest.append(len(ids) if ids is not None else sum(names.count("'") // 2 for names in named_lists))
-            return real_get(table_name, ids=ids, **kwargs)
-
-        def delete_data(table_name: str, ids: list[str]) -> Any:
-            longest.append(len(ids))
-            return real_delete(table_name, ids)
-
-        monkeypatch.setattr(scene, "get_data", get_data)
-        monkeypatch.setattr(scene, "delete_data", delete_data)
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("yolo"))
-
-        dropped = writer.drop_pending("bboxes", with_entities=True, covers=lambda _row, _entity: True)
-
-        assert dropped == 5
-        assert max(longest) <= 2
-        monkeypatch.undo()
-        assert scene.get_data("bboxes", limit=None) == [] and scene.get_data("entities", limit=None) == []
-
-    @staticmethod
-    def _about_dogs(_box: Any, entity: Any) -> bool:
-        return entity is not None and entity.category == "dog"
-
-    def test_a_write_replaces_only_the_rows_it_covers(self, scene) -> None:
-        """A detection asked for dogs finds none: the dog it found before goes, the car stays."""
-        first = self._detect(scene, ["car", "dog"])
-
-        self._detect(scene, [], covers=self._about_dogs)
-
-        assert self._objects(scene) == {first[0]: ("car", "pending")}
-
-    def test_a_covered_write_keeps_the_ranks_it_does_not_cover(self, scene) -> None:
-        """The car keeps its rank, so the new dogs take the ranks around it instead of overwriting it."""
-        first = self._detect(scene, ["car", "dog"])
-
-        written = self._detect(scene, ["dog", "dog"], covers=self._about_dogs)
-
-        assert first[0] not in written
-        assert self._objects(scene)[first[0]] == ("car", "pending")
-        assert len(self._objects(scene)) == 3
-
-    def test_dropping_deletes_only_the_rows_it_covers(self, scene) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("yolo"))
-
-        assert writer.drop_pending("bboxes", with_entities=True, covers=self._about_dogs) == 1
-        assert self._objects(scene) == {first[0]: ("car", "pending")}
-        assert [entity.id for entity in scene.get_data("entities", limit=None)] == [first[0]]
-
     def test_one_entity_per_box_is_required(self, scene) -> None:
         writer = JobWriter(lambda: scene, "detection", "job-1", "model", model=ModelIdentity("yolo"))
 
         with pytest.raises(ValueError, match="1 entities for 0 rows"):
-            writer.replace("bboxes", "v1", [], [SimpleNamespace(id="")])
+            writer.add("bboxes", "v1", [], [SimpleNamespace(id="")])
 
-    @staticmethod
-    def _person_attaches_a_box(scene, entity_id: str) -> None:
-        """Another annotation of the same object, made by a person — on another view here."""
-        from pixano.schemas import BBox
-
-        scene.add_data(
-            "bboxes",
-            [
-                BBox(
-                    id="person-box",
-                    record_id="r1",
-                    view_id="v2",
-                    entity_id=entity_id,
-                    coords=[0.5, 0.5, 0.1, 0.1],
-                    format="xywh",
-                    is_normalized=True,
-                    source_type="human",
-                )
-            ],
-        )
-
-    def _class_of(self, scene, entity_id: str) -> str:
-        found = scene.get_data("entities", ids=[entity_id])
-        return found[0].category if found else "<missing>"
-
-    def test_an_object_a_person_attached_work_to_keeps_its_class(self, scene) -> None:
-        """Without the rule, the rank was reassigned to whatever the model found
-        there next, and the person's box silently became a car."""
-        first = self._detect(scene, ["car", "dog"])
-        self._person_attaches_a_box(scene, first[1])
-
-        self._detect(scene, ["dog", "car"])
-
-        assert self._class_of(scene, first[1]) == "dog"
-
-    def test_an_object_a_person_attached_work_to_outlives_its_detection(self, scene) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        self._person_attaches_a_box(scene, first[1])
-
-        self._detect(scene, ["car"])
-
-        assert self._class_of(scene, first[1]) == "dog"
-
-    def test_dropping_the_pending_rows_spares_an_object_a_person_attached_work_to(self, scene) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        self._person_attaches_a_box(scene, first[1])
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("yolo"))
-
-        assert writer.drop_pending("bboxes", with_entities=True) == 1
-        assert self._class_of(scene, first[1]) == "dog"
-
-    # Masks on the detected objects.
-
-    @staticmethod
-    def _segment(scene, entity_ids: list[str], model: str = "sam") -> list[str]:
-        """What a kind that segments writes: one pending mask per object, naming the object's entity."""
-        writer = JobWriter(lambda: scene, "segmentation", "job-seg", "model", model=ModelIdentity(model))
-        schema = writer.table_schema("masks")
-        masks = [
-            schema(
-                id="",
-                record_id="r1",
-                view_id="v1",
-                entity_id=entity_id,
-                size=MASK_SIZE,
-                counts=MASK_COUNTS,
-                **writer.provenance(),
-            )
-            for entity_id in entity_ids
-        ]
-        return writer.replace("masks", "v1", masks)
-
-    @staticmethod
-    def _attach_a_mask(scene, entity_id: str, source_type: str, status: str) -> str:
-        """A mask on an object, as a person left it: drawn, or a model's accepted."""
-        from pixano.schemas import CompressedRLE
-
-        mask_id = f"attached-mask-of-{entity_id}"
-        scene.add_data(
-            "masks",
-            [
-                CompressedRLE(
-                    id=mask_id,
-                    record_id="r1",
-                    view_id="v1",
-                    entity_id=entity_id,
-                    size=MASK_SIZE,
-                    counts=MASK_COUNTS,
-                    source_type=source_type,
-                    source_name="segmentation",
-                    review_status=status,
-                )
-            ],
-        )
-        return mask_id
-
-    @staticmethod
-    def _masks(scene) -> dict[str, str]:
-        """Each mask's object."""
-        return {mask.id: mask.entity_id for mask in scene.get_data("masks", limit=None)}
-
-    def test_a_rerun_over_pending_masks_doubles_no_object(self, scene) -> None:
-        """Held by its pending mask, an object's rank would stay frozen, and the rerun would write
-        its boxes beside the previous ones — two cars and two dogs, all pending."""
-        first = self._detect(scene, ["car", "dog"])
+    @pytest.mark.parametrize("model", ["yolo", "another model"])
+    def test_a_later_job_adds_beside_and_changes_nothing(self, scene, model: str) -> None:
+        """Whatever wrote the rows before, and whatever was written on their objects since."""
+        first = self._detect(scene, ["cat", "dog"])
         self._segment(scene, first)
+        before = rows_of(scene.path)
 
-        self._detect(scene, ["car", "dog"])
+        second = self._detect(scene, ["dog"], "job-2", model)
 
-        assert len(scene.get_data("bboxes", limit=None)) == 2
-        assert len(scene.get_data("entities", limit=None)) == 2
+        after = rows_of(scene.path)
+        assert set(first).isdisjoint(second)
+        assert before <= after
+        assert Counter(table for table, _ in after) == {"entities": 3, "bboxes": 3, "masks": 2}
 
-    def test_the_pending_masks_go_with_the_objects_a_rerun_rewrites(self, scene) -> None:
-        """Rewritten in place, rank 0 is now a dog: the car's mask must not stay on it."""
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, first)
+    def test_a_chunk_run_again_leaves_a_persons_review_as_it_is(self, scene) -> None:
+        """Run again after its worker died, or with its job: a person accepted a box in between, and
+        gave another object a class."""
+        first = self._detect(scene, ["cat", "dog"])
+        person = self._as_a_person(scene)
+        (box,) = person.get_data("bboxes", ids=[first[0]])
+        person.update_data("bboxes", [box.model_copy(update={"review_status": "accepted"})])
+        (dog,) = person.get_data("entities", ids=[first[1]])
+        person.update_data("entities", [dog.model_copy(update={"category": "wolf"})])
+        reviewed = rows_of(scene.path)
 
-        self._detect(scene, ["dog", "car"])
+        assert self._detect(scene, ["cat", "dog"]) == []
 
-        assert self._objects(scene) == {first[0]: ("dog", "pending"), first[1]: ("car", "pending")}
-        assert self._masks(scene) == {}
+        assert rows_of(scene.path) == reviewed
 
-    def test_a_shrinking_rerun_leaves_no_mask_naming_a_missing_object(self, scene) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, first)
+    def test_the_attempt_after_a_crash_adds_the_boxes_of_the_objects_it_left(
+        self, scene, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The objects are written first, since their boxes name them: a worker that dies between the two
+        leaves objects without a box, which the next attempt finds under the same identifiers."""
+        add = scene.add_missing_data
 
-        self._detect(scene, ["car"])
-
-        entities = {entity.id for entity in scene.get_data("entities", limit=None)}
-        assert len(scene.get_data("bboxes", limit=None)) == len(entities) == 1
-        assert set(self._masks(scene).values()) <= entities
-
-    # What a person did to an object: a mask drawn by hand, imported as ground truth, or a model's
-    # mask accepted.
-    PERSONS_MASKS = [
-        pytest.param("model", "accepted", id="accepted"),
-        pytest.param("human", "", id="human"),
-        pytest.param("ground_truth", "", id="ground-truth"),
-    ]
-
-    @pytest.mark.parametrize(("source_type", "status"), PERSONS_MASKS)
-    def test_only_a_persons_mask_holds_its_object(self, scene, source_type: str, status: str) -> None:
-        """The person's object keeps its rank, its class and its mask; the pending mask beside it
-        holds nothing, and goes with the object the rerun rewrites."""
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, [first[0]])
-        kept = self._attach_a_mask(scene, first[1], source_type, status)
-
-        self._detect(scene, ["dog", "car"])
-
-        assert self._class_of(scene, first[1]) == "dog"
-        assert self._masks(scene) == {kept: first[1]}
-        assert len(scene.get_data("bboxes", limit=None)) == 3, "one rank held, two written around it"
-
-    def test_no_mask_is_left_on_an_object_a_crash_rewrote(self, scene, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The masks go before their objects change: a worker dying between the two writes leaves
-        no car's mask on what is now a dog, and the next attempt finishes the job."""
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, first)
-        real_update = scene.update_data
-
-        def update_data(table_name: str, data: list[Any], *args: Any, **kwargs: Any) -> Any:
+        def dies_before_the_boxes(table_name: str, data: list[Any]) -> list[Any]:
             if table_name == "bboxes":
                 raise RuntimeError("the worker died")
-            return real_update(table_name, data, *args, **kwargs)
+            return add(table_name, data)
 
-        monkeypatch.setattr(scene, "update_data", update_data)
+        monkeypatch.setattr(scene, "add_missing_data", dies_before_the_boxes)
         with pytest.raises(RuntimeError, match="the worker died"):
-            self._detect(scene, ["dog"])
-
-        assert self._class_of(scene, first[0]) == "dog", "the object was rewritten before the crash"
-        assert self._masks(scene) == {}, "and the car's mask had gone before it"
+            self._detect(scene, ["cat", "dog"])
+        assert [table for table, _ in rows_of(scene.path)] == ["entities", "entities"]
         monkeypatch.undo()
-        self._detect(scene, ["dog"])
-        assert self._objects(scene) == {first[0]: ("dog", "pending")}
 
-    @staticmethod
-    def _attach_a_row(scene, table_name: str, entity_id: str, **fields: str) -> str:
-        """A row of `table_name` naming an object — its parent, for an entity."""
-        row_id = f"attached-{table_name}"
-        schema = scene.info.tables[table_name]
-        if table_name == "entities":
-            row = schema(id=row_id, record_id="r1", parent_id=entity_id)
-        elif table_name == "masks":
-            row = schema(
-                id=row_id,
-                record_id="r1",
-                view_id="v1",
-                entity_id=entity_id,
-                size=MASK_SIZE,
-                counts=MASK_COUNTS,
-                **fields,
-            )
-        else:
-            row = schema(id=row_id, record_id="r1", entity_id=entity_id, **fields)
-        scene.add_data(table_name, [row])
-        return row_id
+        written = self._detect(scene, ["cat", "dog"])
 
-    # Rows no job of this kind wrote, naming a detected object, each decided and pinned here. A
-    # person's work holds the object: a row no model produced — a dynamic state imported or edited
-    # with no source among them — or a child object.
-    PERSONS_WORK = [
-        pytest.param("tracklets", {"source_type": "human"}, id="person's tracklet"),
-        pytest.param("entity_dynamic_states", {}, id="dynamic state with no source"),
-        pytest.param("entity_dynamic_states", {"source_type": "human"}, id="person's dynamic state"),
-        pytest.param("entities", {}, id="child object"),
-    ]
+        assert self._objects(scene) == {written[0]: ("cat", "pending"), written[1]: ("dog", "pending")}
+        assert Counter(table for table, _ in rows_of(scene.path)) == {"entities": 2, "bboxes": 2}
 
-    # A model's row nobody reviewed goes with the object: it reads as pending everywhere
-    # (`NOT_REVIEWED_STATUSES`), and left behind it would name whatever the rank holds next, or an
-    # entity that is gone. Tracklets and dynamic states are never reviewed, so a model's never holds.
-    MODELS_UNREVIEWED_ROWS = [
-        pytest.param(
-            "masks",
-            {
-                "source_type": "model",
-                "source_name": "smart-segmentation",
-                "source_metadata": '{"provider_name": "sam"}',
-            },
-            id="legacy smart-tracking mask",
-        ),
-        pytest.param(
-            "masks", {"source_type": "model", "source_name": "segmentation"}, id="model mask re-imported from JSONL"
-        ),
-        pytest.param("tracklets", {"source_type": "model", "source_name": "tracking"}, id="model tracklet"),
-        pytest.param(
-            "entity_dynamic_states", {"source_type": "model", "source_name": "tracking"}, id="model dynamic state"
-        ),
-    ]
+    def test_a_chunk_run_again_brings_no_object_back(self, scene) -> None:
+        """A person gave the box another object, and the one it left, named by nothing, was deleted: the
+        box is there, so its first object is not for the chunk to add again."""
+        (box_id,) = self._detect(scene, ["cat"])
+        person = self._as_a_person(scene)
+        person.add_data("entities", [person.info.entity(id="lynx", record_id="r1", category="lynx")])
+        (box,) = person.get_data("bboxes", ids=[box_id])
+        person.update_data("bboxes", [box.model_copy(update={"entity_id": "lynx", "review_status": "accepted"})])
+        person.delete_data("entities", [box_id])
 
-    @pytest.mark.parametrize(("table_name", "fields"), PERSONS_WORK)
-    def test_a_persons_work_holds_the_object(self, scene, table_name: str, fields: dict[str, str]) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        attached = self._attach_a_row(scene, table_name, first[1], **fields)
+        assert self._detect(scene, ["cat"]) == []
 
-        self._detect(scene, ["car"])
+        assert self._objects(scene) == {box_id: ("lynx", "accepted")}
+        assert Counter(table for table, _ in rows_of(scene.path)) == {"entities": 1, "bboxes": 1}
 
-        assert self._class_of(scene, first[1]) == "dog"
-        assert attached in {row.id for row in scene.get_data(table_name, limit=None)}
+    def test_an_object_deleted_meanwhile_gets_nothing_and_the_others_get_theirs(self, scene) -> None:
+        """Deleted through the application, which the worker's open handles do not see: the row would name
+        nothing, and the integrity check would fail the whole chunk on it."""
+        cat, dog, cow = self._detect(scene, ["cat", "dog", "cow"])
+        self._as_a_person(scene).delete_data("entities", [dog])
 
-    @pytest.mark.parametrize(("table_name", "fields"), MODELS_UNREVIEWED_ROWS)
-    def test_a_models_unreviewed_row_goes_with_the_object(
-        self, scene, table_name: str, fields: dict[str, str]
-    ) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        attached = self._attach_a_row(scene, table_name, first[1], **fields)
+        assert len(self._segment(scene, [cat, dog, cow])) == 2
 
-        self._detect(scene, ["car"])
+        assert self._masks(scene) == sorted([cat, cow])
 
-        assert self._objects(scene) == {first[0]: ("car", "pending")}
-        assert attached not in {row.id for row in scene.get_data(table_name, limit=None)}
+    def test_a_write_naming_more_objects_than_a_query_takes_leaves_none_out(self, scene) -> None:
+        objects = [f"o{n}" for n in range(IDS_PER_QUERY + 1)]
+        scene.add_data("entities", [scene.info.entity(id=entity_id, record_id="r1") for entity_id in objects])
 
-    def test_dropping_the_pending_rows_takes_their_pending_masks_along(self, scene) -> None:
-        """Held by their pending masks, the boxes would stay, and clearing would clear nothing."""
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, first)
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("other"))
+        assert len(self._segment(scene, objects)) == len(objects)
 
-        assert writer.drop_pending("bboxes", with_entities=True) == len(first)
-        assert self._objects(scene) == {}
-        assert scene.get_data("entities", limit=None) == []
-        assert self._masks(scene) == {}
+    def test_what_an_object_deleted_meanwhile_leaves_out_shifts_no_row(self, scene) -> None:
+        """A write refused halfway is tried again: the same rows keep their identifiers, whatever was
+        deleted between the two."""
+        cat, dog, cow = self._detect(scene, ["cat", "dog", "cow"])
+        self._segment(scene, [cat, dog, cow])
+        person = self._as_a_person(scene)
+        person.delete_data("masks", [mask.id for mask in person.get_data("masks") if mask.entity_id == dog])
+        person.delete_data("entities", [dog])
 
-    @pytest.mark.parametrize(("source_type", "status"), PERSONS_MASKS)
-    def test_dropping_spares_an_object_a_person_left_a_mask_on(self, scene, source_type: str, status: str) -> None:
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, [first[0]])
-        kept = self._attach_a_mask(scene, first[1], source_type, status)
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("yolo"))
+        assert self._segment(scene, [cat, dog, cow]) == []
 
-        assert writer.drop_pending("bboxes", with_entities=True) == 1
-        assert self._objects(scene) == {first[1]: ("dog", "pending")}
-        assert self._masks(scene) == {kept: first[1]}
+        assert self._masks(scene) == sorted([cat, cow])
 
-    def test_clearing_the_pending_masks_leaves_the_objects_they_name(self, scene) -> None:
-        """A kind whose masks own no object clears them without the objects: the objects and their
-        boxes stay, as does a mask a person accepted — whatever model wrote the pending ones."""
-        first = self._detect(scene, ["car", "dog"])
-        self._segment(scene, first, model="sam-tiny")
-        self._segment(scene, first, model="sam-small")
-        kept = self._attach_a_mask(scene, first[1], "model", "accepted")
-        writer = JobWriter(lambda: scene, "segmentation", "job-2", "model", model=ModelIdentity("sam-tiny"))
+    def test_a_dataset_someone_else_writes_refuses_the_whole_addition(self, scene, writing) -> None:
+        """The runner tries the write again: nothing of it was written."""
+        self._detect(scene, ["cat"])
+        before = rows_of(scene.path)
 
-        assert writer.drop_pending("masks", with_entities=False) == 2 * len(first)
-        assert self._masks(scene) == {kept: first[1]}
-        assert self._objects(scene) == {first[0]: ("car", "pending"), first[1]: ("dog", "pending")}
+        with writing(scene.path), pytest.raises(DatasetBusyError):
+            self._detect(scene, ["dog"], "job-2")
 
-    def test_tells_which_objects_carry_a_persons_work(self, scene) -> None:
-        """What a kind asks before proposing an object again. A pending mask is
-        not a person's work, and neither is the object's own box, accepted or not: that one is the
-        kind's own to judge."""
-        first = self._detect(scene, ["car", "dog", "cow", "cat"])
-        self._segment(scene, [first[0]])
-        self._attach_a_mask(scene, first[1], "model", "accepted")
-        self._person_attaches_a_box(scene, first[2])
-        self._review(scene, first[3], "accepted")
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("yolo"))
-
-        assert writer.entities_with_a_persons_work(first, own_table="bboxes") == {first[1], first[2]}
-
-    def test_an_objects_statistics_are_nobodys_work(self, scene) -> None:
-        """No model produced an object's statistics, yet they hold no object: computed from the
-        records, they would otherwise keep every measured object from being proposed again."""
-        from pixano.statistics.defaults import DEFAULT_STATISTIC_CHOICES
-        from pixano.statistics.definitions import StatisticLevel, define_statistic
-
-        first = self._detect(scene, ["car", "dog"])
-        statistic = define_statistic(
-            next(choices for choices in DEFAULT_STATISTIC_CHOICES if choices.level is StatisticLevel.ENTITY)
-        )
-        table = scene.ensure_statistic_columns(StatisticLevel.ENTITY, {statistic.name: statistic.value_type})
-        measured = self._attach_a_row(scene, table, first[1])
-        writer = JobWriter(lambda: scene, "detection", "job-2", "model", model=ModelIdentity("yolo"))
-
-        assert writer.entities_with_a_persons_work(first, own_table="bboxes") == set()
-
-        self._detect(scene, ["car"])
-
-        assert self._objects(scene) == {first[0]: ("car", "pending")}
-        assert measured in {row.id for row in scene.get_data(table, limit=None)}
+        assert rows_of(scene.path) == before
 
 
 class TestAnnotationTableForAKind:
@@ -1324,8 +819,8 @@ class TestMediaEmbeddings:
         writer.write_media_embeddings(["r2"], ["v-r2"], [[0.3, 0.4]], model="dinov2")
 
         clip, dinov2 = _space(dataset, "clip"), _space(dataset, "dinov2")
-        assert list(dataset.tables[clip["table"]]) == [derive_id("embeddings", "v-r1", 0)]
-        assert list(dataset.tables[dinov2["table"]]) == [derive_id("embeddings", "v-r2", 0)]
+        assert list(dataset.tables[clip["table"]]) == [derive_id("embeddings", "v-r1")]
+        assert list(dataset.tables[dinov2["table"]]) == [derive_id("embeddings", "v-r2")]
 
     def test_another_checkpoint_of_the_model_writes_a_table_of_its_own(self, dataset: _FakeDataset) -> None:
         writer = JobWriter(lambda: dataset, "embeddings", "job-1")
@@ -1399,7 +894,7 @@ class TestCompaction:
         writer = JobWriter(lambda: dataset, "label", "job-1", "other")
 
         for n in range(7):
-            writer.replace("classifications", key=f"task-{n}", rows=[_FakeRow(f"r{n}")])
+            writer.add("classifications", key=f"task-{n}", rows=[_FakeRow(f"r{n}")])
 
         assert dataset.compactions == ["classifications", "classifications"]
 
@@ -1412,7 +907,7 @@ class TestCompaction:
         dataset.open_table = lambda name: (_ for _ in ()).throw(RuntimeError("lance unavailable"))  # type: ignore[assignment]
         writer = JobWriter(lambda: dataset, "label", "job-1", "other")
 
-        written = writer.replace("classifications", key="task-0", rows=[_FakeRow("r0")])
+        written = writer.add("classifications", key="task-0", rows=[_FakeRow("r0")])
 
         assert written and dataset.tables["classifications"]
 
@@ -1436,10 +931,37 @@ class TestCompaction:
 
         for n in range(40):
             row = Classification(id="", record_id=f"task-{n}", labels=["x"], confidences=[1.0], **writer.provenance())
-            writer.replace("classifications", key=f"task-{n}", rows=[row])
+            writer.add("classifications", key=f"task-{n}", rows=[row])
 
         versions = len(toy.open_table("classifications").list_versions())
         assert versions < 40, f"{versions} versions for 40 writes: nothing was compacted"
+
+    def test_a_compaction_refuses_no_persons_save(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """It may last a second, and the dataset's lock never waits: held meanwhile, it would refuse the save."""
+        from pixano_worker import writer as writer_module
+
+        from pixano.datasets import Dataset
+        from pixano.datasets.dataset_info import DatasetInfo
+        from pixano.schemas.annotations.classification import Classification
+        from pixano.schemas.records import Record
+
+        toy = Dataset.create(
+            tmp_path / "toy", DatasetInfo(id="toy", name="Toy", record=Record, classification=Classification)
+        )
+        toy.add_data("records", [Record(id="task-0")])
+
+        def save_meanwhile(_writer: JobWriter, _table_name: str) -> None:
+            with ThreadPoolExecutor(max_workers=1) as person:
+                person.submit(Dataset(toy.path).add_data, "records", [Record(id="saved")]).result(timeout=10)
+
+        monkeypatch.setattr(writer_module, "COMPACT_EVERY_WRITES", 1)
+        monkeypatch.setattr(JobWriter, "compact", save_meanwhile)
+        writer = JobWriter(lambda: toy, "label", "job-1", "other")
+        row = Classification(id="", record_id="task-0", labels=["x"], confidences=[1.0], **writer.provenance())
+
+        writer.add("classifications", key="task-0", rows=[row])
+
+        assert {record.id for record in Dataset(toy.path).get_data("records")} == {"task-0", "saved"}
 
 
 class TestEmbeddingSpaceCreatedElsewhere:

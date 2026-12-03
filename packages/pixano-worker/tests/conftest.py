@@ -5,7 +5,8 @@
 # =====================================
 
 """What several suites share: a live PostgreSQL for the tests that need one, someone else writing a
-dataset while the worker plans or writes, and a dataset an older Pixano made."""
+dataset while the worker plans or writes, a dataset an older Pixano made, and what a dataset holds,
+before and after a job."""
 
 import os
 import threading
@@ -143,3 +144,17 @@ def _drop_tables(path: Path, *slots: str) -> None:
 def drop_tables() -> Callable[..., None]:
     """Make a dataset one an older Pixano made, without the tables of some slots (`_drop_tables`)."""
     return _drop_tables
+
+
+def rows_of(path: Path) -> set[tuple[str, str]]:
+    """Every annotation and entity of the dataset at `path`, with its table and everything it holds.
+
+    Read through an instance opened now: whichever one wrote them.
+    """
+    dataset = Dataset(path)
+    return {
+        (table, row.model_dump_json())
+        for table in ("entities", "bboxes", "masks", "tracklets")
+        if table in dataset.info.tables
+        for row in dataset.get_data(table, limit=None)
+    }

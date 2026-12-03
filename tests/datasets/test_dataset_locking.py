@@ -68,6 +68,28 @@ def test_nested_writes_are_reentrant_and_refresh_stale_handles(tmp_path):
     assert cached.get_records() == []
 
 
+def test_latest_sees_what_others_wrote_and_leaves_the_instance_its_handles(tmp_path):
+    dataset = Dataset.create(tmp_path / "ds", DatasetInfo(record=Record))
+    cached = Dataset(dataset.path)
+    assert cached.num_rows == 0  # cache an empty snapshot, and its count
+    dataset.add_records({"records": Record(id="added")})
+
+    latest = cached.latest()
+    assert latest.num_rows == 1
+    assert latest.get_records(ids="added") is not None
+    assert cached.get_records(ids="added") is None
+
+
+def test_latest_taken_during_a_write_is_not_itself_being_written(tmp_path):
+    dataset = Dataset.create(tmp_path / "ds", DatasetInfo(record=Record))
+    with dataset.write_lock():
+        latest = dataset.latest()
+    latest.open_table("records")  # cache an empty snapshot
+    dataset.add_records({"records": Record(id="added")})
+    with latest.write_lock():
+        assert latest.get_records(ids="added") is not None
+
+
 def test_cached_writer_rejects_replaced_directory_even_with_same_dataset_id(tmp_path):
     dataset = Dataset.create(tmp_path / "ds", DatasetInfo(id="same-id", record=Record))
     dataset.path.rename(tmp_path / "old")

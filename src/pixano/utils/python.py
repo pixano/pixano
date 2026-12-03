@@ -99,8 +99,8 @@ def quote_sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-#: How many identifiers one filter or deletion names at most. A list of hundreds of thousands —
-#: every pending box of a large dataset — is slow to parse, when it is accepted at all.
+#: How many identifiers one filter or deletion names at most. A list of hundreds of thousands is slow
+#: to parse, when it is accepted at all.
 IDS_PER_QUERY = 1_000
 
 

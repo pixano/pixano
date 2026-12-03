@@ -332,8 +332,8 @@ describe("what the server stored", () => {
 });
 
 describe("an update of a row gone", () => {
-  // Deleted since it was read, or replaced by a model's run: queued again, the update would block
-  // every later write of the record.
+  // Deleted since it was read: queued again, the update would block every later write of the
+  // record.
   const notFound = (detail: string) =>
     new Response(JSON.stringify({ detail }), { status: 404, statusText: "Not Found" });
 

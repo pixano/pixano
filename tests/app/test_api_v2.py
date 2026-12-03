@@ -376,8 +376,8 @@ class TestStaticImage:
     def test_a_person_editing_a_pending_model_box_accepts_it_and_keeps_its_provenance(
         self, static_image_client: TestClient
     ):
-        """A rerun replaces pending rows only; an edit left pending would be lost. The person chose
-        to store that box: a saved edit accepts it.
+        """The person chose to store that box: a saved edit accepts it. Left pending, the box would
+        wait for a review as if nobody had looked at it.
 
         The annotation interface sends its own provenance with every edit, as here.
         """
@@ -406,8 +406,7 @@ class TestStaticImage:
 
     def test_an_edit_that_sends_back_the_row_it_read_accepts_it(self, static_image_client: TestClient):
         """A client that edits by sending back every field of the row it read sends the status
-        `pending` back too. Kept pending, the box would be replaced, and the person's edit with it,
-        by the next run of the model."""
+        `pending` back too. It is no decision: the edit is."""
         self._model_box(static_image_client, "bbox_model_echo")
         read = static_image_client.get(f"{STATIC_BASE}/bboxes/bbox_model_echo").json()
         assert read["review_status"] == "pending"

@@ -206,6 +206,11 @@ proposes, or the masks a `segmentation` job draws on them — are *pending revie
 On an entity, both act on what it shows: an annotation hidden, with its eye or by a filter, stays
 to review. Saving an edit of a model's annotation, or of its entity, accepts it too.
 
+A job only adds: it writes everything its model finds beside what the record holds, and never
+changes or deletes an annotation or an entity, yours or another model's. Run several models on the
+same images, then keep the proposals you want. Submitting the same job again proposes everything
+again.
+
 The **Review** switch at the top of the **Entities** tab puts the record in review: what is still
 to review stays in view on the image and the rest fades. It says how much is left on the record,
 and **Accept all** accepts the entities shown — an entity with a hidden annotation, with its eye or
@@ -277,12 +282,9 @@ done, and **Cancel** stops the job at the end of the batch of frames it is on, w
 nothing.
 
 The masks or boxes of a video arrive together once it is tracked, *pending review*, with a tracklet
-spanning them: open the record again to see them. A frame on which a person drew or accepted the
-entity's mask keeps theirs, and one on which they drew or accepted its box keeps theirs. Running the
-job again replaces what it proposed, but not what was accepted since, by you or by an edit of the
-entity; a job for boxes leaves the masks an earlier one proposed, and the other way round. What you
-change on a video while it is tracked may not be seen by the job, so review what it proposed once
-it is done.
+spanning them: open the record again to see them. They come beside what the video holds: on a frame
+where you drew the entity's mask, the model's is there too. Running the job again adds another track
+beside the first, with its own tracklet. An entity deleted while its video is tracked gets nothing.
 
 ## Next steps
 
