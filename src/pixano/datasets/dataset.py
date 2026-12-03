@@ -1551,6 +1551,13 @@ class Dataset:
         table.add(data)
         return None
 
+    def _check_row_type(self, table_name: str, data: list[LanceModel]) -> None:
+        """Refuse rows that are not all of one type, or whose fields are not the table's."""
+        if not all((isinstance(item, type(data[0])) for item in data)) or not set(
+            type(data[0]).model_fields.keys()
+        ) == set(self.info.tables[table_name].model_fields.keys()):
+            raise DatasetAccessError(f"All data must be instances of the table type {self.info.tables[table_name]}.")
+
     @dataset_write
     def add_data(
         self,
@@ -1572,12 +1579,7 @@ class Dataset:
         """
         actual_table_name = table_name
 
-        if not all((isinstance(item, type(data[0])) for item in data)) or not set(
-            type(data[0]).model_fields.keys()
-        ) == set(self.info.tables[actual_table_name].model_fields.keys()):
-            raise DatasetAccessError(
-                f"All data must be instances of the table type {self.info.tables[actual_table_name]}."
-            )
+        self._check_row_type(actual_table_name, data)
         _validate_raise_or_warn(raise_or_warn)
 
         table = self.open_table(actual_table_name)
@@ -2083,12 +2085,7 @@ class Dataset:
         """
         actual_table_name = table_name
 
-        if not all((isinstance(item, type(data[0])) for item in data)) or not set(
-            type(data[0]).model_fields.keys()
-        ) == set(self.info.tables[actual_table_name].model_fields.keys()):
-            raise DatasetAccessError(
-                f"All data must be instances of the table type {self.info.tables[actual_table_name]}."
-            )
+        self._check_row_type(actual_table_name, data)
         _validate_raise_or_warn(raise_or_warn)
 
         table = self.open_table(actual_table_name)
@@ -2136,6 +2133,47 @@ class Dataset:
                 updated_data.append(d)
 
         return updated_data, added_data
+
+    @dataset_write
+    def add_missing_data(self, table_name: str, data: list[LanceModel]) -> list[LanceModel]:
+        """Add the rows whose id a table does not hold yet, and leave every row it holds as it is.
+
+        The insert-only counterpart of :meth:`update_data`: whatever the data says of an id the table
+        holds, its row is neither updated nor deleted. Written twice, the same data adds nothing the
+        second time, and never writes over what was done to its rows since: what a job that may run a
+        chunk twice needs.
+
+        Only the rows to add are checked: a row the table holds already may name one deleted since, and
+        it is not written.
+
+        Args:
+            table_name: Table name.
+            data: Rows to add.
+
+        Returns:
+            The rows added.
+
+        Raises:
+            DatasetAccessError: The rows are not of the table's type.
+            DatasetIntegrityError: A row to add has no id or shares it with another, or names a row that
+                does not exist.
+        """
+        if not data:
+            return []
+        self._check_row_type(table_name, data)
+        stored = self._existing_ids(table_name, [row.id for row in data])
+        missing = [row for row in data if row.id not in stored]
+        if not missing:
+            # Merged all the same, they would add an empty version to the table.
+            return []
+        validate_batch(table_name, missing, known_ids={}, dataset=self)
+        table = self.open_table(table_name)
+        self._stamp_upsert_timestamps(table, missing)
+        # No clause for a row that matches: the merge inserts, and can do nothing else.
+        table.merge_insert("id").when_not_matched_insert_all().execute(self._in_table_order(table, missing))
+        if table_name == SchemaGroup.RECORD.value:
+            self._num_rows_cache = None
+        return missing
 
     @staticmethod
     def find(
