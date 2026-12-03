@@ -54,6 +54,7 @@ from pixano.schemas import (
     validate_canonical_table_map,
 )
 from pixano.schemas.schema_group import SchemaGroup, schema_to_group
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from pixano.statistics.computed import ComputedStatistic
 
 
@@ -116,10 +117,10 @@ class DatasetInfo(BaseModel):
         tracklet: Tracklet schema.
         message: Message schema.
         text_span: Text span schema.
-        record_statistics: Schema of the records' statistics table, once a statistic per record
-            was computed.
-        entity_statistics: Schema of the objects' statistics table, once a statistic per object
-            was computed.
+        record_statistics: Schema of the records' statistics table, which gains a column per
+            statistic computed.
+        entity_statistics: Schema of the objects' statistics table, which gains a column per
+            statistic computed.
         statistics: The statistics the dataset holds the values of, with the job that computed
             them last (backend-processing §22).
         views: Mapping of logical view names to view schema classes.
@@ -263,6 +264,24 @@ class DatasetInfo(BaseModel):
             except ValueError:
                 pass
         return groups
+
+    def with_tables_of_every_dataset(self) -> Self:
+        """A copy that also declares the tables every dataset holds (DATA-54).
+
+        A slot declared keeps its schema, and one left undeclared takes its family's base schema. This
+        description itself does not change: an import reads the kinds its own schema declares, not
+        those its dataset holds a table for.
+
+        Returns:
+            The completed copy.
+        """
+        missing = [family for family in FAMILIES_OF_EVERY_DATASET if getattr(self, family.slot_name) is None]
+        return self.model_copy(
+            update={
+                **{family.slot_name: family.base_schema for family in missing},
+                "tables": {**self.tables, **{family.table_name: family.base_schema for family in missing}},
+            }
+        )
 
     # ------------------------------------------------------------------
     # Serialization

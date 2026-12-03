@@ -24,7 +24,7 @@ from typing import Any
 
 from pydantic import ConfigDict, Field, field_validator
 
-from pixano.datasets.statistic_choices import statistic_applies
+from pixano.datasets.statistic_choices import measurable_tables, statistic_applies
 from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.statistics.compute import RecordContent, compute_values, drawn_on
 from pixano.statistics.definitions import (
@@ -104,10 +104,12 @@ class StatisticsKind(JobKind[StatisticsParams]):
         """
         _refuse_outdated(params.statistics)
         _refuse_mask_areas(params.statistics)
+        elements = {statistic.choices.element for statistic in params.statistics}
+        if _needs_objects(params):
+            elements.add(ENTITY_ELEMENT)
+        tables = measurable_tables(reader.dataset, elements)
         inapplicable = [
-            statistic.label
-            for statistic in params.statistics
-            if not statistic_applies(statistic.choices, reader.dataset)
+            statistic.label for statistic in params.statistics if not statistic_applies(statistic.choices, tables)
         ]
         if inapplicable:
             raise ValueError(

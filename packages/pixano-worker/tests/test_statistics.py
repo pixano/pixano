@@ -7,11 +7,14 @@
 """The statistics job, run as the runner runs it, on a real dataset: what it writes, and what it refuses."""
 
 import json
+import shutil
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from pixano_worker import runner
 from pixano_worker.kinds import OWN_FORM_MARKER, StatisticsKind
@@ -20,7 +23,7 @@ from pydantic import ValidationError, create_model
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.schemas import BBox, Entity, Image, Record, SequenceFrame
+from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.defaults import DEFAULT_STATISTIC_CHOICES
 from pixano.statistics.definitions import (
@@ -173,6 +176,18 @@ class TestValues:
             "cat": ("r1", "cat", 1),
         }
 
+    def test_masks_count_from_the_first_one(self, library: Path) -> None:
+        """Their table is there from the start, and counts as absent while it is empty (API-94)."""
+        with pytest.raises(ValueError, match=f"does not hold .*: {MASK_COUNT.label}"):
+            _run(library, [BOX_COUNT, MASK_COUNT])
+
+        mask = CompressedRLE.from_mask(np.ones((2, 2), dtype=np.uint8), id="m1", record_id="r1", entity_id="dog")
+        Dataset.find(DATASET_ID, library).add_data("masks", [mask], raise_or_warn="none")
+        _run(library, [BOX_COUNT, MASK_COUNT])
+
+        rows = _rows(library, "record_statistics")
+        assert {record: row["mask_count"] for record, row in rows.items()} == {"r1": 1, "r2": 0}
+
     def test_the_dataset_says_what_it_computed(self, library: Path) -> None:
         _run(library, [BOX_COUNT, BOXES_PER_OBJECT], job_id="job-7")
 
@@ -214,6 +229,19 @@ class TestRerun:
             ("entity_count_category_dog", "job-2"),
         ]
 
+    def test_a_box_drawn_since_the_job_was_planned_counts(self, library: Path) -> None:
+        """Its chunks read the dataset that planning opened, which must not keep the boxes as they were then."""
+        _run(library, [BOX_COUNT])
+        kind, params = StatisticsKind(), _params([BOX_COUNT], chunk_size=2)
+        media = MediaResolver(str(library), str(library))
+        [chunk] = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-2", params, threading.Event())
+
+        box = BBox(id="b4", record_id="r2", coords=[0.0, 0.0, 0.5, 0.5], format="xywh", is_normalized=True)
+        Dataset.find(DATASET_ID, library).add_data("bboxes", [box], raise_or_warn="none")
+        result = kind.process(runner._reader_for(library, DATASET_ID, media), chunk.payload, params)
+
+        assert result["records"] == {"r1": {"bbox_count": 3}, "r2": {"bbox_count": 1}}
+
     def test_an_object_deleted_between_its_measure_and_the_write_loses_its_row(self, library: Path) -> None:
         _run(library, [BOXES_PER_OBJECT])
         kind, params = StatisticsKind(), _params([BOXES_PER_OBJECT], chunk_size=2)
@@ -240,9 +268,25 @@ class TestRerun:
 
 
 class TestRefused:
-    def test_a_statistic_of_what_the_dataset_does_not_hold(self, library: Path) -> None:
+    def test_a_statistic_of_what_the_dataset_does_not_hold(
+        self, library: Path, drop_tables: Callable[..., None]
+    ) -> None:
+        drop_tables(library / DATASET_ID, "mask")
+
         with pytest.raises(ValueError, match="does not hold"):
             _run(library, [BOX_COUNT, MASK_COUNT])
+
+    def test_a_table_that_cannot_be_read_fails_what_measures_it_and_nothing_else(self, library: Path) -> None:
+        shutil.rmtree(library / DATASET_ID / Dataset._DB_PATH / "masks.lance")
+
+        _run(library, [BOX_COUNT])
+        with pytest.raises(ValueError, match="'masks'"):  # the storage's reason, not that the dataset holds no mask
+            _run(library, [BOX_COUNT, MASK_COUNT], job_id="job-2")
+
+        assert {record: row["bbox_count"] for record, row in _rows(library, "record_statistics").items()} == {
+            "r1": 3,
+            "r2": 0,
+        }
 
     def test_a_masks_area_by_name_its_geometry_not_read_yet(self, library: Path) -> None:
         with pytest.raises(ValueError, match=f"not measured yet: {MEAN_MASK_SHARE.label}"):

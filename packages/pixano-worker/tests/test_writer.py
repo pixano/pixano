@@ -162,6 +162,9 @@ class _EmptySource:
     def count_rows_where(self, table_name: str, where: str | None = None) -> int:
         return 0
 
+    def open_latest_table(self, name: str) -> Any:
+        return SimpleNamespace(count_rows=lambda: 0)
+
     def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
         return None
 
@@ -1155,10 +1158,10 @@ class TestDetectedObjects:
 
 
 class TestAnnotationTableForAKind:
-    """A kind writes masks into a dataset built without them, holding boxes only."""
+    """A kind writes masks into an older dataset built without them, holding boxes only."""
 
     @pytest.fixture
-    def path(self, tmp_path):
+    def path(self, tmp_path, drop_tables):
         from pixano.datasets import Dataset
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas import BBox, Entity, Image, Record
@@ -1171,6 +1174,7 @@ class TestAnnotationTableForAKind:
         )
         dataset.add_records({"records": [Record(id="r1")]})
         dataset.add_data("entities", [Entity(id="e1", record_id="r1")])
+        drop_tables(dataset.path, "mask")
         return dataset.path
 
     @staticmethod

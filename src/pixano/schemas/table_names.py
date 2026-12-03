@@ -106,6 +106,16 @@ _CANONICAL_RESOURCE_FAMILIES: tuple[CanonicalResourceFamily, ...] = (
 #: are computed from a dataset, and computed again on another.
 STATISTICS_SLOTS: tuple[str, ...] = ("record_statistics", "entity_statistics")
 
+#: The families whose Lance table every dataset holds, empty until something fills it (DATA-54): the
+#: tables a person or a job writes into. The others come with their data: a source gives its views and
+#: its time series their schema, and a model gives its embeddings their width.
+FAMILIES_OF_EVERY_DATASET: tuple[CanonicalResourceFamily, ...] = tuple(
+    family
+    for family in _CANONICAL_RESOURCE_FAMILIES
+    if family.schema_group
+    in {SchemaGroup.ENTITY, SchemaGroup.ENTITY_DYNAMIC_STATE, SchemaGroup.ANNOTATION, SchemaGroup.STATISTICS}
+)
+
 _SLOT_TO_FAMILY = {family.slot_name: family for family in _CANONICAL_RESOURCE_FAMILIES}
 _RESOURCE_TO_FAMILY = {family.resource_name: family for family in _CANONICAL_RESOURCE_FAMILIES}
 
@@ -237,6 +247,7 @@ def validate_canonical_table_map(tables: dict[str, type[LanceModel]]) -> None:
 
 
 __all__ = [
+    "FAMILIES_OF_EVERY_DATASET",
     "STATISTICS_SLOTS",
     "CanonicalResourceFamily",
     "canonical_base_schema_for_schema",

@@ -4,6 +4,7 @@
 # License: CECILL-C
 # =====================================
 
+import json
 import shutil
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import numpy as np
 import PIL.Image
 import pytest
 
-from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, ffprobe_available
+from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, analyze, ffprobe_available
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.ids import namespace_prefix
 from pixano.datasets.io.testing import DatasetImporterTestCase
@@ -293,3 +294,89 @@ class TestAnnotationAttrGuards:
             import_dataset(
                 source, tmp_path / "data", ImportSpec.model_validate(self._SPEC), importer=PixanoJsonlImporter()
             )
+
+
+#: An annotation of each kind, by the slot of the schema it fills.
+ANNOTATIONS = {
+    "bbox": {"kind": "bbox", "coords": [0, 0, 1, 1], "format": "xywh", "is_normalized": True},
+    "mask": {"kind": "mask", "rle": {"size": [2, 2], "counts": "04"}},
+    "keypoint": {"kind": "keypoints", "template_id": "t", "coords": [0, 0], "states": ["visible"]},
+    "multi_path": {"kind": "multi_path", "coords": [0, 0], "num_points": [1], "is_closed": False},
+    "text_span": {"kind": "text_span", "mention": "a", "spans_start": [0], "spans_end": [1]},
+    "classification": {"kind": "classification", "labels": ["cat"]},
+}
+TRACKLET = {"view": "clip", "start_timestep": 0, "end_timestep": 1}
+CONVERSATION = {"messages": [{"type": "ANSWER", "content": "a"}]}
+MASK_FILES = {"kind": "mask", "view": "clip", "pattern": "*.png", "encoding": "index_png"}
+BOX_FILES = {"kind": "bbox", "view": "clip", "pattern": "*.json", "encoding": "track_json"}
+
+
+class TestUndeclaredKinds:
+    """What a line holds and its schema does not declare is refused at analysis: ingest would stop halfway (IO-129)."""
+
+    @staticmethod
+    def _findings(tmp_path: Path, held: dict, annotations: tuple[str, ...] = ("relation",), **spec: object) -> dict:
+        """The findings on a line that holds this, its schema declaring a kind that no line can hold, and no other."""
+        (tmp_path / "train").mkdir()
+        line = {"views": {"clip": {"frames": [{"uri": "https://media/0.jpg"}]}}, **held}
+        (tmp_path / "train" / "metadata.jsonl").write_text(json.dumps(line), encoding="utf-8")
+        schema = {"views": {"clip": {"kind": "sequence_frames"}}, "annotations": list(annotations)}
+        spec = {"format": "pixano_jsonl", "schema": schema, **spec}
+        return analyze(tmp_path, ImportSpec.model_validate(spec)).report.findings
+
+    @pytest.mark.parametrize(
+        ("slot", "pointer", "held"),
+        [
+            *(
+                (slot, "/entities/0/annotations/0", {"entities": [{"annotations": [annotation]}]})
+                for slot, annotation in ANNOTATIONS.items()
+            ),
+            ("tracklet", "/entities/0/tracklets/0", {"entities": [{"tracklets": [TRACKLET]}]}),
+            ("message", "/conversations/0", {"conversations": [CONVERSATION]}),
+            ("mask", "/annotation_files/0", {"annotation_files": [MASK_FILES]}),
+            ("bbox", "/annotation_files/0", {"annotation_files": [BOX_FILES]}),
+        ],
+    )
+    def test_each_kind(self, slot: str, pointer: str, held: dict, tmp_path: Path):
+        finding = self._findings(tmp_path, held)["undeclared_kind"]
+
+        assert (finding.severity, finding.samples[0].json_pointer) == ("error", pointer)
+        assert finding.suggestion.startswith(f"The schema does not declare {slot}: ")
+
+    def test_several_kinds_are_told_at_once(self, tmp_path: Path):
+        held = {"entities": [{"annotations": [ANNOTATIONS["mask"]], "tracklets": [TRACKLET]}]}
+
+        finding = self._findings(tmp_path, held)["undeclared_kind"]
+
+        assert finding.suggestion == (
+            "The schema does not declare mask, tracklet: add to its annotations what is missing."
+        )
+
+    def test_a_schema_that_lists_no_kind_is_told_the_whole_list(self, tmp_path: Path):
+        """One written there replaces the kinds of the workspace."""
+        held = {"entities": [{"annotations": [ANNOTATIONS["mask"]]}]}
+
+        findings = self._findings(tmp_path, held, annotations=(), dataset={"workspace": "video"})
+
+        assert findings["undeclared_kind"].suggestion == (
+            "The schema does not declare mask: list bbox, keypoint, mask, tracklet in its annotations."
+        )
+
+    @pytest.mark.parametrize(
+        "held", [{"entities": [{"annotations": [ANNOTATIONS["mask"]]}]}, {"annotation_files": [MASK_FILES]}]
+    )
+    def test_in_a_schema_manifest(self, held: dict, tmp_path: Path):
+        """Which the export of a schema that the shorthand cannot write holds."""
+        manifest = {
+            "record": {"base": "Record", "fields": {}},
+            "views": {"clip": {"base": "SequenceFrame", "fields": {}}},
+        }
+
+        findings = self._findings(tmp_path, held, schema_manifest=manifest)
+
+        assert findings["undeclared_kind"].suggestion == (
+            "The schema_manifest does not declare entity, mask: add to it what is missing."
+        )
+
+    def test_the_states_of_the_entities(self, tmp_path: Path):
+        assert "undeclared_states" in self._findings(tmp_path, {"entities": [{"states": [{"frame_index": 0}]}]})

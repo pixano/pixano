@@ -15,7 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from pixano.api.routers._deps import get_dataset_dep
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
-from pixano.datasets.statistic_choices import DatasetStatisticChoices, choices_for, statistic_applies
+from pixano.datasets.statistic_choices import (
+    DatasetStatisticChoices,
+    choices_for,
+    offered_tables,
+    statistic_applies,
+)
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import (
     MAX_DESCRIPTION_LENGTH,
@@ -161,8 +166,9 @@ def list_dataset_statistic_definitions(
     dataset: Dataset = Depends(get_dataset_dep),
 ) -> list[StatisticDefinition]:
     """Return the library's statistics that apply to the dataset."""
+    tables = offered_tables(dataset)
     return [
         definition
         for definition in registry.definitions()
-        if definition.is_current and statistic_applies(definition.choices, dataset)
+        if definition.is_current and statistic_applies(definition.choices, tables)
     ]

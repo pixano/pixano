@@ -22,7 +22,8 @@ from lancedb.pydantic import LanceModel
 from pydantic import ValidationError
 
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.schemas import canonical_table_name_for_schema, canonical_table_name_for_slot
+from pixano.schemas import SchemaGroup, canonical_table_name_for_schema, canonical_table_name_for_slot
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
 from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
 from ...ids import stable_id
@@ -43,7 +44,7 @@ from .media_only import (
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
 from .sidecars import decode_index_png, decode_track_json
-from .spec import HEADER_KEY, EntitySpec, SidecarSpec
+from .spec import HEADER_KEY, EntitySpec, LineModel, SidecarSpec
 
 
 METADATA_FILENAME = "metadata.jsonl"
@@ -187,6 +188,7 @@ class PixanoJsonlImporter(DatasetImporter):
         total_records = 0
         media_probes = 0
         truncated = False
+        undeclared: set[str] = set()  # the slots the lines fill and the schema lacks
 
         for split_dir in _splits_of(source.path):
             context = _LineContext(info, spec, split_dir, namespace)
@@ -202,6 +204,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 ):
                     split_count += 1
                     self._check_attrs(context, line, plan.report)
+                    undeclared |= self._check_declared(context, line, plan.report)
                     if media_probes < limits.max_media_probes:
                         media_probes += self._check_media(context, line, plan.report)
                     if len(plan.previews) < limits.max_previews:
@@ -214,6 +217,8 @@ class PixanoJsonlImporter(DatasetImporter):
             plan.splits[split_dir.name] = split_count
             total_records += split_count
 
+        if undeclared:
+            plan.report.findings["undeclared_kind"].suggestion = self._what_to_declare(spec, info, undeclared)
         plan.totals.records = total_records
         plan.totals.estimated = truncated
         return plan
@@ -429,11 +434,17 @@ class PixanoJsonlImporter(DatasetImporter):
                         line.provenance,
                         suggestion=f"Entity attr '{attr_name}' is not declared in the schema.",
                     )
+            if entity.states and context.slot_schema("entity_dynamic_state") is None:
+                report.add(
+                    "undeclared_states",
+                    line.provenance,
+                    suggestion="The schema does not declare the states of the entities: add 'entity_dynamic_state' "
+                    "to it, with their attrs.",
+                )
             for annotation in entity.annotations:
-                slot = self._ANNOTATION_SLOT_OF_KIND.get(annotation.kind)
-                schema = context.slot_schema(slot) if slot else None
+                schema = context.slot_schema(self._ANNOTATION_SLOT_OF_KIND[annotation.kind])
                 if schema is None:
-                    continue  # a missing slot has its own error at build time
+                    continue  # an undeclared kind has its own finding
                 for attr_name in annotation.attrs:
                     if attr_name not in schema.model_fields:
                         report.add(
@@ -441,6 +452,52 @@ class PixanoJsonlImporter(DatasetImporter):
                             line.provenance,
                             suggestion=f"{annotation.kind} attr '{attr_name}' is not declared in the schema.",
                         )
+
+    def _check_declared(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> set[str]:
+        """Report what a line holds and the schema does not declare: ingest would stop halfway at it (IO-129).
+
+        Returns:
+            The slots the schema lacks.
+        """
+        undeclared = set()
+        for slot, pointer in self._filled_slots(line.model):
+            if context.slot_schema(slot) is None:
+                undeclared.add(slot)
+                report.add("undeclared_kind", line.provenance.model_copy(update={"json_pointer": pointer}))
+        return undeclared
+
+    def _filled_slots(self, model: LineModel) -> Iterator[tuple[str, str]]:
+        """The slots of the schema that the entities and the annotations of a line fill, with their JSON pointers."""
+        for entity_index, entity in enumerate(model.entities):
+            at = f"/entities/{entity_index}"
+            yield "entity", at
+            for index, annotation in enumerate(entity.annotations):
+                yield self._ANNOTATION_SLOT_OF_KIND[annotation.kind], f"{at}/annotations/{index}"
+            for index in range(len(entity.tracklets)):
+                yield "tracklet", f"{at}/tracklets/{index}"
+        for index in range(len(model.conversations)):
+            yield "message", f"/conversations/{index}"
+        for index, sidecar in enumerate(model.annotation_files):
+            at = f"/annotation_files/{index}"
+            yield "entity", at  # the import creates the objects of these files
+            yield sidecar.kind, at
+
+    @staticmethod
+    def _what_to_declare(spec: ImportSpec, info: DatasetInfo, undeclared: set[str]) -> str:
+        """What to write in the schema for it to declare these slots too."""
+        missing = ", ".join(sorted(undeclared))
+        if spec.schema_manifest is not None:
+            return f"The schema_manifest does not declare {missing}: add to it what is missing."
+        if spec.schema_ is not None and spec.schema_.annotations:
+            return f"The schema does not declare {missing}: add to its annotations what is missing."
+        declared = {
+            family.slot_name
+            for family in FAMILIES_OF_EVERY_DATASET
+            if family.schema_group is SchemaGroup.ANNOTATION and getattr(info, family.slot_name) is not None
+        }
+        # The whole list: the schema has none, and one written there replaces that of the workspace.
+        complete = ", ".join(sorted(declared | undeclared))
+        return f"The schema does not declare {missing}: list {complete} in its annotations."
 
     def _check_media(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> int:
         probed = 0
@@ -922,6 +979,8 @@ class PixanoJsonlImporter(DatasetImporter):
 
         tracklet_ids: dict[str, str] = {}
         tracklet_cls = context.slot_schema("tracklet")
+        if entity_spec.tracklets and tracklet_cls is None:
+            raise MetadataError("The schema declares no tracklet slot but the line has tracklets.", line.provenance)
         if tracklet_cls is not None:
             tracklet_specs = list(entity_spec.tracklets)
             if not tracklet_specs:

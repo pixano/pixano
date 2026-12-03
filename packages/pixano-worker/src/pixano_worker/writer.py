@@ -159,6 +159,10 @@ class DatasetReadSource(Protocol):
         """Count the rows of a table, without materialising it."""
         ...
 
+    def open_latest_table(self, name: str) -> Any:
+        """The LanceDB table itself as it is now, through a handle that serves no later read."""
+        ...
+
     # The parameters mirror those of `Dataset` one to one, names included. A `**kwargs` here
     # would require a dataset to accept any keyword argument, which the real one does not: the
     # protocol no longer described the class it abstracts, and only mypy run on the whole

@@ -485,6 +485,9 @@ class _Source:
             return len(self._frames) if where is None else len(_matching(self._frames, None, where))
         return CONTRACT_RECORDS
 
+    def open_latest_table(self, name: str) -> Any:
+        return SimpleNamespace(count_rows=lambda: self.count_rows_where(name))
+
     def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
         return None
 

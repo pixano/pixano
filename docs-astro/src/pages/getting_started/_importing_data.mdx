@@ -74,10 +74,11 @@ For Raw media, task icon cards appear at the top of Annotation, above the tools 
 LeRobot shows a fixed **Video annotation** task summary. In Source, the raw-media task summary's
 **Change** link takes you to the task cards in Annotation without clearing the current setup.
 
-For Raw media and LeRobot, the Annotation panel lets you choose the tools you will use and
+For Raw media and LeRobot, the Annotation panel lets you choose annotation tools and
 define attributes for the objects you annotate. Tools use labels such as **Bounding boxes**,
 **Masks**, and **Polygons & lines**. Keypoints, relations, and
-classification are not offered by this setup form.
+classification are not offered by this setup form. Your choice only sets what the import declares:
+whatever it is, every tool works in the dataset afterwards.
 
 A compact **Included** summary lists the required task features: **Object tracks** for video
 and LeRobot, **Questions & answers** for Visual Q&A, and **Text spans** for image–text linking.
@@ -183,10 +184,9 @@ The command **analyzes first**: it validates every line, counts records, checks 
 
 A folder holding only media — images, videos or text files, optionally wrapped in `train/`,
 `val/` or `test/` folders — imports without a `metadata.jsonl` or a `dataset.yaml`: one record
-per file, an empty entity table, and the workspace's default annotation types (for an image
-folder, `bbox` and `keypoint`). This is the path the
+per file, and nothing annotated yet. This is the path the
 [Quickstart](/pixano/getting_started/quickstart/) takes, and what the app's **Raw media** choice
-builds on; add a `dataset.yaml` when you need custom attributes or other annotation types.
+builds on; add a `dataset.yaml` when you need custom attributes.
 
 </Callout>
 
@@ -273,6 +273,8 @@ Annotations live in a flat list under each entity, discriminated by `"kind"`. Pa
 
 On multi-view datasets every annotation carries `"view": "<name>"`; single-view datasets can omit it. Per-frame annotations on video/sequence views add `"frame_index"`. The kinds `bbox3d`, `keypoints3d`, and `relation` are reserved for a future release — using them today produces a clear "reserved kind" error, not a typo message.
 
+The [schema](#the-schema-spec-datasetyaml) says which kinds an import takes: those listed under its `annotations`, or those of the workspace when it lists none. Pixano refuses any other before it imports anything, and tells you what to list.
+
 #### Tracking: tracklets and per-frame state
 
 For video, entities can carry explicit tracklets and per-frame states:
@@ -295,7 +297,7 @@ For video, entities can carry explicit tracklets and per-frame states:
 }
 ```
 
-If you omit `tracklets` but provide per-frame annotations, Pixano derives one tracklet per view from the min/max `frame_index` — the only derivation in the format, and it is deterministic.
+If you omit `tracklets` but provide per-frame annotations, and the schema lists `tracklet`, Pixano derives one tracklet per view from the min/max `frame_index` — the only derivation in the format, and it is deterministic.
 
 #### Conversations (VQA)
 
@@ -575,7 +577,9 @@ pixano data export /path/to/data_dir voc_2007 ./exported
 pixano data import /path/to/data_dir ./exported
 ```
 
-Exports include `dataset.yaml` for re-import. The LeRobot export limitation above applies.
+Exports include `dataset.yaml` for re-import. It lists the kinds of annotations that the dataset
+holds: if you add another kind to the exported files, the import tells you when it must be listed
+too. The LeRobot export limitation above applies.
 
 ## Jobs
 

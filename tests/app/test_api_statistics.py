@@ -6,6 +6,7 @@
 
 """The API of statistics: composing one for the library, and what a dataset offers and takes of them."""
 
+import shutil
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -18,7 +19,7 @@ from pixano.api.main import create_app
 from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
-from pixano.features import BBox, Entity, Image, Record
+from pixano.features import BBox, Classification, Entity, Image, Record
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import (
@@ -48,6 +49,8 @@ def library(tmp_path: Path) -> Path:
     )
     dataset.add_records({"records": [Record(id="r1")]})
     dataset.add_data("entities", [VocEntity(id="e1", record_id="r1", category="dog")], raise_or_warn="none")
+    box = BBox(id="b1", record_id="r1", entity_id="e1", coords=[0, 0, 1, 1], format="xywh", is_normalized=True)
+    dataset.add_data("bboxes", [box], raise_or_warn="none")
     return library
 
 
@@ -137,6 +140,40 @@ class TestDatasetStatistics:
         applying = client.get(f"/datasets/{DATASET_ID}/statistics/definitions").json()
 
         assert [definition["name"] for definition in applying] == ["bbox_count"]
+
+    def test_a_kind_counts_from_its_first_annotation(self, library: Path, client: TestClient) -> None:
+        """Its table is there from the start, empty (API-94)."""
+        label_count = {"level": "record", "element": "classification", "measure": "count"}
+        assert client.post("/statistics/definitions", json={"choices": label_count}).status_code == 201
+
+        def offered() -> tuple[list[str], list[str]]:
+            choices = client.get(f"/datasets/{DATASET_ID}/statistics/choices").json()
+            definitions = client.get(f"/datasets/{DATASET_ID}/statistics/definitions").json()
+            return [choice["element"] for choice in choices["elements"]], [found["name"] for found in definitions]
+
+        assert offered() == (["entity", "bbox"], [])
+
+        # As a job would: another instance of the dataset, in another process.
+        label = Classification(id="c1", record_id="r1", entity_id="e1", labels=["dog"], confidences=[1.0])
+        Dataset(library / DATASET_ID).add_data("classifications", [label], raise_or_warn="none")
+
+        assert offered() == (["entity", "bbox", "classification"], ["classification_count"])
+
+    def test_a_table_that_cannot_be_read_hides_no_other(self, library: Path, client: TestClient) -> None:
+        assert client.post("/statistics/definitions", json={"choices": BOX_COUNT}).status_code == 201
+        shutil.rmtree(library / DATASET_ID / Dataset._DB_PATH / "masks.lance")
+
+        choices = client.get(f"/datasets/{DATASET_ID}/statistics/choices").json()
+        applying = client.get(f"/datasets/{DATASET_ID}/statistics/definitions").json()
+        overview = client.get(f"/datasets/{DATASET_ID}/overview").json()
+
+        assert [element["element"] for element in choices["elements"]] == ["entity", "bbox"]
+        assert [definition["name"] for definition in applying] == ["bbox_count"]
+        assert [statistic["name"] for statistic in overview["statistics_to_compute"]] == [
+            "entity_count",
+            "bbox_count",
+            "bbox_to_image_ratio_mean",
+        ]
 
     def test_the_library_lists_the_statistics_still_computed(self, client: TestClient, monkeypatch) -> None:
         assert client.post("/statistics/definitions", json={"choices": BOX_COUNT}).status_code == 201
