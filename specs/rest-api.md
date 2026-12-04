@@ -112,7 +112,7 @@ _Why:_ the legacy library card shows the number of view tables, the entities and
 
 _Why:_ every dataset holds every annotation table ([DATA-54](./data-model.md#core-data-model-canonical-tables-and-pure-schemas), target), so a table's presence no longer says that the dataset has such annotations. The library card of a dataset of 39 masks would show `text_spans 0` and `tracklets 0`. The interfaces build their schema of a dataset from its description, which must therefore list them all.
 
-_Today:_ they read whether the dataset declares the table. `/stats` counts every table, 0 for an empty one (`get_dataset_stats`, `src/pixano/api/routers/datasets.py`); the choices offer every kind whose table exists, and a statistic applies when it does (`choices_for` and `statistic_applies`, `src/pixano/datasets/statistic_choices.py`); an export lists the kinds whose tables exist (`src/pixano/datasets/io/formats/pixano_jsonl/exporter.py`).
+_Today:_ they read whether the dataset declares the table. `/stats` counts every table, 0 for an empty one (`get_dataset_stats`, `src/pixano/api/routers/datasets.py`); the choices offer every kind whose table exists, and a statistic applies when it does (`choices_for` and `statistic_applies`, `src/pixano/datasets/statistic_choices.py`); an export lists the kinds whose tables exist, when its shorthand can write the schema (the import and export spec, IO-138) (`src/pixano/datasets/io/formats/pixano_jsonl/exporter.py`).
 
 **API-14.** `GET /datasets/info/{id}/splits` MUST answer `[{split, status, count}]`, sorted by split and then by status, and `[]` when the records carry no `status` column or cannot be read.
 
