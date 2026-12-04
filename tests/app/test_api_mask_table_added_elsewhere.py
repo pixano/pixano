@@ -6,10 +6,10 @@
 
 """The API facing a masks table another process gave the dataset.
 
-A job that writes masks adds the `masks` table to an older dataset that lacks it, while the API has
-the dataset open. The API must serve the job's masks from that table, not create a second one of
-its own — which would rewrite `info.json` — when a person opens a record. And when the API created
-the table first, because a record was opened before the job wrote, the worker must find it.
+Another Pixano that starts on the same library gives an older dataset the `masks` table it lacks, while
+this one has the dataset open, and a job writes masks into it. The API must serve them from that table,
+not create a second one of its own — which would rewrite `info.json` — when a person opens a record.
+And when the API created the table first, because a record was opened before, the others must find it.
 """
 
 import logging
@@ -106,13 +106,13 @@ def _model_mask() -> CompressedRLE:
     )
 
 
-def _as_the_worker(worker: Dataset) -> None:
-    """What the worker does, in its own process: no invalidation hook reaches the API."""
+def _in_other_processes(opened: Dataset) -> None:
+    """Another Pixano starts, then a job of the worker writes: no invalidation hook reaches the API."""
     hooks = Dataset._cache_invalidation_hooks
     Dataset._cache_invalidation_hooks = []
     try:
-        assert worker.ensure_annotation_table(MASK_SLOT) == MASK_TABLE
-        worker.add_data(MASK_TABLE, [_model_mask()], raise_or_warn="none")
+        opened.create_missing_tables()
+        opened.add_data(MASK_TABLE, [_model_mask()], raise_or_warn="none")
     finally:
         Dataset._cache_invalidation_hooks = hooks
 
@@ -129,7 +129,7 @@ class TestMaskTableAddedElsewhere:
     ) -> None:
         assert client.get(f"{BASE}/bboxes").status_code == 200  # the API now holds the dataset
 
-        _as_the_worker(Dataset(dataset.path))
+        _in_other_processes(Dataset(dataset.path))
         after_the_job = _info_json_identity(dataset)
         with caplog.at_level(logging.WARNING):
             resp = client.get(f"{BASE}/masks")
@@ -145,7 +145,7 @@ class TestMaskTableAddedElsewhere:
     def test_the_worker_s_mask_can_be_reviewed(self, dataset: Dataset, client: TestClient) -> None:
         assert client.get(f"{BASE}/bboxes").status_code == 200
 
-        _as_the_worker(Dataset(dataset.path))
+        _in_other_processes(Dataset(dataset.path))
         resp = client.put(f"{BASE}/masks/m1", json={"review_status": "accepted"})
 
         assert resp.status_code == 200, resp.text
@@ -154,15 +154,14 @@ class TestMaskTableAddedElsewhere:
     def test_a_table_the_api_created_first_is_not_created_again(
         self, dataset: Dataset, client: TestClient, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A record opened before the job wrote: the API creates the table, the worker's dataset
-        predates it."""
-        worker = Dataset(dataset.path)
+        """A record opened before: the API creates the table, which the others' dataset predates."""
+        opened_before = Dataset(dataset.path)
         with caplog.at_level(logging.WARNING):
             assert client.get(f"{BASE}/masks").json()["items"] == []
         assert API_CREATION_LOG in caplog.text  # the premise: the API made the table
         after_the_api = _info_json_identity(dataset)
 
-        _as_the_worker(worker)
+        _in_other_processes(opened_before)
 
         assert _info_json_identity(dataset) == after_the_api
         masks = Dataset(dataset.path).get_data(MASK_TABLE)

@@ -14,6 +14,9 @@ models, then chooses which proposals to keep, or merges them; a job never choose
 way to write annotations and entities is to add them (`JobWriter.add`). What is computed from a
 dataset's content is no one's proposal: a vector or a statistic is computed again in place.
 
+A job adds rows and columns, never a table (JOB-162): a dataset holds those it writes into, or planning
+refuses it. Only a model's embeddings get theirs from the job that computes them.
+
 **Idempotence.** Results go to LanceDB while progress goes to PostgreSQL — two stores, hence
 two writes that cannot share a transaction. A worker that dies between the two will redo the
 chunk, and a chunk whose lease has expired can be picked up by another worker. Replaying must
@@ -47,11 +50,10 @@ from pixano.schemas import (
     NOT_REVIEWED_STATUSES,
     AnnotationSourceKind,
     ReviewStatus,
-    SchemaGroup,
     label_field_of,
     statistics_slot,
 )
-from pixano.schemas.table_names import canonical_family_spec_for_slot, canonical_table_name_for_slot
+from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticDefinition, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list
@@ -123,6 +125,11 @@ EMBEDDING_INDEX_TYPE = "IVF_SQ"
 # lock here only protects the counter itself.
 _writes_since_compaction: defaultdict[tuple[str, str], int] = defaultdict(int)
 _writes_guard = threading.Lock()
+
+
+def statistics_table(level: StatisticLevel) -> str:
+    """The table that holds the statistics of a level."""
+    return canonical_table_name_for_slot(statistics_slot(level.value))
 
 
 def columns_by_level(definitions: Iterable[StatisticDefinition]) -> dict[StatisticLevel, dict[str, str]]:
@@ -243,8 +250,8 @@ class DatasetWriteTarget(Protocol):
         """Empty a model's embeddings, keeping its space, the other models' left as they are."""
         ...
 
-    def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> str:
-        """Give the dataset the statistics table of a level, with these columns; the table's name."""
+    def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> None:
+        """Add to the statistics table of a level the columns it lacks."""
         ...
 
     def write_statistic_values(
@@ -255,10 +262,6 @@ class DatasetWriteTarget(Protocol):
 
     def record_computed_statistics(self, computed: list[ComputedStatistic]) -> None:
         """Keep what a job computed, each statistic replacing the one of the same level and name."""
-        ...
-
-    def ensure_annotation_table(self, slot: str) -> str:
-        """Give the dataset the canonical table of an annotation slot it lacks; the table's name."""
         ...
 
     def open_table(self, name: str) -> Any:
@@ -499,37 +502,6 @@ class JobWriter:
         """Those of these identifiers a table holds."""
         return {row.id for batch in _batched(ids) for row in self.read(table_name, f"id IN {to_sql_list(batch)}")}
 
-    def ensure_table(self, slot: str) -> str:
-        """The canonical table of an annotation slot, added to the dataset if it has none.
-
-        For a kind that writes annotations the dataset was not built with — masks on a dataset
-        of boxes. Called from `prepare`, and again before writing: a worker whose cached dataset
-        predates the table holds metadata without it.
-
-        A table the dataset already declares is answered from its metadata, without its write
-        lock. That lock never waits: taken by every job for nothing, it refused the job whenever
-        someone else was writing the dataset — a person's save, another job's chunk —, and marked
-        the dataset modified. Planning has just reopened the dataset, so what it declares is
-        current; and a table is never undeclared short of the dataset being replaced, which its
-        next write detects. Only creating the table takes the lock, under which the dataset
-        rereads its metadata before deciding, so a table another process created meanwhile is
-        found, not created twice.
-
-        Args:
-            slot: The `DatasetInfo` slot of an annotation family, such as `mask`.
-
-        Returns:
-            The table's name, as `add` takes it.
-
-        Raises:
-            ValueError: The slot holds no annotations.
-        """
-        family = canonical_family_spec_for_slot(slot)
-        if family.schema_group is SchemaGroup.ANNOTATION and family.table_name in self.dataset.info.tables:
-            return family.table_name
-        # Creating it, or refusing a slot that holds no annotations, is the dataset's to decide.
-        return self.dataset.ensure_annotation_table(slot)
-
     def ensure_label_field(self) -> str:
         """The entity field this job writes a class into, added to the dataset if there is none.
 
@@ -569,23 +541,19 @@ class JobWriter:
             self.compact(table_name)
 
     def ensure_statistics(self, definitions: Sequence[StatisticDefinition]) -> None:
-        """The tables and columns these statistics write into, added to the dataset where missing.
+        """The columns these statistics write into, added to their tables where missing.
 
-        Called from `prepare`, and again before writing: a worker whose cached dataset predates the
-        tables holds metadata without them. Columns the dataset holds already are answered from its
-        tables, without its write lock, which never waits and would refuse the job whenever someone
-        else writes the dataset: only adding them takes it.
+        Called from `prepare`, and again before writing: a dataset imported again since has none of them.
+        Columns a table holds already are answered from its schema, without the dataset's write lock,
+        which never waits and would refuse the job whenever someone else writes the dataset: only adding
+        them takes it.
 
         Args:
             definitions: The statistics.
         """
         for level, columns in columns_by_level(definitions).items():
-            table_name = canonical_table_name_for_slot(statistics_slot(level.value))
-            if table_name in self.dataset.info.tables:
-                present = set(self.dataset.open_table(table_name).schema.names)
-                if set(columns) <= present:
-                    continue
-            self.dataset.ensure_statistic_columns(level, columns)
+            if not set(columns) <= set(self.dataset.open_table(statistics_table(level)).schema.names):
+                self.dataset.ensure_statistic_columns(level, columns)
 
     def write_statistics(
         self, level: StatisticLevel, rows: list[dict[str, Any]], columns: dict[str, str]
@@ -605,7 +573,7 @@ class JobWriter:
         if not rows:
             return []
         written = self.dataset.write_statistic_values(level, rows, columns)
-        self._count_write(canonical_table_name_for_slot(statistics_slot(level.value)))
+        self._count_write(statistics_table(level))
         return written
 
     def forget_object_statistics(self, record_ids: Sequence[str], kept: set[str]) -> None:
@@ -615,9 +583,7 @@ class JobWriter:
             record_ids: The records whose objects were measured.
             kept: The objects measured, whose rows stay.
         """
-        table_name = canonical_table_name_for_slot(statistics_slot(StatisticLevel.ENTITY.value))
-        if table_name not in self.dataset.info.tables:
-            return
+        table_name = statistics_table(StatisticLevel.ENTITY)
         gone = [
             row.id
             for batch in _batched(record_ids)

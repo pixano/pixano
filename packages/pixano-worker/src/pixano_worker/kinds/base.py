@@ -47,7 +47,9 @@ Failures fall into three families, and the engine handles each differently:
 
 **A job only adds.** No kind deletes an annotation or an entity, nor writes over one, whoever made
 it, and none leaves out what its model found because of what the dataset holds: a person chooses
-among the proposals, a job never does. `write` adds them all, through `JobWriter.add`.
+among the proposals, a job never does. `write` adds them all, through `JobWriter.add`. No kind
+creates a table either, except the embeddings kind for its model's vectors: `plan` refuses a dataset
+that lacks one the job writes into (`require_tables`).
 
 `write` must be **idempotent**. Results go to LanceDB while progress goes to PostgreSQL: the
 two writes cannot share a transaction, so a worker that dies between the two will redo the
@@ -60,6 +62,8 @@ from abc import ABC, abstractmethod
 from typing import Any, Generic, Iterable, Iterator, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
 from ..reader import JobReader
 from ..writer import JobWriter, ModelIdentity
@@ -369,6 +373,30 @@ class JobKind(ABC, Generic[ParamsT]):
     def validate_params(self, raw: dict[str, Any]) -> ParamsT:
         """Re-read the parameters stored in the database."""
         return self.params_model.model_validate(raw)
+
+
+def require_tables(reader: "JobReader", *tables: str) -> None:
+    """Refuse a dataset that lacks a table the job writes into: no job creates one (JOB-162).
+
+    When Pixano starts, it creates the tables every dataset holds where they are missing (DATA-54). For those,
+    the refusal says to restart it.
+
+    Args:
+        reader: Where planning reads the dataset from.
+        tables: The tables the job writes into.
+
+    Raises:
+        ValueError: The dataset lacks some, named in the message.
+    """
+    missing = [table for table in tables if table not in reader.dataset.info.tables]
+    if missing:
+        refusal = f"this dataset has no {' or '.join(map(repr, missing))} table"
+        if {family.table_name for family in FAMILIES_OF_EVERY_DATASET}.issuperset(missing):
+            refusal += ". Pixano creates the missing tables when it starts: restart it, then run the job again."
+        raise ValueError(refusal)
+    for table in tables:
+        # One that is declared, but gone from the disk, fails here rather than at the first write.
+        reader.count(table)
 
 
 def media_chunks(reader: "JobReader", media: Iterable[str], chunk_size: int) -> Iterator[Chunk]:

@@ -18,7 +18,6 @@ sends its requests and parses the answers, shaped as the real server shapes them
 import json
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -189,9 +188,8 @@ class _Deployment:
 
 
 @pytest.fixture
-def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Deployment:
-    """A library holding one dataset: one record, one image on disk, tables for boxes and objects
-    — and none for masks, as an older dataset imported with boxes only."""
+def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
+    """A library holding one dataset: one record and one image on disk, with nothing on it."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
@@ -218,7 +216,6 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Cal
         ],
         raise_or_warn="none",
     )
-    drop_tables(created.path, "mask")
 
     inference = _Inference(f"{INFERENCE_MEDIA_ROOT}/{IMAGE_FILE}")
     transport = httpx.MockTransport(inference.handle)
@@ -302,7 +299,7 @@ def _objects(deployment: _Deployment) -> dict[str, _Object]:
     field = label_field_of(dataset.info.entity)
     assert field is not None
     boxes = dataset.get_data("bboxes", limit=None)
-    masks = dataset.get_data("masks", limit=None) if "masks" in dataset.info.tables else []
+    masks = dataset.get_data("masks", limit=None)
     return {
         entity.id: _Object(
             entity=entity,
@@ -376,11 +373,8 @@ def _moved(mask: CompressedRLE) -> str:
 class TestDetectionThenSegmentation:
     """Masks on the objects a detection found, pending review, on a dataset that had no masks."""
 
-    def test_each_box_gets_a_pending_mask_on_its_object_in_a_table_the_job_added(
-        self, deployment: _Deployment
-    ) -> None:
+    def test_each_box_gets_a_pending_mask_on_its_object(self, deployment: _Deployment) -> None:
         _detect(deployment, "detect-1")
-        assert json.loads((deployment.path / "info.json").read_text())["mask"] is None
 
         outcome = _segment(deployment, "segment-1", TINY)
 
@@ -396,21 +390,6 @@ class TestDetectionThenSegmentation:
             assert (mask.source_type, mask.source_name, mask.review_status) == ("model", "segmentation", "pending")
             metadata = json.loads(mask.source_metadata)
             assert (metadata["model"], metadata["model_version"]) == (TINY, SERVED[TINY][2])
-
-    def test_the_application_sees_the_table_without_creating_it_again(self, deployment: _Deployment) -> None:
-        """The application lists masks through a service that creates a missing table: it finds
-        the job's, and leaves `info.json` as the job wrote it."""
-        _detect(deployment, "detect-1")
-        _segment(deployment, "segment-1", TINY)
-        info = deployment.path / "info.json"
-        written = (info.read_text(), info.stat().st_mtime_ns)
-
-        application = _open_as_the_application(deployment)
-        table = BaseService(application, MASK_RESOURCE).resolve_table()
-
-        assert table == "masks"
-        assert len(application.get_data(table, limit=None)) == len(DETECTIONS)
-        assert (info.read_text(), info.stat().st_mtime_ns) == written
 
     def test_the_inference_is_asked_once_for_every_box(self, deployment: _Deployment) -> None:
         _detect(deployment, "detect-1")

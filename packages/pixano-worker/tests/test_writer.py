@@ -19,11 +19,13 @@ from typing import Any
 
 import pytest
 from conftest import rows_of
+from pixano_worker.media import MediaResolver
 from pixano_worker.reader import JobReader
 from pixano_worker.writer import JobWriter, ModelIdentity, derive_id, derive_row_id, is_a_persons_work
 
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
 from pixano.datasets.utils.errors import DatasetAccessError, DatasetBusyError
+from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
 from pixano.utils.python import IDS_PER_QUERY
 
 
@@ -73,7 +75,7 @@ class _FakeDataset:
 
     # The statistics the writer writes are tested on a real dataset (test_statistics.py): these
     # stand in for the protocol only.
-    def ensure_statistic_columns(self, level: Any, columns: dict[str, str]) -> str:
+    def ensure_statistic_columns(self, level: Any, columns: dict[str, str]) -> None:
         raise NotImplementedError
 
     def write_statistic_values(self, level: Any, rows: list[dict[str, Any]], columns: dict[str, str]) -> list[str]:
@@ -124,13 +126,6 @@ class _FakeDataset:
     def ensure_entity_text_field(self, name: str) -> None:
         self.entity_fields: set[str] = {*getattr(self, "entity_fields", set()), name}
 
-    def ensure_annotation_table(self, slot: str) -> str:
-        from pixano.schemas import canonical_table_name_for_slot
-
-        table_name = canonical_table_name_for_slot(slot)
-        self.tables.setdefault(table_name, {})
-        return table_name
-
     def payloads(self, table_name: str) -> list[str]:
         """What a table's rows hold, whatever the order they were written in."""
         return sorted(row.payload for row in self.tables.get(table_name, {}).values())
@@ -146,53 +141,6 @@ def _space(dataset: Any, model: str) -> dict[str, Any]:
 @pytest.fixture
 def dataset() -> _FakeDataset:
     return _FakeDataset()
-
-
-class _EmptySource:
-    """An empty dataset: the fake kind reads nothing from it, but the contract wants a reader."""
-
-    info = SimpleNamespace(tables={})
-
-    def count_rows_where(self, table_name: str, where: str | None = None) -> int:
-        return 0
-
-    def open_latest_table(self, name: str) -> Any:
-        return SimpleNamespace(count_rows=lambda: 0)
-
-    def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
-        return None
-
-    def record_embeddings_fully_read(self) -> bool:
-        return True
-
-    def read_record_vectors(self, model: str | None = None) -> None:
-        return None
-
-    def record_embedding_spaces(self) -> list[dict[str, Any]]:
-        return []
-
-    def get_all_ids(self, table_name: str = "records") -> list[str]:
-        return []
-
-    def get_data(
-        self,
-        table_name: str,
-        ids: list[str] | None = None,
-        limit: int | None = None,
-        skip: int = 0,
-        where: str | None = None,
-        record_ids: list[str] | None = None,
-    ) -> list[Any]:
-        return []
-
-    def get_view_binary(self, table_name: str, row_id: str) -> tuple[bytes, str] | None:
-        return None
-
-
-def _reader() -> JobReader:
-    from pixano_worker.media import MediaResolver
-
-    return JobReader(lambda: _EmptySource(), MediaResolver("/medias", "/medias"))
 
 
 def _writer(dataset: _FakeDataset, job_id: str = "job-1") -> JobWriter:
@@ -363,9 +311,10 @@ class TestAgainstRealLance:
 
         kind = FakeKind()
         params = FakeParams(task_count=task_count, chunk_size=20, seconds_per_task=0.0, write_to="classifications")
-        for chunk in kind.plan(_reader(), params):
+        reader = JobReader(lambda: toy, MediaResolver.unconfigured())
+        for chunk in kind.plan(reader, params):
             writer = JobWriter(lambda: toy, kind.name, job_id, kind.source_type)
-            kind.write(writer, kind.process(_reader(), chunk.payload, params), chunk.payload, params)
+            kind.write(writer, kind.process(reader, chunk.payload, params), chunk.payload, params)
 
     @staticmethod
     def _fingerprint(toy) -> tuple[int, str]:
@@ -652,118 +601,53 @@ class TestDetectedObjects:
         assert rows_of(scene.path) == before
 
 
-class TestAnnotationTableForAKind:
-    """A kind writes masks into an older dataset built without them, holding boxes only."""
+class TestStatisticColumns:
+    """A job gives the statistics tables the columns they lack (JOB-94)."""
+
+    COUNT = define_statistic(
+        StatisticChoices(level=StatisticLevel.RECORD, element="bbox", measure=StatisticMeasure.COUNT)
+    )
 
     @pytest.fixture
-    def path(self, tmp_path, drop_tables):
+    def path(self, tmp_path):
         from pixano.datasets import Dataset
         from pixano.datasets.dataset_info import DatasetInfo
-        from pixano.schemas import BBox, Entity, Image, Record
+        from pixano.schemas import Record
 
-        dataset = Dataset.create(
-            tmp_path / "boxes-only",
-            DatasetInfo(
-                id="boxes-only", name="Boxes only", record=Record, entity=Entity, bbox=BBox, views={"image": Image}
-            ),
-        )
-        dataset.add_records({"records": [Record(id="r1")]})
-        dataset.add_data("entities", [Entity(id="e1", record_id="r1")])
-        drop_tables(dataset.path, "mask")
-        return dataset.path
+        return Dataset.create(tmp_path / "counted", DatasetInfo(id="counted", name="Counted", record=Record)).path
+
+    def _ensure(self, path) -> None:
+        from pixano.datasets import Dataset
+
+        JobWriter(lambda: Dataset(path), "statistics", "job-1", "other").ensure_statistics([self.COUNT])
 
     @staticmethod
-    def _writer(dataset) -> JobWriter:
-        return JobWriter(lambda: dataset, "segmentation", "job-1", "model", model=ModelIdentity("sam"))
-
-    @staticmethod
-    def _add_a_mask(dataset) -> None:
-        from pixano.schemas import CompressedRLE
-
-        mask = CompressedRLE(
-            id="m1",
-            record_id="r1",
-            view_id="v1",
-            entity_id="e1",
-            size=MASK_SIZE,
-            counts=MASK_COUNTS,
-            source_type="human",
-        )
-        dataset.add_data("masks", [mask])
-
-    def test_a_dataset_without_the_slot_gains_its_table(self, path) -> None:
+    def _columns(path) -> list[str]:
         from pixano.datasets import Dataset
 
-        dataset = Dataset(path)
+        return Dataset(path).open_table("record_statistics").schema.names
 
-        assert self._writer(dataset).ensure_table("mask") == "masks"
-
-        assert "masks" in dataset.info.tables
-        reopened = Dataset(path)
-        assert reopened.info.mask is not None and "masks" in reopened.info.tables
-
-    def test_ensuring_again_changes_nothing(self, path) -> None:
-        """Called by `prepare` and again by every write: the table and what it holds stay as they are."""
-        from pixano.datasets import Dataset
-
-        dataset = Dataset(path)
-        writer = self._writer(dataset)
-        writer.ensure_table("mask")
-        self._add_a_mask(dataset)
-        info_written = (path / "info.json").stat().st_mtime_ns
-
-        assert writer.ensure_table("mask") == "masks"
-
-        assert [mask.id for mask in dataset.get_data("masks", limit=None)] == ["m1"]
-        assert (path / "info.json").stat().st_mtime_ns == info_written
-
-    def test_a_worker_whose_dataset_predates_the_table_finds_it(self, path) -> None:
-        """The worker caches its dataset; the API, or another worker, created the table since."""
-        from pixano.datasets import Dataset
-
-        stale = Dataset(path)
-        elsewhere = Dataset(path)
-        elsewhere.ensure_annotation_table("mask")
-        self._add_a_mask(elsewhere)
-
-        assert self._writer(stale).ensure_table("mask") == "masks"
-
-        assert [mask.id for mask in stale.get_data("masks", limit=None)] == ["m1"]
-
-    def test_a_slot_that_holds_no_annotations_is_refused(self, path) -> None:
-        from pixano.datasets import Dataset
-
-        with pytest.raises(ValueError, match="entity"):
-            self._writer(Dataset(path)).ensure_table("entity")
-
-    def test_a_table_already_there_is_found_while_someone_else_writes_the_dataset(self, path, writing) -> None:
-        """Every job of a kind that writes masks ensures its table at planning. Taking the
-        dataset's write lock for that, which never waits, refused the job whenever a person was
-        saving or another job's chunk writing — and marked the dataset modified for nothing."""
-        from pixano.datasets import Dataset
+    def test_columns_already_there_are_found_while_someone_else_writes_the_dataset(self, path, writing) -> None:
+        """Every statistics job ensures its columns at planning. Taking the dataset's write lock for that,
+        which never waits, refused the job whenever a person was saving or another job's chunk writing —
+        and marked the dataset modified for nothing."""
         from pixano.datasets.locking import mutation_token
 
-        Dataset(path).ensure_annotation_table("mask")
-        dataset = Dataset(path)
+        self._ensure(path)
         modified = mutation_token(path)
 
         with writing(path):
-            assert self._writer(dataset).ensure_table("mask") == "masks"
+            self._ensure(path)
 
         assert mutation_token(path) == modified
 
-    def test_creating_the_table_waits_for_no_one(self, path, writing) -> None:
-        """Only creating the table takes the dataset's lock, and that lock does not wait: met
-        busy, the dataset says so — the runner plans the job again later rather than failing it."""
-        from pixano.datasets import Dataset
-        from pixano.datasets.utils.errors import DatasetBusyError
-
-        dataset = Dataset(path)
-
+    def test_adding_a_column_waits_for_no_one(self, path, writing) -> None:
+        """Only adding a column takes the dataset's lock, and that lock does not wait: met busy, the
+        dataset says so — the runner plans the job again later rather than failing it."""
         with writing(path), pytest.raises(DatasetBusyError):
-            self._writer(dataset).ensure_table("mask")
+            self._ensure(path)
 
-        assert "masks" not in Dataset(path).info.tables
+        assert self.COUNT.name not in self._columns(path)
 
 
 class TestMediaEmbeddings:

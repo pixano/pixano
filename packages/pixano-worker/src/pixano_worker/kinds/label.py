@@ -22,7 +22,7 @@ from pixano.schemas.annotations.classification import Classification
 
 from ..reader import JobReader
 from ..writer import JobWriter
-from .base import Chunk, JobKind, JobParams
+from .base import Chunk, JobKind, JobParams, require_tables
 
 
 class LabelParams(JobParams):
@@ -54,7 +54,9 @@ class LabelKind(JobKind[LabelParams]):
     source_type = "other"
 
     def plan(self, reader: JobReader, params: LabelParams) -> Iterable[Chunk]:
-        """Split the selection into chunks. Nothing to read: the selection is given."""
+        """Split the selection into chunks. No row to read: the selection is given."""
+        if params.write_to:
+            require_tables(reader, params.write_to)
         ids = params.record_ids
         for start in range(0, len(ids), params.chunk_size):
             batch = ids[start : start + params.chunk_size]

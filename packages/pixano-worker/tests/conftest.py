@@ -131,8 +131,8 @@ def writing() -> Callable[..., AbstractContextManager[threading.Event]]:
 def _drop_tables(path: Path, *slots: str) -> None:
     """Take the tables of these slots from the dataset at `path`, and their declaration.
 
-    An older Pixano made datasets without the tables their schema did not declare, and a job gives
-    such a dataset those it writes into.
+    An older Pixano made datasets without the tables their schema did not declare. No job gives them
+    to such a dataset: Pixano does, when it starts.
     """
     dataset = Dataset(path)
     for slot in slots:

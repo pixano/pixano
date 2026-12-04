@@ -44,6 +44,7 @@ from .base import (
     QuarantinedItem,
     TransientError,
     media_chunks,
+    require_tables,
 )
 from .inference import (
     REFUSED_BY_THE_SERVER,
@@ -66,8 +67,8 @@ log = logging.getLogger("pixano-worker")
 SEGMENTATION_TASK = InferenceTask.MASK_GENERATION
 SEGMENTATION_CAPABILITY = TASK_TO_CAPABILITY[SEGMENTATION_TASK]
 
-# The dataset slot masks are declared under, and the canonical table of the boxes that prompt them.
-MASK_SLOT = "mask"
+# The canonical tables of a dataset's masks, and of the boxes that prompt them.
+MASK_TABLE = canonical_table_name_for_slot("mask")
 BBOX_TABLE = canonical_table_name_for_slot("bbox")
 
 # One mask per box. Asked for several, SAM 2 answers three per box, and refuses any other count.
@@ -160,31 +161,18 @@ class SegmentationKind(JobKind[SegmentationParams]):
         """The model's name, and the checkpoint the server loaded under it."""
         return self.server.model_identity(params.model)
 
-    def prepare(self, writer: JobWriter, params: SegmentationParams) -> None:
-        """Give the dataset a masks table, if it has none.
-
-        A dataset built with boxes only has no table to hold masks; the job adds the canonical one
-        rather than refusing.
-        """
-        writer.ensure_table(MASK_SLOT)
-
     def plan(self, reader: JobReader, params: SegmentationParams) -> Iterable[Chunk]:
         """Split the chosen images into batches, after checking the job can run at all.
 
-        A dataset without a masks table is not refused: `prepare` gives it one. A dataset where no
-        box could prompt a mask is.
-
         Raises:
-            ValueError: A chosen media type cannot be processed, the dataset has no table of
-                boxes or objects, no box to segment, or the inference serves no such model.
+            ValueError: A chosen media type cannot be processed, the dataset holds no box to segment
+                or lacks a table of masks, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
         tables = reader.dataset.info.tables
-        for table in (BBOX_TABLE, ENTITY_TABLE):
-            if table not in tables:
-                raise ValueError(f"this dataset has no '{table}' table to take the boxes to segment from")
-        if not reader.count(BBOX_TABLE, "entity_id != ''"):
+        if not (BBOX_TABLE in tables and ENTITY_TABLE in tables and reader.count(BBOX_TABLE, "entity_id != ''")):
             raise ValueError(NO_BOX_TO_SEGMENT)
+        require_tables(reader, MASK_TABLE)
         self.server.require_served(params.model, SEGMENTATION_CAPABILITY)
         yield from media_chunks(reader, params.media, params.chunk_size)
 
@@ -298,10 +286,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
     ) -> None:
         """Write each image's masks on the objects of their boxes, beside the masks the dataset holds."""
         started = time.perf_counter()
-        # Again here and not only at planning: a worker whose dataset was opened before the table
-        # was added holds metadata without it.
-        table = writer.ensure_table(MASK_SLOT)
-        schema = writer.table_schema(table)
+        schema = writer.table_schema(MASK_TABLE)
         provenance = writer.provenance()
         written = 0
         for medium in result["media"]:
@@ -310,7 +295,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
                 for mask in medium["masks"].values()
             ]
             # Ranked by box: when the chunk runs again, a person may have drawn, moved or deleted some.
-            written += len(writer.add(table, medium["view_id"], rows, ranks=list(medium["masks"])))
+            written += len(writer.add(MASK_TABLE, medium["view_id"], rows, ranks=list(medium["masks"])))
         phases = result.get("phases_s", {})
         log.info(
             "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d mask(s))",

@@ -11,6 +11,7 @@ import json
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -193,6 +194,20 @@ class TestTheDatasetCache:
         opened = runner._open_dataset(tmp_path, "ds")
 
         assert runner._open_dataset(tmp_path, "ds") is opened
+
+    def test_a_dataset_that_lacks_a_table_is_opened_again_once_pixano_created_it_and_not_before(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]
+    ) -> None:
+        """A worker opens a dataset again because another process changed it, never because of what it lacks."""
+        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+        dataset = Dataset.create(tmp_path / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+        drop_tables(dataset.path, "mask")
+        opened = runner._open_dataset(tmp_path, "ds")
+        assert runner._open_dataset(tmp_path, "ds") is opened
+
+        Dataset(dataset.path).create_missing_tables()
+
+        assert "masks" in runner._open_dataset(tmp_path, "ds").info.tables
 
 
 class TestPlanningSeesTheDatasetAsItIs:

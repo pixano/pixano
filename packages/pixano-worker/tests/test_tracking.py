@@ -56,6 +56,7 @@ from pixano.schemas import (
     ReviewStatus,
     SequenceFrame,
     Tracklet,
+    canonical_table_name_for_slot,
 )
 
 
@@ -206,7 +207,8 @@ def _frame(media_root: Path, record_id: str, index: int, view: str = VIDEO) -> S
     )
 
 
-def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+@pytest.fixture
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     media_root = tmp_path / "media"
     media_root.mkdir()
@@ -233,27 +235,6 @@ def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     return _Scene(
         library, MediaResolver(str(media_root), INFERENCE_MEDIA_ROOT), inference, TrackingKind("http://inference")
     )
-
-
-@pytest.fixture
-def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
-    return _scene(tmp_path, monkeypatch)
-
-
-@pytest.fixture
-def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
-    """A video annotated with boxes alone, in an older dataset: it has no table of masks."""
-    scene = _scene(tmp_path, monkeypatch)
-    drop_tables(scene.library / DATASET_ID, "mask")
-    return scene
-
-
-@pytest.fixture
-def masks_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
-    """A video annotated with masks alone, in an older dataset: it has no table of boxes."""
-    scene = _scene(tmp_path, monkeypatch)
-    drop_tables(scene.library / DATASET_ID, "bbox")
-    return scene
 
 
 def _annotate(
@@ -423,6 +404,15 @@ class TestPlan:
 
     def test_nothing_to_track_is_refused(self, scene: _Scene) -> None:
         _annotate(scene, "proposed", source_type="model", review_status="pending")
+
+        with pytest.raises(ValueError, match=NOTHING_TO_TRACK):
+            scene.plan(_params())
+
+    def test_an_older_dataset_without_objects_has_nothing_to_track(
+        self, scene: _Scene, drop_tables: Callable[..., None]
+    ) -> None:
+        """Restarting Pixano would give it the tables it lacks, empty."""
+        drop_tables(scene.library / DATASET_ID, "entity", "tracklet")
 
         with pytest.raises(ValueError, match=NOTHING_TO_TRACK):
             scene.plan(_params())
@@ -927,31 +917,20 @@ class TestBoxes:
         identifiers = [tracklet.id, *(mask.id for mask in masks), *(box.id for box in boxes)]
         assert len(set(identifiers)) == len(identifiers)
 
-    def test_boxes_alone_add_no_table_of_masks_to_a_video_of_boxes(self, boxes_only: _Scene) -> None:
-        _annotate(boxes_only)
+    @pytest.mark.parametrize(("output", "slot", "other_slot"), [("masks", "mask", "bbox"), ("boxes", "bbox", "mask")])
+    def test_a_job_needs_the_table_of_what_it_proposes_and_not_the_other(
+        self, scene: _Scene, drop_tables: Callable[..., None], output: str, slot: str, other_slot: str
+    ) -> None:
+        # An older dataset may hold videos annotated with masks alone, or boxes alone.
+        _annotate(scene, as_mask=output == "masks")
+        drop_tables(scene.library / DATASET_ID, other_slot)
 
-        boxes_only.run(_params(objects=[_target()], output="boxes"))
+        [outcome] = scene.run(_params(objects=[_target()], output=output))
 
-        assert "masks" not in boxes_only.dataset().info.tables
-        assert [box.frame_index for box in boxes_only.boxes()] == list(range(1, 7))
-        [tracklet] = boxes_only.tracklets()
-        assert (tracklet.start_timestep, tracklet.end_timestep) == (1, 6)
-
-    def test_boxes_add_their_table_to_a_video_of_masks(self, masks_only: _Scene) -> None:
-        _annotate(masks_only, as_mask=True)
-
-        masks_only.run(_params(objects=[_target()], output="boxes"))
-
-        assert "bboxes" in masks_only.dataset().info.tables
-        assert [box.frame_index for box in masks_only.boxes()] == list(range(1, 7))
-
-    def test_masks_add_their_table_to_a_video_of_boxes(self, boxes_only: _Scene) -> None:
-        _annotate(boxes_only)
-
-        boxes_only.run(_params(objects=[_target()]))
-
-        assert "masks" in boxes_only.dataset().info.tables
-        assert boxes_only.boxes() == []
+        assert outcome.produced == 6
+        drop_tables(scene.library / DATASET_ID, slot)
+        with pytest.raises(ValueError, match=f"has no '{canonical_table_name_for_slot(slot)}' table"):
+            scene.plan(_params(objects=[_target()], output=output))
 
     def test_a_frame_holding_a_persons_box_gets_the_models_beside(self, scene: _Scene) -> None:
         _annotate(scene)

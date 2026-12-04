@@ -49,7 +49,16 @@ from pixano.utils.python import to_sql_list
 
 from ..reader import PAGE_SIZE, JobReader, MediaType
 from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity, is_a_persons_work
-from .base import MODEL_TASK_MARKER, Chunk, JobKind, JobParams, Outcome, QuarantinedItem, TransientError
+from .base import (
+    MODEL_TASK_MARKER,
+    Chunk,
+    JobKind,
+    JobParams,
+    Outcome,
+    QuarantinedItem,
+    TransientError,
+    require_tables,
+)
 from .boxes import BOX_FORMAT
 from .inference import REFUSED_BY_THE_SERVER, InferenceServer, chunk_media, classify, quarantined_item, refusal_detail
 from .masks import is_empty, is_readable, normalized_bounds, pixel_prompt
@@ -67,17 +76,18 @@ MASK_TABLE = canonical_table_name_for_slot(MASK_SLOT)
 BBOX_SLOT = "bbox"
 BBOX_TABLE = canonical_table_name_for_slot(BBOX_SLOT)
 TRACKLET_SLOT = "tracklet"
+TRACKLET_TABLE = canonical_table_name_for_slot(TRACKLET_SLOT)
 
 #: What the job proposes on each frame it follows an object to: the object's mask, the box around
 #: that mask, or both.
 Output = Literal["masks", "boxes", "both"]
 #: Masks, all the job proposed before it could propose boxes: a job that does not ask proposes the same.
 DEFAULT_OUTPUT: Output = "masks"
-#: The tables each output writes into, by their slot.
-OUTPUT_SLOTS: dict[str, tuple[str, ...]] = {
-    "masks": (MASK_SLOT,),
-    "boxes": (BBOX_SLOT,),
-    "both": (MASK_SLOT, BBOX_SLOT),
+#: The tables each output writes into, by their slot, beside the tracklets'.
+OUTPUT_TABLES: dict[str, dict[str, str]] = {
+    "masks": {MASK_SLOT: MASK_TABLE},
+    "boxes": {BBOX_SLOT: BBOX_TABLE},
+    "both": {MASK_SLOT: MASK_TABLE, BBOX_SLOT: BBOX_TABLE},
 }
 #: Where a chunk's result holds an object's proposals for each table, by its slot.
 RESULT_FIELDS = {MASK_SLOT: "masks", BBOX_SLOT: "boxes"}
@@ -206,23 +216,13 @@ class TrackingKind(JobKind[TrackingParams]):
         """The model's name, and the checkpoint the server loaded under it."""
         return self.server.model_identity(params.model)
 
-    def prepare(self, writer: JobWriter, params: TrackingParams) -> None:
-        """Give the dataset the tables of what the job writes, and of tracklets, where it has none.
-
-        A video annotated with boxes only has no table of masks: one is added only when masks are
-        asked for.
-        """
-        for slot in OUTPUT_SLOTS[params.output]:
-            writer.ensure_table(slot)
-        writer.ensure_table(TRACKLET_SLOT)
-
     def plan(self, reader: JobReader, params: TrackingParams) -> Iterable[Chunk]:
         """A chunk per video holding an object to track, from the earliest keyframe of its objects.
 
         Raises:
-            ValueError: Videos cannot be processed, the dataset has no frames or objects, an object
-                named cannot be tracked, nothing is left to track, or the inference serves no such
-                model.
+            ValueError: Videos cannot be processed, the dataset has no frames or objects, or lacks a
+                table the job writes into, an object named cannot be tracked, nothing is left to
+                track, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
         tables = reader.dataset.info.tables
@@ -230,6 +230,7 @@ class TrackingKind(JobKind[TrackingParams]):
             raise ValueError(NOT_A_VIDEO_DATASET)
         if ENTITY_TABLE not in tables:
             raise ValueError(NOTHING_TO_TRACK)
+        require_tables(reader, TRACKLET_TABLE, *OUTPUT_TABLES[params.output].values())
         self.server.require_served(params.model, TRACKING_CAPABILITY)
         keyframes = _named_keyframes(reader, params.objects) if params.objects else _persons_keyframes(reader)
         if not keyframes:
@@ -312,7 +313,7 @@ class TrackingKind(JobKind[TrackingParams]):
                 quarantined_item(result["first_frame_id"], refusal.reason, record_id, view=view, **refusal.detail)
             )
             return result
-        slots = OUTPUT_SLOTS[params.output]
+        slots = OUTPUT_TABLES[params.output]
         result["objects"] = [
             {
                 "entity_id": target.entity_id,
@@ -348,10 +349,9 @@ class TrackingKind(JobKind[TrackingParams]):
         job's own, and spans what this job wrote: what an earlier track proposed has its own.
         """
         started = time.perf_counter()
-        tables = {slot: writer.ensure_table(slot) for slot in OUTPUT_SLOTS[params.output]}
-        tracklets_table = writer.ensure_table(TRACKLET_SLOT)
+        tables = OUTPUT_TABLES[params.output]
         schemas = {slot: writer.table_schema(table) for slot, table in tables.items()}
-        tracklet_schema = writer.table_schema(tracklets_table)
+        tracklet_schema = writer.table_schema(TRACKLET_TABLE)
         provenance = writer.provenance()
         record_id, view, first_frame_id = result["record_id"], result["view"], result["first_frame_id"]
         frames = result["frames"]
@@ -395,7 +395,7 @@ class TrackingKind(JobKind[TrackingParams]):
                 **provenance,
             )
             # Written first: the masks and boxes name it.
-            writer.add(tracklets_table, _keyed(key, TRACKLET_SLOT), [tracklet])
+            writer.add(TRACKLET_TABLE, _keyed(key, TRACKLET_SLOT), [tracklet])
             for slot, table in tables.items():
                 rows = [annotation(slot, entity_id, tracklet.id, proposal) for proposal in proposals[slot]]
                 # Ranked by frame: when the chunk runs again, the model may find the object on others.

@@ -13,6 +13,7 @@ bodies the real server returned for the tests of what it answers.
 """
 
 import json
+import shutil
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.missing_tables import create_missing_tables
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 
 
@@ -130,7 +132,7 @@ def _bounds(mask: Any) -> list[int]:
 
 @dataclass
 class _Scene:
-    """A library holding one older dataset of images on disk, with boxes and objects but no masks table."""
+    """A library holding one dataset of images on disk, with boxes and objects."""
 
     library: Path
     media: MediaResolver
@@ -204,9 +206,8 @@ def _make_scene(
 
 
 @pytest.fixture
-def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     library, media_root = _make_scene(tmp_path, monkeypatch, IMAGES)
-    drop_tables(library / DATASET_ID, "mask")
     inference = _Inference({f"{INFERENCE_MEDIA_ROOT}/{file_name}": size for _, file_name, size in IMAGES.values()})
     monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", inference.client)
     media = MediaResolver(str(media_root), INFERENCE_MEDIA_ROOT)
@@ -283,7 +284,6 @@ def _persons_mask(
     model: str | None = None,
 ) -> None:
     """A mask filling these corners, on an object: a person's, or a model's when a model is named."""
-    dataset.ensure_annotation_table("mask")
     metadata = json.dumps({"kind": "segmentation", "model": model} if model else {})
     dataset.add_data(
         "masks",
@@ -334,8 +334,7 @@ def _process(scene: _Scene, view_ids: list[str], **params: Any) -> tuple[dict[st
 
 def _masks(scene: _Scene) -> list[CompressedRLE]:
     """Every mask of the dataset, read through an instance opened now."""
-    dataset = Dataset(scene.path)
-    return dataset.get_data("masks", limit=None) if "masks" in dataset.info.tables else []
+    return Dataset(scene.path).get_data("masks", limit=None)
 
 
 def _model_of(mask: Any) -> str:
@@ -375,13 +374,11 @@ class _Tables:
 
 
 class TestPlanning:
-    def test_a_dataset_without_a_masks_table_is_planned_on_every_image(self, scene: _Scene) -> None:
-        """An older dataset imported with boxes only has none: the job gives it one rather than refusing."""
+    def test_every_image_is_planned(self, scene: _Scene) -> None:
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
 
         chunks = list(scene.kind.plan(scene.reader(fresh=True), _params(scene)))
 
-        assert "masks" not in Dataset(scene.path).info.tables
         assert [chunk.payload for chunk in chunks] == [{"table": "images", "view_ids": ["v1", "v2"]}]
 
     def test_a_media_type_it_cannot_send_refuses_the_job(self, scene: _Scene) -> None:
@@ -390,10 +387,34 @@ class TestPlanning:
 
     @pytest.mark.parametrize("missing", ["bboxes", "entities"])
     def test_a_dataset_without_boxes_or_objects_is_refused(self, missing: str) -> None:
+        """Restarting Pixano would give it the table, empty: nothing to segment all the same."""
         reader = _Tables(*({"bboxes", "entities", "images"} - {missing}))
 
-        with pytest.raises(ValueError, match=f"'{missing}'"):
+        with pytest.raises(ValueError, match=NO_BOX_TO_SEGMENT):
             list(SegmentationKind().plan(reader, SegmentationKind().validate_params({"model": TINY})))  # type: ignore[arg-type]
+
+    def test_restarting_pixano_as_the_refusal_says_lets_the_job_run(
+        self, scene: _Scene, drop_tables: Callable[..., None]
+    ) -> None:
+        """On a dataset of an older layout too, which Pixano leaves as it is when it starts: planning upgrades it."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        drop_tables(scene.path, "mask")
+        info = json.loads((scene.path / "info.json").read_text())
+        (scene.path / "info.json").write_text(json.dumps(info | {"spec_version": info["spec_version"] - 1}))
+        create_missing_tables(scene.library)
+        with pytest.raises(ValueError, match="no 'masks' table. .* when it starts: restart it, then run"):
+            scene.plan(_params(scene))
+
+        create_missing_tables(scene.library)
+
+        assert len(scene.plan(_params(scene))) == 1
+
+    def test_a_masks_table_gone_from_the_disk_refuses_the_job_before_any_inference(self, scene: _Scene) -> None:
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        shutil.rmtree(scene.path / "db" / "masks.lance")
+
+        with pytest.raises(ValueError, match="'masks'"):
+            scene.plan(_params(scene))
 
     @pytest.mark.parametrize("boxes", ["none", "naming no object"])
     def test_a_dataset_with_no_box_to_segment_is_refused(self, scene: _Scene, boxes: str) -> None:
@@ -699,17 +720,6 @@ class TestAgainstRealLance:
             )
             assert metadata["params"] == {"model": TINY, "media": ["image"]}
 
-    def test_the_dataset_gains_its_masks_table_as_the_application_sees_it(self, scene: _Scene) -> None:
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        assert json.loads((scene.path / "info.json").read_text())["mask"] is None
-
-        _run(scene)
-
-        opened = scene.as_a_person()
-        assert opened.info.mask is not None and issubclass(opened.info.mask, CompressedRLE)
-        assert json.loads((scene.path / "info.json").read_text())["mask"] is not None
-        assert len(opened.get_data("masks", limit=None)) == 1
-
     @pytest.mark.parametrize(
         ("first", "then"),
         [
@@ -852,32 +862,6 @@ class TestAgainstRealLance:
 
         assert outcome.skipped == 1
         assert sorted(mask.entity_id for mask in _masks(scene)) == sorted([car, "e-b2", "e-b2"])
-
-    def test_a_worker_whose_dataset_predates_the_table_writes_into_it(self, scene: _Scene) -> None:
-        """Planning and preparation ran in one worker; the chunk runs in another, which opened the
-        dataset before the table existed and still holds its metadata without it."""
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        opened_before = Dataset(scene.path)
-        params = _params(scene)
-        (chunk,) = list(scene.kind.plan(scene.reader(fresh=True), params))
-        scene.kind.prepare(scene.writer(params), params)
-        runner._open_datasets[(scene.library, DATASET_ID)] = opened_before
-        assert "masks" not in opened_before.info.tables
-
-        result = scene.kind.process(scene.reader(), chunk.payload, params)
-        scene.kind.write(scene.writer(params), result, chunk.payload, params)
-
-        assert [mask.entity_id for mask in _masks(scene)] == ["e-b1"]
-
-    def test_preparing_gives_the_dataset_its_masks_table_once(self, scene: _Scene) -> None:
-        params = _params(scene)
-
-        scene.kind.prepare(scene.writer(params), params)
-        info = (scene.path / "info.json").read_text()
-        scene.kind.prepare(scene.writer(params), params)
-
-        assert "masks" in Dataset(scene.path).info.tables
-        assert (scene.path / "info.json").read_text() == info
 
 
 # What the real server answered, captured on 2026-10-08 from upstream pixano-inference: its

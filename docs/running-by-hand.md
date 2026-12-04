@@ -162,9 +162,16 @@ cover —, where the worker runs that job; a dataset with nothing to count needs
 
 When the app starts, it creates the tables a dataset lacks, which takes about a tenth of a second
 per dataset, once. A dataset made by an earlier version is upgraded when the app first lists it, and
-gets its tables at the next start. Until then, its first segmentation job gives it its `masks` table.
-The legacy app reads a dataset's tables once, when it opens the dataset: if it was open when that job
-ran, reload the page to see the masks.
+gets its tables at the next start. Until then, a job that needs one of them is refused, and names it:
+restart the app, not the worker, then run the job again. The legacy app reads a dataset's tables once,
+when it opens the dataset: reload a page left open on it, or it does not show what the job wrote.
+
+The Jobs panel does not start the statistics job. If the one an import queued was refused, run it
+again by its `id`, which `GET /jobs` lists:
+
+```sh
+curl -X POST http://127.0.0.1:7492/jobs/<id>/retry
+```
 
 ## The demo, by hand
 

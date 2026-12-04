@@ -20,7 +20,8 @@ from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import ImportSpec, SpecValidationError, resolve_dataset_info
 from pixano.datasets.io.reader import RecordBundleReader
 from pixano.datasets.io.spec import SchemaSpec
-from pixano.schemas import BBox, Entity, EntityStatistics, Image, Record, RecordStatistics
+from pixano.datasets.utils.errors import DatasetAccessError
+from pixano.schemas import BBox, Entity, Image, Record
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
 from tests.fixtures.datasets.older import drop_tables
@@ -75,14 +76,14 @@ def _computed(element: str = "bbox", job_id: str = "job-1") -> ComputedStatistic
 
 
 class TestEnsureStatisticColumns:
-    def test_gives_an_older_dataset_the_table_of_the_level_and_declares_it(self, tmp_path: Path) -> None:
+    def test_a_dataset_that_lacks_the_table_of_the_level_gains_none(self, tmp_path: Path) -> None:
         dataset = drop_tables(_dataset(tmp_path), RECORD_TABLE)
 
-        assert dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"}) == RECORD_TABLE
+        with pytest.raises(DatasetAccessError, match=RECORD_TABLE):
+            dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
 
-        assert dataset.info.record_statistics is RecordStatistics
-        assert _info_json(dataset)["record_statistics"] == {"base": "RecordStatistics", "fields": {}}
-        assert Dataset(dataset.path).info.tables[RECORD_TABLE] is RecordStatistics
+        assert _info_json(dataset)["record_statistics"] is None
+        assert not (dataset.path / "db" / f"{RECORD_TABLE}.lance").exists()
 
     def test_a_column_per_statistic_typed_as_its_values_and_nullable(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
@@ -143,10 +144,9 @@ class TestEnsureStatisticColumns:
     def test_the_objects_table_names_its_object(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
 
-        assert dataset.ensure_statistic_columns(StatisticLevel.ENTITY, {"bbox_count": "int"}) == ENTITY_TABLE
+        dataset.ensure_statistic_columns(StatisticLevel.ENTITY, {"bbox_count": "int"})
 
-        assert dataset.info.entity_statistics is EntityStatistics
-        assert "entity_id" in dataset.open_table(ENTITY_TABLE).schema.names
+        assert {"entity_id", "bbox_count"} <= set(dataset.open_table(ENTITY_TABLE).schema.names)
 
     def test_the_rows_of_a_deleted_record_go_with_it(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)

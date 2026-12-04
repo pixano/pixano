@@ -426,61 +426,29 @@ class Dataset:
             )
 
     @dataset_write
-    def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> str:
-        """Give the dataset the statistics table of a level, with a column per statistic.
+    def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> None:
+        """Add to the statistics table of a level the columns it lacks, one per statistic.
 
-        For a job computing statistics (backend-processing §22). The table is created empty the
-        first time, with its base schema, and declared in `info.json`; each column missing is added,
-        null for every row already there, typed as its statistic's values. Idempotent: what is there
-        already is left as it is, and `info.json` is not rewritten, so that a holder of the dataset is
-        not made to reopen it.
-
-        Under the write lock, `info.json` is read again when another instance changed it, and a
-        column another process added meanwhile is found rather than added twice.
+        For a job computing statistics (backend-processing §22). Each column is null for every row
+        already there, and typed as its statistic's values. Idempotent: what is there already is left as
+        it is, and a column another process added meanwhile is found rather than added twice.
 
         Args:
             level: The level of the statistics, which picks the table.
             columns: Each statistic's column, with the type of its values, `int` or `float`.
 
-        Returns:
-            The table's name.
-
         Raises:
+            DatasetAccessError: The dataset does not hold the table.
             ValueError: A column is no statistic's, holds values of another type, or is one every row
                 carries.
         """
         family = self._statistics_family(level)
-        slot = family.slot_name
         table_name = family.table_name
         self._check_statistic_columns(columns, set(family.base_schema.model_fields))
-        if table_name not in self.info.tables:
-            schema = family.base_schema
-            # The table before its declaration: a crash in between leaves an undeclared table, which
-            # the next call opens through `exist_ok`, rather than a declared table that is missing.
-            self._db_connection.create_table(name=table_name, schema=schema, exist_ok=True, embedding_functions=None)
-            setattr(self.info, slot, schema)
-            self.info.tables[table_name] = schema
-            self._patch_info_json({slot: _serialize_table_schema(schema)})
-            logger.info("Dataset %s: created the '%s' table", self.id, table_name)
-
-        schema = self.open_table(table_name).schema
-        self._check_statistic_types(table_name, schema, columns)
-        missing = {
-            column: self._STATISTIC_NULLS[value_type]
-            for column, value_type in columns.items()
-            if column not in schema.names
-        }
-        if missing:
-            try:
-                self.open_table(table_name).add_columns(missing)
-            except Exception:
-                # Another process may have added them meanwhile: only those still missing are an error.
-                self._table_handles.pop(table_name, None)
-                if set(missing) - set(self.open_table(table_name).schema.names):
-                    raise
-            finally:
-                self._table_handles.pop(table_name, None)
-        return table_name
+        self._check_statistic_types(table_name, self.open_table(table_name).schema, columns)
+        schema = self.info.tables[table_name]
+        nulls = {column: self._STATISTIC_NULLS[value_type] for column, value_type in columns.items()}
+        self._backfill_columns(lambda candidate: candidate is schema, nulls)
 
     @dataset_write
     def write_statistic_values(
@@ -621,45 +589,6 @@ class Dataset:
                 ]
             }
         )
-
-    @dataset_write
-    def ensure_annotation_table(self, slot: str) -> str:
-        """Give the dataset the annotation table of a slot it does not declare yet.
-
-        For a job that writes a kind of annotation the dataset was not built with — masks on a
-        dataset of boxes. The table is created empty, with the slot's base schema, and the slot
-        is declared in `info.json`, so the interface and the next opener see it like any other.
-        Idempotent: a slot already declared, whatever its schema, is left as it is and
-        `info.json` is not rewritten, so a holder of the dataset is not made to reopen it.
-
-        Under the write lock, `info.json` is read again when another instance changed it: a
-        table that the API created meanwhile is found, not created twice.
-
-        Args:
-            slot: The `DatasetInfo` slot of an annotation family, such as `mask`.
-
-        Returns:
-            The table's name.
-
-        Raises:
-            ValueError: The slot names no annotation family.
-        """
-        family = canonical_family_spec_for_slot(slot)
-        if family.schema_group is not SchemaGroup.ANNOTATION:
-            raise ValueError(f"Slot '{slot}' holds no annotations, so a job cannot add its table.")
-        table_name = family.table_name
-        if table_name in self.info.tables:
-            return table_name
-
-        schema = family.base_schema
-        # The table before its declaration: a crash in between leaves an undeclared table, which
-        # the next call opens through `exist_ok`, rather than a declared table that is missing.
-        self._db_connection.create_table(name=table_name, schema=schema, exist_ok=True, embedding_functions=None)
-        setattr(self.info, slot, schema)
-        self.info.tables[table_name] = schema
-        self._patch_info_json({slot: _serialize_table_schema(schema)})
-        logger.info("Dataset %s: created the '%s' table for the '%s' slot", self.id, table_name, slot)
-        return table_name
 
     def _patch_info_json(self, fields: dict[str, Any]) -> None:
         """Set top-level fields of `info.json`, leaving the rest of the document as written.

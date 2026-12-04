@@ -39,6 +39,7 @@ from .base import (
     QuarantinedItem,
     TransientError,
     media_chunks,
+    require_tables,
 )
 from .boxes import BOX_FORMAT, placed
 from .inference import (
@@ -127,16 +128,13 @@ class DetectionKind(JobKind[DetectionParams]):
         """Split the chosen media into batches, after checking the job can run at all.
 
         Raises:
-            ValueError: A chosen media type cannot be processed, the dataset has no table to
-                hold boxes or objects nor a field to hold a class, or the inference serves no
+            ValueError: A chosen media type cannot be processed, the dataset lacks a table to
+                hold boxes or objects, or a field to hold a class, or the inference serves no
                 such model.
         """
         self.refuse_unsupported_media(params.media)
-        tables = reader.dataset.info.tables
-        for table in (BBOX_TABLE, ENTITY_TABLE):
-            if table not in tables:
-                raise ValueError(f"this dataset has no '{table}' table to write detections into")
-        entity = tables[ENTITY_TABLE]
+        require_tables(reader, BBOX_TABLE, ENTITY_TABLE)
+        entity = reader.dataset.info.tables[ENTITY_TABLE]
         if label_field_of(entity) is None and DEFAULT_LABEL_FIELD in getattr(entity, "model_fields", {}):
             # The field a class would be added as exists with another type: every write would
             # fail on it, chunk after chunk. Said once, here.

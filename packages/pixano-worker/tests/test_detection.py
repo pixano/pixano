@@ -91,6 +91,9 @@ class _Reader:
             info=SimpleNamespace(tables={"bboxes": object, "entities": Entity, "images": object}),
         )
 
+    def count(self, table_name: str) -> int:
+        return 0
+
     def open_media(self, table_name: str, view: Any) -> Any:
         """The file a view names, as this worker reads it."""
         return io.BytesIO(b"not an image" if view.id in self.unreadable else _png(WIDTH, HEIGHT))
