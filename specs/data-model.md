@@ -2,12 +2,12 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-30
+**Last agreed change:** 2026-12-04
 **Covers:** `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`
 
 ## Purpose and concepts
 
-This spec defines Pixano's data model, its LanceDB tables, its on-disk and object-storage layout, its versioning and concurrency rules, and its schema boundaries.
+This spec defines Pixano's data model, its LanceDB tables, its on-disk and object-storage layout, its versioning and concurrency rules, and the boundaries of its schema package, `pixano.schemas`.
 
 Pixano stores datasets for physical AI alongside standard computer vision and multimodal workloads. The **number-one design priority** of this data model is lossless, large-scale support — load, annotate, query, export, and train without flattening data or duplicating media — for four canonical formats:
 
@@ -20,6 +20,8 @@ Pixano stores datasets for physical AI alongside standard computer vision and mu
 
 The words this spec uses:
 
+- A **Lance table** is one LanceDB table, stored as a `<name>.lance` directory. A dataset's Lance tables live in its `db/`: its canonical tables and the table of each embedding space. The library holds one Lance table of its own, `statistic_definitions`, in the library's `.pixano/` folder ([JOB-131](./jobs.md#the-statistics-kind)). A **PostgreSQL table** (the control plane's; today only the job queue's, in the PostgreSQL schema `pixano_jobs`) and a **SQLite table** (the import and export job store's, `<data_dir>/.pixano/jobs.sqlite`) are as [`architecture.md`](./architecture.md#purpose-and-concepts) defines them, and no dataset keeps its rows in either. In this spec, "table" alone means a Lance table.
+- A **canonical table** is the Lance table of one schema family, under the physical name `src/pixano/schemas/table_names.py` gives it (`DATA-2`): `records`, a view table such as `images`, `timeseries`, `entities`, `entity_dynamic_states`, an annotation table such as `bboxes`, or a statistics table. Every table of a dataset is canonical but the per-model embedding tables (`embeddings_<space_id>`).
 - A **record** is the logical unit of a dataset (`Record`, table `records`): one image (COCO), one robot episode (LeRobot v3), one driving log or scene (123D), or one multimodal item (Pixano JSONL).
 - A **record component** is a row attached to a record by `record_id` (`RecordComponent`): a view, entity, dynamic state, annotation, time-series chunk, embedding, or statistic.
 - A **view** is a visual, textual, document, or 3D sensor observation belonging to a record (`View`): `Image`, `CalibratedImage`, `SequenceFrame`, `Video`, `PointCloud`, `CalibratedPointCloud`, `PointCloudFrame`, `Text`, or `PDF`. Multiple logical views of the same family (such as six cameras) share one physical table and are separated by `logical_name`.
@@ -71,6 +73,12 @@ _Why:_ every component, worker, and training loader imports `pixano.schemas`, in
 
 _Today:_ importing `pixano.schemas` eagerly imports `numpy`, `PIL`, `shortuuid`, and `pixano.features.utils`; runtime methods import `cv2`, `pycocotools`, `urllib.request.urlopen`, `lancedb.embeddings.registry`, and circularly `pixano.datasets.io.media.probe_video` (`src/pixano/schemas/views/`, `src/pixano/schemas/annotations/`, `src/pixano/schemas/embeddings/embedding.py`, `tests/test_import_boundaries.py`). `src/pixano/features/__init__.py` carries a stale compatibility re-export shim for `pixano.schemas`.
 
+**DATA-54 (target).** Every dataset MUST hold, each declared in its slot of `info.json` (and of the Snapshot Manifest in target) and empty when nothing fills it, the canonical Lance table of every annotation family — today `bboxes`, `bbox3ds`, `masks`, `keypoints`, `classifications`, `relations`, `tracklets`, `messages`, `multi_paths` and `text_spans` — and `entities`, `entity_dynamic_states`, `record_statistics`, `entity_statistics` and `processed_keys` (`DATA-2`, `DATA-55`). A slot the dataset gives no schema of its own MUST take its family's base schema. A family added later (`keypoints3d` once `DATA-4` lands, `events` once `DATA-20` lands) joins the list when it lands; the view tables and `timeseries`, whose schema comes from the source, the tables of the embedding spaces, one per model and whose width comes from the model (`DATA-43`), and `pdfs` are not in it. An import MUST create them all with the dataset, through `Dataset.create`, whatever its schema declares (the import and export spec, IO-106, target). At its startup, `pixano-api` MUST create in every dataset of its library the tables of this list that the dataset lacks, as an explicit write under the dataset's write lock, or its write lease once [ARCH-14](./architecture.md#data-plane) lands, never as a side effect of opening, listing or reading the dataset ([ARCH-15](./architecture.md#data-plane), `DATA-42`), and MUST skip a dataset it may not write: one on a read-only storage root (`DATA-30`), or one behind the current `spec_version` (`DATA-52`). It MUST also create the library's `statistic_definitions` Lance table when it is missing ([JOB-131](./jobs.md#the-statistics-kind)). A job MUST NOT create one of these tables in a dataset that exists ([JOB-162](./jobs.md#writing-into-a-dataset), target), and a request MUST NOT create one ([API-21](./rest-api.md#resources)).
+
+_Why:_ Pixano knows every table it can hold, so creating them once, empty, makes every dataset ready for a person's annotation and for every job, without a job or a request changing a dataset's tables. Measured on a local SSD with a warm cache: an empty Lance table costs about 1.1 ms to create and 8 KiB on disk; the first startup pass about 15 ms per dataset (1.45 s for 100 datasets), or about 130 ms with the scalar indexes of `DATA-46`, and a later pass under 1 ms per dataset; each empty table adds about 15 ms to an import's finalize, and about 0.4 ms to a request that reads every table.
+
+_Today:_ `Dataset.create` creates an empty Lance table for each slot and view its `DatasetInfo` declares (`src/pixano/datasets/dataset.py`), and an import declares only the slots its schema resolves to (IO-8): those of `schema_manifest`, of the `schema` shorthand over the workspace preset, of the preset alone, or of the format's defaults (`resolve_dataset_info`, `src/pixano/datasets/io/spec.py`). No preset or format default declares `bbox3ds`, `relations` or `multi_paths`, an import spec declares no statistics table (IO-10), and an `add` import creates no table. A request on an annotation or entity resource whose Lance table is missing creates it, empty, with its base schema (`BaseService.resolve_table`, `src/pixano/api/service.py`; [API-21](./rest-api.md#resources)). The segmentation and tracking jobs create the `masks`, `bboxes` and `tracklets` tables they write into, when the dataset lacks them (`JobWriter.ensure_table`, then `Dataset.ensure_annotation_table`), and the statistics job creates the statistics table of each level it computes, `record_statistics` or `entity_statistics`, when the dataset lacks it (`JobWriter.ensure_statistics`, then `Dataset.ensure_statistic_columns`). `pixano-api`'s startup (`create_app`, `src/pixano/api/main.py`) creates no Lance table, and the library's `statistic_definitions` is created by the first statistic a person composes (`StatisticRegistry.add`, `src/pixano/statistics/registry.py`; [API-65](./rest-api.md#the-statistics)).
+
 ### Schemas, types, timestamps and serialization
 
 **DATA-7.** Custom dataset schemas MUST subclass a canonical Pixano base class in `CANONICAL_SCHEMA_MAP`. A serialized schema diff MUST name its canonical `base` and declare a subclass `name` whenever custom `fields` are present; nameless payloads with custom fields MUST be rejected rather than silently dropped.
@@ -119,15 +127,23 @@ _Today:_ schemas encode absent or open-ended values as `""`, `-1`, and `-1.0` (`
 
 _Why:_ separating unreviewed proposals from accepted labels prevents unverified model outputs from leaking into training exports while preserving model confidence for active learning and error analysis.
 
-**DATA-15.** Automated worker writes MUST derive deterministic row identifiers from `(kind, model, key, rank)` so replaying a chunk or re-running the same model replaces only its own unreviewed rows without duplicating them, touching human/accepted work, or disturbing another model's outputs (`packages/pixano-worker/src/pixano_worker/writer.py`, `docs/specs/backend-processing.md` §12, §19).
+**DATA-15 (target).** Every annotation and entity row a `pixano-worker` job writes MUST take a deterministic identifier derived from the job and its work — a digest of the job and the key (for tracking's boxes and tracklets, with the Lance table's slot added to the key), then the row's rank — and the write MUST add only the rows whose identifier their Lance table does not hold yet, never updating or deleting a row ([JOB-83](./jobs.md#writing-into-a-dataset), [JOB-84](./jobs.md#writing-into-a-dataset)). A replayed chunk, or a job run again through `POST /jobs/{id}/retry`, therefore writes the same identifiers and adds nothing twice, and entities are written before the rows that name them (`DATA-3`), under the same rule. A later job adds its rows beside those already there, and a job of the same kind, model, parameters and prompt as an earlier one does not run again on a key that job processed ([JOB-161](./jobs.md#writing-into-a-dataset)). Embedding and statistics rows are derived data, outside this rule: they keep the identifiers of [JOB-103](./jobs.md#the-embeddings-kind) and [JOB-136](./jobs.md#the-statistics-kind).
 
-_Why:_ at-least-once job execution requires idempotent writes so retries and partial failures converge to one clean state.
+_Why:_ at-least-once job execution requires idempotent writes so retries and partial failures converge to one clean state; a write that only adds never writes over a row a person reviewed between two attempts, and keeps the outputs of several runs and models side by side, so that choosing, merging and deleting among them stays a person's review or a process other than a job ([JOB-84](./jobs.md#writing-into-a-dataset)).
+
+_Today:_ the worker derives a row's identifier from the kind, the model and the key, then the rank, never from the job (`derive_prefix`, `JobWriter.replace`, `packages/pixano-worker/src/pixano_worker/writer.py`), and upserts by identifier (`merge_insert("id").when_matched_update_all().when_not_matched_insert_all()`, `Dataset.update_data`). A rerun of the same kind and model on a key therefore writes over the earlier run's rows that no person reviewed, skipping the ranks a person accepted or whose entity a person's work names, and deletes the stale rows the earlier run left beyond what it writes; when its rows carry their entities, it first deletes every unreviewed model row, whatever its kind or model, that names an entity it rewrites or sweeps. `JobWriter.drop_pending`, run by detection's and segmentation's `prepare` when `replace_previous` is set, deletes the kind's pending rows whatever their model.
 
 **DATA-16 (target).** Run-level provenance for automated writes (job ID, kind, model, checkpoint, parameters, actor, timestamp) MUST be recorded once per run in `provenance_runs` and referenced by a compact `run_id` foreign key on annotations and entities, rather than duplicating a JSON string on every row ([ARCH-18](./architecture.md#data-plane)).
 
 _Why:_ repeating ~500 bytes of JSON per annotation adds ~5 GB per 10 million rows and turns "query or delete everything from run X" into an unindexed JSON scan.
 
 _Today:_ `JobWriter.provenance()` copies the full JSON string into `source_metadata` on every annotation row, and `Entity` carries no provenance fields (`packages/pixano-worker/src/pixano_worker/writer.py`, `src/pixano/schemas/entities/entity.py`).
+
+**DATA-55 (target).** The canonical Lance table `processed_keys` MUST hold one row for each key a job processed and each request it processed it for ([JOB-161](./jobs.md#writing-into-a-dataset), target): the kind, the model, the parameters and the prompt. Its identifier MUST be a digest of these and of the key, and the row MUST carry the record it belongs to (`record_id`), the kind and the job. A job MUST only add rows to it. Like the statistics tables, it MUST NOT be a resource of the API, nor be carried by an import or an export.
+
+_Why:_ the annotations cannot tell what was processed, since a key where the model found nothing leaves no row, and neither does one whose proposals a person rejected. A digest of the request makes the question a lookup by identifier. A dataset made from an export starts with nothing processed.
+
+_Today:_ nothing records what a job processed.
 
 **DATA-17 (target).** Entities and annotations MUST carry UTC audit attribution (`created_at`, `updated_at`, `created_by`, and for reviewable annotations `reviewed_by` and `reviewed_at`), and `EntityAnnotation` MUST enforce consistency between `source_type` and `review_status` inside the schema validator ([ARCH-18](./architecture.md#data-plane)).
 
@@ -181,7 +197,7 @@ _Why:_ autonomous driving datasets unified by 123D use multiple lens models (Pin
 
 _Today:_ `CalibratedImage` and `CalibratedPointCloud` duplicate calibration on every frame in `float32` `Vector(16)`, support only untyped pinhole distortion, and contradict their own docstrings — documenting `extrinsic_matrix` as `sensor -> world` while storing and projecting `world -> sensor` (`src/pixano/schemas/views/calibrated_image.py`, `calibrated_point_cloud.py`, `src/pixano/schemas/annotations/bbox.py`, `src/pixano/datasets/builders/folders/builder_3d.py`).
 
-**DATA-26 (target).** Multi-rate robotics and vehicle time series (`timeseries` table) MUST be stored as time-chunked columnar segments keyed by `(id, record_id, stream_name, chunk_index, start_timestamp_ns, end_timestamp_ns, num_samples)` with `int64` `timestamps_ns`, arbitrary typed Arrow channel columns (`float64`, `float32`, `int64`, `bool`, fixed-size vectors, structs — including scalar `shape=[1]` channels), and per-channel metadata (`names`, `units`, `nominal_hz`, `frame_id`) in the Snapshot Manifest ([ARCH-16](./architecture.md#data-plane)). This primitive MUST store LeRobot v3 telemetry (`observation.state`, `action`, `reward`, `done`, `success`, IMU/force) as well as 123D asynchronous streams (`ego_state_se3`, `traffic_light_states`, `route`, and optional `sync` keyframe tables) at their native rates without downsampling.
+**DATA-26 (target).** Multi-rate robotics and vehicle time series (`timeseries` table) MUST be stored as time-chunked columnar segments keyed by `(id, record_id, stream_name, chunk_index, start_timestamp_ns, end_timestamp_ns, num_samples)` with `int64` `timestamps_ns`, arbitrary typed Arrow channel columns (`float64`, `float32`, `int64`, `bool`, fixed-size vectors, structs — including scalar `shape=[1]` channels), and per-channel metadata (`names`, `units`, `nominal_hz`, `frame_id`) in the Snapshot Manifest ([ARCH-16](./architecture.md#data-plane)). This primitive MUST store LeRobot v3 telemetry (`observation.state`, `action`, `reward`, `done`, `success`, IMU/force) as well as 123D asynchronous streams (`ego_state_se3`, `traffic_light_states`, `route`, and 123D's optional `sync` keyframe tables) at their native rates without downsampling.
 
 _Why:_ 10,000 60-second episodes at 1 kHz produce 600 million rows if stored one row per timestep, versus ~60k–600k chunk rows when time-chunked, while supporting asynchronous multi-rate sensors (100 Hz ego state, 20 Hz cameras, 10 Hz LiDAR) and scalar channels cleanly.
 
@@ -283,7 +299,7 @@ _Why:_ holding a dataset lease across long GPU batches freezes human annotators;
 
 _Today:_ `dataset_mutation_lock` fails immediately (`timeout=0`) (`src/pixano/datasets/locking.py`), workers hold their dataset lock across `prepare`, per-item write loops, and in-lock compactions (`packages/pixano-worker/src/pixano_worker/runner.py`), and interactive saves carry no optimistic concurrency check.
 
-**DATA-42 (target).** Opening, listing, inspecting, or reading a dataset MUST NOT write to storage: no schema migration, no missing-table creation, no lazy preview generation, no lock-file creation, and no SQLite mutation ([ARCH-15](./architecture.md#data-plane)).
+**DATA-42 (target).** Opening, listing, inspecting, or reading a dataset MUST NOT write to storage: no migration of its layout, no creation of a missing Lance table, no lazy preview generation, no lock-file creation, and no SQLite mutation ([ARCH-15](./architecture.md#data-plane)). A Lance table of `DATA-54` that a dataset lacks is created by an explicit write, with the dataset or by `pixano-api` at its startup, never by a read.
 
 _Why:_ reads that write fail on read-only mounts and object storage, and create destructive races when mixed versions of the API, CLI, and workers inspect the same library.
 
@@ -303,7 +319,7 @@ _Why:_ measured benchmarks show re-ranked `IVF_SQ` recovers 99.9–100% of exact
 
 _Why:_ dynamic columns let users compose statistics without breaking static schema classes, strict name validation prevents Lance/SQL injection, and statistics are derived artifacts recomputed on target datasets.
 
-**DATA-46 (target).** Every canonical table — including tables created dynamically after dataset creation — MUST maintain scalar indexes on its join and filter keys: `BTREE` on `id`, `record_id`, `entity_id`, `view_id`, `frame_id`, `tracklet_id`, `frame_index`, `timestamp_ns`, `map_id`, `sensor_id`, `run_id`; and `BITMAP` on `logical_name`, `split`, `status`, `source_type`, `review_status`, `layer`.
+**DATA-46 (target).** Every canonical Lance table — including one that `pixano-api` creates at its startup in a dataset that lacked it (`DATA-54`) — MUST maintain scalar indexes on its join and filter keys: `BTREE` on `id`, `record_id`, `entity_id`, `view_id`, `frame_id`, `tracklet_id`, `frame_index`, `timestamp_ns`, `map_id`, `sensor_id`, `run_id`; and `BITMAP` on `logical_name`, `split`, `status`, `source_type`, `review_status`, `layer`.
 
 _Why:_ unindexed foreign-key and filter columns force full-table scans on pagination, review queues, exports, and `merge_insert`, degrading linearly with dataset size.
 
@@ -361,9 +377,10 @@ This section records the code as it stands today. It changes as target rules los
 <data_dir>/
 ├── .pixano/
 │   ├── jobs.sqlite                 # Import/export job store (SQLite WAL; target: PostgreSQL)
-│   ├── statistic_definitions.lance # Library-wide composed statistic definitions
 │   ├── staging/  trash/  journal/  locks/  sources/  uploads/
 └── library/
+    ├── .pixano/
+    │   └── statistic_definitions.lance # The library's Lance table of composed statistic definitions
     ├── .<dataset>.pixano-write.lock # POSIX FileLock (skipped on S3Path)
     └── <dataset>/
         ├── info.json               # Metadata, spec_version (4), slots, views, computed statistics
@@ -622,9 +639,12 @@ flowchart TB
 - **Lance Namespace REST.** Mirroring [`specs/architecture.md`](./architecture.md#open-questions): should the PostgreSQL catalogue also expose `lance-namespace` REST endpoints so Spark, Ray, and DuckDB open Pixano datasets by URI?
 - **Incremental follow-up deltas (embeddings and statistics).** How should `add`-mode imports diff against `parent_snapshot_id` so follow-up embeddings and statistics jobs compute only newly added media and records instead of recomputing the entire dataset?
 - **Partitioning at extreme scale (>100M rows).** Do very large tables (`bboxes`, `masks`, `timeseries`, `embeddings`) stay single Lance tables relying on fragment layout and scalar/vector indexes, or require logical partitioning (by `split` or ingestion epoch) for localized compaction?
+- **A canonical family added by a newer Pixano.** Does a canonical family that a newer Pixano adds (`keypoints3d` with `DATA-4`, `events` with `DATA-20`) count as a layout change (`DATA-51`)? And who creates its empty Lance table in the datasets that exist: the startup pass of `DATA-54`, or the `migrate` job (`DATA-53`, target)? The same questions hold for `provenance_runs` (`DATA-5`, `DATA-16`, targets), the Lance table the jobs are to record their runs in, and one more: does it join the list of `DATA-54`? That list leaves it out, so neither an import (IO-106, target) nor the startup pass creates it, and [JOB-162](./jobs.md#writing-into-a-dataset) (target) forbids a job to create it in a dataset that exists.
 
 ## Decision log
 
 - 2026-11-24: first draft of the data model and database spec (`DATA-1` to `DATA-53`), recording current rules verified against the code and target rules for production-grade, large-scale storage prioritizing lossless support for LeRobot v3.0, 123D (`py123d`), COCO, and Pixano JSONL v2 ([#874](https://github.com/pixano/pixano/pull/874)).
 - 2026-11-26: split and annotation review status can be selected independently when reading a pinned snapshot (DATA-38) ([#876](https://github.com/pixano/pixano/pull/876)).
 - 2026-11-30: layout version `4` stores a `Video` window's real end, or `null`, instead of `-1.0` (DATA-13, DATA-51); the snapshot layout moves to version `5` (DATA-33) ([#879](https://github.com/pixano/pixano/pull/879)).
+- 2026-12-02: a job writes annotations and entities under identifiers derived from the job and its work, and only adds rows, never updating or deleting one (DATA-15, target, now scoped to annotations and entities); this reverses the decision of 2026-10-20 that a rerun of the same model replaces its own unreviewed rows. Every dataset holds, empty until something fills it, the Lance table of every canonical annotation family, `entities`, `entity_dynamic_states` and the two statistics tables, created by the import and by `pixano-api` at its startup, never by a job or a request (DATA-54, target, a teammate's proposal); DATA-42 and DATA-46 say so. The words say which kind of table is meant, and the on-disk layout puts `statistic_definitions.lance` in the library's `.pixano/` folder ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-04: the Lance table `processed_keys` lists what each job processed (DATA-55, target), and joins the tables every dataset holds (DATA-54, target). Chosen by @vmulet-benzo so that a job does not run the same request twice ([JOB-161](./jobs.md#writing-into-a-dataset)), and for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
