@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-22
+**Last agreed change:** 2026-12-03
 **Covers:** `specs/`
 
 This file says how the specs work. It follows the template it defines, and its own rules are numbered `SPEC-1`, `SPEC-2`, and so on.
@@ -103,7 +103,7 @@ Find the code paths you are about to change in the last column, and read the spe
 | Data model and database | `DATA` | [`data-model.md`](./data-model.md). Draft.                                                                                                                                                    | `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`                                                                                                                                              |
 | REST API                | `API`  | [`rest-api.md`](./rest-api.md). Draft.                                                                                                                                                        | `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`) and `src/pixano/api/routers/inference.py` (`INF`)                                        |
 | Worker and jobs         | `JOB`  | `jobs.md`, not moved yet. Until then: [`docs/specs/backend-processing.md`](../docs/specs/backend-processing.md) and [`docs/specs/writing-a-job-kind.md`](../docs/specs/writing-a-job-kind.md) | `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`                                                                                                                   |
-| Import and export       | `IO`   | `import-export.md`, not moved yet. Until then: [`docs/specs/data-import-export.md`](../docs/specs/data-import-export.md)                                                                      | `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`                                                                                                                                        |
+| Import and export       | `IO`   | [`import-export.md`](./import-export.md). Draft.                                                                                                                                              | `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`                                                                                                                                        |
 | Legacy app              | `UI`   | `legacy-app.md`, not written yet                                                                                                                                                              | `ui/apps/pixano/`                                                                                                                                                                                                               |
 | Inference               | `INF`  | `inference.md`, not written yet                                                                                                                                                               | `src/pixano/inference/`, `src/pixano/api/routers/inference.py`, `docker/inference/`                                                                                                                                             |
 
@@ -113,10 +113,10 @@ The new UI, `ui/apps/web`, gets no spec here. It is leaving the repository, and 
 
 ### During the move
 
-Three specs were written before this directory existed. They are still in `docs/specs/`, and the index names them. Until each one moves here:
+Three specs were written before this directory existed, in `docs/specs/`.
 
-- it keeps the weight it has today;
-- it is still edited the way it was, in code PRs. SPEC-8 and SPEC-9 bind a spec from the day it is in `specs/`.
+- [`import-export.md`](./import-export.md) replaces `docs/specs/data-import-export.md` for what it covers, and wins over it where they disagree. A code PR deletes that document. Where `AGENTS.md` or a comment of the code still points to it, the IO rules bind (SPEC-2).
+- `docs/specs/backend-processing.md` and `docs/specs/writing-a-job-kind.md` are still there, and the index names them. Until `jobs.md` moves here, they keep the weight they have today, and they are still edited the way they were, in code PRs. SPEC-8 and SPEC-9 bind a spec from the day it is in `specs/`.
 
 No new spec is added under `docs/`. This section goes away when `docs/` does.
 
@@ -202,3 +202,4 @@ Two things enforce them:
 
 - 2026-11-18: first version, with the rules about specs, the template and the index ([#862](https://github.com/pixano/pixano/pull/862)).
 - 2026-11-22: a rule that the code does not follow yet is a target rule, marked `(target)`, with a `_Today:_` line (SPEC-14) ([#866](https://github.com/pixano/pixano/pull/866)).
+- 2026-12-03: `import-export.md` replaces `docs/specs/data-import-export.md`, which a code PR deletes (#TBD).
