@@ -128,7 +128,7 @@ _Why:_ what was checked is then what gets imported. The import of 0.7 checked wi
 
 _Why:_ the command line and the wizard then show the same plan, and a script can read it. Today `POST /io/analyze` analyzes the source within its request and answers the plan (`src/pixano/api/routers/data_io.py`). Under [ARCH-23](./architecture.md#execution-plane) (target), a long analysis is work of the job queue, not of a request.
 
-**IO-136.** Removed on 2026-12-05 (#TBD): whether the plan shows the mode and the dataset of an import, the wizard always sends its mode, or the routes stop taking `mode` from a source's `dataset.yaml`, is undecided, and is an [open question](#open-questions).
+**IO-136.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): whether the plan shows the mode and the dataset of an import, the wizard always sends its mode, or the routes stop taking `mode` from a source's `dataset.yaml`, is undecided, and is an [open question](#open-questions).
 
 **IO-16.** A finding MUST carry a code, a severity, a count, a few samples with where each was found (file, line, JSON pointer, record key) and a suggestion. A plan with an error finding MUST NOT be imported. What an error that ends an import must be is IO-116 (target), and how it reaches its job and its client is an [open question](#open-questions).
 
@@ -164,7 +164,7 @@ _Why:_ a source changed while it was analyzed would otherwise match its fingerpr
 
 _Today:_ `analyze` computes the fingerprint once the importer has analyzed the source (`src/pixano/datasets/io/api.py`).
 
-**IO-118.** Removed on 2026-12-05 (#TBD): whether an import whose source fingerprint cannot be computed fails before its first write, or runs restart-only with a warning finding at analyze, is undecided, and is an [open question](#open-questions).
+**IO-118.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): whether an import whose source fingerprint cannot be computed fails before its first write, or runs restart-only with a warning finding at analyze, is undecided, and is an [open question](#open-questions).
 
 **IO-20.** The command line MUST print the plan and ask before it imports. `--yes` MUST skip the question, and `--dry-run` MUST stop after the plan.
 
@@ -194,9 +194,9 @@ _Why:_ a source can mix local files with media already in a data lake.
 
 _Why:_ Pixano does not serve local files. A source changed by its import cannot be read again to resume or to check. The deprecated route still leaves a temporary folder behind (IO-105).
 
-**IO-109.** Removed on 2026-12-05 (#TBD): which boundary keeps inside it the local paths a source names when a REST route starts its import, the source itself or the roots of [ARCH-38](./architecture.md#security), is undecided, and is an [open question](#open-questions).
+**IO-109.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): which boundary keeps inside it the local paths a source names when a REST route starts its import, the source itself or the roots of [ARCH-38](./architecture.md#security), is undecided, and is an [open question](#open-questions).
 
-**IO-110.** Removed on 2026-12-03 (#TBD): [DATA-22](./data-model.md) (target) already keeps every path of the server out of a row, and IO-23 says where import breaks it today.
+**IO-110.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): [DATA-22](./data-model.md) (target) already keeps every path of the server out of a row, and IO-23 says where import breaks it today.
 
 **IO-26 (target).** An import that keeps an `s3://` URI MUST add a warning finding to the plan, saying that a browser shows that medium only through a presigned URL or a gateway the deployment serves.
 
@@ -274,7 +274,7 @@ _Why:_ a folder of media is the most common source, and must import without writ
 
 _Why:_ a folder of media then opens in the workspace that shows it, with no setting to give.
 
-**IO-39.** Removed on 2026-12-03 (#TBD): the workspace of a source of texts alone came from the open PR #856, and may return with that PR, under a new number (SPEC-5), in its own spec PR.
+**IO-39.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): the workspace of a source of texts alone came from the open PR #856, and may return with that PR, under a new number (SPEC-5), in its own spec PR.
 
 **IO-40.** The `pixano_jsonl` exporter MUST write exactly the import grammar, with every id written out, and a `dataset.yaml` that is a valid import spec: the shorthand schema, else `schema_manifest`. An import, then an export of a dataset nobody writes meanwhile (IO-84), then an import again of the export MUST give the same ids, and a test in CI MUST check it on the committed fixtures. Until IO-138 (target), this holds for a dataset each of whose fields the shorthand writes as `info.json` stores it, and until IO-52 (target), not for one that holds time series.
 
@@ -318,7 +318,7 @@ _Why:_ a push to the repository after the analysis must not stop the import, nor
 
 _Today:_ an import whose importer did not run its analysis reads the metadata of the latest commit again (`materialize_meta`, called with no revision, `src/pixano/datasets/io/formats/lerobot/hub.py`). That is every import of a built-in format, in the app's process or in the command line's, since both build a new importer to import (`_resolve_importer`, `src/pixano/datasets/io/api.py`): a push while the command line asks for confirmation is enough. After a push, its fingerprint differs from the plan's: the import fails with `PlanMismatchError`, and its resume is refused for ever. No other commit is ever imported.
 
-**IO-113.** Removed on 2026-12-05 (#TBD): which Hub repositories a REST route takes, and with which credentials, is undecided, and is an [open question](#open-questions).
+**IO-113.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): which Hub repositories a REST route takes, and with which credentials, is undecided, and is an [open question](#open-questions).
 
 **IO-46.** One episode MUST become one record of the split `train`, with the attributes `episode_index`, `tasks` and `length`. Each camera of type `video` MUST become one view, named after the last segment of its key. The import MUST take its options from `options`: `episodes` (a list, or an inclusive range `start:end`) and `frames` (`reference`), and, while extraction exists ([open question](#open-questions)), the value `extract` of `frames`, `max_frames_per_episode` and `tolerance_s`. While extraction exists ([open question](#open-questions)), in `extract`, the frames of each episode MUST be decoded without resampling, and each row of the data file MUST be matched to its frame by its timestamp, within `tolerance_s` (0.0001 s by default), or the import fails. The float vectors of the data file go to the time series Lance table, `timeseries` ([DATA-26](./data-model.md)). In `reference`, each camera MUST give one `Video` row with the time window of the episode. By default, the workspace MUST be `video`, and the schema MUST declare the slots `bbox`, `mask` and `tracklet`. A workspace, or a list of annotations, in the import spec MUST replace them. Until IO-106 (target), the slots declared are the only annotation Lance tables the import creates.
 
@@ -384,7 +384,7 @@ _Today:_ nothing compares them (`ImportEngine._run_add`, `src/pixano/datasets/io
 
 _Why:_ upserts on deterministic ids make such a run converge. Outside those bounds it does not. A source given another namespace, as one sent again through a new upload session is today (IO-35), derives other ids and adds every row again. A row that a person deleted since is written back, and one a person edited is written over: the [open question](#open-questions) on the rule against deleting asks what an import may do to them. The versions before the import are what a rollback restores. Today a flush upserts through `Dataset.merge_records` (`src/pixano/datasets/dataset.py`).
 
-**IO-119.** Removed on 2026-12-05 (#TBD): what an upload session takes as its id namespace in place of its identifier is undecided, and is an [open question](#open-questions).
+**IO-119.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): what an upload session takes as its id namespace in place of its identifier is undecided, and is an [open question](#open-questions).
 
 **IO-55.** Until imports write under the write lease of [ARCH-14](./architecture.md#data-plane), [DATA-39](./data-model.md) and [DATA-41](./data-model.md) (targets), an `add` import MUST hold the write lock of its dataset from its first write to its last, and another writer that meets it MUST get a conflict it can retry (`DatasetBusyError`, 409 from the REST routes).
 
@@ -408,7 +408,7 @@ _Why:_ a crash must not cost the work done, and what nothing can resume must not
 
 _Why:_ the byte bound keeps the rows held between two bundles from filling the memory. A bundle itself is held whole until it is written: what one bundle holds is up to its importer, and how it bounds a large record is an [open question](#open-questions). A duplicate id across two flushes would otherwise be written without a word.
 
-**IO-121.** Removed on 2026-12-03 (#TBD): how an importer bounds a large record is an [open question](#open-questions).
+**IO-121.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): how an importer bounds a large record is an [open question](#open-questions).
 
 **IO-60.** A finished import MUST write `<dataset>/imports/<job_id>.json`, with its job id, its format, the version of its importer, the fingerprints of its import spec and of its plan, the id namespace its import spec named, until IO-127 (target), and the rows it wrote per table. A resumed import counts the rows of its last attempt. The file stays after a rollback.
 
@@ -560,19 +560,19 @@ _Why:_ an export builds its paths from the split of each record and the logical 
 
 _Today:_ the exporters join the split and the view's name to the destination without a check (`PixanoJsonlExporter.export` and `_media_ref`, `src/pixano/datasets/io/formats/pixano_jsonl/exporter.py`; `CocoExporter.export` and `_media_ref`, `src/pixano/datasets/io/formats/coco/exporter.py`), and a record's `split` is any string (`src/pixano/schemas/records.py`).
 
-**IO-112.** Removed on 2026-12-05 (#TBD): whether an import refuses a split or a logical view name that is not one safe segment of a path, or an export encodes or refuses it, is undecided, and is an [open question](#open-questions).
+**IO-112.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): whether an import refuses a split or a logical view name that is not one safe segment of a path, or an export encodes or refuses it, is undecided, and is an [open question](#open-questions).
 
 **IO-84.** An export MUST read the dataset by pages of records: per Lance table, the rows of a page of records at once, and a table with media in batches of the page's records. How it reads the record ids, in one scan or by pages, and how it sizes the batches of media, is the [open question](#open-questions) on the memory an export holds.
 
 _Why:_ the exporter of 0.7 queried each table for each record, which grows as records times tables. Today the reader is `RecordBundleReader` (`src/pixano/datasets/io/reader.py`). It reads every record id in one scan and holds them all, and a whole page of records with all their rows before it gives the first. On each page, the first batch of a table with media takes 64 records, or the whole page when it holds fewer, whatever their size, and each later one keeps the size of the batch before it until a batch holds media bytes, and is then sized against a byte budget ([the constants](#the-constants-today)) from the bytes per record of the last batch that held some, up to a page and down to one record at a time, even when a record holds more than the whole budget: they bound neither what one query reads nor what the export holds: whether that is to be bounded, and how, is an [open question](#open-questions). Nothing fixes the version an export reads: the reader opens each Lance table on its own, at its latest version then, so an edit made during the export can leave its Lance tables inconsistent with each other, and the worker's compaction, which deletes the versions older than an hour, can delete the fragments of a version an export of hours still reads, which then fails halfway. [ARCH-18](./architecture.md#data-plane), [DATA-34](./data-model.md), [DATA-38](./data-model.md) and [DATA-49](./data-model.md) (targets) have an export read one snapshot, which compaction keeps.
 
-**IO-122.** Removed on 2026-12-05 (#TBD): whether the memory of an export is strictly bounded, or may hold the ids of every record, one per record, is undecided, and is an [open question](#open-questions).
+**IO-122.** Removed on 2026-12-05 ([#886](https://github.com/pixano/pixano/pull/886)): whether the memory of an export is strictly bounded, or may hold the ids of every record, one per record, is undecided, and is an [open question](#open-questions).
 
 **IO-85.** An export leaves the statistics out ([DATA-45](./data-model.md)): its reader MUST skip the statistics Lance tables.
 
 _Why:_ statistics are computed from a dataset, and computed again on another ([DATA-45](./data-model.md)).
 
-**IO-86.** Removed on 2026-12-03 (#TBD): clusters came from the open PR #858, and may return with that PR, under a new number (SPEC-5), in its own spec PR with the rule of `data-model.md` for their Lance table.
+**IO-86.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): clusters came from the open PR #858, and may return with that PR, under a new number (SPEC-5), in its own spec PR with the rule of `data-model.md` for their Lance table.
 
 **IO-87.** The `pixano_jsonl` exporter MUST write boxes, masks, keypoints, multi-paths, text spans, classifications, tracklets, entity dynamic states and conversations. The `coco` exporter MUST write boxes, masks and keypoints. No exporter writes a relation, a time series or an embedding.
 
@@ -656,7 +656,7 @@ _Why:_ the routes table offers `{plan_id}` as a body of its own. A client that s
 
 _Today:_ the SQLite table `plans` keeps the plan and its source, not its spec (`src/pixano/datasets/io/jobs.py`). An import started from `{plan_id}` alone merges the source's `dataset.yaml` with an empty spec: when the analysis had a spec, the import answers 202 and then fails with "The import settings changed after analysis", or, from an upload session, is answered 422 for its missing `dataset.name` (`_checked_import`, `src/pixano/api/routers/data_io.py`; `ImportEngine.run`, `src/pixano/datasets/io/engine.py`). The import wizard sends the spec again with the `plan_id`.
 
-**IO-114.** Removed on 2026-12-03 (#TBD): [API-4](./rest-api.md#every-route) and [API-5](./rest-api.md#every-route) already say how every route answers its errors, `/io` included. Refusing an invalid import spec before any job is IO-115, and how a source or an import spec that refuses a request is answered is an [open question](#open-questions).
+**IO-114.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): [API-4](./rest-api.md#every-route) and [API-5](./rest-api.md#every-route) already say how every route answers its errors, `/io` included. Refusing an invalid import spec before any job is IO-115, and how a source or an import spec that refuses a request is answered is an [open question](#open-questions).
 
 **IO-115 (target).** An import spec, or a `dataset.yaml`, that is not valid MUST be refused before any job starts, with the keys at fault.
 
@@ -878,6 +878,6 @@ The constants that the rules name, with their values today. A rule binds the mec
 - 2026-10-05: an export can keep only the model annotations of chosen review statuses (IO-90 to IO-96) ([#806](https://github.com/pixano/pixano/pull/806)).
 - 2026-11-02: an import can queue the embeddings job of the dataset it imported into, at most once, kept with its job so that a resume still queues it (IO-71 to IO-77, IO-80 to IO-82). On 2026-11-10: one job per model name, every model the dataset holds computed again ([#820](https://github.com/pixano/pixano/pull/820)).
 - 2026-11-10: an import can queue the job of the dataset's default statistics (IO-74, IO-78, IO-79). On 2026-11-13: a dataset with nothing to count needs no job, which is no refusal, and the rollback of an `add` import is refused once a follow-up job wrote (IO-65) ([#850](https://github.com/pixano/pixano/pull/850)).
-- 2026-11-25: moved from `docs/specs/data-import-export.md` (#TBD).
-- 2026-12-02: an import is to create with its dataset every Lance table of [DATA-54](./data-model.md), whatever its schema declares, and its schema still decides the classes of the slots it declares and which kinds it reads (IO-106, target; IO-8, IO-37, IO-46, the JSONL grammar). It writes no row into the statistics Lance tables, which it is to create empty (IO-10). A Lance table added since an `add` import, by the startup of `pixano-api` too, refuses its rollback (IO-64). Two questions are open: whether [JOB-84](./jobs.md#writing-into-a-dataset) binds an import that runs as a job of the queue, and what the plan and a JSONL export declare once every dataset holds every Lance table (IO-15, IO-40). A table is a Lance table, unless the spec names it a SQLite table (#TBD).
-- 2026-12-05: the review of the move. Rules that restate the code say until when they hold where an ARCH or DATA target replaces their mechanism, and every rule an open question would change defers to it or is named by it. The targets IO-107, IO-108, IO-111, IO-115 to IO-117, IO-120, IO-123 to IO-135 (IO-130 for `pixano_jsonl` only), IO-137 and IO-138 are added, where the code leaves an obvious behaviour or the architecture of 0.8.0. IO-39 and IO-86, which came from the open PRs #856 and #858, are removed; so are IO-110, IO-114 and IO-121, which restated another spec or were undecided, and IO-109, IO-112, IO-113, IO-118, IO-119, IO-122 and IO-136, whose choices are open questions. The default of `frames: extract`, the statistics of an `add` import, how `/io` answers a refused request and what the plan shows under IO-106 are open questions; an export declares the kinds that hold rows (API-94) (#TBD).
+- 2026-11-25: moved from `docs/specs/data-import-export.md` ([#886](https://github.com/pixano/pixano/pull/886)).
+- 2026-12-02: an import is to create with its dataset every Lance table of [DATA-54](./data-model.md), whatever its schema declares, and its schema still decides the classes of the slots it declares and which kinds it reads (IO-106, target; IO-8, IO-37, IO-46, the JSONL grammar). It writes no row into the statistics Lance tables, which it is to create empty (IO-10). A Lance table added since an `add` import, by the startup of `pixano-api` too, refuses its rollback (IO-64). Two questions are open: whether [JOB-84](./jobs.md#writing-into-a-dataset) binds an import that runs as a job of the queue, and what the plan and a JSONL export declare once every dataset holds every Lance table (IO-15, IO-40). A table is a Lance table, unless the spec names it a SQLite table ([#886](https://github.com/pixano/pixano/pull/886)).
+- 2026-12-05: the review of the move. Rules that restate the code say until when they hold where an ARCH or DATA target replaces their mechanism, and every rule an open question would change defers to it or is named by it. The targets IO-107, IO-108, IO-111, IO-115 to IO-117, IO-120, IO-123 to IO-135 (IO-130 for `pixano_jsonl` only), IO-137 and IO-138 are added, where the code leaves an obvious behaviour or the architecture of 0.8.0. IO-39 and IO-86, which came from the open PRs #856 and #858, are removed; so are IO-110, IO-114 and IO-121, which restated another spec or were undecided, and IO-109, IO-112, IO-113, IO-118, IO-119, IO-122 and IO-136, whose choices are open questions. The default of `frames: extract`, the statistics of an `add` import, how `/io` answers a refused request and what the plan shows under IO-106 are open questions; an export declares the kinds that hold rows (API-94) ([#886](https://github.com/pixano/pixano/pull/886)).
