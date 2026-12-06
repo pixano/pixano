@@ -131,7 +131,7 @@ _Why:_ the Explorer lists records, not entities.
 
 _Why:_ the statistics a person composes come later, with a dashboard of their own.
 
-**UI-17.** Removed on 2026-12-06 (#TBD): taken from the open PR #859, built on #858, whose code is not on main; the rule comes with those pull requests' own spec PR.
+**UI-17.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #859, built on #858, whose code is not on main; the rule comes with those pull requests' own spec PR.
 
 ### Explorer: Overview
 
@@ -337,19 +337,19 @@ _Why:_ staged edits live in the page alone, and leaving the record drops them. A
 
 ### Workspace: track to the end
 
-**UI-46.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-46.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
-**UI-47.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-47.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
-**UI-48.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-48.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
-**UI-49.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-49.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
-**UI-50.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-50.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
-**UI-51.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-51.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
-**UI-52.** Removed on 2026-12-06 (#TBD): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
+**UI-52.** Removed on 2026-12-06 ([#887](https://github.com/pixano/pixano/pull/887)): taken from the open PR #875, whose code is not on main; the rule comes with that pull request's own spec PR.
 
 ### Workspace: a box's score
 
@@ -405,6 +405,6 @@ _Why:_ the deployment turns the new UI on (`ACTIVATE_UI_V1_0`), and the server p
 
 ## Decision log
 
-- 2026-11-25: first draft, taken from what docs/ said (`docs/specs/backend-processing.md`, `docs/specs/data-import-export.md`, `docs/releases/0.9-followups.md`, `docs/OPEN_QUESTIONS.md`, and `docs/running-by-hand.md`) and checked against the code (#TBD).
-- 2026-12-06: the rules taken from open pull requests are removed, the clustering column (UI-17) and tracking to the end (UI-46 to UI-52), until those pull requests bring their own spec PRs. A Reject deletes the entity only when no stored row names it (UI-32, target), as decided on 2026-10-20, which the draft had left open. Starting embeddings again from nothing holds until ARCH-23 moves their computation to the queue (UI-25), and the tools Setup leaves out are an open question (#TBD).
-- 2026-12-06: the spec follows the decisions of 2026-12-02 and 2026-12-04 on the jobs spec: a job only adds, and a rerun of the same model no longer replaces its rows, so the Whys of UI-35 and UI-43 and the question on two writers no longer rest on it; every dataset holds every annotation table, so UI-6's Why and the question on tables read once say what a slot and a job still add; an empty table counts as absent, so the Library's card counts only the kinds a dataset holds rows of (UI-79, target) (#TBD).
+- 2026-11-25: first draft, taken from what docs/ said (`docs/specs/backend-processing.md`, `docs/specs/data-import-export.md`, `docs/releases/0.9-followups.md`, `docs/OPEN_QUESTIONS.md`, and `docs/running-by-hand.md`) and checked against the code ([#887](https://github.com/pixano/pixano/pull/887)).
+- 2026-12-06: the rules taken from open pull requests are removed, the clustering column (UI-17) and tracking to the end (UI-46 to UI-52), until those pull requests bring their own spec PRs. A Reject deletes the entity only when no stored row names it (UI-32, target), as decided on 2026-10-20, which the draft had left open. Starting embeddings again from nothing holds until ARCH-23 moves their computation to the queue (UI-25), and the tools Setup leaves out are an open question ([#887](https://github.com/pixano/pixano/pull/887)).
+- 2026-12-06: the spec follows the decisions of 2026-12-02 and 2026-12-04 on the jobs spec: a job only adds, and a rerun of the same model no longer replaces its rows, so the Whys of UI-35 and UI-43 and the question on two writers no longer rest on it; every dataset holds every annotation table, so UI-6's Why and the question on tables read once say what a slot and a job still add; an empty table counts as absent, so the Library's card counts only the kinds a dataset holds rows of (UI-79, target) ([#887](https://github.com/pixano/pixano/pull/887)).
