@@ -152,7 +152,7 @@ class DatasetReadSource(Protocol):
     accesses one day remains a change to a single file.
     """
 
-    #: What the dataset holds: its tables and their schemas.
+    #: What the dataset holds: its tables and their schemas, and the statistics it recorded as computed.
     info: Any
 
     def count_rows_where(self, table_name: str, where: str | None = None) -> int:

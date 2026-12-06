@@ -466,6 +466,7 @@ class _Source:
 
     # The real schemas: the reader finds a dataset's media by looking at them. Its objects and boxes
     # are those a person drew (`_seeded_prompts`), which segmentation outlines and statistics count.
+    # It recorded no statistic as computed, which the statistics' planning reads.
     info = SimpleNamespace(
         tables={
             "records": Record,
@@ -473,7 +474,8 @@ class _Source:
             "sequence_frames": SequenceFrame,
             "bboxes": BBox,
             "entities": Entity,
-        }
+        },
+        statistics=[],
     )
 
     def __init__(self) -> None:

@@ -4,7 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-"""What a dataset offers to compose a statistic from, and which statistics apply to it.
+"""What a dataset offers to compose a statistic from, and which statistics it can compute.
 
 The choices come from the dataset, never from a fixed list: a dataset of masks offers no box, a
 dataset whose objects have no class offers no class to filter on. A statistic of the library
@@ -14,12 +14,18 @@ and so do the default statistics every dataset gets for its overview (§22.7).
 A dataset holds what its tables hold a row of: every dataset has a table for every kind of annotation,
 and an empty one counts as absent (API-94). `measurable_tables` reads it, asking a dataset only what the
 worker's reader answers too, so that the worker decides as the application does.
+
+A statistic the dataset recorded as computed, under the same name and choices, can always be computed again,
+whatever its tables hold now (JOB-134): once what it measures is gone, its values go back to 0 for a count,
+instead of staying those of its last computation. `statistic_computable` decides it, for the statistics a
+dataset offers (API-66) and for the job's planning alike. Composing a new statistic still needs a row to
+measure (`choices_for`), and so does a default statistic (`default_statistics`).
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 import pyarrow.compute as pc
@@ -228,11 +234,55 @@ def statistic_applies(choices: StatisticChoices, tables: Mapping[str, Any]) -> b
     return field_type == _TEXT_TYPE or choices.attribute.value in _BOOL_VALUES
 
 
+def computed_statistics(dataset: Any) -> frozenset[tuple[str, StatisticChoices]]:
+    """The statistics the dataset recorded as computed, at their measure's current version.
+
+    Each is told by its name, the column computed, and its choices, what it measured (JOB-134): the same
+    choices under another name are a statistic the dataset never computed, and so is the statistic per
+    object of a name it computed per record. One recorded at an earlier version is no statistic computed
+    any more (JOB-130): the same choices compose the statistic of the current version, in a column the
+    dataset never computed.
+
+    Args:
+        dataset: The dataset, or what reads it: anything with the `info.statistics` of a `Dataset`.
+
+    Returns:
+        Their names and choices, a set that each statistic asked about is looked up in.
+    """
+    return frozenset(
+        (computed.definition.name, computed.definition.choices)
+        for computed in dataset.info.statistics
+        if computed.definition.is_current
+    )
+
+
+def statistic_computable(
+    statistic: StatisticDefinition, tables: Mapping[str, Any], computed: Collection[tuple[str, StatisticChoices]]
+) -> bool:
+    """Whether a statistic can be computed on a dataset: the dataset computed it already, or it applies.
+
+    A statistic the dataset computed can always be computed again (JOB-134): once what it measures is
+    gone, its values become those of nothing kept, 0 for a count, instead of staying those of its last
+    computation.
+
+    Args:
+        statistic: The statistic, as composed.
+        tables: The dataset's `measurable_tables`, read once for every statistic asked about.
+        computed: The dataset's `computed_statistics`, read once too.
+
+    Returns:
+        True when the dataset recorded it as computed under the same name and choices, or when it applies
+        to it (`statistic_applies`).
+    """
+    return (statistic.name, statistic.choices) in computed or statistic_applies(statistic.choices, tables)
+
+
 def default_statistics(dataset: Dataset, registry: StatisticRegistry | None = None) -> list[StatisticDefinition]:
     """The default statistics of this dataset, in the order the overview shows them.
 
     A default statistic is a dataset's when it applies to it (`statistic_applies`): after an import of
-    images alone, there is nothing to count yet.
+    images alone, there is nothing to count yet. One the dataset computed is no exception, unlike in
+    `statistic_computable`: the import's follow-up computes what there is to count (JOB-140).
 
     Each is the statistic as the dataset or its library holds it when either composed the same
     choices, so that the label a person gave it stays — the dataset's first, whose column the explorer
@@ -275,8 +325,12 @@ def default_statistics_to_compute(
     Returns:
         The default statistics to compute, in the order the overview shows them.
     """
-    held = [computed.definition.choices for computed in dataset.info.statistics if computed.definition.is_current]
-    return [statistic for statistic in default_statistics(dataset, registry) if statistic.choices not in held]
+    computed = computed_statistics(dataset)
+    return [
+        statistic
+        for statistic in default_statistics(dataset, registry)
+        if (statistic.name, statistic.choices) not in computed
+    ]
 
 
 def _holds(tables: Mapping[str, Any], element: str) -> bool:

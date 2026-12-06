@@ -25,6 +25,7 @@ from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import (
     MAX_LABEL_LENGTH,
     StatisticChoices,
+    StatisticDefinition,
     StatisticLevel,
     StatisticMeasure,
     define_statistic,
@@ -35,6 +36,7 @@ DATASET_ID = "statistics_api"
 VocEntity = create_model("VocEntity", __base__=Entity, category=(str, ""))
 
 BOX_COUNT = {"level": "record", "element": "bbox", "measure": "count"}
+BOX_AREA = {"level": "record", "element": "bbox", "measure": "area", "aggregation": "mean"}
 MASK_AREA = {"level": "record", "element": "mask", "measure": "area", "aggregation": "mean"}
 
 
@@ -158,6 +160,38 @@ class TestDatasetStatistics:
         Dataset(library / DATASET_ID).add_data("classifications", [label], raise_or_warn="none")
 
         assert offered() == (["entity", "bbox", "classification"], ["classification_count"])
+
+    def test_one_the_dataset_computed_is_offered_once_what_it_measures_is_gone(
+        self, library: Path, client: TestClient
+    ) -> None:
+        """It can always be computed again, its count back to 0 (API-66, API-94). A new one still needs a row, and
+        so does the one per object of the same name: what the dataset computed is told by its choices too."""
+        boxes = client.post("/statistics/definitions", json={"choices": BOX_COUNT}).json()
+        assert client.post("/statistics/definitions", json={"choices": BOX_AREA}).status_code == 201
+        per_object = client.post("/statistics/definitions", json={"choices": BOX_COUNT | {"level": "entity"}})
+        assert per_object.status_code == 201
+        # As a job would: another instance of the dataset, in another process.
+        Dataset(library / DATASET_ID).record_computed_statistics(
+            [
+                ComputedStatistic(
+                    definition=StatisticDefinition.model_validate(boxes),
+                    job_id="job-1",
+                    computed_at=datetime.now(timezone.utc),
+                )
+            ]
+        )
+
+        def offered() -> list[tuple[str, str]]:
+            found = client.get(f"/datasets/{DATASET_ID}/statistics/definitions").json()
+            return [(definition["level"], definition["name"]) for definition in found]
+
+        # The one it computed hides none of those that apply.
+        assert offered() == [("record", "bbox_area_mean_px"), ("record", "bbox_count"), ("entity", "bbox_count")]
+        assert client.delete(f"/datasets/{DATASET_ID}/bboxes/b1").status_code == 204
+
+        choices = client.get(f"/datasets/{DATASET_ID}/statistics/choices").json()
+        assert offered() == [("record", "bbox_count")]
+        assert [element["element"] for element in choices["elements"]] == ["entity"]
 
     def test_a_table_that_cannot_be_read_hides_no_other(self, library: Path, client: TestClient) -> None:
         assert client.post("/statistics/definitions", json={"choices": BOX_COUNT}).status_code == 201

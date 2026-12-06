@@ -25,6 +25,7 @@ from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame
 from pixano.statistics import definitions as definitions_module
+from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.defaults import DEFAULT_STATISTIC_CHOICES
 from pixano.statistics.definitions import (
     AttributeFilter,
@@ -51,6 +52,14 @@ DOG_COUNT = define_statistic(
         attribute=AttributeFilter(field="category", value="dog"),
     )
 )
+DOG_BOX_COUNT = define_statistic(
+    StatisticChoices(
+        level=StatisticLevel.RECORD,
+        element="bbox",
+        measure=StatisticMeasure.COUNT,
+        attribute=AttributeFilter(field="category", value="dog"),
+    )
+)
 MEAN_BOX_AREA = define_statistic(
     StatisticChoices(
         level=StatisticLevel.RECORD,
@@ -59,8 +68,24 @@ MEAN_BOX_AREA = define_statistic(
         aggregation=StatisticAggregation.MEAN,
     )
 )
+TOTAL_BOX_AREA = define_statistic(
+    StatisticChoices(
+        level=StatisticLevel.RECORD,
+        element="bbox",
+        measure=StatisticMeasure.AREA,
+        aggregation=StatisticAggregation.SUM,
+    )
+)
 BOXES_PER_OBJECT = define_statistic(
     StatisticChoices(level=StatisticLevel.ENTITY, element="bbox", measure=StatisticMeasure.COUNT)
+)
+MEAN_BOX_SHARE_PER_OBJECT = define_statistic(
+    StatisticChoices(
+        level=StatisticLevel.ENTITY,
+        element="bbox",
+        measure=StatisticMeasure.IMAGE_RATIO,
+        aggregation=StatisticAggregation.MEAN,
+    )
 )
 MASK_COUNT = define_statistic(
     StatisticChoices(level=StatisticLevel.RECORD, element="mask", measure=StatisticMeasure.COUNT)
@@ -265,6 +290,144 @@ class TestRerun:
         _run(library, [BOXES_PER_OBJECT], job_id="job-2")
 
         assert set(_rows(library, "entity_statistics")) == {"dog"}
+
+
+class TestComputedAgain:
+    """A statistic the dataset recorded as computed can always be computed again (JOB-134): once what it
+    measures is gone, its values become what nothing kept gives, instead of staying those of its last
+    computation."""
+
+    def test_once_the_last_box_is_gone_a_count_and_a_sum_are_0_and_a_mean_none(self, library: Path) -> None:
+        _run(library, [BOX_COUNT, TOTAL_BOX_AREA, MEAN_BOX_AREA])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+
+        _run(library, [BOX_COUNT, TOTAL_BOX_AREA, MEAN_BOX_AREA], job_id="job-2")
+
+        rows = _rows(library, "record_statistics")
+        assert {
+            record: (row["bbox_count"], row["bbox_area_sum_px"], row["bbox_area_mean_px"])
+            for record, row in rows.items()
+        } == {"r1": (0, 0.0, None), "r2": (0, 0.0, None)}
+        dataset = Dataset.find(DATASET_ID, library)
+        assert [(computed.definition.name, computed.job_id) for computed in dataset.info.statistics] == [
+            ("bbox_count", "job-2"),
+            ("bbox_area_sum_px", "job-2"),
+            ("bbox_area_mean_px", "job-2"),
+        ]
+
+    def test_a_statistic_per_object_loses_the_rows_of_the_objects_gone(self, library: Path) -> None:
+        _run(library, [BOXES_PER_OBJECT])
+        # As the entities route deletes them: the boxes that name them stay.
+        Dataset.find(DATASET_ID, library).delete_data("entities", ["dog", "cat"])
+
+        _run(library, [BOXES_PER_OBJECT], job_id="job-2")
+
+        assert _rows(library, "entity_statistics") == {}
+
+    def test_per_object_the_objects_left_count_0_once_their_boxes_are_gone(self, library: Path) -> None:
+        _run(library, [BOXES_PER_OBJECT, MEAN_BOX_SHARE_PER_OBJECT])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+
+        _run(library, [BOXES_PER_OBJECT, MEAN_BOX_SHARE_PER_OBJECT], job_id="job-2")
+
+        rows = _rows(library, "entity_statistics")
+        assert {entity: (row["bbox_count"], row["bbox_to_image_ratio_mean"]) for entity, row in rows.items()} == {
+            "dog": (0, None),
+            "cat": (0, None),
+        }
+
+    def test_a_filter_on_an_attribute_counts_0_once_every_object_is_gone(self, library: Path) -> None:
+        _run(library, [DOG_COUNT, DOG_BOX_COUNT])
+        Dataset.find(DATASET_ID, library).delete_data("entities", ["dog", "cat"])
+
+        _run(library, [DOG_COUNT, DOG_BOX_COUNT], job_id="job-2")
+
+        rows = _rows(library, "record_statistics")
+        assert {
+            record: (row["entity_count_category_dog"], row["bbox_count_category_dog"]) for record, row in rows.items()
+        } == {"r1": (0, 0), "r2": (0, 0)}
+
+    def test_another_statistic_of_an_empty_kind_is_refused_still(self, library: Path) -> None:
+        """What the dataset computed is told statistic by statistic, not kind by kind."""
+        _run(library, [BOX_COUNT])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+
+        with pytest.raises(ValueError) as refused:
+            _run(library, [BOX_COUNT, MEAN_BOX_AREA, MASK_COUNT], job_id="job-2")
+
+        assert str(refused.value) == (
+            "the dataset does not hold what these statistics measure or filter on: "
+            f"{MEAN_BOX_AREA.label}, {MASK_COUNT.label}."
+        )
+        assert {record: row["bbox_count"] for record, row in _rows(library, "record_statistics").items()} == {
+            "r1": 3,
+            "r2": 0,
+        }
+
+    def test_the_same_choices_under_another_name_are_not_what_it_computed(self, library: Path) -> None:
+        """The name is the column computed: another column the dataset never computed (JOB-134)."""
+        _run(library, [BOX_COUNT])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        renamed = BOX_COUNT.model_copy(update={"name": "bbox_count_other", "label": "Other"})
+
+        with pytest.raises(ValueError) as refused:
+            _run(library, [renamed], job_id="job-2")
+
+        assert str(refused.value) == "the dataset does not hold what these statistics measure or filter on: Other."
+
+    def test_per_object_is_refused_where_per_record_was_computed(self, library: Path) -> None:
+        """Both are named `bbox_count`: their choices tell them apart, the level among them."""
+        _run(library, [BOX_COUNT])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+
+        with pytest.raises(ValueError, match=f"does not hold .*: {BOXES_PER_OBJECT.label}"):
+            _run(library, [BOXES_PER_OBJECT], job_id="job-2")
+        _run(library, [BOX_COUNT], job_id="job-3")
+
+    def test_a_masks_share_it_computed_is_refused_still_by_planning(self, library: Path) -> None:
+        """Only the refusal of what the dataset does not hold spares what it computed: a worker that measures
+        masks' areas may have computed this one, and this worker's planning still refuses it (JOB-134)."""
+        dataset = Dataset.find(DATASET_ID, library)
+        dataset.ensure_statistic_columns(StatisticLevel.RECORD, {MEAN_MASK_SHARE.name: "float"})
+        dataset.record_computed_statistics(
+            [ComputedStatistic(definition=MEAN_MASK_SHARE, job_id="job-0", computed_at=MEAN_MASK_SHARE.created_at)]
+        )
+        kind, params = StatisticsKind(), _params([MEAN_MASK_SHARE])
+        media = MediaResolver(str(library), str(library))
+
+        with pytest.raises(ValueError, match=f"not measured yet: {MEAN_MASK_SHARE.label}"):
+            runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-1", params, threading.Event())
+
+    def test_one_whose_measure_changed_since_is_refused_still(self, library: Path, monkeypatch) -> None:
+        """By planning and by every chunk, as any statistic whose values would land in the previous column."""
+        _run(library, [BOX_COUNT])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        kind, params = StatisticsKind(), _params([BOX_COUNT])
+        media = MediaResolver(str(library), str(library))
+        chunks = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-2", params, threading.Event())
+
+        monkeypatch.setitem(definitions_module.MEASURE_VERSIONS, StatisticMeasure.COUNT, 2)
+
+        with pytest.raises(ValueError, match="computed otherwise"):
+            kind.process(runner._reader_for(library, DATASET_ID, media), chunks[0].payload, params)
+        with pytest.raises(ValueError, match="computed otherwise"):
+            _run(library, [BOX_COUNT], job_id="job-3")
+
+    def test_the_same_choices_at_the_new_version_are_not_what_it_computed(self, library: Path, monkeypatch) -> None:
+        """They make a column of their own (JOB-130), which the dataset never computed."""
+        _run(library, [BOX_COUNT])
+        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        _run(library, [BOX_COUNT], job_id="job-2")
+
+        monkeypatch.setitem(definitions_module.MEASURE_VERSIONS, StatisticMeasure.COUNT, 2)
+        new_version = define_statistic(BOX_COUNT.choices)
+
+        with pytest.raises(ValueError) as refused:
+            _run(library, [new_version], job_id="job-3")
+
+        assert str(refused.value) == (
+            f"the dataset does not hold what these statistics measure or filter on: {new_version.label}."
+        )
 
 
 class TestRefused:

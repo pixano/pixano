@@ -19,11 +19,13 @@ from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets import statistic_choices as choices_module
 from pixano.datasets.statistic_choices import (
     choices_for,
+    computed_statistics,
     default_statistics,
     default_statistics_to_compute,
     measurable_tables,
     offered_tables,
     statistic_applies,
+    statistic_computable,
 )
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 from pixano.statistics.computed import ComputedStatistic
@@ -31,6 +33,7 @@ from pixano.statistics.definitions import (
     AttributeFilter,
     StatisticAggregation,
     StatisticChoices,
+    StatisticDefinition,
     StatisticLevel,
     StatisticMeasure,
     define_statistic,
@@ -217,6 +220,29 @@ class TestStatisticApplies:
         assert not statistic_applies(self._choices(element="mask"), held)
 
 
+class TestStatisticComputable:
+    def test_one_the_dataset_computed_whatever_its_tables_hold_told_by_its_name_and_choices(self) -> None:
+        """The name is the column computed and the choices what it measured, at its measure's version (JOB-134)."""
+        boxes = define_statistic(
+            StatisticChoices(level=StatisticLevel.RECORD, element="bbox", measure=StatisticMeasure.COUNT)
+        )
+        per_object = define_statistic(
+            StatisticChoices(level=StatisticLevel.ENTITY, element="bbox", measure=StatisticMeasure.COUNT)
+        )
+
+        def computed(*statistics: StatisticDefinition) -> frozenset:
+            recorded = [ComputedStatistic(definition=s, job_id="j", computed_at=COMPUTED_AT) for s in statistics]
+            return computed_statistics(SimpleNamespace(info=SimpleNamespace(statistics=recorded)))
+
+        assert statistic_computable(boxes, {}, computed(boxes))
+        # The same choices in another column, and the column of the same name per object.
+        assert not statistic_computable(boxes.model_copy(update={"name": "boxes"}), {}, computed(boxes))
+        assert per_object.name == boxes.name
+        assert not statistic_computable(per_object, {}, computed(boxes))
+        # Computed at an earlier version of its measure: no statistic computed any more (JOB-130).
+        assert not statistic_computable(boxes, {}, computed(boxes.model_copy(update={"version": 0})))
+
+
 class TestDefaultStatistics:
     def test_a_dataset_of_objects_and_boxes_gets_those_that_count_them(self, tmp_path: Path) -> None:
         dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
@@ -253,6 +279,17 @@ class TestDefaultStatistics:
             "bbox_count",
             "bbox_to_image_ratio_mean",
         ]
+
+    def test_one_the_dataset_computed_is_no_default_once_what_it_counts_is_gone(self, tmp_path: Path) -> None:
+        """The import computes what there is to count (JOB-140): only a job asked for computes it again (JOB-134)."""
+        dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
+        boxes = default_statistics(dataset)[1]
+        dataset.ensure_statistic_columns(StatisticLevel.RECORD, {boxes.name: "int"})
+        dataset.record_computed_statistics([ComputedStatistic(definition=boxes, job_id="j", computed_at=COMPUTED_AT)])
+
+        dataset.delete_data("bboxes", ["b0"])
+
+        assert [statistic.name for statistic in default_statistics(dataset)] == ["entity_count"]
 
     def test_the_label_the_dataset_gave_one_stays(self, tmp_path: Path) -> None:
         dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
