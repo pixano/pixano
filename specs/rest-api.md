@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-04
+**Last agreed change:** 2026-12-06
 **Covers:** `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`) and `src/pixano/api/routers/inference.py` (`INF`)
 
 ## Purpose and concepts
@@ -108,9 +108,9 @@ _Why:_ both interfaces build their schema of the dataset from `tables` and the s
 
 _Why:_ the legacy library card shows the number of view tables, the entities and the annotations of each table. A count that fails must not hide the others.
 
-**API-94 (target).** What reads which kinds of annotations a dataset holds MUST read the rows of their Lance tables, not whether the tables exist: a table that holds no row counts as absent. This covers the counts of `/stats` (API-13), the choices and the definitions of the statistics (API-66), the planning of the statistics job ([JOB-134](./jobs.md#the-statistics-kind)) and the exports. An export MUST still declare a kind whose class has fields of its own, even when its table is empty, so that these fields are not lost. `GET /datasets/{id}` is the exception: it MUST list every table (API-12).
+**API-94 (target).** What reads which kinds of annotations a dataset holds MUST read the rows of their Lance tables, not whether the tables exist: a table that holds no row counts as absent. This covers the counts of `/stats` (API-13), the choices and the definitions of the statistics (API-66), the planning of the statistics job ([JOB-134](./jobs.md#the-statistics-kind)) and the exports. An export MUST still declare a kind whose class has fields of its own, even when its table is empty, so that these fields are not lost. A table that holds no row MUST NOT keep a statistic the dataset recorded as computed out of the planning of the statistics job ([JOB-134](./jobs.md#the-statistics-kind)), nor, when it is one of the library's, out of the dataset's definitions (API-66). `GET /datasets/{id}` is not covered: it MUST list every table (API-12).
 
-_Why:_ every dataset holds every annotation table ([DATA-54](./data-model.md#core-data-model-canonical-tables-and-pure-schemas), target), so a table's presence no longer says that the dataset has such annotations. The library card of a dataset of 39 masks would show `text_spans 0` and `tracklets 0`. The interfaces build their schema of a dataset from its description, which must therefore list them all.
+_Why:_ every dataset holds every annotation table ([DATA-54](./data-model.md#core-data-model-canonical-tables-and-pure-schemas), target), so a table's presence no longer says that the dataset has such annotations. The library card of a dataset of 39 masks would show `text_spans 0` and `tracklets 0`. The interfaces build their schema of a dataset from its description, which must therefore list them all. A statistic the dataset computed keeps its column, whose values must not stay those of its last computation once what it measures is gone.
 
 _Today:_ they read whether the dataset declares the table. `/stats` counts every table, 0 for an empty one (`get_dataset_stats`, `src/pixano/api/routers/datasets.py`); the choices offer every kind whose table exists, and a statistic applies when it does (`choices_for` and `statistic_applies`, `src/pixano/datasets/statistic_choices.py`); an export lists the kinds whose tables exist, when its shorthand can write the schema (the import and export spec, IO-138) (`src/pixano/datasets/io/formats/pixano_jsonl/exporter.py`).
 
@@ -338,9 +338,9 @@ _Why:_ the explorer keeps working on the records' own columns. Today the app log
 
 _Why:_ a name, once stored, is the statistic's column for good: composing it again must not fork it.
 
-**API-66.** `GET /datasets/{id}/statistics/choices` MUST answer what the dataset offers to compose a statistic from: its annotation kinds (those that hold a row, once API-94 (target) is reached) and how each can be measured, its entities' attributes and their values, and the filters on origin and review status. `GET /datasets/{id}/statistics/definitions` MUST answer the library's statistics, among those still computed as they were composed, that apply to the dataset.
+**API-66.** `GET /datasets/{id}/statistics/choices` MUST answer what the dataset offers to compose a statistic from: its annotation kinds (those that hold a row, once API-94 (target) is reached) and how each can be measured, its entities' attributes and their values, and the filters on origin and review status. `GET /datasets/{id}/statistics/definitions` MUST answer the library's statistics, among those still computed as they were composed, that apply to the dataset or that the dataset recorded as computed ([JOB-134](./jobs.md#the-statistics-kind)).
 
-_Why:_ a person composes only what the dataset can compute. Today both read only the tables the dataset declares, their rows, and the library's registry for the definitions. How the worker decides what to compute, from the same reading through its reader, belongs to `JOB`.
+_Why:_ a person composes only what the dataset can compute, and can compute again a statistic of the library that the dataset computed. The library holds a default statistic only once a person composed it, so these definitions can leave out one that the dataset computed, which `GET /datasets/{id}/statistics` lists. Today both read only the tables the dataset declares, their rows, and the library's registry for the definitions. How the worker decides what to compute, from the same reading through its reader, belongs to `JOB`.
 
 ### The overview
 
@@ -618,3 +618,4 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - 2026-11-26: first draft: the rules the old docs/ held (`FRONTEND_ARCHITECTURE.md`, `backend-processing.md`, `writing-a-job-kind.md`, `OPEN_QUESTIONS.md`, `data-import-export.md`, `running-by-hand.md`), checked against the code, and the routes and contracts of the code that clients rely on ([#877](https://github.com/pixano/pixano/pull/877)).
 - 2026-12-02: every dataset holds its annotation, entity and statistics Lance tables from its creation, or from the app's startup (DATA-54, target): API-21, API-33, API-34, the bullets on the write leases and on reads that write nothing, and the paragraph on the startup say so, and an open question asks what the descriptions, `/stats`, the statistics choices and JOB-134 list once every table exists. No job creates a canonical Lance table, or deletes or writes over an annotation or an entity, and a job does not run again on what an earlier job of the same kind processed with the same model, parameters and prompt (JOB-83, JOB-84, JOB-161 and JOB-162, targets): the Whys of API-2 and API-39, and the open question on an entity's edit, no longer rest on a job adding a table or replacing pending rows. In this spec, a table is a Lance table unless the sentence says otherwise ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-04: an empty table counts as absent in the counts, the statistics offered and the exports, and a dataset's description still lists every table (API-94, target; API-13 and API-66 amended). Decided by @vmulet-benzo ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-06: a Lance table that holds no row no longer keeps a statistic the dataset recorded as computed out of planning, nor, when it is the library's, out of the dataset's definitions (API-66 and API-94 amended; JOB-134). Decided by @vmulet-benzo ([#878](https://github.com/pixano/pixano/pull/878)).
