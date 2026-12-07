@@ -197,8 +197,9 @@ minutes to restart before a chunk is given up.
 | Every job ends `error`, the chunks mention the inference        | `pixano-inference` is not healthy yet — its first start downloads the model. `docker compose ps`, and wait for `healthy`                                                                                                                                                                                                     |
 | The bar is much slower than two minutes for 400 images          | Docker has fewer CPUs than expected. The demo still works; allow for it in the cancel and kill steps                                                                                                                                                                                                                         |
 
-Dropping the queue schema, which recreates it empty at the worker's next start. Prefer it to
-`docker compose down -v`, which would also delete the inference's downloaded model weights:
+Dropping the queue schema, which recreates it empty at the worker's next start, and keeps the
+history of the runs. Prefer it to `docker compose down -v`, which would also delete the history
+of the runs and the inference's downloaded model weights:
 
 ```sh
 docker compose exec -T postgres psql -U pixano -d pixano -c "DROP SCHEMA pixano_jobs CASCADE"

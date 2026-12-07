@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from pixano_worker import queue, runner
+from pixano_worker import history, queue, runner
 from pixano_worker.kinds import FakeKind, Registry
 from pixano_worker.kinds.fake import FakeParams
 from pixano_worker.reader import JobReader
@@ -95,6 +95,7 @@ class _JobsTable:
             claimed again.
         sent: Every statement received, in order.
         errors: What each failure of the job said, in order.
+        runs: What each record of the job's run in the history of the runs said, in order.
     """
 
     def __init__(self, kind: str, params: dict[str, Any], job_id: str = JOB_ID, dataset_id: str = DATASET_ID) -> None:
@@ -103,6 +104,7 @@ class _JobsTable:
         self.lease: timedelta | None = None
         self.sent: list[str] = []
         self.errors: list[dict[str, Any]] = []
+        self.runs: list[dict[str, Any]] = []
 
     async def execute(self, query: str, params: Any = None) -> _Answer:
         self.sent.append(query)
@@ -121,6 +123,9 @@ class _JobsTable:
             self.state, self.lease = "error", None
             self.errors.append(params[0].obj)
             return _Answer((self.job[0],))
+        if query is history.RECORD_RUN or query is history.RECORD_RUN_IF_NONE:
+            self.runs.append(params)
+            return _Answer()
         assert query is runner.INSERT_CHUNKS or query is queue.RECORD_EVENT, f"unexpected statement: {query}"
         return _Answer()
 
@@ -370,6 +375,11 @@ async def test_a_planning_that_never_ends_fails_its_job_and_prepares_nothing_aft
 
         assert jobs.state == "error"
         assert jobs.errors == [{"reason": runner.PLANNING_TIMED_OUT, "timeout_s": SHORT_WAIT_S}]
+        # Its run is recorded with the failure, as a refusal's, its parameters as submitted: the plan still
+        # reading, the dataset's date is not known.
+        assert [(run["params"], run["dataset_creation_date"], run["refused"]) for run in jobs.runs] == [
+            (None, None, True)
+        ]
     finally:
         kind.storage_answers.set()
     await _until_free(threads)

@@ -17,7 +17,9 @@ from pathlib import Path
 import psycopg
 import pytest
 from pixano_worker import runner
+from pixano_worker.history import HISTORY_SCHEMA, migrate_history
 from pixano_worker.schema import SCHEMA_NAME, ensure_schema
+from psycopg import sql
 
 from pixano.datasets import Dataset
 from pixano.schemas import canonical_table_name_for_slot
@@ -40,12 +42,33 @@ def postgres_url() -> str:
 
 
 def _refuse_a_populated_database(conn: psycopg.Connection) -> None:
-    """Forbid wiping a schema that holds jobs.
+    """Forbid wiping a database that holds jobs, or anything of a history of the runs.
 
     The dedicated variable only protects against forgetfulness; it does not protect against
     the hand that points it at a real database. This safeguard catches the remaining case — at
-    the cost of one query per test, which is trivial next to a queue wiped by mistake.
+    the cost of a few queries per test, which is trivial next to a queue wiped by mistake, and
+    nothing next to a history wiped by mistake, which nothing can rebuild.
+
+    The history is looked at first, and whatever the queue holds: a worker that refuses a stale
+    queue tells to drop the queue's schema (JOB-6), and the history stays, without it.
     """
+    tables = conn.execute(
+        "SELECT tablename FROM pg_tables WHERE schemaname = %s ORDER BY tablename", (HISTORY_SCHEMA,)
+    ).fetchall()
+    holding = [
+        table
+        for (table,) in tables
+        if conn.execute(
+            sql.SQL("SELECT EXISTS (SELECT FROM {}.{})").format(sql.Identifier(HISTORY_SCHEMA), sql.Identifier(table))
+        ).fetchone()
+        == (True,)
+    ]
+    if holding:
+        raise RuntimeError(
+            f"{TEST_DATABASE_URL} points at a database whose history of the runs holds rows "
+            f"({', '.join(f'{HISTORY_SCHEMA}.{table}' for table in holding)}). "
+            "The tests wipe it: point them at a throwaway database."
+        )
     exists = conn.execute(f"SELECT to_regclass('{SCHEMA_NAME}.jobs')").fetchone()
     if exists is None or exists[0] is None:
         return
@@ -57,20 +80,28 @@ def _refuse_a_populated_database(conn: psycopg.Connection) -> None:
         )
 
 
+def _drop_the_schemas(conn: psycopg.Connection) -> None:
+    """Drop the queue's schema and the history's, as no deployment ever does the history's."""
+    conn.execute(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE")
+    conn.execute(f"DROP SCHEMA IF EXISTS {HISTORY_SCHEMA} CASCADE")
+
+
 @pytest.fixture
 def blank_db(postgres_url: str) -> Iterator[psycopg.Connection]:
-    """Connection to a database without the jobs schema, wiped before and after the test."""
+    """Connection to a database without the jobs schema nor the history of the runs, both wiped before and after
+    the test."""
     with psycopg.connect(postgres_url, autocommit=True) as conn:
         _refuse_a_populated_database(conn)
-        conn.execute(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE")
+        _drop_the_schemas(conn)
         yield conn
-        conn.execute(f"DROP SCHEMA IF EXISTS {SCHEMA_NAME} CASCADE")
+        _drop_the_schemas(conn)
 
 
 @pytest.fixture
 def db(blank_db: psycopg.Connection) -> psycopg.Connection:
-    """Connection to a database whose schema is installed."""
+    """Connection to a database whose schemas are installed: the queue's, then the history's migrations."""
     ensure_schema(blank_db)
+    migrate_history(blank_db)
     return blank_db
 
 

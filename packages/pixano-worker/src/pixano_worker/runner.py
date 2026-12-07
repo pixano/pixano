@@ -41,7 +41,7 @@ from psycopg_pool import AsyncConnectionPool
 from pixano.datasets import Dataset
 from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
 
-from . import queue
+from . import history, queue
 from .kinds import Chunk, JobKind, JobParams, Outcome, Registry, TransientError
 from .media import MediaResolver
 from .progress import JOB_CANCELLED, NOT_AWAITED, TAKEN_OVER, ChunkCancelled, ChunkProgress
@@ -54,7 +54,8 @@ from .writer import JobWriter
 log = logging.getLogger("pixano-worker")
 
 # What an unreachable database raises: connection dropped, server restarted, pool with no
-# connection available. Nothing a job kind does — only access to the queue.
+# connection available. Nothing a job kind does — only access to the queue, and to the history
+# of the runs, whose writes let a lost connection alone out (`history.connection_lost`).
 DATABASE_UNAVAILABLE = (psycopg.OperationalError, psycopg.InterfaceError)
 
 # Spacing of the attempts when the database stops answering. Capped low, like the listener on
@@ -347,17 +348,21 @@ async def plan_one(
     async def refresh() -> bool:
         return (await conn.execute(REFRESH_PLANNING, (queue.LEASE_TTL, job_id))).rowcount > 0
 
+    # What the history of the runs records of the job, filled as its planning learns it: in its
+    # thread, the dataset it reads and the model it runs (JOB-163).
+    run = history.Run()
     # Set as soon as the loop no longer waits for the planning's thread, whatever ended the wait,
     # before anything else is awaited: a thread that finished has nothing left to run, and one
     # still running must not start a `prepare` nobody awaits any more.
     abandoned = threading.Event()
     try:
         params = kind.validate_params(raw_params)
+        run.params = params.model_dump(mode="json")
         async with _kept_alive(refresh, f"planning of job {job_id}"):
             pool = threads or default_threads()
             try:
                 chunks = await pool.run(
-                    lambda: _plan_and_prepare(kind, library, dataset_id, media, job_id, params, abandoned),
+                    lambda: _plan_and_prepare(kind, library, dataset_id, media, job_id, params, abandoned, run),
                     PLANNING_TIMEOUT_S,
                 )
             finally:
@@ -384,27 +389,37 @@ async def plan_one(
         # tries (backend-processing §10), and leave one more thread stuck each time. Failing says
         # it once. Its `prepare`, if it had not started, never will (`abandoned`); one already
         # running holds the dataset's write lock, so a job submitted again waits for it.
-        await _fail_job(conn, job_id, {"reason": PLANNING_TIMED_OUT, "timeout_s": PLANNING_TIMEOUT_S})
+        await _fail_job(conn, job_id, {"reason": PLANNING_TIMED_OUT, "timeout_s": PLANNING_TIMEOUT_S}, run)
         log.error("job %s: planning still running after %ss, the job fails", job_id, PLANNING_TIMEOUT_S)
         return job_id
     except Exception as error:
-        await _fail_job(conn, job_id, {"reason": "planning failed", "detail": str(error)})
+        await _fail_job(conn, job_id, {"reason": "planning failed", "detail": str(error)}, run)
         log.exception("job %s: planning failed", job_id)
         return job_id
 
     if not chunks:
-        await _fail_job(conn, job_id, {"reason": "planning produced no work"})
+        await _fail_job(conn, job_id, {"reason": "planning produced no work"}, run)
         return job_id
 
+    if run.dataset is not None and not run.dataset.creation_date:
+        log.warning(
+            "job %s: dataset %s has no creation date — what its jobs process is kept under its "
+            "identifier alone, until `pixano data fix-creation-dates` gives it one and its history "
+            "starts over",
+            job_id,
+            dataset_id,
+        )
     try:
-        recorded = await record_plan(conn, job_id, chunks, final=kind.finalizes)
+        recorded = await record_plan(conn, job_id, chunks, final=kind.finalizes, run=run)
     except DATABASE_UNAVAILABLE:
         raise
     except Exception as error:
         # A chunk the schema refuses — with no task, a payload that does not serialise — is a
         # fault of the job kind, not of the worker: the job fails and says so, the worker goes
         # on. Left to propagate, it killed the worker and left the job in planning under its lease.
-        await _fail_job(conn, job_id, {"reason": "the planned chunks were refused by the queue", "detail": str(error)})
+        await _fail_job(
+            conn, job_id, {"reason": "the planned chunks were refused by the queue", "detail": str(error)}, run
+        )
         log.exception("job %s: chunks refused at recording", job_id)
         return job_id
     if recorded:
@@ -422,6 +437,7 @@ def _plan_and_prepare(
     job_id: str,
     params: JobParams,
     abandoned: threading.Event,
+    run: history.Run | None = None,
 ) -> list[Chunk]:
     """Split a job on its dataset reopened, then prepare the dataset: the planning's own work.
 
@@ -439,6 +455,8 @@ def _plan_and_prepare(
     when someone else writes it.
 
     Runs in a thread: planning reads the dataset, and the writer asks the inference for its model.
+    What the job's run records of them is learned here, into `run`: the dataset the plan read, even
+    when it refused, and the model the writer names, at planning (JOB-163).
 
     Args:
         kind: The job's kind.
@@ -448,6 +466,7 @@ def _plan_and_prepare(
         job_id: The job, for the writer's provenance.
         params: The job's validated parameters.
         abandoned: Set when the loop no longer waits for this planning.
+        run: What the history of the runs records of the job, filled as the planning learns it.
 
     Returns:
         The chunks, empty when the job has nothing to do — then nothing was prepared.
@@ -456,10 +475,17 @@ def _plan_and_prepare(
         DatasetBusyError: This worker's write lock of the dataset was not free in time.
         PlanningAbandoned: The loop stopped waiting before `prepare` started; nothing was prepared.
     """
-    chunks = list(kind.plan(_reader_for(library, dataset_id, media, fresh=True), params))
+    reader = _reader_for(library, dataset_id, media, fresh=True)
+    try:
+        chunks = list(kind.plan(reader, params))
+    finally:
+        if run is not None:
+            run.dataset = reader.dataset_key
     if chunks:
         # Built outside the lock: asking the inference for the model is no write.
         writer = _writer_for(library, dataset_id, kind, job_id, params)
+        if run is not None and writer.model is not None:
+            run.model, run.checkpoint = writer.model.name, writer.model.version
         with _holding_write_lock(dataset_id, PLANNING_WRITE_LOCK_WAIT_S, busy=DatasetBusyError):
             # Checked under the lock. A planning the loop gave up on is failed, or planned again
             # once its lease expires; a `prepare` started now would run behind its back — after
@@ -472,17 +498,28 @@ def _plan_and_prepare(
     return chunks
 
 
-async def record_plan(conn: psycopg.AsyncConnection, job_id: str, chunks: list[Chunk], final: bool = False) -> bool:
-    """Record a job's chunks and move it to pending, if it is still in planning.
+async def record_plan(
+    conn: psycopg.AsyncConnection,
+    job_id: str,
+    chunks: list[Chunk],
+    final: bool = False,
+    run: history.Run | None = None,
+) -> bool:
+    """Record a job's chunks and move it to pending, if it is still in planning, with its run.
 
     The job update goes first: it locks its row, so that a second planner waits, then finds
-    that the job is no longer to be planned.
+    that the job is no longer to be planned. The job's run is recorded in the same transaction
+    (JOB-31, JOB-165), by the planner that records the chunks. It replaces the run of the job's
+    refusal at planning, when a retry put the refused job back to planning, and no other run
+    (JOB-163). A history that refuses it is said in the log, and the plan is recorded all the same.
 
     Args:
         conn: The planner's connection.
         job_id: The job planned.
         chunks: Its chunks of work.
         final: Its kind finalizes: a final chunk is recorded with the others, waiting for them.
+        run: What its planning learned of it. None: only what the queue's row says, its
+            parameters as submitted.
 
     Returns:
         False if the job was no longer in planning — already split by another worker —, in
@@ -493,6 +530,7 @@ async def record_plan(conn: psycopg.AsyncConnection, job_id: str, chunks: list[C
         finished = await (await conn.execute(FINISH_PLANNING, (total, job_id))).fetchone()
         if finished is None:
             return False
+        await history.record_run(conn, job_id, run if run is not None else history.Run())
         await conn.execute(
             INSERT_CHUNKS,
             (
@@ -511,10 +549,33 @@ async def record_plan(conn: psycopg.AsyncConnection, job_id: str, chunks: list[C
     return True
 
 
-async def _fail_job(conn: psycopg.AsyncConnection, job_id: str, error: dict[str, Any]) -> None:
+async def _fail_job(
+    conn: psycopg.AsyncConnection, job_id: str, error: dict[str, Any], run: history.Run | None = None
+) -> None:
+    """Fail a job still in planning, with its state event and its run (JOB-163).
+
+    A refused job's run keeps its parameters as submitted, and what its planning had learned when
+    it refused: the dataset's date and the model, each none when it did not get that far. It is
+    recorded as a refusal's, which the planning of a retry that goes through replaces, and only
+    if the job has no run: a job refused again keeps the run of its first refusal. A job no
+    longer in planning — cancelled meanwhile — is left as it is, without a run.
+
+    Args:
+        conn: The planner's connection.
+        job_id: The job refused.
+        error: Why, as the job says it.
+        run: What its planning had learned of it.
+    """
+    learned = run if run is not None else history.Run()
     async with conn.transaction():
         if await (await conn.execute(FAIL_JOB, (Jsonb(error), job_id))).fetchone() is not None:
             await queue.record_event(conn, job_id, "state", {"state": "error", **error})
+            await history.record_run(
+                conn,
+                job_id,
+                history.Run(model=learned.model, checkpoint=learned.checkpoint, dataset=learned.dataset),
+                refused=True,
+            )
 
 
 # The open datasets, few at a time: a worker rarely handles more than a handful in a same

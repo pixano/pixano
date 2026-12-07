@@ -35,9 +35,11 @@ Three roles, from the start:
 
 The application records a job request; the worker splits it, inserting its chunks and its total in one transaction, so a job is never seen with half its work.
 
+Since PM-143 it also keeps the history of the runs: what the worker keeps of its jobs once the queue forgets them — a run for each job it planned or refused at planning, and the requests each run processed —, the first thing this database holds that cannot be rebuilt (§5).
+
 ## 4. The schema
 
-Lives in a dedicated PostgreSQL schema, `pixano_jobs`, so that the accounts and access rights of step 6 do not share a namespace with the queue. Installed by the worker — the only component with a PostgreSQL driver — from `packages/pixano-worker/src/pixano_worker/sql/schema.sql`.
+Lives in a dedicated PostgreSQL schema, `pixano_jobs`, so that the accounts and access rights of step 6 do not share a namespace with the queue. Installed by the worker — the only component with a PostgreSQL driver — from `packages/pixano-worker/src/pixano_worker/sql/schema.sql`. The history of the runs lives beside it, in a schema of its own, `pixano_history`, which the worker installs too, through migrations (§5).
 
 ### 4.1 Tables
 
@@ -77,13 +79,15 @@ A chunk carries a `jsonb` payload the job kind interprets, not a fixed range of 
 
 ## 5. Schema changes: wipe and recreate
 
-**There is deliberately no migration engine.** Until this database holds something irreplaceable — the user accounts of step 6 — wiping and recreating _is_ the migration strategy: jobs are disposable, and their results live in LanceDB, not here.
+**There is deliberately no migration engine for the queue.** It holds nothing irreplaceable: jobs are disposable, and their results live in LanceDB, not here. Wiping and recreating _is_ its migration strategy.
 
 What the version marker buys is that the failure is loud. `CREATE TABLE IF NOT EXISTS` creates a missing table but never alters an existing one, so a changed schema would otherwise leave a worker running against tables that are no longer its own, breaking later and far from the cause. Instead the worker compares the version recorded in the database with the one the code expects, and on a mismatch refuses to start with the command to run.
 
 **Any change to the DDL of `schema.sql` must increment `SCHEMA_VERSION`.** A change to its comments alone does not: it changes nothing in the database.
 
-When this database does hold something irreplaceable, a real runner is added by _baseline_: a first migration containing the schema as it then stands, marked already-applied on existing databases and executed on new ones. That retrofit is cheap, which is what makes deferring it safe.
+Should the queue itself ever hold something irreplaceable, it gets a real runner by _baseline_: a first migration containing the schema as it then stands, marked already-applied on existing databases and executed on new ones. That retrofit is cheap, which is what makes deferring it safe.
+
+**The history of the runs has its runner from its first migration.** It is the first thing this database holds that cannot be rebuilt (JOB-163 to JOB-165), and it leaves this section as it is for the queue: it lives in a schema of its own, `pixano_history`, which nothing drops. The queue's refusal gives a command that drops `pixano_jobs` alone, and says the history stays; no table of the history references the queue's, so emptying the queue (`TRUNCATE pixano_jobs.jobs CASCADE`) keeps it too; `docker compose down -v` deletes it with the database. It changes only through the numbered files of `packages/pixano-worker/src/pixano_worker/sql/history/`, which only go forward. At startup, once the queue's schema is installed and before it waits for the inference, the worker applies those the database has not recorded, in order and in one transaction: read committed, so that a worker that waited sees what the first one committed, and under an advisory lock it tries again until it is free, beating its heartbeat meanwhile. A statement that waits more than five seconds for a lock a running worker holds gives up, and the whole transaction is tried again, a few times. A released migration never changes: a test pins its digest. Each says on its first line which older workers may still start once it is applied (`-- compatible_down_to: N`, those that know the migrations 1 to N); a worker refuses to start on a migration it does not know only when that migration excludes it, and its message never proposes to drop the history.
 
 ## 6. The queue is home-grown — decided, not to be reopened
 
@@ -432,15 +436,15 @@ Local stack, CPU inference, concurrency 4. Robustness is verified on the running
 
 | Deferred                                    | Until                        | Why it is safe to wait                                                                                                                                                                                                                   |
 | ------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A migration runner                          | step 6                       | Nothing irreplaceable is stored before then; the baseline retrofit is an hour of work                                                                                                                                                    |
-| An advisory lock around schema installation | step 4                       | One worker runs today. Verified with two: one installs the schema, the other fails on a duplicate object and exits, leaving the database correct. With a restart policy it comes back on its own; step 4 decides between that and a lock |
+| A migration runner for the queue            | step 6                       | Nothing irreplaceable is stored in the queue before then; the baseline retrofit is an hour of work. The history of the runs, which is irreplaceable, has its own runner since PM-143 (§5)                                                    |
+| An advisory lock around schema installation | step 4                       | One worker runs today. Verified with two: one installs the schema, the other fails on a duplicate object and exits, leaving the database correct. With a restart policy it comes back on its own; step 4 decides between that and a lock. The migrations of the history of the runs take one since PM-143 (§5) |
 | Multi-user columns (job ownership, quotas)  | step 6                       | Wiping is free until then, so guessing the shape now has no premium                                                                                                                                                                      |
 | Event retention                             | step 6                       | Same reason                                                                                                                                                                                                                              |
 | Containers running as an unprivileged user  | before any shared deployment | Acceptable while everything is local; it stops being acceptable when the worker writes to shared storage                                                                                                                                 |
 | A Retry button in the panel                 | when the panel needs it      | The endpoint is generic; the button is interface work                                                                                                                                                                                    |
 | A connection pool in the API                | when measured                | One connection per request is negligible with one user                                                                                                                                                                                   |
 
-**Deviations from the lots, accepted in review.** No versioned migrations (§5). The application records a request and the worker inserts the chunks, rather than both in the API's transaction (§3). The sharing test now runs on 1 000 chunks, as lot 2 asked. The call semaphore of lot 9 is the engine's concurrency. Bytes travel for embedded datasets (§13). Embeddings carry no per-row provenance (§12). `review_status` and exact deletes by (kind, model, key), deferred at step 1, were delivered in step 2 (§19).
+**Deviations from the lots, accepted in review.** No versioned migrations for the queue (§5). The application records a request and the worker inserts the chunks, rather than both in the API's transaction (§3). The sharing test now runs on 1 000 chunks, as lot 2 asked. The call semaphore of lot 9 is the engine's concurrency. Bytes travel for embedded datasets (§13). Embeddings carry no per-row provenance (§12). `review_status` and exact deletes by (kind, model, key), deferred at step 1, were delivered in step 2 (§19).
 
 ## 18. Known defects
 

@@ -14,20 +14,24 @@ from collections import OrderedDict
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import psycopg
 import psycopg_pool
 import pytest
-from pixano_worker import queue, runner
+from pixano_worker import history, queue, runner
+from pixano_worker.history import HISTORY_SCHEMA
 from pixano_worker.kinds import Chunk, FakeKind, Outcome, Registry, TransientError, default_registry
+from pixano_worker.media import MediaResolver
 from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME
 from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
+from pixano.api import jobs as app_jobs
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
-from pixano.schemas import Classification, Record
+from pixano.schemas import Classification, Image, Record
 
 
 FAST = {"task_count": 200, "chunk_size": 20, "seconds_per_task": 0.0}
@@ -167,6 +171,9 @@ class TestPlanning:
 
 class _Opened(str):
     """A dataset as the worker's cache holds it, named by what it was opened as; no other process changes it."""
+
+    #: What the history of the runs names a dataset by.
+    info = SimpleNamespace(id="ds", creation_date="2026-12-07T10:00:00+00:00")
 
     def is_stale(self) -> bool:
         return False
@@ -505,6 +512,283 @@ class TestCancelledDuringPlanning:
         assert _state(declared, job)[0] == "cancelled"
 
 
+#: A job's run in the history of the runs, beside what the queue says of the job: its dataset, the date the
+#: dataset was made, its kind, model, checkpoint and parameters, who submitted it, whether it was submitted
+#: when the queue says, and whether it was recorded at the job's refusal at planning.
+RUN = (
+    "SELECT r.dataset_id, r.dataset_creation_date, r.kind, r.model, r.checkpoint, r.params, r.submitted_by, "
+    "r.submitted_at = j.created_at, r.refused "
+    f"FROM {HISTORY_SCHEMA}.runs AS r JOIN {SCHEMA_NAME}.jobs AS j ON j.id = r.job_id WHERE r.job_id = %s"
+)
+
+#: When a job's run was recorded.
+RECORDED_AT = f"SELECT recorded_at FROM {HISTORY_SCHEMA}.runs WHERE job_id = %s"
+
+#: Where the `detector` fixture's image is, for the worker and the inference alike.
+MEDIA = MediaResolver("/medias", "/medias")
+
+
+def _run_of(db: psycopg.Connection, job_id: str) -> tuple | None:
+    return db.execute(RUN, (job_id,)).fetchone()
+
+
+def _runs(db: psycopg.Connection) -> int:
+    row = db.execute(f"SELECT count(*) FROM {HISTORY_SCHEMA}.runs").fetchone()
+    assert row is not None
+    return row[0]
+
+
+class TestTheRunsOfTheJobs:
+    """The history keeps a run of each job the worker planned or refused at planning (JOB-163), recorded with the
+    plan or the failure (JOB-31, JOB-165). The planning of a refused job that a retry put back to planning
+    replaces the run of its refusal, and nothing else replaces a run."""
+
+    class _PlansNothing(FakeKind):
+        name = "plans-nothing"
+
+        def plan(self, reader, params):
+            return iter(())
+
+    class _PlansAnEmptyChunk(FakeKind):
+        """A kind that names its model, and plans a chunk the queue refuses."""
+
+        name = "plans-an-empty-chunk"
+
+        def model_identity(self, params):
+            return ModelIdentity("yolo", "yolov8n.pt")
+
+        def plan(self, reader, params):
+            yield Chunk(payload={"first_task": 0, "task_count": 0}, task_count=0)
+
+    async def test_a_planned_job_records_its_parameters_as_validated(
+        self, declared: psycopg.Connection, adb: psycopg.AsyncConnection, registry: Registry
+    ) -> None:
+        """With their defaults, the engine's included. A fake job, whose dataset is never opened: no date, and no
+        model."""
+        job = _submit(declared)
+
+        await runner.plan_one(adb, registry)
+
+        kind = registry.get("fake")
+        assert kind is not None
+        validated = kind.validate_params(FAST).model_dump(mode="json")
+        assert _run_of(declared, job) == ("ds", None, "fake", None, None, validated, None, True, False)
+
+    async def test_a_detection_job_records_its_model_its_checkpoint_and_its_dataset(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: "_Detector",
+        tmp_path: Path,
+    ) -> None:
+        """The model its parameters name, the checkpoint the inference named at planning, and the dataset by its
+        identifier and creation date."""
+        job = _submit(declared, {"model": "yolo"}, "detection")
+
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+
+        assert _state(declared, job)[0] == "pending"
+        validated = {
+            "model": "yolo",
+            "media": ["image"],
+            "classes": [],
+            "box_threshold": 0.5,
+            "chunk_size": 8,
+            "max_retries": 3,
+            "request_timeout_s": 300.0,
+        }
+        made = Dataset(tmp_path / "ds").info.creation_date
+        assert made
+        assert _run_of(declared, job) == ("ds", made, "detection", "yolo", "yolo26s.pt", validated, None, True, False)
+
+    @pytest.mark.parametrize(
+        ("kind", "params"),
+        [("ghost", FAST), ("fake", {"task_count": -5}), ("plans-nothing", FAST)],
+        ids=["an unknown kind", "invalid parameters", "no work"],
+    )
+    async def test_a_job_refused_at_planning_records_its_parameters_as_submitted(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection, kind: str, params: dict
+    ) -> None:
+        registry = default_registry(demo_kinds=True)
+        registry.register(self._PlansNothing())
+        registry.declare(db, "worker-test")
+        job = _submit(db, params, kind)
+
+        await runner.plan_one(adb, registry)
+
+        assert _state(db, job)[0] == "error"
+        assert _run_of(db, job) == ("ds", None, kind, None, None, params, None, True, True)
+
+    async def test_a_job_refused_once_its_dataset_was_read_records_its_date(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: "_Detector",
+        tmp_path: Path,
+    ) -> None:
+        """A model the inference does not serve, found after the plan read the dataset."""
+        job = _submit(declared, {"model": "ghost"}, "detection")
+
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+
+        assert _state(declared, job)[0] == "error"
+        made = Dataset(tmp_path / "ds").info.creation_date
+        assert _run_of(declared, job) == ("ds", made, "detection", None, None, {"model": "ghost"}, None, True, True)
+
+    async def test_chunks_the_queue_refuses_fail_the_job_with_the_model_its_planning_named(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection
+    ) -> None:
+        """The plan's transaction is rolled back, its run with it: the failure records it."""
+        registry = Registry()
+        registry.register(self._PlansAnEmptyChunk())
+        job = _submit(db, FAST, "plans-an-empty-chunk")
+
+        await runner.plan_one(adb, registry)
+
+        assert _state(db, job)[0] == "error"
+        assert _run_of(db, job) == ("ds", None, "plans-an-empty-chunk", "yolo", "yolov8n.pt", FAST, None, True, True)
+
+    async def test_a_job_refused_then_retried_and_planned_takes_the_run_of_that_planning(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: "_Detector",
+        tmp_path: Path,
+    ) -> None:
+        """The application's retry puts a job its planning refused back to planning (JOB-51). Planned this time,
+        the job takes the run of that planning, in place of its refusal's (JOB-163): its parameters as validated,
+        its model, its checkpoint and its dataset's creation date."""
+        job = _submit(declared, {"model": "yolo"}, "detection")
+        # A library that does not hold the dataset: the planning refuses the job before it could open it.
+        await runner.plan_one(adb, registry, tmp_path / "elsewhere", MEDIA)
+        assert _state(declared, job)[0] == "error"
+        assert _run_of(declared, job) == ("ds", None, "detection", None, None, {"model": "yolo"}, None, True, True)
+
+        app_jobs.retry(declared, job)
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+
+        assert _state(declared, job)[0] == "pending"
+        kind = registry.get("detection")
+        assert kind is not None
+        validated = kind.validate_params({"model": "yolo"}).model_dump(mode="json")
+        made = Dataset(tmp_path / "ds").info.creation_date
+        assert made and validated != {"model": "yolo"}
+        assert _run_of(declared, job) == ("ds", made, "detection", "yolo", "yolo26s.pt", validated, None, True, False)
+        assert _runs(declared) == 1
+
+    async def test_a_job_refused_again_after_a_retry_keeps_the_run_of_its_first_refusal(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: "_Detector",
+        tmp_path: Path,
+    ) -> None:
+        """However far its planning got the second time: refused before it could open the dataset, then, once
+        retried, for a model the inference does not serve, found after the plan read the dataset (JOB-163)."""
+        job = _submit(declared, {"model": "ghost"}, "detection")
+        await runner.plan_one(adb, registry, tmp_path / "elsewhere", MEDIA)
+        refused_at = declared.execute(RECORDED_AT, (job,)).fetchone()
+        assert refused_at is not None
+
+        app_jobs.retry(declared, job)
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+
+        failure = declared.execute(f"SELECT state, error->>'detail' FROM {SCHEMA_NAME}.jobs WHERE id = %s", (job,))
+        row = failure.fetchone()
+        assert row is not None and row[0] == "error" and "ghost" in row[1]
+        assert _run_of(declared, job) == ("ds", None, "detection", None, None, {"model": "ghost"}, None, True, True)
+        assert declared.execute(RECORDED_AT, (job,)).fetchone() == refused_at
+
+    async def test_a_second_planner_records_no_second_run(
+        self, declared: psycopg.Connection, adb: psycopg.AsyncConnection, registry: Registry
+    ) -> None:
+        """The first planner, too slow, finds the job no longer in planning, and records nothing (JOB-32)."""
+        job = _submit(declared)
+        await runner.plan_one(adb, registry)
+        late_chunks = [Chunk(payload={"first_task": 0, "task_count": 200}, task_count=200)]
+
+        late = history.Run(params={"late": True}, model="late")
+        assert await runner.record_plan(adb, job, late_chunks, run=late) is False
+
+        assert _runs(declared) == 1
+        run = _run_of(declared, job)
+        assert run is not None and run[3] is None and "late" not in run[5]
+
+    async def test_a_plan_recorded_without_its_run_takes_what_the_queue_says(
+        self, declared: psycopg.Connection, adb: psycopg.AsyncConnection
+    ) -> None:
+        job = _submit(declared)
+        chunks = [Chunk(payload={"first_task": 0, "task_count": 200}, task_count=200)]
+
+        assert await runner.record_plan(adb, job, chunks)
+
+        assert _run_of(declared, job) == ("ds", None, "fake", None, None, FAST, None, True, False)
+
+    async def test_a_dataset_made_before_creation_dates_is_recorded_under_an_empty_one(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: "_Detector",
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Known by its identifier alone, until `pixano data fix-creation-dates` gives it a date: the planning
+        says so."""
+        info_json = tmp_path / "ds" / "info.json"
+        info = json.loads(info_json.read_text())
+        del info["creation_date"]
+        info_json.write_text(json.dumps(info))
+        job = _submit(declared, {"model": "yolo"}, "detection")
+
+        with caplog.at_level(logging.WARNING, logger="pixano-worker"):
+            await runner.plan_one(adb, registry, tmp_path, MEDIA)
+
+        assert _state(declared, job)[0] == "pending"
+        run = _run_of(declared, job)
+        assert run is not None and run[1] == ""
+        assert f"job {job}: dataset ds has no creation date" in caplog.text
+
+    async def test_a_job_cancelled_during_its_planning_records_no_run(
+        self, declared: psycopg.Connection, adb: psycopg.AsyncConnection
+    ) -> None:
+        """The application settled it: no planning recorded, and no failure."""
+        planned, refused = _submit(declared), _submit(declared)
+        for job in (planned, refused):
+            TestCancelledDuringPlanning._cancel_as_the_application_does(declared, job)
+
+        assert await runner.record_plan(adb, planned, [Chunk(payload={"first_task": 0}, task_count=200)]) is False
+        await runner._fail_job(adb, refused, {"reason": "planning failed"}, history.Run())
+
+        assert _runs(declared) == 0
+
+    async def test_a_history_that_refuses_the_run_lets_the_job_be_planned_or_refused(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Under a savepoint: the plan, or the failure, is recorded all the same, and the log says what the
+        history lost."""
+        declared.execute(f"DROP TABLE {HISTORY_SCHEMA}.processed, {HISTORY_SCHEMA}.runs")
+        planned, refused = _submit(declared), _submit(declared, kind="ghost")
+
+        with caplog.at_level(logging.ERROR, logger="pixano-worker"):
+            await runner.plan_one(adb, registry)
+            await runner.plan_one(adb, registry)
+
+        assert _state(declared, planned) == ("pending", 0, 200)
+        row = declared.execute(f"SELECT state, error->>'reason' FROM {SCHEMA_NAME}.jobs WHERE id = %s", (refused,))
+        assert row.fetchone() == ("error", "unknown job kind")
+        for job in (planned, refused):
+            assert f"history {HISTORY_SCHEMA} refused the run of job {job} (UndefinedTable" in caplog.text
+
+
 class TestExecution:
     async def test_runs_a_job_to_completion(
         self, declared: psycopg.Connection, adb: psycopg.AsyncConnection, registry: Registry
@@ -721,6 +1005,41 @@ class TestRecovery:
 
         assert _state(declared, job) == ("done", 20, 20)
         assert Dataset(tmp_path / "ds").get_data("classifications") == left
+
+
+class _Detector:
+    """An inference that finds one box on every image, and counts those it is asked about."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def client(self, *_args: object, **_kwargs: object) -> "_Detector":
+        return self
+
+    def __enter__(self) -> "_Detector":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def list_models(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(name="yolo", model_path="yolo26s.pt", capability="detection")]
+
+    def detection(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
+        self.asked += 1
+        return SimpleNamespace(data=SimpleNamespace(boxes=[[10, 10, 50, 50]], scores=[0.9], classes=["car"]))
+
+
+@pytest.fixture
+def detector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Detector:
+    """Behind a dataset of one image, `ds` in the library `tmp_path`."""
+    monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+    info = DatasetInfo(id="ds", name="ds", record=Record, views={"image": Image})
+    image = Image(id="v1", record_id="r1", logical_name="image", uri="/medias/a.png", width=100, height=100)
+    Dataset.create(tmp_path / "ds", info).add_records({"records": Record(id="r1"), "images": image})
+    detector = _Detector()
+    monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", detector.client)
+    return detector
 
 
 class TestAbandonedChunk:

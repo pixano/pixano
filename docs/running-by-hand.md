@@ -186,7 +186,8 @@ uv run --directory packages/pixano-worker python scripts/prepare_demo.py \
 Then the demo runs as written, with `kill -9` on the worker's process where it says
 `docker compose kill`, and a restart of the worker where it says `docker compose start`.
 Empty the queue with `psql "$PIXANO_DATABASE_URL" -c 'TRUNCATE pixano_jobs.jobs CASCADE'` and
-restart the worker before each run.
+restart the worker before each run. That keeps the history of the runs, which the prepared
+datasets do not share: the script gives them new identifiers.
 
 ## Stopping
 
