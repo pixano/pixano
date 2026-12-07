@@ -117,9 +117,9 @@ CREATE TABLE IF NOT EXISTS pixano_jobs.job_chunks (
     -- to read when a chunk comes back to the queue for the third time.
     error       jsonb       CHECK (error IS NULL OR jsonb_typeof(error) = 'object'),
     -- The outcome of a finished chunk. A task is either produced, or skipped because it is not
-    -- applicable (a record without an image for a computation on images), or quarantined in
-    -- `job_items`. Without these counts, a job can only say what it attempted, never what it
-    -- produced.
+    -- applicable (a record without an image for a computation on images) or an earlier job already
+    -- processed it, or quarantined in `job_items`. Without these counts, a job can only say what it
+    -- attempted, never what it produced.
     produced    integer     CHECK (produced IS NULL OR produced >= 0),
     skipped     integer     CHECK (skipped IS NULL OR skipped >= 0),
     updated_at  timestamptz NOT NULL DEFAULT now(),
@@ -150,8 +150,9 @@ CREATE TABLE IF NOT EXISTS pixano_jobs.job_chunks (
 );
 
 -- The quarantine: the items a job kind could not process, one per row. Only failures go in —
--- an item that is not applicable is counted in `skipped`, not stored here, otherwise a lidar
--- dataset would fill the quarantine with readings that are not errors.
+-- an item that is not applicable, or that an earlier job already processed, is counted in
+-- `skipped`, not stored here, otherwise a lidar dataset would fill the quarantine with readings
+-- that are not errors.
 -- A table rather than a field of the chunk, because a quarantine must be readable afterwards:
 -- "which items of this job failed, and why", to fix or replay them.
 CREATE TABLE IF NOT EXISTS pixano_jobs.job_items (

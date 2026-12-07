@@ -7,12 +7,15 @@
 """Tests of the worker's claim primitives."""
 
 import asyncio
+import logging
 import os
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import psycopg
 import pytest
 from pixano_worker import queue
+from pixano_worker.history import HISTORY_SCHEMA, DatasetKey, Processed
 from pixano_worker.schema import SCHEMA_NAME
 
 
@@ -520,3 +523,150 @@ class TestOutcome:
 
             other.rollback()
         assert finished is not None
+
+
+class TestWhatAChunkProcessed:
+    """What a chunk's kind listed as processed goes to the history of the runs in the transaction that ends the
+    chunk's attempt — finished, failed or handed back —, once that attempt's fenced statement matched (JOB-40,
+    JOB-165)."""
+
+    DATASET = DatasetKey("ds", "2026-12-07T10:00:00+00:00")
+
+    @classmethod
+    def _processed(cls, *view_ids: str) -> Processed:
+        """What a detection's chunk listed: one request per image, on record r1."""
+        return Processed(cls.DATASET, {f"request-{view_id}": ("r1", view_id) for view_id in view_ids}, "yolo", "ckpt")
+
+    @staticmethod
+    async def _end(conn: psycopg.AsyncConnection, chunk: queue.Chunk, end: str, processed: Processed) -> bool:
+        """End the chunk's attempt the way named; whether the chunk still belonged to it."""
+        if end == "finish":
+            return await queue.finish(conn, chunk, processed=processed) is not None
+        if end == "fail":
+            return await queue.fail(conn, chunk, {"reason": "its second image failed the write"}, processed=processed)
+        return await queue.retry_later(conn, chunk, {"reason": "transient failure"}, processed=processed) is not None
+
+    @staticmethod
+    def _recorded(db: psycopg.Connection) -> list[tuple[str, ...]]:
+        return db.execute(
+            "SELECT dataset_id, dataset_creation_date, request_id, job_id::text, record_id, key "
+            f"FROM {HISTORY_SCHEMA}.processed ORDER BY request_id"
+        ).fetchall()
+
+    @pytest.mark.parametrize("end", ["finish", "fail", "retry_later"])
+    async def test_is_recorded_with_the_end_of_the_attempt(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection, end: str
+    ) -> None:
+        """Failed or handed back too: what it wrote before is not proposed again by a job submitted again."""
+        job = _enqueue(db, 1)
+        (chunk,) = await queue.claim(adb, "worker-a", 1)
+
+        assert await self._end(adb, chunk, end, self._processed("v2", "v1"))
+
+        assert self._recorded(db) == [
+            ("ds", self.DATASET.creation_date, "request-v1", job, "r1", "v1"),
+            ("ds", self.DATASET.creation_date, "request-v2", job, "r1", "v2"),
+        ]
+
+    @pytest.mark.parametrize("end", ["finish", "fail", "retry_later"])
+    async def test_an_attempt_the_chunk_no_longer_belongs_to_records_nothing(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection, end: str
+    ) -> None:
+        """Its lease went to another worker, which does the work again and records it."""
+        _enqueue(db, 1)
+        (stale,) = await queue.claim(adb, "worker-a", 1)
+        db.execute(f"UPDATE {SCHEMA_NAME}.job_chunks SET lease_until = now() - interval '1 minute'")
+        await queue.reclaim_expired(adb)
+        await queue.claim(adb, "worker-b", 1)
+
+        assert not await self._end(adb, stale, end, self._processed("v1"))
+
+        assert self._recorded(db) == []
+
+    async def test_what_it_processed_goes_with_the_end_of_the_attempt_or_not_at_all(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection
+    ) -> None:
+        """One transaction: a chunk whose end the database refuses is still running, and recorded nothing."""
+        _enqueue(db, 1)
+        (chunk,) = await queue.claim(adb, "worker-a", 1)
+        unnamed = SimpleNamespace(item_id=None, reason="refused", detail=None)
+
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            await queue.finish(adb, chunk, quarantined=[unnamed], processed=self._processed("v1"))
+
+        assert self._recorded(db) == []
+        assert db.execute(f"SELECT state FROM {SCHEMA_NAME}.job_chunks").fetchall() == [("running",)]
+
+    @pytest.mark.parametrize("end", ["finish", "fail", "retry_later"])
+    async def test_a_connection_lost_while_recording_leaves_the_attempt_as_it_was(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection, monkeypatch: pytest.MonkeyPatch, end: str
+    ) -> None:
+        """The fenced statement and the history's rows commit together: a connection lost between the two commits
+        neither, and the chunk is left to its lease, whose next attempt records what it processes. Committed alone,
+        the end of the attempt would lose its list, and a later identical job would propose that work again."""
+        _enqueue(db, 1)
+        (chunk,) = await queue.claim(adb, "worker-a", 1)
+
+        async def lost(*_args: object) -> bool:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+        monkeypatch.setattr(queue, "record_processed", lost)
+
+        with pytest.raises(psycopg.OperationalError):
+            await self._end(adb, chunk, end, self._processed("v1"))
+
+        assert db.execute(f"SELECT state, attempts, error FROM {SCHEMA_NAME}.job_chunks").fetchall() == [
+            ("running", chunk.attempts, None)
+        ]
+
+    async def test_a_history_that_refuses_its_rows_lets_the_chunk_end(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Under a savepoint: the chunk is done all the same, and the log says what the history lost. A later
+        identical job asks its model again, which fails safe."""
+        job = _enqueue(db, 1)
+        (chunk,) = await queue.claim(adb, "worker-a", 1)
+        db.execute(f"DROP TABLE {HISTORY_SCHEMA}.processed")
+
+        with caplog.at_level(logging.ERROR, logger="pixano-worker"):
+            assert await queue.finish(adb, chunk, processed=self._processed("v1")) is not None
+
+        assert db.execute(f"SELECT state FROM {SCHEMA_NAME}.job_chunks").fetchall() == [("done",)]
+        assert f"history {HISTORY_SCHEMA} refused the 1 request(s) a chunk of job {job} processed" in caplog.text
+
+    async def test_a_history_a_migration_holds_lets_the_chunk_end(
+        self,
+        db: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        postgres_url: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A newer worker's migration locks the history's tables while the chunk ends: the record gives up — a lock
+        that waited too long, or a deadlock with the migration —, an operational error on a connection that still
+        serves the queue. The chunk is done all the same, rather than computed again through its lease until its
+        attempts run out (JOB-165)."""
+        job = _enqueue(db, 1)
+        (chunk,) = await queue.claim(adb, "worker-a", 1)
+        await adb.execute("SET lock_timeout = '50ms'")
+
+        with psycopg.connect(postgres_url) as migrating, caplog.at_level(logging.ERROR, logger="pixano-worker"):
+            migrating.execute(f"LOCK TABLE {HISTORY_SCHEMA}.runs IN ACCESS EXCLUSIVE MODE")
+            assert await queue.finish(adb, chunk, processed=self._processed("v1")) is not None
+            migrating.rollback()
+
+        assert db.execute(f"SELECT state FROM {SCHEMA_NAME}.job_chunks").fetchall() == [("done",)]
+        assert self._recorded(db) == []
+        assert f"history {HISTORY_SCHEMA} refused the 1 request(s) a chunk of job {job} processed" in caplog.text
+        assert "LockNotAvailable" in caplog.text
+
+    async def test_a_chunk_that_listed_nothing_records_nothing(
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection
+    ) -> None:
+        """Nor a run: the history knows the job from its planning."""
+        _enqueue(db, 1)
+        (chunk,) = await queue.claim(adb, "worker-a", 1)
+
+        assert await queue.finish(adb, chunk) is not None
+
+        assert self._recorded(db) == []
+        assert db.execute(f"SELECT count(*) FROM {HISTORY_SCHEMA}.runs").fetchone() == (0,)

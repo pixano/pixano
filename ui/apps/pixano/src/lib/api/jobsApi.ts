@@ -17,7 +17,10 @@ export type Job = {
   done_tasks: number;
   /** Tasks that gave a result. */
   produced: number;
-  /** Tasks the kind does not apply to, such as a record without an image. Not a failure. */
+  /**
+   * Tasks the kind does not apply to, such as a record without an image, or that an earlier job
+   * already processed. Not a failure.
+   */
   skipped: number;
   /** Tasks that failed, readable one by one from the quarantine. */
   quarantined: number;
