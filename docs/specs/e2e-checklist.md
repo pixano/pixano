@@ -12,8 +12,9 @@ for datasets with a `videos` table, backfills the `from_timestamp`/`to_timestamp
 The current code stamps `spec_version: 4`: it also gives every entity annotation table an
 empty `review_status` column, and rewrites each video's `to_timestamp: -1.0` to the window's
 real end (`from_timestamp + duration`), or to `null` when the duration is unknown.
-It is tested — including under concurrent opens — but a copy keeps working data untouched
-and lets you diff the directory afterwards.
+The next start of the app then gives the dataset, empty, the tables it lacks, and declares them
+in `info.json`. The migration is tested — including under concurrent opens — but a copy keeps
+working data untouched and lets you diff the directory afterwards.
 
 ```sh
 # Common setup for every checkpoint
@@ -32,7 +33,8 @@ The stack so far is additive plumbing: behavior must be identical to `arch/data-
       payloads now include `spec_version: 4` (`2` with 0.8.0 code).
 - [ ] Browse a dataset in the UI: records grid, image display, existing annotations render.
 - [ ] Create + save an annotation (bbox on an image); reload; it persisted.
-- [ ] `info.json` in the copy gained only `spec_version` (diff against the original).
+- [ ] `info.json` in the copy gained only `spec_version` (diff against the original), then, after
+      another start, the tables it lacked.
 - [ ] For a dataset with videos: rows show `from_timestamp: 0.0` and a `to_timestamp`
       equal to the video's `duration` (`null` if the duration was never probed, never `-1`),
       and nothing else changed.

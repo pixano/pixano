@@ -20,6 +20,7 @@ from pixano.__version__ import __version__
 from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings
+from pixano.datasets.missing_tables import create_missing_tables
 from pixano.datasets.utils.errors import DatasetBusyError
 
 
@@ -109,6 +110,11 @@ def create_app(settings: Settings = Settings()) -> FastAPI:
             boot_recover(settings.library_dir.parent)
         except Exception:  # pragma: no cover - recovery must never block boot
             logging.getLogger(__name__).warning("Data IO boot recovery failed", exc_info=True)
+    # The datasets an older Pixano made get the tables they lack (DATA-54).
+    try:
+        create_missing_tables(settings.library_dir)
+    except Exception:  # the app starts whatever the state of its library
+        logging.getLogger(__name__).warning("The tables the library lacks were not created", exc_info=True)
     app.add_middleware(SelectiveGZipMiddleware, minimum_size=500)
     if settings.cors_origins:
         app.add_middleware(

@@ -19,6 +19,7 @@ from pixano.datasets.io.engine import ImportEngine, state_dir
 from pixano.datasets.io.errors import ResumeError
 from pixano.datasets.io.jobs import JobRunner, JobStore
 from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.datasets.older import drop_tables
 
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -64,6 +65,8 @@ class TestEngineResume:
         # Staging preserved with committed flushes.
         staging = state_dir(tmp_path / "data") / "staging" / "ds-job1"
         assert staging.exists() and cursors, "staging must survive a crash after committed flushes"
+        # As an older Pixano would have started it, without the tables its schema does not declare.
+        drop_tables(Dataset(staging), "mask", "record_statistics")
 
         # Resume from the last committed cursor; boundary bundles replay as upserts.
         engine2 = ImportEngine(tmp_path / "data", flush_rows=16)

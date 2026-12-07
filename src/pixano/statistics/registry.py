@@ -65,7 +65,7 @@ class StatisticRegistry:
     """The statistics of a library."""
 
     def __init__(self, library_dir: Path | S3Path) -> None:
-        """Open the registry of a library, whose table comes with the first statistic added.
+        """Open the registry of a library, whose table the app creates at its start, or with the first statistic.
 
         Args:
             library_dir: The library's folder, local or on S3. On S3, LanceDB reaches the registry by
@@ -159,11 +159,15 @@ class StatisticRegistry:
             taken = {str(row["name"]) for row in rows if row.get("level") == definition.level.value}
             if definition.name in taken:
                 definition = definition.model_copy(update={"name": _distinct_name(definition, taken)})
-            table = self._table()
-            if table is None:
-                table = self._connection().create_table(DEFINITIONS_TABLE, schema=_SCHEMA, exist_ok=True)
-            table.add(pa.Table.from_pylist([_row_of(definition)], schema=_SCHEMA))
+            self.ensure_table().add(pa.Table.from_pylist([_row_of(definition)], schema=_SCHEMA))
             return definition, True
+
+    def ensure_table(self) -> lancedb.table.Table:
+        """The registry's table, created empty when the library has none."""
+        try:
+            return self._connection().open_table(DEFINITIONS_TABLE)
+        except ValueError:  # it is not there, or a process stopped while it made it
+            return self._connection().create_table(DEFINITIONS_TABLE, schema=_SCHEMA, exist_ok=True)
 
     def _connection(self) -> lancedb.DBConnection:
         if self._db is None:
@@ -172,7 +176,7 @@ class StatisticRegistry:
         return self._db
 
     def _table(self) -> lancedb.table.Table | None:
-        """The registry's table, or None while nobody has added a statistic to the library."""
+        """The registry's table, or None when the library has none yet."""
         if not self._store_dir.exists():
             return None
         connection = self._connection()

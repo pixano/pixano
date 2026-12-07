@@ -341,6 +341,7 @@ class ImportEngine:
             # Continue inside the never-promoted staging dataset; boundary
             # flushes upsert, so the last (possibly replayed) bundle converges.
             dataset = Dataset(staging_dir)
+            dataset.create_missing_tables()  # those of a build an older Pixano started
             dataset.create_scalar_indexes()
         else:
             if not info.id:
