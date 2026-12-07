@@ -21,7 +21,9 @@ pnpm run dev:web      # the new workspace UI
 The legacy dev server sends its API calls to a backend at `http://127.0.0.1:7492`. Start one
 first, from the repository root: `uv run pixano server run /path/to/data`.
 
-Run the tests with `pnpm test`, the linters with `pnpm lint`, the type check of the Svelte
-components with `pnpm check`, and the format check with `pnpm format_check`.
+Run the tests with `pnpm test`, the linters with `pnpm lint`, and the format check with
+`pnpm format_check`. Type-check the Svelte components of the legacy app with
+`pnpm -C apps/pixano run check`, the svelte-check command CI runs. `pnpm -C apps/web run check`
+does the same for the new workspace UI.
 
 [AGENTS.md](../AGENTS.md) has the other commands and the conventions of the repository.
