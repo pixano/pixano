@@ -4,7 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-"""Models served by the local-mode inference: an embedding model, a detector, a segmenter and a tracker, on CPU.
+r"""Models served by the local-mode inference: an embedding model, a detector, a segmenter and a tracker, on CPU.
 
 Mounted into the `pixano-inference` container by `docker-compose.inference.yml`, and passed to a
 server started by hand (docs/running-by-hand.md). It lives in this repository, not in
@@ -30,6 +30,31 @@ container), not under PIXANO_INFERENCE_WEIGHTS_DIR. Each replica holds about 1.5
 Every model listed must load for the server to start. A missing plugin fails the list itself;
 with strict startup, the server's default, so do weights that cannot be fetched or CPUs that
 cannot be reserved.
+
+Run by hand, without Docker, the server is a checkout of pixano-inference at v0.7.1, the release
+Pixano's client requires, with the plugins this list needs installed into its environment. From
+the root of this repository, with /srv/pixano replaced by where your files live:
+
+    git clone https://github.com/pixano/pixano-inference.git ../pixano-inference
+    cd ../pixano-inference && git checkout v0.7.1 && uv sync
+    uv pip install --python .venv/bin/python \
+      ./packages/pixano-inference-sam ./packages/pixano-inference-clip ./examples/yolo \
+      "sam-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4" \
+      "ultralytics==8.4.160"
+    cd -
+    PIXANO_INFERENCE_MEDIA_ROOTS=/srv/pixano/data/media \
+    PIXANO_INFERENCE_WEIGHTS_DIR=/srv/pixano/inference-weights \
+      uv run --directory ../pixano-inference pixano-inference \
+      --host 127.0.0.1 --port 7463 --config "$PWD/docker/inference/models.cpu.py"
+
+sam-2 is the commit pixano-inference's Dockerfile pins (SAM2_REF), Ultralytics the version
+docker-compose.inference.yml pins. The interpreter is named because `uv pip` would otherwise
+install into an activated environment. PIXANO_INFERENCE_MEDIA_ROOTS is the directory under which
+the server accepts media by path: the storage the worker reads under PIXANO_MEDIA_ROOT.
+PIXANO_INFERENCE_WEIGHTS_DIR is a writable directory for YOLO's weights. The CLIP and SAM weights
+are cached under HF_HOME, ~/.cache/huggingface unless set. The first start downloads them: wait
+for /health to answer. On fewer CPUs than the list reserves, --no-strict-startup starts the server
+with the models that fit, placed in list order: on six or seven, sam2.1-tiny-video is left out.
 """
 
 import os
