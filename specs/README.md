@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-22
+**Last agreed change:** 2026-12-07
 **Covers:** `specs/`
 
 This file says how the specs work. It follows the template it defines, and its own rules are numbered `SPEC-1`, `SPEC-2`, and so on.
@@ -40,7 +40,7 @@ A spec has one of three statuses:
 
 _Why:_ a decision written in an issue, a chat, a PR description or a code comment is not found by the next person or the next agent. It binds nobody.
 
-**SPEC-2.** When two sources disagree, the spec MUST be followed before `AGENTS.md`, and `AGENTS.md` before the existing code. Existing code that contradicts a spec is a bug. It MUST NOT be taken as an example.
+**SPEC-2.** When two sources disagree, the spec MUST be followed before `AGENTS.md` and the files under `.agents/` that it links, and those before the existing code. Existing code that contradicts a spec is a bug. It MUST NOT be taken as an example.
 
 _Why:_ an agent copies the code it finds. Without an order of precedence, one mistake becomes the pattern.
 
@@ -194,11 +194,10 @@ Two things enforce them:
 
 ## Open questions
 
-- Does the repository need a spec for the conventions that span every part (coding style, naming, tests)? Today they are in `AGENTS.md`.
 - When the job kind contract moves here, does it stay a spec of its own, or does it become a part of `jobs.md`?
-- Where does history go (reviews, audits, plans that were carried out)? Either the git history is enough, or the repository keeps an archive directory.
 
 ## Decision log
 
 - 2026-11-18: first version, with the rules about specs, the template and the index ([#862](https://github.com/pixano/pixano/pull/862)).
 - 2026-11-22: a rule that the code does not follow yet is a target rule, marked `(target)`, with a `_Today:_` line (SPEC-14) ([#866](https://github.com/pixano/pixano/pull/866)).
+- 2026-12-07: the conventions that span every part (coding style, naming, pull requests) live in files under `.agents/` that `AGENTS.md` links, not in a spec, and SPEC-2 ranks them with `AGENTS.md`. History stays in the git history: the repository keeps no archive of reviews, audits or plans carried out (#TBD).
