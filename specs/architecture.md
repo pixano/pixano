@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-26
+**Last agreed change:** 2026-12-07
 **Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/`
 
 ## Purpose and concepts
@@ -53,7 +53,7 @@ _Why:_ the parts are designed one at a time, by different people and agents. One
 
 _Why:_ a second, smaller mode needs its own code for jobs, locks and metadata. The two modes drift apart, and what works on a laptop stops telling what works in production.
 
-_Today:_ the app runs alone: `pixano init`, then `pixano server run`. Without `PIXANO_DATABASE_URL`, the jobs routes answer 503 and an import reports that no queue is configured (`src/pixano/api/routers/jobs.py`, `src/pixano/api/routers/data_io.py`). Import and export need no PostgreSQL.
+_Today:_ the app runs alone: `pixano init`, then `pixano server run`. Without `PIXANO_DATABASE_URL`, the jobs routes answer 503, and an import that asks for its follow-up jobs reports that no queue is configured; by default it asks for none (`src/pixano/api/routers/jobs.py`, `src/pixano/api/jobs/follow_ups.py`). Import and export need no PostgreSQL.
 
 **ARCH-3.** Every link between two components MUST be configured from outside the code: an address, and credentials when the link needs them. A component MUST NOT assume that another one runs on the same host, in the same process or in a container.
 
@@ -63,7 +63,7 @@ _Why:_ the same code and the same images must run on a laptop, in a lab and on K
 
 _Why:_ robotics labs and industrial sites often run on closed networks, and must keep their data on site.
 
-_Today:_ nothing checks it. The code reaches the internet at least on request: for a Hugging Face import (`src/pixano/datasets/io/formats/lerobot/hub.py`) and for the external providers (`src/pixano/inference/providers/`).
+_Today:_ nothing checks it. The code reaches the internet at least on request: for a Hugging Face import (`src/pixano/datasets/io/formats/lerobot/hub.py`) and for the external providers (`src/pixano/inference/providers/`). The legacy app loads its fonts from Google Fonts, in the browser (`ui/apps/pixano/src/routes/styles.css`). The inference of the Compose stack needs the network once: its build fetches code and packages from the internet (GitHub, the Python package indexes), and its first start fetches its weights (SAM 2.1 and CLIP from huggingface.co, the YOLO file through Ultralytics) (`docker-compose.inference.yml`, `docker/inference/models.cpu.py`).
 
 ### Control plane
 
@@ -71,13 +71,13 @@ _Today:_ nothing checks it. The code reaches the internet at least on request: f
 
 _Why:_ with one transactional store, the replicas of the API, the command line and the workers cannot disagree on the state.
 
-_Today:_ PostgreSQL holds the queue of the worker's jobs and nothing else: the six tables of the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`). Import and export jobs are in a SQLite file, `<data_dir>/.pixano/jobs.sqlite` (`src/pixano/datasets/io/jobs.py`, `docs/specs/data-import-export.md`). The providers are in the memory of the app. There is no catalogue, no account, no right and no audit log.
+_Today:_ PostgreSQL holds the queue of the worker's jobs and nothing else: the six tables of the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`). Import and export jobs, and the embeddings jobs that the app runs, are in a SQLite file, `<data_dir>/.pixano/jobs.sqlite` (`src/pixano/datasets/io/jobs.py`, `src/pixano/api/embeddings.py`, `docs/specs/data-import-export.md`). The providers and the interactive tracking jobs are in the memory of the app. There is no catalogue, no account, no right and no audit log.
 
 **ARCH-6 (target).** `pixano-api` MUST be the only component that connects to PostgreSQL, and it owns the schema. `pixano-worker`, `pixano-mcp`, the interface, the command line and the SDK MUST NOT hold PostgreSQL credentials or send SQL to it.
 
 _Why:_ one owner means one place for the SQL and for the migrations. The credentials of the database stay off remote GPU machines, and the control plane can be migrated without breaking the workers.
 
-_Today:_ the worker connects to PostgreSQL, claims its work with SQL and owns the schema. The app and the command line connect too, to submit jobs and to read them (`docs/specs/backend-processing.md` §2 to §4: "The worker shares nothing with the API but PostgreSQL and the storage"). That stays the rule for the worker until this mark is removed.
+_Today:_ the worker connects to PostgreSQL, claims its work with SQL and owns the schema (`docs/specs/backend-processing.md` §2 to §4: "The worker shares nothing with the API but PostgreSQL and the storage"). That stays the rule for the worker until this mark is removed. The app connects too, to submit jobs, to read them, their events and the kinds that the workers declared, and to cancel or retry them (`src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`). Its readiness probe connects as well (`src/pixano/api/routers/health.py`). The command line connects only around an import. Before `pixano data import` starts, it reads the job kinds that the workers declared, when a follow-up follows the deployment's default. When the import ends, and when an import resumed by `pixano data jobs <data_dir> resume` ends, it submits the jobs that follow an import: embeddings and statistics (`src/pixano/cli/data.py`, `src/pixano/api/jobs/follow_ups.py`). It reads no job of the queue: `pixano data jobs` lists the jobs of the SQLite store.
 
 **ARCH-7 (target).** Every change to the schema of the control plane MUST go through a migration that is versioned and only goes forward. The schema MUST NOT be dropped and recreated to change it.
 
@@ -89,7 +89,7 @@ _Today:_ there is no migration engine, on purpose. A changed schema is wiped and
 
 _Why:_ state in one process is lost at a restart, and the other replicas do not know it.
 
-_Today:_ the providers are in the settings of the process (`Settings.inference_providers`, `src/pixano/api/settings.py`), and tracking jobs in a map in memory (`TRACKING_JOB_REGISTRY`, `src/pixano/api/routers/inference.py`). Import and export run in threads of the app (`src/pixano/datasets/io/jobs.py`), and so does one embeddings path (`src/pixano/api/embeddings.py`).
+_Today:_ the providers are in the settings of the process (`Settings.inference_providers`, `src/pixano/api/settings.py`), and tracking jobs in a map in memory (`TRACKING_JOB_REGISTRY`, `src/pixano/api/routers/inference.py`). Import and export run in threads of the app (`src/pixano/datasets/io/jobs.py`), and so does one embeddings path (`src/pixano/api/embeddings.py`). Each process keeps one registry of statistics per library, whose lock serialises additions in that process only (`src/pixano/api/routers/statistics.py`).
 
 **ARCH-9.** The events of the jobs MUST reach every replica of `pixano-api` through PostgreSQL `LISTEN/NOTIFY`, or through a shared bus that does the same.
 
@@ -99,7 +99,7 @@ _Why:_ the replica that holds a browser's connection is rarely the one where the
 
 _Why:_ a team at work sends many requests at once, and one connection for each exhausts PostgreSQL.
 
-_Today:_ each request that needs the queue opens its own connection (`connect`, `src/pixano/api/jobs/enqueue.py`). The worker has a pool.
+_Today:_ each request that needs the queue opens its own connection (`connect`, `src/pixano/api/jobs/enqueue.py`), and so does each readiness probe (`src/pixano/api/routers/health.py`) and each event stream that resumes (`read_since`, `src/pixano/api/jobs/events.py`). The event listener holds two connections of its own. The worker has a pool.
 
 ### Data plane
 
@@ -111,7 +111,7 @@ _Why:_ one versioned format holds the structured data and the vectors, and a tra
 
 _Why:_ media kept beside a dataset get out of step with it: files are orphaned, mounts break. Inside Lance, a snapshot is whole, and a video can still be read from any point.
 
-_Today:_ a view holds its bytes in the dataset (`embed`, the default import mode) or the path of a file outside it (`docs/specs/backend-processing.md` §13). In the Compose stack these files are one directory, `PIXANO_MEDIA_DIR`, and the worker and the inference each declare the root under which they see it (`PIXANO_MEDIA_ROOT`, `PIXANO_INFERENCE_MEDIA_ROOT`; §2: "the worker translates between them").
+_Today:_ a view holds its bytes in the dataset (`embed`, the default import mode), as an inline `large_binary` column that a compaction rewrites, not a blob column read by byte range (`src/pixano/datasets/dataset.py`). Or it holds a `uri`: an `http(s)://` or `s3://` URI, or a path that the import rewrote under its `uri_prefix` (`src/pixano/datasets/io/media.py`, `docs/specs/backend-processing.md` §13). In the Compose stack these files are one directory, `PIXANO_MEDIA_DIR`. The worker declares the root under which it sees them and the one under which the inference does (`PIXANO_MEDIA_ROOT`, `PIXANO_INFERENCE_MEDIA_ROOT`; §2: "the worker translates between them"), and the inference declares the roots it accepts (`PIXANO_INFERENCE_MEDIA_ROOTS`, `docker-compose.inference.yml`).
 
 **ARCH-13 (target).** Every published snapshot MUST have a manifest, written beside its Lance tables, that describes it whole. A training loader (PyTorch, JAX, Lance) MUST be able to read a snapshot from the storage without PostgreSQL.
 
@@ -123,29 +123,31 @@ _Today:_ there is no snapshot and no such manifest. A dataset is one set of Lanc
 
 _Why:_ a file lock fails on NFS and does not exist on S3, so two writers corrupt a dataset without a word. A lease in PostgreSQL works the same on a disk, on NFS and on S3, and frees itself when its holder dies.
 
-_Today:_ a file lock beside the dataset, skipped for an S3 path (`dataset_mutation_lock`, `src/pixano/datasets/locking.py`). In a worker, one thread lock per dataset (`docs/specs/backend-processing.md` §12).
+_Today:_ a file lock beside the dataset, skipped for an S3 path (`dataset_mutation_lock`, `src/pixano/datasets/locking.py`). In a worker, one thread lock per dataset (`docs/specs/backend-processing.md` §12). The worker compacts tables and builds their indexes under its thread lock only, outside the file lock (`packages/pixano-worker/src/pixano_worker/writer.py`).
 
 **ARCH-15 (target).** Opening, listing or reading a dataset MUST NOT write to it: no change of schema, no migration of the storage layout, no table created. Each of these is an explicit write, under a write lease.
 
 _Why:_ a read that writes creates races when an API, a command line and a worker of different versions open the same storage, and it fails on read-only storage.
 
-_Today:_ opening a dataset of an older layout migrates it in place (`_migrate_storage`, `src/pixano/datasets/dataset.py`), and resolving an annotation or entity resource creates its missing table and rewrites `info.json` on the fly (`BaseService.resolve_table`, `src/pixano/api/service.py`).
+_Today:_ opening a dataset of an older layout migrates it in place (`_migrate_storage`, `src/pixano/datasets/dataset.py`), and resolving an annotation or entity resource creates its missing table and rewrites `info.json` on the fly (`BaseService.resolve_table`, `src/pixano/api/service.py`). Listing the library, or reading a dataset's info, writes the dataset's mosaic, `previews/dataset_preview.jpg`, when it is missing (`DatasetInfo.load_directory`, `DatasetInfo.load_id`, `src/pixano/datasets/dataset_info.py`).
 
 **ARCH-16 (target).** The data plane MUST hold the data of physical AI without flattening it: video from several cameras, kept as video and read by time window; 3D point clouds with the calibration of their sensors; robot states and actions as time series at their own rate.
 
 _Why:_ a robot episode is several sensors in step. Video cut into one row per frame does not scale, and a dataset without its time series cannot train a policy.
 
-_Today:_ view types exist for a video, the frames of a sequence, a calibrated image and a calibrated point cloud (`src/pixano/schemas/views/`), and time series have their routes (`src/pixano/api/routers/timeseries.py`). What is still flattened, at import or in storage, is not measured yet: it is an open question below.
+_Today:_ view types exist for a video, the frames of a sequence, a calibrated image and a calibrated point cloud (`src/pixano/schemas/views/`), and time series have their routes (`src/pixano/api/routers/timeseries.py`). The open question "What is flattened today" below is answered by a measurement, in the section "Measurement: what is flattened today" of [`data-model.md`](./data-model.md): an import extracts a video into frame images by default, the time series of a robot are stored one row per video frame and lose their features of one value or of more than one dimension, and the 3D builder makes one record per frame.
 
-**ARCH-17.** Pixano MUST accept an import or export format as a plug-in, found through the Python entry points of the group `pixano.formats`.
+**ARCH-17 (target).** Pixano MUST accept an import or export format as a plug-in, found through the Python entry points of the group `pixano.formats`.
 
 _Why:_ a lab adds the format of its robots without changing the core.
+
+_Today:_ import finds its formats in the registry: the built-in ones, and those of the entry points of `pixano.formats` (`src/pixano/datasets/io/registry.py`). Export knows `pixano_jsonl` and `coco` by name and refuses any other format (`export_dataset`, `src/pixano/datasets/io/api.py`); `GET /io/formats` offers export for these two names only (`src/pixano/api/routers/data_io.py`), and no built-in format records an exporter in the registry.
 
 **ARCH-18 (target).** Every automated write, import and export MUST keep where the data comes from. Every export and training view MUST record the immutable source `snapshot_id` and the user's effective selection. A user may select records by split, annotations by review status, or both. Each omitted filter leaves that part of the selection unrestricted. Replay MUST apply the recorded selection to the recorded snapshot.
 
 _Why:_ evaluating a robot and auditing its safety requires knowing which data trained the policy and who or what produced each annotation. The same snapshot can supply several different training sets.
 
-_Today:_ an annotation carries its source and its review status, and an export can filter on that status (`src/pixano/schemas/annotations/`, `docs/specs/writing-a-job-kind.md`). There is no snapshot: an export reads the dataset as it is at that moment.
+_Today:_ an annotation carries its source and its review status, and an export can filter on that status (`src/pixano/schemas/annotations/`, `docs/specs/writing-a-job-kind.md`). The filter applies to the annotations that a model produced, and no export selects records by split. An export job records its selection in its spec, and the `pixano_jsonl` export also in the `dataset.yaml` it writes (`src/pixano/datasets/io/spec.py`, `src/pixano/datasets/io/formats/pixano_jsonl/exporter.py`). There is no snapshot: an export reads the dataset as it is at that moment.
 
 ### Media, cache and the way to the inference
 
@@ -153,19 +155,19 @@ _Today:_ an annotation carries its source and its review status, and an export c
 
 _Why:_ the same thumbnails, video positions and overviews are asked again and again. A cache absorbs them without giving the API a state of its own, and lets a desktop client cache too.
 
-_Today:_ there is no cache with a fixed size and keys by version. The bytes of a view are answered with `Cache-Control: public, max-age=3600` and an `ETag` (`src/pixano/api/routers/views.py`).
+_Today:_ there is no cache with a fixed size and keys by version. Only the preview routes send `Cache-Control: public, max-age=3600` and an `ETag`; the blob routes and the frame batch send neither, and no route that serves a view answers `304` or a `Range` request (`src/pixano/api/routers/views.py`). The app's caches each live in one process, with no bound (`_dataset_cache`, `src/pixano/api/routers/_deps.py`; `_enum_cache`, `src/pixano/api/query.py`; `_values_cache`, `src/pixano/datasets/statistic_choices.py`).
 
 **ARCH-20 (target).** A change that makes cached data stale MUST reach every replica of `pixano-api`, the same way as the events of the jobs (ARCH-9).
 
 _Why:_ a replica that was not told keeps answering with the old data.
 
-_Today:_ the caches of the app are told of a change inside one process only (`Dataset.invalidate_caches`, `src/pixano/datasets/dataset.py`).
+_Today:_ the end of a job of the queue reaches every replica: the event listener of each one drops what it holds of that dataset (`EventBroker`, `src/pixano/api/jobs/events.py`). An end that arrives while a listener reconnects drops nothing there. A local dataset whose `info.json` or `embeddings.json` another process rewrote is opened again at the next request, a dataset on S3 never (`Dataset.is_stale`, `src/pixano/datasets/dataset.py`). Any other change, such as a row that a person saves, is seen by another process that holds the dataset only once it opens the dataset again or writes to it: `Dataset.invalidate_caches` reaches its own process only (`src/pixano/datasets/dataset.py`).
 
 **ARCH-21 (target).** Media MUST reach a provider as raw bytes or as a reference: a signed URL that expires soon, for an interactive call; a stream from `pixano-worker` straight to `pixano-inference`, for a job; or a reference to a Lance blob or to an external URI. An image or a video MUST NOT be sent as base64 text inside a JSON body. The adapter of an external provider that cannot reach a private URL MAY encode a bounded input itself.
 
 _Why:_ base64 in JSON multiplies the memory a call needs, and the heavy traffic of the jobs must not pass through `pixano-api`.
 
-_Today:_ paths are preferred and bytes are the fallback: a view stored inside the dataset is sent as a data URI, that is base64 (`docs/specs/backend-processing.md` §2 and §13, `src/pixano/inference/media.py`).
+_Today:_ the worker prefers paths and falls back on bytes. It sends an `http(s)://` or `s3://` URI as it is, a path under its media root as the same path under the inference's, and otherwise the view's embedded bytes as a data URI, that is base64 (`packages/pixano-worker/src/pixano_worker/media.py`, `docs/specs/backend-processing.md` §2 and §13). The routes of the app that take a dataset view (`image_mask_generation`, `vlm`, video tracking) send its embedded bytes as a base64 data URI, and answer 404 for a view that holds a `uri` (`src/pixano/api/routers/inference.py`, `src/pixano/inference/media.py`). The embeddings that the app computes send a view's `uri` as it is, else its bytes as a data URI (`src/pixano/api/embeddings.py`). The adapters of external providers encode an image as base64 in their JSON bodies (`src/pixano/inference/providers/`).
 
 ### Execution plane
 
@@ -177,7 +179,7 @@ _Why:_ a job over tens of thousands of images must not slow down the annotation 
 
 _Why:_ heavy work in the API slows the interface down, cannot be spread over several machines, and is lost at a restart.
 
-_Today:_ import and export run in threads of the app, with their own SQLite store (`src/pixano/datasets/io/jobs.py`). So does one embeddings path (`src/pixano/api/embeddings.py`). `pixano data optimize` runs in the command line (`src/pixano/cli/data.py`).
+_Today:_ import and export run in threads of the app, with their own SQLite store (`src/pixano/datasets/io/jobs.py`). So does one embeddings path (`src/pixano/api/embeddings.py`). The command line runs import, export and `pixano data optimize` in its own process: `pixano data import` and `pixano data jobs <data_dir> resume` record their job in the same store, while `pixano data export` and `pixano data optimize` record none (`src/pixano/cli/data.py`). Interactive video tracking is computed by the inference while the app waits for it: one route holds the request until the whole result comes back, the other keeps the inference's job in the memory of the app (`TRACKING_JOB_REGISTRY`, `src/pixano/api/routers/inference.py`).
 
 **ARCH-24 (target).** `pixano-worker` MUST get its work from `pixano-api`, over an HTTP API that is authenticated and versioned, with a service token. It MUST NOT listen on any port.
 
@@ -215,19 +217,19 @@ _Today:_ the chunks are claimed in the order of their ids (`packages/pixano-work
 
 _Why:_ a team mixes its own GPUs with external models. With one registry, the interactive tools and the jobs use the same models, and the configuration survives a restart.
 
-_Today:_ the app keeps its providers in memory. One is connected at startup with `--pixano-inference-url`, others at run time through `POST /inference/connect` (`src/pixano/api/routers/inference.py`). The worker reads one address, `PIXANO_INFERENCE_URL`. The external providers (Gemini, Ollama, OpenAI) exist in the app only (`src/pixano/inference/providers/`).
+_Today:_ the app keeps its providers in memory, and holds one `pixano-inference` provider at most: connecting another replaces it, and each connection becomes the default (`src/pixano/api/routers/inference.py`). The provider given at startup with `--pixano-inference-url` is registered without a check (`src/pixano/api/serve.py`). The worker reads one address, `PIXANO_INFERENCE_URL`. The external providers (OpenAI, vLLM, LM Studio, LiteLLM, Ollama, Gemini) exist in the app only (`src/pixano/inference/providers/`).
 
 **ARCH-30 (target).** Every call from `pixano-api` or `pixano-worker` to a provider MUST carry the credentials configured for it, in a header (`X-API-Key` or `Authorization`).
 
 _Why:_ a shared inference server asks for a key, and a call without it fails.
 
-_Today:_ the worker is given a key (`PIXANO_INFERENCE_API_KEY`, `docker-compose.yml`). The app started with `--pixano-inference-url` has none: a key reaches it only through `POST /inference/connect` (`src/pixano/cli/server.py`).
+_Today:_ the worker is given a key (`PIXANO_INFERENCE_API_KEY`, `docker-compose.yml`). The app started with `--pixano-inference-url` has none: it builds that provider without a key (`src/pixano/api/serve.py`), and a key reaches the app only through `POST /inference/connect`. Not every adapter of an external provider sends its key in a header (`src/pixano/inference/providers/`).
 
 **ARCH-31 (target).** Registering a provider, or changing its endpoint, MUST need the rights of an administrator, or be done by the configuration of the deployment. It MUST NOT be an open route, and a secret MUST NOT travel in the query string of a URL.
 
 _Why:_ an open route that makes the server call any address is a way into the private network, and a key in a URL ends up in logs and in histories.
 
-_Today:_ `POST /inference/connect` is open to whoever reaches the app, and takes `api_key` in the query string (`src/pixano/api/routers/inference.py`).
+_Today:_ `POST /inference/connect` is open to whoever reaches the app. It takes the address and the key in its JSON body. A request that puts `api_key` in the query string is refused with a 422 (`src/pixano/api/routers/inference.py`).
 
 **ARCH-59.** `pixano-api` MUST start, be ready and serve everything that needs no model when the inference cannot be reached.
 
@@ -277,7 +279,7 @@ _Today:_ there is no authentication to turn off.
 
 _Why:_ without it, a caller reads or writes any file the server can reach.
 
-_Today:_ an upload is kept under the uploads root. But an import takes as its source any path that the server can read, and an export any destination it can write (`source` and `destination`, `src/pixano/api/routers/data_io.py`).
+_Today:_ an upload is kept under the uploads root. But every route that starts an import takes as its source any path that the server can read, and the export route any destination that it can write (`src/pixano/api/routers/data_io.py`).
 
 **ARCH-39 (target).** Every upload and every request body MUST have a size limit that the deployment can set.
 
@@ -289,19 +291,19 @@ _Today:_ no limit is set (`src/pixano/api/routers/data_io.py`).
 
 _Why:_ a pasted filter is an injection.
 
-_Today:_ filters are built as SQL strings, including caller query parameters pasted directly into `WHERE` clauses (`f"record_id = '{record_id}'"`, `logical_name`, `where` in `src/pixano/api/routers/views.py`; `f"split='{split}'"` in `src/pixano/datasets/exporters/dataset_exporter.py`; `to_sql_list` in `src/pixano/datasets/io/reader.py`).
+_Today:_ filters are built as SQL strings. Values that a caller sends are pasted into them, some between quotes without escaping, and a raw `where` clause as it is (`BaseService.list`, `src/pixano/api/service.py`; `src/pixano/api/routers/views.py`); others are escaped by `to_sql_list` (`src/pixano/utils/python.py`), which still pastes them into the string.
 
 **ARCH-41 (target).** Every image (`pixano-api`, `pixano-worker`, `pixano-inference`, `pixano-mcp`) MUST run as a dedicated user that is not root.
 
 _Why:_ a container that runs as root breaks the rules of most clusters, and leaves files owned by root on shared storage.
 
-_Today:_ none of the three Dockerfiles sets a user, so the images run as root (`dockerfiles/Dockerfile`, `dockerfiles/Dockerfile.source`, `packages/pixano-worker/Dockerfile`).
+_Today:_ the three Dockerfiles of this repository run as a dedicated user, `pixano`. Its uid and gid are build arguments, 1000 by default (`dockerfiles/Dockerfile`, `dockerfiles/Dockerfile.source`, `packages/pixano-worker/Dockerfile`). The Compose file runs the app and the worker as `PIXANO_UID:PIXANO_GID`, 1000:1000 by default (`docker-compose.yml`). The image of the inference is built from a checkout of `pixano-inference` (`docker-compose.inference.yml`). Its Dockerfile, at the tag `v0.7.1` that `docker-compose.inference.yml` names but does not pin, runs as a user `pixano` too, with uid 1000. `pixano-mcp` does not exist, so it has no image.
 
 **ARCH-42 (target).** A secret MUST NOT be written in an image, in the arguments of a process, in a URL or in a log line.
 
 _Why:_ each of these is read by more people than the secret is meant for.
 
-_Today:_ `pixano server run` takes the S3 keys as options (`--aws-secret-key`, `src/pixano/cli/server.py`), and `POST /inference/connect` takes a key in its URL.
+_Today:_ `pixano server run` takes the S3 secret key as an option, which puts it in the arguments of the process when it is given that way (`--aws-secret-key`, `src/pixano/cli/server.py`). The app and the worker write the errors of their PostgreSQL client to the log as they are (`src/pixano/api/routers/health.py`, `src/pixano/api/jobs/`, `packages/pixano-worker/src/pixano_worker/__main__.py`); [API-92](./rest-api.md#health) says what such an error can name. `POST /inference/connect` no longer takes a key in its URL (ARCH-31), but not every adapter of an external provider keeps its key out of the URLs it calls (`src/pixano/inference/providers/`).
 
 ### Repository, packages and frontend
 
@@ -315,7 +317,7 @@ _Today:_ `pixano`, with the API inside it, `pixano-worker`, `specs/` and `docs-a
 
 _Why:_ a deployment then takes only the parts it runs, and each one builds fast.
 
-_Today:_ two packages, `pixano` (with the API) and `pixano-worker`, and two images, the app's and the worker's (`dockerfiles/`, `packages/pixano-worker/Dockerfile`). Neither the worker's package nor its image is published yet (`docs/releases/0.9-followups.md`).
+_Today:_ two packages, `pixano` (with the API) and `pixano-worker`, and two images, the app's and the worker's (`dockerfiles/`, `packages/pixano-worker/Dockerfile`). Neither the worker's package nor its image is published yet. The `Publish` workflow publishes the wheel of `pixano`, the image of `dockerfiles/Dockerfile` and the docs site, and nothing of the worker (`.github/workflows/publish.yml`). `RELEASING.md` lists the worker's package under "Transition".
 
 **ARCH-45 (target).** The build of the `pixano` package MUST NOT call Node or pnpm, and its wheel MUST NOT contain frontend files.
 
@@ -327,7 +329,7 @@ _Today:_ the build hook of the wheel runs pnpm and builds both frontends into it
 
 _Why:_ in a repository of several components, a contributor must not wait for the tests of what they did not touch. And a required check that does not report blocks the pull request.
 
-_Today:_ each workflow ends in one job that gathers the others (`Backend`, `Frontend`, and the one of `docker.yml`). The path filters apply to a push only: a pull request runs every job (`.github/workflows/`).
+_Today:_ `backend.yml`, `frontend.yml` and `docker.yml` each end in one job that gathers the others: `Backend`, `Frontend` and `Docker`. Their path filters, and those of `docs.yml`, apply to a push only: a pull request runs every job of these four workflows. `version.yml` is the only workflow with a path filter on its pull requests: it runs only when `VERSION` changes, and writes the new version into the branch (`.github/workflows/`).
 
 **ARCH-47.** `pixano` and `pixano-worker` MUST import nothing from `pixano-inference` but `pixano_inference.schemas` and `pixano_inference.client`.
 
@@ -337,7 +339,7 @@ _Why:_ the app, and a worker without a GPU, must not pull Ray Serve or a model f
 
 _Why:_ the schemas are what every component and every pipeline imports, also on a machine with no display.
 
-_Today:_ importing `pixano.schemas` imports OpenCV and pycocotools: `src/pixano/schemas/views/image.py` imports `src/pixano/features/utils/image.py`, which imports both. The models also carry code that is not a schema, and that imports Pillow, NumPy and shortuuid: opening an image, converting a mask, projecting a box, making an identifier.
+_Today:_ importing `pixano.schemas` no longer imports OpenCV or pycocotools. `src/pixano/features/utils/image.py` imports them inside the functions that call them, and `tests/test_import_boundaries.py` checks it. Beside Pydantic, LanceDB and PyArrow, importing `pixano.schemas` still imports NumPy, Pillow and shortuuid. It also imports modules of `pixano` that are not schemas: `pixano.features.utils` (boxes, images, creators), `pixano.features.pyarrow_utils` and `pixano.utils`. The models carry code that is not a schema, and that needs these libraries: opening an image, converting a mask, projecting a box, making an identifier. Making a video without its sizes also probes the file with `ffprobe`, through `pixano.datasets` (`src/pixano/schemas/views/video.py`).
 
 **ARCH-49 (target).** `pixano-inference` MUST NOT import `pixano`.
 
@@ -355,7 +357,7 @@ _Today:_ `pixano-mcp` does not exist.
 
 _Why:_ an import boundary that nothing checks is crossed within weeks. A repository of several packages must not become one program.
 
-_Today:_ nothing checks imports.
+_Today:_ `tests/test_import_boundaries.py` checks ARCH-47 and ARCH-48. For ARCH-47, it reads every Python file of `src/pixano/` and `packages/pixano-worker/src/`, and refuses an import of `pixano_inference` other than its client and its schemas. For ARCH-48, it imports `pixano.schemas` in a new interpreter. OpenCV, pycocotools, FastAPI, Starlette and Uvicorn must not be imported, whoever imports them. A module of `pixano` that it imports must import no other library but Pydantic, LanceDB, PyArrow and `typing_extensions`, and NumPy, Pillow and shortuuid, which the test lists until they are gone; what these libraries import in turn is not checked. CI runs it with the other tests of `tests/`, in the `Test` job of `.github/workflows/backend.yml`, on every pull request to `main` and `release/**`. ARCH-49 and ARCH-50 are not checked: `pixano-inference` is not in this repository, and `pixano-mcp` does not exist. The check of ARCH-48 sees only what is imported with `pixano.schemas`, not an import inside a function. The check of ARCH-47 does not see an import by a name that is not written in the code.
 
 **ARCH-52.** `pixano-api` MUST serve the legacy app (`ui/apps/pixano`), until the desktop application can replace it.
 
@@ -365,13 +367,13 @@ _Why:_ annotation work must not stop while the new interface is built.
 
 _Why:_ the new interface is rebuilt as a desktop application, in a repository of its own. Two interfaces in one wheel double the build, and the switch ties the API to a cookie.
 
-_Today:_ `ui/apps/web` is here, and it is built into the wheel. The server shows it when `ACTIVATE_UI_V1_0` is true and the browser asked for it with the cookie `pixano_ui_version` (`src/pixano/api/serve.py`).
+_Today:_ `ui/apps/web` is here, and it is built into the wheel. The server shows it when `ACTIVATE_UI_V1_0` is true and the browser asked for it with the cookie `pixano_ui_version` (`src/pixano/api/serve.py`). The legacy app asks `GET /app/ui` whether to show its button that switches to the new UI (`src/pixano/api/routers/ui.py`).
 
 **ARCH-54 (target).** `pixano-api` MUST NOT depend on the interface that calls it. Every feature MUST be reachable through an HTTP or SSE endpoint that is documented and versioned. The allowed origins MUST be set by configuration. No feature MUST depend on a cookie of the same origin, or on a path of the machine where the server runs.
 
 _Why:_ a desktop application on an engineer's machine must work against a Pixano on that machine, in the lab or in the cloud.
 
-_Today:_ the allowed origins are set by configuration already (`cors_origins`, `src/pixano/api/main.py`). The switch between interfaces uses a cookie, an import takes a path of the server as its source, and the paths of the routes carry no version.
+_Today:_ the allowed origins are set by configuration already (`cors_origins`, `src/pixano/api/main.py`). The switch between interfaces uses a cookie, an import takes a path of the server as its source and an export as its destination, and the paths of the routes carry no version. Indexing and compacting an existing dataset on demand (`pixano data optimize`) and `pixano data fix-creation-dates` exist in the command line only (`src/pixano/cli/data.py`).
 
 ### Observability
 
@@ -379,7 +381,7 @@ _Today:_ the allowed origins are set by configuration already (`cors_origins`, `
 
 _Why:_ a route that always answers `ok` hides a broken dependency, and defeats the readiness probes of Kubernetes.
 
-_Today:_ the app has one route, `/health`, that tests nothing (`src/pixano/api/main.py`). The worker has a heartbeat file, read by `pixano_worker.healthcheck`.
+_Today:_ the app answers both. `GET /health/live` tests nothing but that the process answers. `GET /health/ready` tests the storage of the library, and PostgreSQL when it is configured. It answers 503, and names what is missing, while one of them does not answer (`src/pixano/api/routers/health.py`). It reports the inference too, under `degraded`, and never fails because of it (ARCH-59). The app keeps `GET /health`, which tests nothing, and the Compose file still probes it (`src/pixano/api/main.py`, `docker-compose.yml`). The worker has its heartbeat file only, read by `pixano_worker.healthcheck`. The heartbeat says that its event loop turns, and nothing tests whether it can serve.
 
 **ARCH-56 (target).** Every component MUST write its logs as JSON, with the identifiers that tie the lines together: the request, the job, the worker, the dataset.
 
@@ -397,21 +399,21 @@ _Today:_ none does.
 
 _Why:_ a cluster stops containers all day. A component that dies with a lease in hand blocks the work until the lease expires.
 
-_Today:_ the worker handles `SIGTERM` and `SIGINT` (`packages/pixano-worker/src/pixano_worker/__main__.py`). The app has no handling of its own.
+_Today:_ on `SIGTERM` or `SIGINT`, the worker stops claiming, gives the chunks in flight 30 s to finish, then hands the rest back to the queue (`packages/pixano-worker/src/pixano_worker/__main__.py`, `packages/pixano-worker/src/pixano_worker/runner.py`). The app sets no handler of its own: its import, export and embeddings jobs run in daemon threads of its process, which stop with it. A job whose recorded process is no longer alive is marked interrupted, or cancelled when its cancel was requested, at the app's next start when its library is the local `library` directory of its data directory, and by any run of `pixano data jobs` (`src/pixano/datasets/io/jobs.py`, `src/pixano/api/main.py`, `src/pixano/cli/data.py`).
 
 ## The repository today
 
 This section describes the code as it is. It changes each time a target rule loses its mark.
 
-| Component                   | Where it lives                                                                | Started by                     | What it reaches, and how it is told                                                                                                                                                            |
-| --------------------------- | ----------------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The app (API and interface) | `src/pixano/`, the package `pixano`                                           | `pixano server run <data_dir>` | PostgreSQL (`PIXANO_DATABASE_URL`, optional), the inference (`--pixano-inference-url`), the storage (the data directory, or S3)                                                                |
-| `pixano-worker`             | `packages/pixano-worker/`, a package with its own lockfile, built on `pixano` | `pixano-worker`                | PostgreSQL (`PIXANO_DATABASE_URL`), the inference (`PIXANO_INFERENCE_URL`, `PIXANO_INFERENCE_API_KEY`), the storage (`PIXANO_LIBRARY_DIR`, `PIXANO_MEDIA_ROOT`, `PIXANO_INFERENCE_MEDIA_ROOT`) |
-| PostgreSQL                  | The image `postgres:16`, in `docker-compose.yml`                              | Compose, or by hand            | Nothing                                                                                                                                                                                        |
-| The inference               | The repository `pixano-inference`; `docker-compose.inference.yml` builds it   | Compose, or by hand            | The media, under the root it declares                                                                                                                                                          |
+| Component                   | Where it lives                                                                | Started by                     | What it reaches, and how it is told                                                                                                                                                                                                                     |
+| --------------------------- | ----------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The app (API and interface) | `src/pixano/`, the package `pixano`                                           | `pixano server run <data_dir>` | PostgreSQL (`PIXANO_DATABASE_URL`, optional), the inference (`--pixano-inference-url`, and the providers that `POST /inference/connect` registers, external ones included), the Hugging Face Hub for an import, the storage (the data directory, or S3) |
+| `pixano-worker`             | `packages/pixano-worker/`, a package with its own lockfile, built on `pixano` | `pixano-worker`                | PostgreSQL (`PIXANO_DATABASE_URL`), the inference (`PIXANO_INFERENCE_URL`, `PIXANO_INFERENCE_API_KEY`), the storage (`PIXANO_LIBRARY_DIR`, `PIXANO_MEDIA_ROOT`, `PIXANO_INFERENCE_MEDIA_ROOT`)                                                          |
+| PostgreSQL                  | The image `postgres:16`, in `docker-compose.yml`                              | Compose, or by hand            | Nothing                                                                                                                                                                                                                                                 |
+| The inference               | The repository `pixano-inference`; `docker-compose.inference.yml` builds it   | Compose, or by hand            | The media, under the roots it declares (`PIXANO_INFERENCE_MEDIA_ROOTS`), and the `http(s)://` URLs it is sent (a 0.7.1 server refuses `s3://`); the internet, for its weights at its first start                                                        |
 
-- **The stack.** `docker-compose.yml` starts PostgreSQL, the app and the worker. `docker-compose.inference.yml` adds an inference built on the machine. `docs/running-by-hand.md` runs the same four components as plain processes, with the same variables. `.env.example` lists every address.
-- **The repository.** `src/pixano/` holds the backend: `api`, `cli`, `datasets`, `inference`, `features`, `schemas`, `utils`. `packages/pixano-worker/` holds the worker. `ui/` is a pnpm and Turbo workspace with two apps. `docs-astro/` holds the docs for users, and `specs/` the specs.
+- **The stack.** `docker-compose.yml` starts PostgreSQL, the app and the worker. `docker-compose.inference.yml` adds an inference built on the machine. Each service runs a program that can also be started by hand, with the same variables and options: a PostgreSQL server, `pixano server run` on a directory made by `pixano init`, `pixano-worker` and `pixano-inference` (`docs/running-by-hand.md`). `.env.example` lists every address.
+- **The repository.** `src/pixano/` holds the backend: `api`, `cli`, `datasets`, `inference`, `features`, `schemas`, `statistics`, `utils`. `packages/pixano-worker/` holds the worker. `ui/` is a pnpm and Turbo workspace with two apps. `docs-astro/` holds the docs for users, and `specs/` the specs, but for those of the jobs and of import and export, still in `docs/specs/` until they move (`specs/README.md`). `docker/inference/` holds the model list that the inference overlay mounts.
 - **The two frontends.** `ui/apps/pixano` is the legacy app, and the one the server serves. `ui/apps/web` is the new UI: the server shows it only when `ACTIVATE_UI_V1_0` is true and the browser asked for it. The two apps share no code.
 - **The wheel.** `uv build` runs `hatch_build.py`. It runs `pnpm install --frozen-lockfile`, then builds the legacy app, then the new UI. Both builds go into the wheel, under `pixano/api/legacy_dist` and `pixano/api/dist`. An editable install skips the hook.
 - **The command line.** The package `pixano` has one console script, `pixano` (`pixano.cli:main`): `pixano init`, `pixano server run`, and `pixano data` with `import`, `export`, `formats`, `optimize`, `jobs` and `fix-creation-dates`. `pixano dataset` is another name for `pixano data`. The package `pixano-worker` has one too, `pixano-worker` (`pixano_worker.__main__:main`).
@@ -424,15 +426,18 @@ flowchart LR
     PG[("PostgreSQL: the queue of jobs")]
     L[("Storage: Lance tables and media files")]
     INF["pixano-inference (its own repository)"]
+    CLI["pixano command line (src/pixano/cli)"]
 
     UI -->|"HTTP and SSE"| APP
-    APP -->|"SQL: submit and read jobs"| PG
+    APP -->|"SQL: submit, read, cancel and retry jobs"| PG
+    CLI -->|"SQL: read the declared kinds, submit follow-ups"| PG
     W -->|"SQL: claim work, write events"| PG
     PG -.->|"LISTEN/NOTIFY"| APP
     APP <-->|"read and write"| L
     W <-->|"read and write"| L
+    CLI <-->|"read and write"| L
     APP -->|"HTTP"| INF
-    W -->|"HTTP: paths, or bytes"| INF
+    W -->|"HTTP: paths, URLs or bytes"| INF
     INF -.->|"reads media by path"| L
 ```
 
@@ -542,3 +547,4 @@ Details that this spec leaves to the spec of a part:
 - 2026-11-22: first version. The target architecture in six planes, with the rules that the code already follows, and the target rules marked (`ARCH-1` to `ARCH-58`) ([#866](https://github.com/pixano/pixano/pull/866)).
 - 2026-11-22: `pixano.schemas` holds schemas only, Pydantic and Lance models (ARCH-48). `pixano-api` starts, is ready and serves what needs no model when the inference cannot be reached (ARCH-59) ([#867](https://github.com/pixano/pixano/pull/867)).
 - 2026-11-26: every export and training view records the source snapshot and the user's selection for replay (ARCH-18) ([#876](https://github.com/pixano/pixano/pull/876)).
+- 2026-12-07: the `_Today:_` lines of ARCH-2, ARCH-4 to ARCH-6, ARCH-8, ARCH-10, ARCH-12, ARCH-14 to ARCH-16, ARCH-18 to ARCH-21, ARCH-23, ARCH-29 to ARCH-31, ARCH-38, ARCH-40 to ARCH-42, ARCH-44, ARCH-46, ARCH-48, ARCH-51, ARCH-53 to ARCH-55 and ARCH-58, and the section "The repository today", describe the code as it is now. ARCH-17 carries the mark `(target)`: export does not find its formats through the registry yet. No rule changes what it requires (#TBD).
