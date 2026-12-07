@@ -11,8 +11,9 @@ and every box comes back as a pre-annotation: a row in the boxes table, pending 
 object it names in the entities table, its class in the field the interface reads a class from.
 
 Every box the model finds is written, beside those the image holds already: a person's, another
-model's, or this model's own from an earlier job. A person compares what several models propose and
-chooses, or merges them; a job never does.
+model's, or this model's own from a job with other parameters. A person compares what several models
+propose and chooses, or merges them; a job never does. An image where an earlier job ran the same model
+with the same parameters is skipped.
 """
 
 import logging
@@ -23,7 +24,7 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_inference.schemas import DetectionRequest
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from pixano.inference.types import TASK_TO_CAPABILITY, InferenceTask
 from pixano.schemas import DEFAULT_LABEL_FIELD, label_field_of
@@ -98,6 +99,12 @@ class DetectionParams(JobParams):
     max_retries: int = Field(default=3, ge=0, le=10)
     request_timeout_s: float = Field(default=300.0, gt=0)
 
+    @field_validator("classes")
+    @classmethod
+    def _in_one_order(cls, classes: list[str]) -> list[str]:
+        """The same classes given in another order ask the model the same thing (JOB-161)."""
+        return sorted(set(classes))
+
 
 class DetectionKind(JobKind[DetectionParams]):
     """Proposes boxes, and the objects they name, for a person to review."""
@@ -148,10 +155,10 @@ class DetectionKind(JobKind[DetectionParams]):
     def process(self, reader: JobReader, payload: dict[str, Any], params: DetectionParams) -> dict[str, Any]:
         """Detect on each medium of a batch, and return its boxes, with the fate of each medium.
 
-        A medium that cannot be found, whose size cannot be known — its boxes could not be
-        placed — or that the inference refuses goes to **quarantine**, its record in the detail.
-        Otherwise it is **produced**, even with no box: a medium where the model sees nothing is
-        an answer.
+        A medium an earlier job asked the same about is **skipped**, before it is read. One that cannot
+        be found, whose size cannot be known — its boxes could not be placed — or that the inference
+        refuses goes to **quarantine**, its record in the detail. Otherwise it is **produced**, even
+        with no box: a medium where the model sees nothing is an answer.
 
         The size comes from the view, and from the image itself when the view has none: a
         dataset imported by URI records no size, and quarantining all of it would make it
@@ -163,7 +170,10 @@ class DetectionKind(JobKind[DetectionParams]):
         """
         table: str = payload["table"]
         started = time.perf_counter()
-        found = chunk_media(reader, table, payload["view_ids"])
+        requests = {view_id: self.request_id(params, view_id) for view_id in payload["view_ids"]}
+        processed = reader.processed(requests.values())
+        left = [view_id for view_id in payload["view_ids"] if requests[view_id] not in processed]
+        found = chunk_media(reader, table, left)
         quarantined = found.quarantined
         candidates: list[tuple[Any, str, tuple[int, int]]] = []
         for view, reference in found.media:
@@ -205,6 +215,9 @@ class DetectionKind(JobKind[DetectionParams]):
                 )
             inference_s = time.perf_counter() - started
 
+            # Every medium the server was asked about was refused: the witness tells an outage from a chunk of
+            # bad media (JOB-45). Those an earlier job processed were not asked about, and say nothing of the
+            # server now: beside them, a mount the inference lost still hands the chunk back.
             if refused and not media:
                 blame_the_server_or_the_media(
                     lambda reference: self._detect(client, reference, params),
@@ -216,13 +229,20 @@ class DetectionKind(JobKind[DetectionParams]):
         quarantined.extend(
             quarantined_item(view.id, REFUSED_BY_THE_SERVER, view.record_id, **detail) for view, detail in refused
         )
-        return {"media": media, "quarantined": quarantined, "phases_s": {"read": read_s, "inference": inference_s}}
+        return {
+            "media": media,
+            "skipped": len(payload["view_ids"]) - len(left),
+            "quarantined": quarantined,
+            # Each image answered, by what was asked about it: its record, and the image it was asked about.
+            "processed": {requests[medium["view_id"]]: (medium["record_id"], medium["view_id"]) for medium in media},
+            "phases_s": {"read": read_s, "inference": inference_s},
+        }
 
     def outcome(self, result: dict[str, Any], payload: dict[str, Any], task_count: int) -> Outcome:
         """What `process` observed for each medium."""
         return Outcome(
             produced=len(result["media"]),
-            skipped=0,
+            skipped=result["skipped"],
             quarantined=[QuarantinedItem.model_validate(item) for item in result["quarantined"]],
         )
 
@@ -237,26 +257,34 @@ class DetectionKind(JobKind[DetectionParams]):
         bbox_schema = writer.table_schema(BBOX_TABLE)
         entity_schema = writer.table_schema(ENTITY_TABLE)
         provenance = writer.provenance()
-        written = 0
-        for medium in result["media"]:
-            # By class, then by place, rather than in the model's order: two close scores may swap when
-            # the chunk runs again, and a box would then name the object an earlier attempt left for another.
-            found = sorted(zip(medium["classes"], medium["boxes"], medium["scores"], strict=True))
-            boxes = [
-                bbox_schema(
-                    id="",
-                    record_id=medium["record_id"],
-                    view_id=medium["view_id"],
-                    coords=list(coords),
-                    format=BOX_FORMAT,
-                    is_normalized=True,
-                    confidence=min(max(score, 0.0), 1.0),
-                    **provenance,
-                )
-                for _, coords, score in found
-            ]
-            objects = [entity_schema(id="", record_id=medium["record_id"], **{field: name}) for name, _, _ in found]
-            written += len(writer.add(BBOX_TABLE, medium["view_id"], boxes, objects))
+        written = done = 0
+        try:
+            for medium in result["media"]:
+                # By class, then by place, rather than in the model's order: two close scores may swap when
+                # the chunk runs again, and a box would then name the object an earlier attempt left for another.
+                found = sorted(zip(medium["classes"], medium["boxes"], medium["scores"], strict=True))
+                boxes = [
+                    bbox_schema(
+                        id="",
+                        record_id=medium["record_id"],
+                        view_id=medium["view_id"],
+                        coords=list(coords),
+                        format=BOX_FORMAT,
+                        is_normalized=True,
+                        confidence=min(max(score, 0.0), 1.0),
+                        **provenance,
+                    )
+                    for _, coords, score in found
+                ]
+                objects = [
+                    entity_schema(id="", record_id=medium["record_id"], **{field: name}) for name, _, _ in found
+                ]
+                written += len(writer.add(BBOX_TABLE, medium["view_id"], boxes, objects))
+                done += 1
+        finally:
+            # Also when a later image fails the write: submitted again, the job proposes nothing it wrote twice.
+            pending = {self.request_id(params, medium["view_id"]) for medium in result["media"][done:]}
+            writer.record_processed({key: record for key, record in result["processed"].items() if key not in pending})
         phases = result.get("phases_s", {})
         log.info(
             "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d box(es))",

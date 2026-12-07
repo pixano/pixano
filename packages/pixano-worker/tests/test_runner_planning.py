@@ -150,6 +150,11 @@ class _ChunksJob:
         self.job = (kind, params, DATASET_ID)
         self.retried: list[dict[str, Any]] = []
 
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        """Where the chunk is handed back, with what it processed: nothing, in these tests."""
+        yield
+
     async def execute(self, query: str, params: Any = None) -> _Answer:
         if query is queue.IS_CANCELLED:
             return _Answer((False,))

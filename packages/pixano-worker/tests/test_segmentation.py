@@ -16,7 +16,7 @@ import json
 import shutil
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -24,7 +24,7 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 import pytest
-from conftest import rows_of
+from conftest import History, rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -40,11 +40,13 @@ from pixano_worker.kinds.segmentation import (
     WRONG_MASK_COUNT,
 )
 from pixano_worker.media import MediaResolver
+from pixano_worker.reader import JobReader
 from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.missing_tables import create_missing_tables
+from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 
 
@@ -132,12 +134,13 @@ def _bounds(mask: Any) -> list[int]:
 
 @dataclass
 class _Scene:
-    """A library holding one dataset of images on disk, with boxes and objects."""
+    """A library holding one dataset of images on disk, with boxes and objects, and the history of its runs."""
 
     library: Path
     media: MediaResolver
     inference: _Inference
     kind: SegmentationKind
+    history: History = field(default_factory=History)
 
     @property
     def path(self) -> Path:
@@ -151,8 +154,11 @@ class _Scene:
         """The instance the worker's chunks write through: what they read there sees a change made with it."""
         return runner._open_dataset(self.library, DATASET_ID)
 
-    def reader(self, fresh: bool = False) -> Any:
-        return runner._reader_for(self.library, DATASET_ID, self.media, fresh=fresh)
+    def reader(self, fresh: bool = False, job_id: str = "job-1") -> Any:
+        """A reader of the job's, which learns from the scene's history what other jobs processed."""
+        return runner._reader_for(
+            self.library, DATASET_ID, self.media, fresh=fresh, job_id=job_id, history=self.history.lookup(job_id)
+        )
 
     def writer(self, params: Any, job_id: str = "job-1") -> Any:
         return runner._writer_for(self.library, DATASET_ID, self.kind, job_id, params)
@@ -310,7 +316,8 @@ def _params(scene: _Scene, **params: Any) -> Any:
 def _run(scene: _Scene, job_id: str = "job-1", **params: Any) -> list[Any]:
     """One job as the runner runs it, without the queue: planned by the runner itself — split on the
     dataset reopened, then prepared under the dataset's write lock —, then each chunk processed and
-    written through the runner's reader and writer.
+    written through the runner's reader and writer, and what it listed as processed recorded in the
+    scene's history, as the engine records it when the chunk ends.
 
     Returns:
         Each chunk's outcome.
@@ -319,9 +326,13 @@ def _run(scene: _Scene, job_id: str = "job-1", **params: Any) -> list[Any]:
     chunks = scene.plan(checked, job_id)
     outcomes = []
     for chunk in chunks:
-        result = scene.kind.process(scene.reader(), chunk.payload, checked)
+        result = scene.kind.process(scene.reader(job_id=job_id), chunk.payload, checked)
         outcomes.append(scene.kind.outcome(result, chunk.payload, chunk.task_count))
-        scene.kind.write(scene.writer(checked, job_id), result, chunk.payload, checked)
+        writer = scene.writer(checked, job_id)
+        try:
+            scene.kind.write(writer, result, chunk.payload, checked)
+        finally:
+            scene.history.record(writer)
     return outcomes
 
 
@@ -755,32 +766,33 @@ class TestAgainstRealLance:
         assert reviewed <= rows_of(scene.path)
         assert sorted(mask.entity_id for mask in _masks(scene)) == [f"e-{box_id}" for box_id in then]
 
-    def test_two_boxes_of_one_object_each_get_their_mask(self, scene: _Scene) -> None:
-        """An object seen in two parts, the second one drawn before the chunk ran again."""
+    @pytest.mark.parametrize("second", [DOG_PX, CAR_PX], ids=["an object seen in two parts", "drawn twice"])
+    def test_two_boxes_of_one_object_each_get_their_mask(
+        self, scene: _Scene, second: tuple[int, int, int, int]
+    ) -> None:
+        """The second one was drawn before the chunk ran again."""
         car = _box(scene.as_a_person(), "b2", "v1", CAR_PX)
         _run(scene)
-        _box(scene.as_a_person(), "b1", "v1", DOG_PX, entity_id=car)
+        _box(scene.as_a_person(), "b1", "v1", second, entity_id=car)
 
         _run(scene)
 
-        assert sorted((mask.entity_id, _bounds(mask)) for mask in _masks(scene)) == [
-            (car, list(CAR_PX)),
-            (car, list(DOG_PX)),
-        ]
+        assert sorted((mask.entity_id, _bounds(mask)) for mask in _masks(scene)) == sorted(
+            [(car, list(CAR_PX)), (car, list(second))]
+        )
 
-    @pytest.mark.parametrize("model", [TINY, SMALL], ids=["the same model", "another model"])
-    def test_a_later_job_adds_a_mask_per_object_and_changes_nothing(self, scene: _Scene, model: str) -> None:
+    def test_another_model_adds_a_mask_per_object_and_changes_nothing(self, scene: _Scene) -> None:
         dataset = scene.as_a_person()
         car = _box(dataset, "b1", "v1", CAR_PX)
         dog = _box(dataset, "b2", "v1", DOG_PX, "dog")
         _run(scene)
         before = rows_of(scene.path)
 
-        _run(scene, "job-2", model=model)
+        _run(scene, "job-2", model=SMALL)
 
         assert before <= rows_of(scene.path)
         assert _summary(scene) == sorted(
-            (entity_id, found_by, "pending", "model") for entity_id in (car, dog) for found_by in (TINY, model)
+            (entity_id, found_by, "pending", "model") for entity_id in (car, dog) for found_by in (TINY, SMALL)
         )
 
     @pytest.mark.parametrize(
@@ -858,10 +870,166 @@ class TestAgainstRealLance:
         _run(scene)
         scene.as_a_person().delete_data("bboxes", ["b1"])
 
-        (outcome,) = _run(scene, "job-2")
+        (outcome,) = _run(scene, "job-2", model=SMALL)
 
         assert outcome.skipped == 1
         assert sorted(mask.entity_id for mask in _masks(scene)) == sorted([car, "e-b2", "e-b2"])
+
+
+class TestTheBoxesLeftToSegment:
+    """Submitted again, a job asks its model about the boxes no earlier one asked about (JOB-161)."""
+
+    @pytest.fixture
+    def segmented(self, scene: _Scene) -> _Scene:
+        """An image with a car and a dog, which a job segmented, and another one without a box."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        _box(scene.as_a_person(), "b2", "v1", DOG_PX, "dog")
+        _run(scene)
+        scene.inference.calls.clear()
+        return scene
+
+    def test_an_image_with_none_is_skipped_before_it_is_read(
+        self, segmented: _Scene, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """So is the one without a box, about which an earlier job had nothing to ask either."""
+        before = rows_of(segmented.path)
+        monkeypatch.setattr(JobReader, "resolve_media", lambda *_args: pytest.fail("an image was read"))
+
+        (outcome,) = _run(segmented, "job-2")
+
+        assert (outcome.produced, outcome.skipped, segmented.inference.calls) == (0, 2, [])
+        assert rows_of(segmented.path) == before
+
+    def test_an_image_whose_boxes_all_lie_outside_it_is_not_read_again(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its boxes prompt nothing, and it is skipped: processed all the same, it is listed (JOB-161)."""
+        _box(scene.as_a_person(), "b1", "v1", (210, 10, 250, 50), in_pixels=True)
+        (first,) = _run(scene)
+        assert (first.produced, first.skipped, scene.inference.calls) == (0, 2, [])
+        monkeypatch.setattr(JobReader, "resolve_media", lambda *_args: pytest.fail("an image was read"))
+
+        (outcome,) = _run(scene, "job-2")
+
+        assert outcome.skipped == 2
+
+    @pytest.mark.parametrize(
+        ("box_id", "view_id", "corners"),
+        [
+            ("b3", "v1", (70, 20, 90, 40)),
+            ("b3", "v1", CAR_PX),
+            ("b3", "v2", CAR_PX),
+            ("b1", "v1", (25, 10, 65, 50)),
+        ],
+        ids=["added", "added where another one is", "added on the image without one", "moved"],
+    )
+    def test_a_box_added_or_moved_gets_a_mask_alone(
+        self, segmented: _Scene, box_id: str, view_id: str, corners: tuple[int, int, int, int]
+    ) -> None:
+        """The other boxes keep the mask they have, not a second one each."""
+        before = rows_of(segmented.path)
+        masks = {mask.id for mask in _masks(segmented)}
+        entity_id = _box(segmented.as_a_person(), box_id, view_id, corners)
+
+        (outcome,) = _run(segmented, "job-2")
+
+        assert (outcome.produced, outcome.skipped) == (1, 1)
+        assert [request.boxes for request in segmented.inference.calls] == [[list(corners)]]
+        (added,) = [mask for mask in _masks(segmented) if mask.id not in masks]
+        assert (added.view_id, added.entity_id, _bounds(added)) == (view_id, entity_id, list(corners))
+        assert {row for row in before if row[0] == "masks"} <= rows_of(segmented.path)
+
+    def test_a_box_given_another_object_gets_no_second_mask(self, segmented: _Scene) -> None:
+        """As when a person merges two objects: an earlier job asked about the box where it is."""
+        _box(segmented.as_a_person(), "b1", "v1", CAR_PX, entity_id="e-b2")
+        before = rows_of(segmented.path)
+
+        (outcome,) = _run(segmented, "job-2")
+
+        assert (outcome.produced, outcome.skipped, segmented.inference.calls) == (0, 2, [])
+        assert rows_of(segmented.path) == before
+
+    def test_a_box_given_another_object_while_its_image_is_segmented_gets_its_mask_from_a_later_job(
+        self, scene: _Scene
+    ) -> None:
+        """As the interface saves a new class: a new object for the box, and the old one deleted, since nothing
+        names it. The mask would name the old one, so it is not written, and the box is not listed."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        params = _params(scene)
+        (chunk,) = scene.plan(params)
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
+        person = scene.as_a_person()
+        truck = _box(person, "b1", "v1", CAR_PX, "truck", entity_id="truck")
+        person.delete_data("entities", ["e-b1"])
+        writer = scene.writer(params)
+        scene.kind.write(writer, result, chunk.payload, params)
+        scene.history.record(writer)
+        assert _masks(scene) == []
+        scene.inference.calls.clear()
+
+        (outcome,) = _run(scene, "job-2")
+
+        assert (outcome.produced, [request.boxes for request in scene.inference.calls]) == (1, [[list(CAR_PX)]])
+        assert [mask.entity_id for mask in _masks(scene)] == [truck]
+
+    def test_an_image_refused_beside_those_an_earlier_job_processed_asks_whether_the_server_is_at_fault(
+        self, scene: _Scene
+    ) -> None:
+        """The same job submitted again skips those the first processed: the server is not asked about them, and
+        they say nothing of it now. The image it refuses, alone of those it was asked about, still calls the
+        witness (JOB-45): a server that reads the image's bytes but not its path lost its mount, and the chunk is
+        handed back instead of the image going to the quarantine."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        _box(scene.as_a_person(), "b2", "v2", CAR_PX)
+        scene.inference.bad = {f"{INFERENCE_MEDIA_ROOT}/b.png"}
+        (first,) = _run(scene)
+        assert [item.item_id for item in first.quarantined] == ["v2"]
+        scene.inference.calls.clear()
+
+        with pytest.raises(TransientError, match="PIXANO_INFERENCE_MEDIA_ROOT"):
+            _run(scene, "job-2")
+
+        assert [request.image for request in scene.inference.calls][:2] == [
+            f"{INFERENCE_MEDIA_ROOT}/b.png",
+            witness_image(),
+        ]
+
+    @pytest.mark.parametrize(("deleted", "written"), [("r2", ["v1"]), ("r1", [])], ids=["the last", "the first"])
+    def test_a_write_that_fails_on_an_image_lists_the_images_written_before_it(
+        self, scene: _Scene, deleted: str, written: list[str]
+    ) -> None:
+        """A record deleted through the application keeps its image, its boxes and their objects, but a mask on it
+        cannot be written: it fails the chunk, whose failure records what was listed. Submitted again, the job asks
+        nothing it wrote before twice, and asks again about the images it did not write."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        _box(scene.as_a_person(), "b2", "v2", CAR_PX)
+        params = _params(scene)
+        (chunk,) = scene.plan(params)
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
+        scene.as_a_person().delete_data("records", [deleted])
+        writer = scene.writer(params)
+
+        with pytest.raises(DatasetIntegrityError):
+            scene.kind.write(writer, result, chunk.payload, params)
+        scene.history.record(writer)
+
+        listed = scene.reader(job_id="job-2").processed(result["processed"])
+        assert [mask.view_id for mask in _masks(scene)] == written
+        records = {_record_of(view_id) for view_id in written}
+        assert listed == {key for key, (record_id, _) in result["processed"].items() if record_id in records}
+
+    def test_one_whose_answer_did_not_fit_is_asked_about_again(self, scene: _Scene) -> None:
+        """Its image went to quarantine, with every other box it holds."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        scene.inference.answer = lambda _request, _masks: []
+        (first,) = _run(scene)
+        assert [item.item_id for item in first.quarantined] == ["v1"]
+        scene.inference.answer = None
+
+        (outcome,) = _run(scene, "job-2")
+
+        assert outcome.produced == 1
+        assert [mask.entity_id for mask in _masks(scene)] == ["e-b1"]
 
 
 # What the real server answered, captured on 2026-10-08 from upstream pixano-inference: its

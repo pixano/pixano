@@ -5,8 +5,8 @@
 # =====================================
 
 """What a kind that calls the inference does on the real path: the model check that refuses a job
-before `prepare` destroys anything, and the witness that tells the inference's fault from the
-media's when every medium of a chunk is refused.
+before `prepare` destroys anything, what it does not ask because an earlier job did, and the witness
+that tells the inference's fault from the media's when every medium of a chunk is refused.
 
 The dataset is a real one, its images files on disk designated by path, read and written through
 the runner's own reader and writer. The inference is the official client talking to a server simulated at its
@@ -22,24 +22,34 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 import numpy as np
 import pytest
+from conftest import History, rows_of
 from PIL import Image as PILImage
 from PIL import UnidentifiedImageError
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_inference.schemas import mask_to_rle
 from pixano_worker import runner
-from pixano_worker.kinds import Chunk, DetectionKind, EmbeddingsKind, JobKind, SegmentationKind, TransientError
+from pixano_worker.kinds import (
+    Chunk,
+    DetectionKind,
+    EmbeddingsKind,
+    JobKind,
+    Outcome,
+    SegmentationKind,
+    TransientError,
+)
 from pixano_worker.kinds.detection import BBOX_TABLE, DETECTION_CAPABILITY
 from pixano_worker.kinds.embeddings import EMBEDDING_CAPABILITY
 from pixano_worker.kinds.inference import REFUSED_BY_THE_SERVER, Failure, chunk_media, classify, witness_image
 from pixano_worker.kinds.segmentation import SEGMENTATION_CAPABILITY
 from pixano_worker.media import MediaResolver
+from pixano_worker.reader import JobReader
 from pixano_worker.writer import ENTITY_TABLE, derive_id
 
 from pixano.datasets import Dataset
@@ -68,8 +78,9 @@ PERSONS_BOX = [0.6, 0.4, 0.3, 0.5]
 DETECTED = ([20, 10, 120, 60], 0.9, "car")
 # The width of the simulated embedding model's vectors.
 DIM = 4
-# The model the simulated server serves for each capability these kinds use.
+# The model the simulated server serves for each capability these kinds use, and a second detector.
 CLIP, YOLO, SAM = "clip", "yolo", "sam"
+DETR = "detr"
 # Where a URL designation points: a host the simulated inference cannot reach.
 UNREACHABLE_HOST = "https://media.example"
 
@@ -106,7 +117,7 @@ def _array(values: np.ndarray) -> dict[str, Any]:
 
 
 class _Server:
-    """The inference at its HTTP edge, serving one model of each capability these kinds use.
+    """The inference at its HTTP edge, serving a model of each capability these kinds use.
 
     Attributes:
         models_answer: What `GET /v1/models` answers instead of the models: a response, or an
@@ -121,6 +132,7 @@ class _Server:
     MODELS = [
         {"name": CLIP, "capability": EMBEDDING_CAPABILITY, "modelPath": "MobileCLIP2-S2", "status": "RUNNING"},
         {"name": YOLO, "capability": DETECTION_CAPABILITY, "modelPath": "yolo26s.pt", "status": "RUNNING"},
+        {"name": DETR, "capability": DETECTION_CAPABILITY, "modelPath": "detr-r50", "status": "RUNNING"},
         {"name": SAM, "capability": SEGMENTATION_CAPABILITY, "modelPath": "sam2.1-hiera-tiny", "status": "RUNNING"},
     ]
 
@@ -220,11 +232,13 @@ KINDS = {
 
 @dataclass
 class _Scene:
-    """A library holding one dataset of images, its media root, and the inference that serves it."""
+    """A library holding one dataset of images, its media root, the inference that serves it, and what the engine
+    recorded of what its jobs processed."""
 
     library: Path
     media_root: Path
     server: _Server
+    history: History = field(default_factory=History)
 
     @property
     def resolver(self) -> MediaResolver:
@@ -243,17 +257,30 @@ class _Scene:
             kind, self.library, DATASET_ID, self.resolver, job_id, params, abandoned=threading.Event()
         )
 
+    def reader(self, job_id: str = "job-1") -> JobReader:
+        """The reader the runner gives a chunk of the job, which learns from the scene's history what other jobs
+        processed."""
+        return runner._reader_for(
+            self.library, DATASET_ID, self.resolver, job_id=job_id, history=self.history.lookup(job_id)
+        )
+
     def process(self, kind: JobKind, params: Any) -> dict[str, Any]:
         """Process one chunk of every view, through the reader the runner gives a chunk."""
-        reader = runner._reader_for(self.library, DATASET_ID, self.resolver)
-        return kind.process(reader, {"table": IMAGES_TABLE, "view_ids": list(VIEWS)}, params)
+        return kind.process(self.reader(), {"table": IMAGES_TABLE, "view_ids": list(VIEWS)}, params)
 
-    def run(self, kind: JobKind, params: Any, job_id: str) -> None:
-        """One job, planned, processed and written as the runner does it, without the queue."""
+    def run(self, kind: JobKind, params: Any, job_id: str) -> list[Outcome]:
+        """One job, planned, processed and written as the runner does it, without the queue, what each chunk
+        listed as processed recorded as the engine records it; its chunks' outcomes."""
+        outcomes = []
         for chunk in self.plan(kind, params, job_id):
-            result = kind.process(runner._reader_for(self.library, DATASET_ID, self.resolver), chunk.payload, params)
+            result = kind.process(self.reader(job_id), chunk.payload, params)
             writer = runner._writer_for(self.library, DATASET_ID, kind, job_id, params)
-            kind.write(writer, result, chunk.payload, params)
+            try:
+                kind.write(writer, result, chunk.payload, params)
+            finally:
+                self.history.record(writer)
+            outcomes.append(kind.outcome(result, chunk.payload, chunk.task_count))
+        return outcomes
 
 
 def _make_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uri_of: Callable[[Path, str], str]) -> _Scene:
@@ -413,6 +440,77 @@ class TestAModelCheckTheServerRefuses:
 
         with pytest.raises(ValueError, match="in a form this worker cannot read.*invalid_response"):
             scene.plan(kind, _params(kind, case))
+
+
+class TestWhatAnEarlierJobAsked:
+    """A job does not ask again what an earlier one got an answer to (JOB-161)."""
+
+    @pytest.fixture(params=["detection", "segmentation"])
+    def case(self, request: pytest.FixtureRequest) -> _Kind:
+        """The kinds that write annotations on images."""
+        return KINDS[request.param]
+
+    def test_an_image_answered_about_is_skipped_before_it_is_read(
+        self, scene: _Scene, case: _Kind, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kind = case.make(API_KEY)
+        params = _params(kind, case)
+        assert [outcome.produced for outcome in scene.run(kind, params, "job-1")] == [len(VIEWS)]
+        before = rows_of(scene.dataset().path)
+        scene.server.images.clear()
+
+        def read(_reader: JobReader, table: str, view: Any) -> None:
+            raise AssertionError(f"{view.id} was read")
+
+        monkeypatch.setattr(JobReader, "resolve_media", read)
+        monkeypatch.setattr(JobReader, "open_media", read)
+        outcomes = scene.run(kind, params, "job-2")
+
+        assert outcomes == [Outcome(produced=0, skipped=len(VIEWS))]
+        assert scene.server.images == []
+        assert rows_of(scene.dataset().path) == before
+
+    @pytest.mark.parametrize("asked", [{"box_threshold": 0.4}, {"classes": ["car"]}, {"model": DETR}])
+    def test_a_detection_asked_otherwise_runs_and_adds(self, scene: _Scene, asked: dict[str, Any]) -> None:
+        """Both answers are kept, for a person to compare."""
+        kind = KINDS["detection"].make(API_KEY)
+        scene.run(kind, _params(kind, KINDS["detection"]), "job-1")
+        before = rows_of(scene.dataset().path)
+
+        outcomes = scene.run(kind, _params(kind, KINDS["detection"], **asked), "job-2")
+
+        assert outcomes == [Outcome(produced=len(VIEWS))]
+        after = rows_of(scene.dataset().path)
+        assert before < after
+        assert sorted(table for table, _ in after - before) == ["bboxes", "bboxes", "entities", "entities"]
+
+    def test_an_image_the_server_refused_is_asked_about_again(self, scene: _Scene, case: _Kind) -> None:
+        """It went to quarantine: it got no answer."""
+        kind = case.make(API_KEY)
+        params = _params(kind, case)
+        (scene.media_root / "b.png").write_bytes(b"not an image")
+        (first,) = scene.run(kind, params, "job-1")
+        assert (first.produced, [item.item_id for item in first.quarantined]) == (1, ["v2"])
+        (scene.media_root / "b.png").write_bytes(_png())
+        scene.server.images.clear()
+
+        outcomes = scene.run(kind, params, "job-2")
+
+        assert outcomes == [Outcome(produced=1, skipped=1)]
+        assert scene.server.images == [f"{INFERENCE_MEDIA_ROOT}/b.png"]
+
+    def test_an_image_where_the_model_found_nothing_is_not_asked_about_again(self, scene: _Scene) -> None:
+        """It leaves no annotation to tell."""
+        kind = KINDS["detection"].make(API_KEY)
+        nothing = _params(kind, KINDS["detection"], classes=["a class no image holds"])
+        before = rows_of(scene.dataset().path)
+        scene.run(kind, nothing, "job-1")
+        assert rows_of(scene.dataset().path) == before
+        scene.server.images.clear()
+
+        assert scene.run(kind, nothing, "job-2") == [Outcome(produced=0, skipped=len(VIEWS))]
+
+        assert scene.server.images == []
 
 
 class TestTheWitness:

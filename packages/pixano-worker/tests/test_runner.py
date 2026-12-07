@@ -9,28 +9,33 @@
 import asyncio
 import json
 import logging
+import shutil
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import psycopg
 import psycopg_pool
 import pytest
 from pixano_worker import history, queue, runner
-from pixano_worker.history import HISTORY_SCHEMA
+from pixano_worker.history import HISTORY_SCHEMA, DatasetKey
 from pixano_worker.kinds import Chunk, FakeKind, Outcome, Registry, TransientError, default_registry
 from pixano_worker.media import MediaResolver
-from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME
-from pixano_worker.threads import WorkerThreads
-from pixano_worker.writer import ModelIdentity
+from pixano_worker.progress import JOB_CANCELLED, NOT_AWAITED, TAKEN_OVER, ChunkCancelled, ChunkProgress
+from pixano_worker.reader import NO_HISTORY
+from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME, ensure_schema
+from pixano_worker.threads import TimeLimitExceeded, WorkerThreads
+from pixano_worker.writer import JobWriter, ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
 from pixano.api import jobs as app_jobs
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetIntegrityError, DatasetReplacedError
 from pixano.schemas import Classification, Image, Record
 
 
@@ -1008,10 +1013,16 @@ class TestRecovery:
 
 
 class _Detector:
-    """An inference that finds one box on every image, and counts those it is asked about."""
+    """An inference that finds one box on every image, and counts those it is asked about.
+
+    Attributes:
+        asked: How many images it was asked about.
+        images: Each image it was asked about, as the inference designates it, in order.
+    """
 
     def __init__(self) -> None:
         self.asked = 0
+        self.images: list[str] = []
 
     def client(self, *_args: object, **_kwargs: object) -> "_Detector":
         return self
@@ -1025,8 +1036,9 @@ class _Detector:
     def list_models(self) -> list[SimpleNamespace]:
         return [SimpleNamespace(name="yolo", model_path="yolo26s.pt", capability="detection")]
 
-    def detection(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
+    def detection(self, request: Any, **_kwargs: object) -> SimpleNamespace:
         self.asked += 1
+        self.images.append(request.image)
         return SimpleNamespace(data=SimpleNamespace(boxes=[[10, 10, 50, 50]], scores=[0.9], classes=["car"]))
 
 
@@ -1040,6 +1052,555 @@ def detector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Detector:
     detector = _Detector()
     monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", detector.client)
     return detector
+
+
+@pytest.fixture
+def two_images(detector: _Detector, tmp_path: Path) -> _Detector:
+    """The `detector` fixture, behind its dataset with a second image, `v2`, on a record of its own."""
+    image = Image(id="v2", record_id="r2", logical_name="image", uri="/medias/b.png", width=100, height=100)
+    Dataset(tmp_path / "ds").add_records({"records": Record(id="r2"), "images": image})
+    return detector
+
+
+def _request(registry: Registry, view_id: str) -> str:
+    """What a detection job with the model `yolo` asks about an image (`JobKind.request_id`)."""
+    kind = registry.get("detection")
+    assert kind is not None
+    return kind.request_id(kind.validate_params({"model": "yolo"}), view_id)
+
+
+def _processed(db: psycopg.Connection) -> list[tuple[str, ...]]:
+    """What the history recorded as processed: each request, its job, its record and its key."""
+    return db.execute(
+        f"SELECT request_id, job_id::text, record_id, key FROM {HISTORY_SCHEMA}.processed ORDER BY 1, 2"
+    ).fetchall()
+
+
+async def _run_jobs(
+    adb: psycopg.AsyncConnection, registry: Registry, library: Path, worker: str = "worker-alive"
+) -> None:
+    """Plan the job waiting to be planned, then run every chunk that can be claimed, as a worker does."""
+    await runner.plan_one(adb, registry, library, MEDIA)
+    while await runner.run_batch(adb, registry, worker, 8, library=library, media=MEDIA):
+        pass
+
+
+class _OutlastedOnceListed:
+    """A pool whose work outlasts its time limit once it listed what it processed, whatever the clock says.
+
+    As `WorkerThreads.run` does past the limit, `run` raises `TimeLimitExceeded` and leaves the thread running:
+    here, at the moment the work says it listed (`listed`), so that the limit falls between the listing and the
+    end of the thread, which waits for `release`.
+    """
+
+    #: How long the test waits for the work, or the work for the test, before calling it hung.
+    HUNG_AFTER_S = 10.0
+
+    def __init__(self) -> None:
+        self.listed, self.release = threading.Event(), threading.Event()
+        self.thread: threading.Thread | None = None
+
+    async def run(self, work: Callable[[], Any], timeout_s: float | None = None) -> Any:
+        self.thread = threading.Thread(target=work, name="outlasted")
+        self.thread.start()
+        if not await asyncio.to_thread(self.listed.wait, self.HUNG_AFTER_S):
+            pytest.fail("the work never listed what it processed")
+        raise TimeLimitExceeded(f"no result within the time limit of {timeout_s} s")
+
+    def let_go(self) -> None:
+        """Let the thread end, holding no dataset's write lock past the test."""
+        self.release.set()
+        if self.thread is not None:
+            self.thread.join(self.HUNG_AFTER_S)
+
+
+class TestAJobSubmittedAgain:
+    """What an earlier job asked its model is not asked again, and what the job itself asked is (JOB-161, JOB-82):
+    whatever ended the chunks that asked it, and whatever became of the queue since (JOB-163 to JOB-165)."""
+
+    async def test_a_chunk_whose_worker_died_before_its_end_asks_again_and_a_later_job_does_not(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Its rows were written, but what it listed goes to the history with the chunk's end, which never came:
+        its retry asks again, and adds nothing twice."""
+
+        async def dies(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        first = _submit(declared, {"model": "yolo"}, "detection")
+        with monkeypatch.context() as dying:
+            dying.setattr(queue, "finish", dies)
+            await _run_jobs(adb, registry, tmp_path, "worker-dead")
+        boxes = Dataset(tmp_path / "ds").get_data("bboxes")
+        assert (len(boxes), detector.asked, _processed(declared)) == (1, 1, [])
+
+        await queue.release_own(adb, "worker-dead")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert await runner.job_outcome(adb, first) == {"produced": 1, "skipped": 0, "quarantined": 0}
+        assert detector.asked == 2
+
+        second = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert await runner.job_outcome(adb, second) == {"produced": 0, "skipped": 1, "quarantined": 0}
+        assert detector.asked == 2
+        assert Dataset(tmp_path / "ds").get_data("bboxes") == boxes
+        assert _processed(declared) == [(_request(registry, "v1"), first, "r1", "v1")]
+
+    async def test_what_a_failed_write_wrote_is_not_proposed_again(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        two_images: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The chunk fails on its second image: its failure records the first, which a job submitted again skips,
+        and that job asks about the second alone."""
+        add = JobWriter.add
+
+        def fails_on_the_second_image(writer: JobWriter, table: str, key: str, *args: Any, **kwargs: Any) -> Any:
+            if key == "v2":
+                raise DatasetIntegrityError("the record of image v2 is gone")
+            return add(writer, table, key, *args, **kwargs)
+
+        first = _submit(declared, {"model": "yolo"}, "detection")
+        with monkeypatch.context() as failing:
+            failing.setattr(JobWriter, "add", fails_on_the_second_image)
+            await _run_jobs(adb, registry, tmp_path)
+        assert _state(declared, first)[0] == "error"
+        assert _processed(declared) == [(_request(registry, "v1"), first, "r1", "v1")]
+
+        second = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert two_images.images == ["/medias/a.png", "/medias/b.png", "/medias/b.png"]
+        assert await runner.job_outcome(adb, second) == {"produced": 1, "skipped": 1, "quarantined": 0}
+
+    async def test_what_a_chunk_handed_back_wrote_is_recorded(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        two_images: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        writing: Callable[..., AbstractContextManager[threading.Event]],
+    ) -> None:
+        """A person's save holds the dataset past the wait while the chunk writes its second image: the chunk is
+        handed back with its first image recorded. A job submitted before the chunk runs again asks about the
+        second image alone; the chunk, run again, asks about the first again — what its own job recorded does not
+        count — and skips the second, which that job recorded."""
+        monkeypatch.setattr(runner, "CHUNK_DATASET_BUSY_WAIT_S", 0.0)
+        add = JobWriter.add
+        saving, saved = ExitStack(), threading.Event()
+
+        def a_save_starts_before_the_second_image(
+            writer: JobWriter, table: str, key: str, *args: Any, **kwargs: Any
+        ) -> list[str]:
+            if key == "v2" and not saved.is_set():
+                saved.set()
+                saving.enter_context(writing(tmp_path / "ds"))
+            return add(writer, table, key, *args, **kwargs)
+
+        first = _submit(declared, {"model": "yolo"}, "detection")
+        with saving, monkeypatch.context() as patched:
+            patched.setattr(JobWriter, "add", a_save_starts_before_the_second_image)
+            await _run_jobs(adb, registry, tmp_path)
+        assert saved.is_set()
+        chunk = declared.execute(f"SELECT state FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (first,))
+        assert chunk.fetchone() == ("pending",)
+        assert _processed(declared) == [(_request(registry, "v1"), first, "r1", "v1")]
+
+        # Handed back after a delay (`queue.RETRY_BASE_DELAY`): the job submitted again runs first.
+        second = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert two_images.images[2:] == ["/medias/b.png"]
+        assert await runner.job_outcome(adb, second) == {"produced": 1, "skipped": 1, "quarantined": 0}
+
+        declared.execute(f"UPDATE {SCHEMA_NAME}.job_chunks SET available_at = now() WHERE job_id = %s", (first,))
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert two_images.images[3:] == ["/medias/a.png"]
+        assert await runner.job_outcome(adb, first) == {"produced": 1, "skipped": 1, "quarantined": 0}
+        assert len(Dataset(tmp_path / "ds").get_data("bboxes")) == 2
+
+    async def test_what_a_write_that_timed_out_by_itself_wrote_is_recorded(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        two_images: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A timeout the kind's code meets itself — a socket's, on its second image — is not the engine's limit: its
+        thread is over, and the chunk handed back records the first image, as after a transient failure. It is
+        reported as the limit, until JOB-67 (target) tells the two apart."""
+        add = JobWriter.add
+
+        def times_out_on_the_second_image(writer: JobWriter, table: str, key: str, *args: Any, **kwargs: Any) -> Any:
+            if key == "v2":
+                raise TimeoutError("a socket of the storage timed out")
+            return add(writer, table, key, *args, **kwargs)
+
+        first = _submit(declared, {"model": "yolo"}, "detection")
+        with monkeypatch.context() as patched:
+            patched.setattr(JobWriter, "add", times_out_on_the_second_image)
+            await _run_jobs(adb, registry, tmp_path)
+
+        chunk = declared.execute(
+            f"SELECT state, error->>'reason' FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (first,)
+        )
+        assert chunk.fetchone() == ("pending", "time limit exceeded")
+        assert _processed(declared) == [(_request(registry, "v1"), first, "r1", "v1")]
+
+    async def test_an_attempt_abandoned_at_its_time_limit_records_nothing(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Its thread listed its image, then outlasted the chunk's limit: it may still be writing, so what it listed
+        is not known to be written. The chunk is handed back with nothing recorded, and the next attempt records
+        what it writes (JOB-165)."""
+        pool = _OutlastedOnceListed()
+        record_processed = JobWriter.record_processed
+
+        def lists_then_hangs(writer: JobWriter, *args: Any, **kwargs: Any) -> None:
+            record_processed(writer, *args, **kwargs)
+            pool.listed.set()
+            pool.release.wait(pool.HUNG_AFTER_S)
+
+        monkeypatch.setattr(JobWriter, "record_processed", lists_then_hangs)
+        job = _submit(declared, {"model": "yolo"}, "detection")
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+        (chunk,) = await queue.claim(adb, "worker-test", 1)
+
+        try:
+            await runner.run_chunk(
+                adb,
+                registry,
+                chunk,
+                tmp_path,
+                MEDIA,
+                timeout_s=1.0,
+                threads=pool,  # type: ignore[arg-type]
+            )
+        finally:
+            pool.let_go()
+
+        row = declared.execute(
+            f"SELECT state, error->>'reason' FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (job,)
+        )
+        assert row.fetchone() == ("pending", "time limit exceeded")
+        assert _processed(declared) == []
+
+    async def test_the_history_outlives_the_queue(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+    ) -> None:
+        """Dropped as a worker that refuses a stale queue says to (JOB-6), the queue starts empty again; what the
+        jobs processed stays, and the same job submitted again asks nothing."""
+        _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+        declared.execute(f"DROP SCHEMA {SCHEMA_NAME} CASCADE")
+        ensure_schema(declared)
+        registry.declare(declared, "worker-test")
+
+        again = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert await runner.job_outcome(adb, again) == {"produced": 0, "skipped": 1, "quarantined": 0}
+        assert detector.asked == 1
+
+    async def test_a_dataset_made_again_under_its_identifier_starts_with_nothing_processed(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+    ) -> None:
+        """Imported again, or made again by hand: the history names a dataset by its creation date too (JOB-163)."""
+        _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+        made = Dataset(tmp_path / "ds").info.creation_date
+        shutil.rmtree(tmp_path / "ds")
+        info = DatasetInfo(
+            id="ds", name="ds", record=Record, views={"image": Image}, creation_date="2027-01-02T03:04:05"
+        )
+        image = Image(id="v1", record_id="r1", logical_name="image", uri="/medias/a.png", width=100, height=100)
+        Dataset.create(tmp_path / "ds", info).add_records({"records": Record(id="r1"), "images": image})
+        assert Dataset(tmp_path / "ds").info.creation_date != made
+
+        again = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert await runner.job_outcome(adb, again) == {"produced": 1, "skipped": 0, "quarantined": 0}
+        assert detector.asked == 2
+
+    async def test_a_dataset_without_a_creation_date_is_known_by_its_identifier_until_it_gets_one(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+    ) -> None:
+        """Made before Pixano recorded one, it reads an empty date: its jobs skip what an earlier one processed,
+        until `pixano data fix-creation-dates` gives it a date, and its history starts over."""
+        info_json = tmp_path / "ds" / "info.json"
+        info = json.loads(info_json.read_text())
+        del info["creation_date"]
+        info_json.write_text(json.dumps(info))
+        jobs = []
+        for _ in range(2):
+            jobs.append(_submit(declared, {"model": "yolo"}, "detection"))
+            await _run_jobs(adb, registry, tmp_path)
+        assert await runner.job_outcome(adb, jobs[1]) == {"produced": 0, "skipped": 1, "quarantined": 0}
+        # As the command fills it: the raw JSON patched, from the oldest record.
+        info_json.write_text(json.dumps({**info, "creation_date": "2026-01-02T03:04:05+00:00"}))
+
+        dated = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+
+        assert await runner.job_outcome(adb, dated) == {"produced": 1, "skipped": 0, "quarantined": 0}
+        assert detector.asked == 2
+
+
+class TestALookupTheDatabaseRefuses:
+    """A kind's lookup of the history meets the database's errors in the kind's thread, and they come out of its
+    `process` to the engine (JOB-165)."""
+
+    async def test_a_history_that_cannot_be_read_fails_the_chunk_and_says_why(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+    ) -> None:
+        """Its table dropped by hand: no image is asked about."""
+        declared.execute(f"DROP TABLE {HISTORY_SCHEMA}.processed")
+        job = _submit(declared, {"model": "yolo"}, "detection")
+
+        await _run_jobs(adb, registry, tmp_path)
+
+        row = declared.execute(
+            f"SELECT state, error->>'reason' FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (job,)
+        )
+        state, reason = row.fetchone()
+        assert (state, detector.asked) == ("error", 0)
+        assert f"{HISTORY_SCHEMA}.processed" in reason
+
+    async def test_a_lookup_the_database_did_not_answer_leaves_the_chunk_to_its_lease(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """As any outage around a chunk (JOB-24), until a chunk gets a working connection (JOB-20)."""
+
+        async def unanswered(*_args: object) -> set[str]:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+        monkeypatch.setattr(history, "processed_by_other_jobs", unanswered)
+        job = _submit(declared, {"model": "yolo"}, "detection")
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+        (chunk,) = await queue.claim(adb, "worker-test", 1)
+
+        with pytest.raises(psycopg.OperationalError):
+            await runner.run_chunk(adb, registry, chunk, tmp_path, MEDIA)
+
+        row = declared.execute(f"SELECT state FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (job,)).fetchone()
+        assert (row, detector.asked) == (("running",), 0)
+
+    async def test_a_lookup_that_waited_too_long_for_a_lock_fails_the_chunk(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+        postgres_url: str,
+    ) -> None:
+        """A newer worker's migration holds the history's table: the lookup gives up, an operational error on a
+        connection still there. The chunk fails and says why, rather than being left to its lease as on an outage,
+        to be computed again until its attempts run out with no reason given (JOB-165)."""
+        job = _submit(declared, {"model": "yolo"}, "detection")
+        await runner.plan_one(adb, registry, tmp_path, MEDIA)
+        (chunk,) = await queue.claim(adb, "worker-test", 1)
+        await adb.execute("SET lock_timeout = '50ms'")
+
+        with psycopg.connect(postgres_url) as migrating:
+            migrating.execute(f"LOCK TABLE {HISTORY_SCHEMA}.processed IN ACCESS EXCLUSIVE MODE")
+            await runner.run_chunk(adb, registry, chunk, tmp_path, MEDIA)
+            migrating.rollback()
+
+        row = declared.execute(
+            f"SELECT state, error->>'reason' FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (job,)
+        )
+        state, reason = row.fetchone()
+        assert (state, detector.asked, _state(declared, job)[0]) == ("error", 0, "error")
+        assert f"({HISTORY_SCHEMA})" in reason and "LockNotAvailable" in reason
+
+
+class _Answering:
+    """A chunk's connection without PostgreSQL: it keeps each statement it is sent, in order, and answers that the
+    job is not cancelled, and that another job processed the request `a`."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def execute(self, statement: str, params: object = None) -> "_Answering":
+        self.sent.append(statement)
+        return self
+
+    async def fetchone(self) -> tuple[bool]:
+        return (False,)
+
+    async def fetchall(self) -> list[tuple[str]]:
+        return [("a",)]
+
+
+class TestTheChunkConnection:
+    """The chunk's connection, which its keeper and its kind's lookups of the history share (JOB-165)."""
+
+    DATASET = DatasetKey("ds", "2026-12-07T10:00:00+00:00")
+
+    #: How long a test waits for the keeper or a lookup before calling it hung: far beyond what either takes.
+    HUNG_AFTER_S = 10.0
+
+    async def test_a_lookup_from_the_kinds_thread_is_answered_on_the_loop_on_the_chunks_connection(self) -> None:
+        conn = _Answering()
+        lookup = runner._ChunkConnection(conn).lookup("job-1", ChunkProgress(1))  # type: ignore[arg-type]
+
+        assert await asyncio.to_thread(lookup, self.DATASET, ["a", "b"]) == {"a"}
+
+        assert conn.sent == [history.PROCESSED_BY_OTHER_JOBS]
+
+    async def test_a_lookup_once_the_attempt_is_over_is_refused_and_sends_nothing(self) -> None:
+        """A thread the engine stopped waiting for may still ask: the connection now ends the chunk, or serves
+        another one."""
+        conn = _Answering()
+        chunk_conn = runner._ChunkConnection(conn)  # type: ignore[arg-type]
+        lookup = chunk_conn.lookup("job-1", ChunkProgress(1))
+        chunk_conn.close()
+
+        with pytest.raises(ChunkCancelled):
+            await asyncio.to_thread(lookup, self.DATASET, ["a"])
+
+        assert conn.sent == []
+
+    async def test_a_lookup_waits_for_the_end_of_a_keepers_round(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Recording a chunk's progress takes a transaction: a lookup sent in the middle would run inside it, and
+        abort it if it failed."""
+        conn = _Answering()
+        chunk_conn = runner._ChunkConnection(conn)  # type: ignore[arg-type]
+        between, resumed = asyncio.Event(), asyncio.Event()
+
+        async def record_progress(conn: _Answering, _chunk: queue.Chunk, _done: int) -> bool:
+            await conn.execute("BEGIN")
+            between.set()
+            await resumed.wait()
+            await conn.execute("COMMIT")
+            return True
+
+        monkeypatch.setattr(queue, "record_progress", record_progress)
+        monkeypatch.setattr(runner, "PROGRESS_INTERVAL_S", 0.01)
+        progress = ChunkProgress(2)
+        progress.advance_to(1)
+        chunk = queue.Chunk(id=1, job_id="job-1", seq=0, payload={}, task_count=2, attempts=1)
+
+        async with runner._chunk_kept_alive(chunk_conn, chunk, progress, "chunk 0 of job job-1"):
+            await asyncio.wait_for(between.wait(), self.HUNG_AFTER_S)
+            looked_up = asyncio.create_task(chunk_conn.processed(self.DATASET, "job-1", ["a"]))
+            await asyncio.sleep(0.05)
+            sent_meanwhile = list(conn.sent)
+            resumed.set()
+            assert await asyncio.wait_for(looked_up, self.HUNG_AFTER_S) == {"a"}
+
+        assert sent_meanwhile == ["BEGIN"]
+        assert conn.sent[:4] == ["BEGIN", "COMMIT", queue.IS_CANCELLED, history.PROCESSED_BY_OTHER_JOBS]
+
+    @pytest.mark.parametrize("why", [NOT_AWAITED, JOB_CANCELLED, TAKEN_OVER])
+    async def test_a_chunk_told_to_stop_looks_nothing_up(self, why: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """It stops at its lookup, as between two steps, without a word to the loop."""
+        conn = _Answering()
+        progress = ChunkProgress(1)
+        lookup = runner._ChunkConnection(conn).lookup("job-1", progress)  # type: ignore[arg-type]
+        progress.cancel(why)
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda *_args: pytest.fail("the loop was asked"))
+
+        with pytest.raises(ChunkCancelled, match=why):
+            await asyncio.to_thread(lookup, self.DATASET, ["a"])
+
+        assert conn.sent == []
+
+    async def test_a_lookup_from_the_loop_itself_is_refused(self) -> None:
+        """Waiting on the loop for the loop, it would wait for good."""
+        lookup = runner._ChunkConnection(_Answering()).lookup("job-1", ChunkProgress(1))  # type: ignore[arg-type]
+
+        with pytest.raises(RuntimeError, match="never from the loop's own"):
+            lookup(self.DATASET, ["a"])
+
+    async def test_the_engine_closes_it_to_the_kind_once_the_chunk_ended(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        detector: _Detector,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Whatever ended the attempt, a normal end included, where nothing told the chunk's progress to stop: a
+        lookup its thread still sends reaches neither the statements that end the chunk nor the next chunk the pool
+        lends the connection to, since those take no turn."""
+        lookups: list[Callable[[DatasetKey, list[str]], set[str]]] = []
+        reader_for = runner._reader_for
+
+        def keeps_the_chunks_lookup(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("history", NO_HISTORY) is not NO_HISTORY:
+                lookups.append(kwargs["history"])
+            return reader_for(*args, **kwargs)
+
+        sent: list[tuple[Any, ...]] = []
+        processed_by_other_jobs = history.processed_by_other_jobs
+
+        async def sends(*args: Any) -> set[str]:
+            sent.append(args)
+            return await processed_by_other_jobs(*args)
+
+        monkeypatch.setattr(runner, "_reader_for", keeps_the_chunks_lookup)
+        monkeypatch.setattr(history, "processed_by_other_jobs", sends)
+        job = _submit(declared, {"model": "yolo"}, "detection")
+        await _run_jobs(adb, registry, tmp_path)
+        assert (_state(declared, job)[0], len(lookups), len(sent)) == ("done", 1, 1)
+
+        with pytest.raises(ChunkCancelled, match="attempt is over"):
+            await asyncio.to_thread(lookups[0], self.DATASET, ["a"])
+
+        assert len(sent) == 1
 
 
 class TestAbandonedChunk:

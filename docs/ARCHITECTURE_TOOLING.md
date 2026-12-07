@@ -294,8 +294,9 @@ draft/edit/delete lifecycle so no tool, renderer or widget reaches into payload 
   (`ADDING_AN_ANNOTATION_KIND.md`, the payload builder).
 - `deleteLocalAnnotation(annotation, collection, mutations, widgetId, cancelGesture?)`
   — the one path every delete gesture takes. A model's annotation is deleted
-  like any other: that is its reject, and no row is left to mark it, so a later
-  run of the model may propose it again. What the queue holds for a stored row —
+  like any other: that is its reject, and no row is left to mark it, so another
+  model, or the same one with other settings, may propose it again. What the
+  queue holds for a stored row —
   its update, an entity a reassignment queued for it — is dropped before its
   delete is queued, whoever made the row. `deleteGestureFor(annotation, mutations)`
   says what it will do, so a control can name it before it is pressed — `reject`

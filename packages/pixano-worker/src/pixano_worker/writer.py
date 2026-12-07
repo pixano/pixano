@@ -17,6 +17,11 @@ dataset's content is no one's proposal: a vector or a statistic is computed agai
 A job adds rows and columns, never a table (JOB-162): a dataset holds those it writes into, or planning
 refuses it. Only a model's embeddings get theirs from the job that computes them.
 
+A job also lists what it processed (`JobWriter.record_processed`), so that a later one does not ask the same
+model the same thing again (JOB-161): it would propose again what a person is already comparing. The writer
+only keeps the list: the engine records it in PostgreSQL, in the history of the runs, when the chunk's attempt
+ends (JOB-165).
+
 **Idempotence.** Results go to LanceDB while progress goes to PostgreSQL — two stores, hence
 two writes that cannot share a transaction. A worker that dies between the two will redo the
 chunk, and a chunk whose lease has expired can be picked up by another worker. Replaying must
@@ -43,7 +48,7 @@ from collections import defaultdict
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable, Iterator, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 
 from pixano.schemas import (
     DEFAULT_LABEL_FIELD,
@@ -57,6 +62,8 @@ from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticDefinition, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list
+
+from .history import DatasetKey, Processed
 
 
 logger = logging.getLogger("pixano-worker")
@@ -72,7 +79,7 @@ PENDING_REVIEW = ReviewStatus.PENDING.value
 ENTITY_TABLE = "entities"
 
 
-def _batched(ids: Iterable[str]) -> Iterator[list[str]]:
+def batched(ids: Iterable[str]) -> Iterator[list[str]]:
     """Identifiers in groups of at most `IDS_PER_QUERY`, in a stable order."""
     ordered = sorted(ids)
     for start in range(0, len(ordered), IDS_PER_QUERY):
@@ -314,6 +321,24 @@ def derive_row_id(job_id: str, key: str, rank: int | str) -> str:
     return f"{_digest(job_id, key)}-{_digest(rank) if isinstance(rank, str) else rank}"
 
 
+def derive_request_id(kind: str, params: dict[str, Any], key: str, prompt: Any = None) -> str:
+    """The identifier of what a kind asks its model about a key, whichever job asks it (JOB-161, JOB-163).
+
+    The history of the runs keeps what each job processed under these: derived otherwise, every request would
+    be one no earlier job processed, and every job would ask its model everything once more.
+
+    Args:
+        kind: The job kind.
+        params: The parameters its provenance records, the model's name among them (JOB-152).
+        key: What it asks about: an image, or a video and an entity.
+        prompt: What prompts the model about the key, beside the medium: None for nothing.
+
+    Returns:
+        A deterministic identifier.
+    """
+    return _digest(kind, json.dumps(params, sort_keys=True), key, json.dumps(prompt))
+
+
 def is_reviewed(row: Any) -> bool:
     """Whether a person accepted this row.
 
@@ -383,6 +408,9 @@ class JobWriter:
         self.source_type = source_type
         self.params = params
         self.model = model
+        # What the job's kind listed as processed, and the dataset it was listed in (`listed`).
+        self._listed: dict[str, tuple[str, str]] = {}
+        self._listed_in: DatasetKey | None = None
 
     @property
     def dataset(self) -> DatasetWriteTarget:
@@ -500,7 +528,61 @@ class JobWriter:
 
     def _held(self, table_name: str, ids: set[str]) -> set[str]:
         """Those of these identifiers a table holds."""
-        return {row.id for batch in _batched(ids) for row in self.read(table_name, f"id IN {to_sql_list(batch)}")}
+        return {row.id for batch in batched(ids) for row in self.read(table_name, f"id IN {to_sql_list(batch)}")}
+
+    def record_processed(
+        self, requests: Mapping[str, tuple[str, str]], entities: Mapping[str, str] | None = None
+    ) -> None:
+        """List what the job processed, so that a later one does not ask its model the same again (JOB-161).
+
+        A kind's `write` ends with it, once its rows are written: a request listed before them would be skipped by
+        every later job, though the dataset might hold no answer to it. The writer keeps the list, and the engine
+        records it in the history of the runs when the chunk's attempt ends, in the transaction that finishes the
+        chunk, fails it or hands it back (`listed`, JOB-165). A request listed again — a write replayed after a
+        person's save — is listed once.
+
+        A request whose rows name an entity the dataset no longer holds is left out: `add` left those rows out,
+        so the dataset holds no answer to it, and a later job asks it again (JOB-85). That is all listing reads,
+        as `add` reads it: under the dataset's own write lock, which a listing that names no entity does not
+        take — in the `finally` of a kind's `write`, a lock that never waits would refuse the chunk for a
+        person's save.
+
+        Args:
+            requests: For each request processed, by its digest (`JobKind.request_id`), the record it is about
+                and the key it was asked about. A key quarantined is not one: it got no answer, so it runs again.
+            entities: The entity the rows answering a request name, for the requests whose rows name one that
+                was there before the job: a box's object, which a segmentation's mask names.
+        """
+        if not requests:
+            return
+        named = {request_id: entity_id for request_id, entity_id in (entities or {}).items() if request_id in requests}
+        gone: set[str] = set()
+        if named:
+            with self.dataset.write_lock():
+                gone = set(named.values()) - self._held(ENTITY_TABLE, set(named.values()))
+        # Taken here, in the kind's thread: the engine reads the list on its loop, which opens no dataset.
+        self._listed_in = DatasetKey.of(self.dataset)
+        self._listed.update(
+            (request_id, (record_id, key))
+            for request_id, (record_id, key) in requests.items()
+            if named.get(request_id) not in gone
+        )
+
+    @property
+    def listed(self) -> Processed | None:
+        """What the job's kind listed as processed through this writer, for the engine to record; None for nothing.
+
+        Under the dataset the writer wrote into, by its identifier and creation date, with the model and checkpoint
+        the writer names: what a job planned before the history existed gets as its run (JOB-163).
+        """
+        if not self._listed or self._listed_in is None:
+            return None
+        return Processed(
+            dataset=self._listed_in,
+            requests=dict(sorted(self._listed.items())),
+            model=self.model.name if self.model is not None else None,
+            checkpoint=self.model.version if self.model is not None else None,
+        )
 
     def ensure_label_field(self) -> str:
         """The entity field this job writes a class into, added to the dataset if there is none.
@@ -586,11 +668,11 @@ class JobWriter:
         table_name = statistics_table(StatisticLevel.ENTITY)
         gone = [
             row.id
-            for batch in _batched(record_ids)
+            for batch in batched(record_ids)
             for row in self.dataset.get_data(table_name, where=f"record_id IN {to_sql_list(batch)}")
             if row.id not in kept
         ]
-        for batch in _batched(gone):
+        for batch in batched(gone):
             self.dataset.delete_data(table_name, batch)
 
     def record_computed_statistics(self, definitions: Sequence[StatisticDefinition]) -> None:

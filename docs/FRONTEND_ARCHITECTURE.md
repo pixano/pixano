@@ -1133,8 +1133,8 @@ the Review tab's Reject —,
 and the server prunes its entity when nothing else names it. The controls say
 so: on a model's annotation, whatever its status, they read "Reject", and their
 tooltip says that rejecting deletes (`deleteGestureFor`). No row is left to mark
-the rejection, so a later run of the model may propose it again — a consequence
-accepted with the rule. A Reject, like any delete, throws the row's unsaved work
+the rejection, so another model, or the same one with other settings, may
+propose it again — a consequence accepted with the rule. A Reject, like any delete, throws the row's unsaved work
 away — an edit, an entity a reassignment queued for it. A Reject takes the row
 off the list and every canvas at once; before Save, only Discard brings it back,
 with the rest of the record's unsaved work, and nothing does after Save: there

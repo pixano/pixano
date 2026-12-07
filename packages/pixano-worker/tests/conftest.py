@@ -4,9 +4,9 @@
 # License: CECILL-C
 # =====================================
 
-"""What several suites share: a live PostgreSQL for the tests that need one, someone else writing a
-dataset while the worker plans or writes, a dataset an older Pixano made, and what a dataset holds,
-before and after a job."""
+"""What several suites share: a live PostgreSQL for the tests that need one, the history of the runs as the
+engine keeps it for those that run kinds without it, someone else writing a dataset while the worker plans or
+writes, a dataset an older Pixano made, and what a dataset holds, before and after a job."""
 
 import os
 import threading
@@ -17,8 +17,9 @@ from pathlib import Path
 import psycopg
 import pytest
 from pixano_worker import runner
-from pixano_worker.history import HISTORY_SCHEMA, migrate_history
+from pixano_worker.history import HISTORY_SCHEMA, DatasetKey, ProcessedLookup, migrate_history
 from pixano_worker.schema import SCHEMA_NAME, ensure_schema
+from pixano_worker.writer import JobWriter
 from psycopg import sql
 
 from pixano.datasets import Dataset
@@ -114,6 +115,53 @@ async def adb(db: psycopg.Connection, postgres_url: str) -> AsyncIterator[psycop
     """
     async with await psycopg.AsyncConnection.connect(postgres_url, autocommit=True) as conn:
         yield conn
+
+
+class History:
+    """The history of the runs as the engine keeps it, in memory: for the suites that run kinds without the queue.
+
+    The engine records what a chunk's kind listed to its writer when the chunk's attempt ends, and answers a
+    chunk's reader from what other jobs recorded on the same dataset, by its identifier and creation date
+    (JOB-165). A suite records each chunk's writer once its `write` returned or failed, as `queue.finish` and
+    `queue.fail` do, and gives each chunk's reader the lookup of its job.
+
+    Attributes:
+        rows: What was recorded: each request under its dataset's identifier and creation date, and its job.
+    """
+
+    def __init__(self) -> None:
+        """An empty history: nothing recorded."""
+        self.rows: set[tuple[str, str, str, str]] = set()
+
+    def record(self, writer: JobWriter) -> None:
+        """Record what a chunk's kind listed through its writer, under the writer's job."""
+        listed = writer.listed
+        if listed is not None:
+            dataset = listed.dataset
+            self.rows |= {
+                (dataset.id, dataset.creation_date, request_id, writer.job_id) for request_id in listed.requests
+            }
+
+    def lookup(self, job_id: str) -> ProcessedLookup:
+        """What the engine gives the reader of a chunk of a job: what other jobs recorded on its dataset."""
+
+        def processed(dataset: DatasetKey, request_ids: list[str]) -> set[str]:
+            asked = set(request_ids)
+            return {
+                request_id
+                for dataset_id, creation_date, request_id, recorded_by in self.rows
+                if (dataset_id, creation_date) == (dataset.id, dataset.creation_date)
+                and recorded_by != job_id
+                and request_id in asked
+            }
+
+        return processed
+
+
+@pytest.fixture
+def history() -> History:
+    """An empty history of the runs, in memory (`History`)."""
+    return History()
 
 
 # How long a test waits for the thread that writes a dataset to take its lock, or to let it go:
