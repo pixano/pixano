@@ -200,4 +200,4 @@ Two things enforce them:
 
 - 2026-11-18: first version, with the rules about specs, the template and the index ([#862](https://github.com/pixano/pixano/pull/862)).
 - 2026-11-22: a rule that the code does not follow yet is a target rule, marked `(target)`, with a `_Today:_` line (SPEC-14) ([#866](https://github.com/pixano/pixano/pull/866)).
-- 2026-12-07: the conventions that span every part (coding style, naming, pull requests) live in files under `.agents/` that `AGENTS.md` links, not in a spec, and SPEC-2 ranks them with `AGENTS.md`. History stays in the git history: the repository keeps no archive of reviews, audits or plans carried out (#TBD).
+- 2026-12-07: the conventions that span every part (coding style, naming, pull requests) live in files under `.agents/` that `AGENTS.md` links, not in a spec, and SPEC-2 ranks them with `AGENTS.md`. History stays in the git history: the repository keeps no archive of reviews, audits or plans carried out ([#897](https://github.com/pixano/pixano/pull/897)).
