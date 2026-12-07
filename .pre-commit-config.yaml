@@ -33,7 +33,7 @@ repos:
     rev: v1.13.0
     hooks:
       - id: mypy
-        exclude: ^(docs|tests|ui)/
+        exclude: ^(tests|ui)/
         additional_dependencies:
           - types-PyYAML
   - repo: local
