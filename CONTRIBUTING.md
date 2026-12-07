@@ -38,6 +38,14 @@ To develop Pixano, run it from a clone of this repository. You need [uv](https:/
 
 `pixano server run` serves the interface as it was last built. To see a frontend change as you make it, run the dev server of the app you work on, next to the server.
 
+`pixano server run` does not reload the Python code. To restart the API on each change to it, run the app factory with uvicorn in place of `pixano server run`:
+
+```bash
+DATA_DIR=./my_data uv run uvicorn pixano.api.main:create_app --factory --reload --port 7492
+```
+
+It serves the API only, with no page at `/`: open the app through the dev server of the legacy app, which sends its API calls to port 7492.
+
 ## Testing the code
 
 Add or update tests with the code you change:
