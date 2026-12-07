@@ -153,8 +153,9 @@ To work on the code, read
 
 ## Choose the address and port
 
-By default, the server listens on address `127.0.0.1` and port `7492`. Only your own machine
-can open it. Two options of `pixano server run` change that:
+Started with `pixano server run`, as after an install with pip or from source, the server
+listens by default on address `127.0.0.1` and port `7492`. Only your own machine can open it.
+Two options of `pixano server run` change that:
 
 ```bash
 pixano server run ./my_data --host 0.0.0.0 --port 8000
@@ -165,6 +166,11 @@ pixano server run ./my_data --host 0.0.0.0 --port 8000
   your datasets.
 - `--port` is the port the server listens on. Open the app on that port, here
   **http://127.0.0.1:8000**.
+
+The Docker image starts the server with `--host 0.0.0.0`, and the `-p 7492:7492` of the
+command above publishes its port on every address of your machine: the other machines of your
+network can reach it, and the warning above applies. To keep it to your own machine, publish the
+port with `-p 127.0.0.1:7492:7492` instead.
 
 ## Explore the REST API
 
