@@ -180,6 +180,8 @@ The server documents its own REST API. While it runs, open:
 - **http://127.0.0.1:7492/redoc** for a reference to read.
 
 Both pages are generated from the code of the server you run, so they always match its version.
+Both load their scripts from `cdn.jsdelivr.net`, so they need access to the internet. Without it,
+the description they show is still at **http://127.0.0.1:7492/openapi.json**.
 
 <PrevNext
   prev={{ title: "Overview", href: "/getting_started/" }}
