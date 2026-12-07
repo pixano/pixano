@@ -57,7 +57,7 @@ _Why:_ a job checks there, at planning, that its model is served (the jobs spec)
 
 _Why:_ the inference and its callers may run on different machines and see the same storage under different paths. Each declares the root under which it sees the storage, and the inference reads nothing else. [ARCH-12](./architecture.md#data-plane) and [DATA-22](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media) (targets) take paths out of datasets; the rule holds as long as a path is sent.
 
-**INF-6.** Removed on 2026-12-06 (#TBD): it restated [ARCH-21](./architecture.md#media-cache-and-the-way-to-the-inference) without its exception for the adapters of external providers. How media reach a provider is ARCH-21's (target).
+**INF-6.** Removed on 2026-12-06 ([#893](https://github.com/pixano/pixano/pull/893)): it restated [ARCH-21](./architecture.md#media-cache-and-the-way-to-the-inference) without its exception for the adapters of external providers. How media reach a provider is ARCH-21's (target).
 
 **INF-33.** A `pixano-inference` server that Pixano uses MUST fetch a medium designated by an `http(s)` URL only from a host its media policy admits: not a private, loopback or link-local address unless the deployment allow-lists it, every redirect checked the same way.
 
@@ -97,7 +97,7 @@ _Why:_ the fault is the provider's, as for an answer the client cannot read agai
 
 _Today:_ the adapters of external providers read their server's answer without checking it (`OpenAICompatibleProvider.vlm`, `LiteLLMProvider.vlm`, `src/pixano/inference/providers/openai.py`; `GeminiProvider.vlm`, `src/pixano/inference/providers/gemini.py`), and the client of `pixano-inference` reads `/v1/info` without a schema (`info`, `pixano_inference/client.py`). An answer that lacks what they read is answered 500 in plain text ([API-4](./rest-api.md#every-route)).
 
-**INF-28.** Removed on 2026-12-06 (#TBD): no design decides what `POST /inference/connect` answers when the connection fails, nor which failures share a status; the open question (What `POST /inference/connect` answers when the connection fails) keeps it.
+**INF-28.** Removed on 2026-12-06 ([#893](https://github.com/pixano/pixano/pull/893)): no design decides what `POST /inference/connect` answers when the connection fails, nor which failures share a status; the open question (What `POST /inference/connect` answers when the connection fails) keeps it.
 
 **INF-29 (target).** A request for a task that its provider does not serve MUST be answered 400.
 
@@ -113,7 +113,7 @@ _Today:_ two routes build their wire request outside any handler, and answer 500
 
 ### Providers
 
-**INF-8.** Removed on 2026-12-06 (#TBD): it restated [ARCH-29](./architecture.md#inference-plane); providers are stored and registered as ARCH-29 to [ARCH-31](./architecture.md#inference-plane) (targets) say.
+**INF-8.** Removed on 2026-12-06 ([#893](https://github.com/pixano/pixano/pull/893)): it restated [ARCH-29](./architecture.md#inference-plane); providers are stored and registered as ARCH-29 to [ARCH-31](./architecture.md#inference-plane) (targets) say.
 
 **INF-20.** Every model that `GET /inference/models/list` lists MUST carry the `provider_name` under which the execution routes reach it.
 
@@ -181,11 +181,11 @@ _Why:_ the local stack then runs the server that every deployment of that releas
 
 _Why:_ a model that is missing is found at startup, not at the first call that needs it.
 
-**INF-13.** Removed on 2026-12-06 (#TBD): a tuning value of the local list, kept in [The local inference](#the-local-inference).
+**INF-13.** Removed on 2026-12-06 ([#893](https://github.com/pixano/pixano/pull/893)): a tuning value of the local list, kept in [The local inference](#the-local-inference).
 
-**INF-14.** Removed on 2026-12-06 (#TBD): a tuning value of the local list, kept in [The local inference](#the-local-inference).
+**INF-14.** Removed on 2026-12-06 ([#893](https://github.com/pixano/pixano/pull/893)): a tuning value of the local list, kept in [The local inference](#the-local-inference).
 
-**INF-15.** Removed on 2026-12-06 (#TBD): a tuning value of the local list, kept in [The local inference](#the-local-inference).
+**INF-15.** Removed on 2026-12-06 ([#893](https://github.com/pixano/pixano/pull/893)): a tuning value of the local list, kept in [The local inference](#the-local-inference).
 
 ## The routes today
 
@@ -281,5 +281,5 @@ Run by hand, without Docker, the inference is installed and started as `docs/run
 
 ## Decision log
 
-- 2026-11-25: first draft, taken from what docs/ said (`docs/specs/backend-processing.md`, `docs/running-by-hand.md`, `docs/releases/0.8.0.md`, `docs/releases/0.9-followups.md`, and `docs/specs/writing-a-job-kind.md`) and checked against the code (#TBD).
-- 2026-12-06: the review of the draft. INF-6 and INF-8, which restated ARCH-21 and ARCH-29, and INF-13 to INF-15, tuning values of the local model list, are removed. INF-28, what `POST /inference/connect` answers when the connection fails, is removed: no design decides it, and an open question keeps it. INF-7 (target) asks for a `pixano-inference` release that answers a medium it cannot read with a 4xx the jobs spec reads as the medium's, and the answer per medium becomes INF-16 (target). INF-1, INF-2, INF-3, INF-4, INF-5, INF-9, INF-11 and INF-12 are narrowed to what the code does, INF-11 until ARCH-43. The `/inference` routes and what Pixano requires of a server are written: rules that the code, and the `pixano-inference` release Pixano requires, already follow (INF-17 to INF-26, INF-31 to INF-34), and targets for what the routes answer when the provider fails (INF-27, INF-29, INF-30 and INF-35), which the approval of this spec PR decides (#TBD).
+- 2026-11-25: first draft, taken from what docs/ said (`docs/specs/backend-processing.md`, `docs/running-by-hand.md`, `docs/releases/0.8.0.md`, `docs/releases/0.9-followups.md`, and `docs/specs/writing-a-job-kind.md`) and checked against the code ([#893](https://github.com/pixano/pixano/pull/893)).
+- 2026-12-06: the review of the draft. INF-6 and INF-8, which restated ARCH-21 and ARCH-29, and INF-13 to INF-15, tuning values of the local model list, are removed. INF-28, what `POST /inference/connect` answers when the connection fails, is removed: no design decides it, and an open question keeps it. INF-7 (target) asks for a `pixano-inference` release that answers a medium it cannot read with a 4xx the jobs spec reads as the medium's, and the answer per medium becomes INF-16 (target). INF-1, INF-2, INF-3, INF-4, INF-5, INF-9, INF-11 and INF-12 are narrowed to what the code does, INF-11 until ARCH-43. The `/inference` routes and what Pixano requires of a server are written: rules that the code, and the `pixano-inference` release Pixano requires, already follow (INF-17 to INF-26, INF-31 to INF-34), and targets for what the routes answer when the provider fails (INF-27, INF-29, INF-30 and INF-35), which the approval of this spec PR decides ([#893](https://github.com/pixano/pixano/pull/893)).
