@@ -16,7 +16,8 @@ pnpm run dev:pixano
 From this folder:
 
 - `pnpm test` runs the unit tests (Vitest).
-- `pnpm lint` type-checks the code and runs ESLint.
+- `pnpm lint` type-checks the TypeScript files and runs ESLint.
+- `pnpm check` type-checks the Svelte components (svelte-check), as CI does.
 - `pnpm build` builds the app into `src/pixano/api/legacy_dist`, where the server finds it.
 
 [AGENTS.md](../../../AGENTS.md) has the other commands and the conventions of the repository.
