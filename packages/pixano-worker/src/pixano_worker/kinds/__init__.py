@@ -17,6 +17,7 @@ from .base import (
     QuarantinedItem,
     TransientError,
     media_chunks,
+    require_tables,
 )
 from .detection import DetectionKind, DetectionParams
 from .embeddings import EmbeddingsKind, EmbeddingsParams
@@ -79,5 +80,6 @@ __all__ = [
     "TrackingParams",
     "TransientError",
     "media_chunks",
+    "require_tables",
     "default_registry",
 ]

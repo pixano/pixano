@@ -4,8 +4,8 @@
 # License: CECILL-C
 # =====================================
 
-"""The segmentation kind: which boxes it asks about, what it does with each answer, and what it
-leaves to the masks a person drew or accepted.
+"""The segmentation kind: which boxes it asks about, what it does with each answer, and that it writes
+every mask beside those the dataset holds.
 
 The dataset is a real one, read and written through the runner's own reader and writer; only the
 inference is a stand-in — answering at the client for most tests, and at the HTTP edge with
@@ -13,6 +13,7 @@ bodies the real server returned for the tests of what it answers.
 """
 
 import json
+import shutil
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -23,10 +24,11 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 import pytest
+from conftest import rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
-from pixano_worker.kinds import CONFIRM_MARKER, MODEL_TASK_MARKER, SegmentationKind, TransientError
+from pixano_worker.kinds import MODEL_TASK_MARKER, SegmentationKind, TransientError
 from pixano_worker.kinds.inference import witness_image
 from pixano_worker.kinds.segmentation import (
     IMAGE_SIZE_UNKNOWN,
@@ -42,6 +44,7 @@ from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.missing_tables import create_missing_tables
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 
 
@@ -59,8 +62,6 @@ CLASS_FIELD = "category"
 
 # Where things are on the images, in pixels: left, top, right, bottom.
 CAR_PX = (20, 10, 60, 50)
-# A corner of the car, a tenth of it.
-CAR_CORNER_PX = (20, 10, 30, 26)
 DOG_PX = (120, 40, 180, 90)
 
 
@@ -131,7 +132,7 @@ def _bounds(mask: Any) -> list[int]:
 
 @dataclass
 class _Scene:
-    """A library holding one older dataset of images on disk, with boxes and objects but no masks table."""
+    """A library holding one dataset of images on disk, with boxes and objects."""
 
     library: Path
     media: MediaResolver
@@ -147,7 +148,7 @@ class _Scene:
         return Dataset.find(DATASET_ID, self.library)
 
     def as_the_worker(self) -> Dataset:
-        """The instance the worker's chunks read and write through: a same-process change."""
+        """The instance the worker's chunks write through: what they read there sees a change made with it."""
         return runner._open_dataset(self.library, DATASET_ID)
 
     def reader(self, fresh: bool = False) -> Any:
@@ -205,9 +206,8 @@ def _make_scene(
 
 
 @pytest.fixture
-def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     library, media_root = _make_scene(tmp_path, monkeypatch, IMAGES)
-    drop_tables(library / DATASET_ID, "mask")
     inference = _Inference({f"{INFERENCE_MEDIA_ROOT}/{file_name}": size for _, file_name, size in IMAGES.values()})
     monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", inference.client)
     media = MediaResolver(str(media_root), INFERENCE_MEDIA_ROOT)
@@ -237,7 +237,7 @@ def _box(
     review_status: str = "",
     in_pixels: bool = False,
 ) -> str:
-    """A box and the object it names, if that object does not exist yet; the object's id.
+    """A box drawn or moved there, and the object it names, if that object does not exist yet; the object's id.
 
     Normalised top-left and size, as the interface and detection store them, or pixel corners,
     as a hand import may.
@@ -253,7 +253,7 @@ def _box(
         coords, layout = [float(value) for value in corners], "xyxy"
     else:
         coords, layout = [left / WIDTH, top / HEIGHT, (right - left) / WIDTH, (bottom - top) / HEIGHT], "xywh"
-    dataset.add_data(
+    dataset.update_data(
         "bboxes",
         [
             BBox(
@@ -272,7 +272,7 @@ def _box(
     return entity_id
 
 
-def _person_masks(
+def _persons_mask(
     dataset: Dataset,
     mask_id: str,
     view_id: str,
@@ -284,7 +284,6 @@ def _person_masks(
     model: str | None = None,
 ) -> None:
     """A mask filling these corners, on an object: a person's, or a model's when a model is named."""
-    dataset.ensure_annotation_table("mask")
     metadata = json.dumps({"kind": "segmentation", "model": model} if model else {})
     dataset.add_data(
         "masks",
@@ -335,8 +334,7 @@ def _process(scene: _Scene, view_ids: list[str], **params: Any) -> tuple[dict[st
 
 def _masks(scene: _Scene) -> list[CompressedRLE]:
     """Every mask of the dataset, read through an instance opened now."""
-    dataset = Dataset(scene.path)
-    return dataset.get_data("masks", limit=None) if "masks" in dataset.info.tables else []
+    return Dataset(scene.path).get_data("masks", limit=None)
 
 
 def _model_of(mask: Any) -> str:
@@ -357,21 +355,15 @@ class TestParameters:
         assert "model" in schema["required"]
         assert schema["properties"]["model"][MODEL_TASK_MARKER] == "image_mask_generation"
 
-    def test_replacing_the_previous_masks_is_confirmed(self) -> None:
-        assert CONFIRM_MARKER in SegmentationKind().params_schema()["properties"]["replace_previous"]
-
-    @pytest.mark.parametrize("threshold", [0, 1.5])
-    def test_an_overlap_threshold_outside_zero_to_one_is_refused(self, threshold: float) -> None:
-        """At zero every mask would cover every other, and none would be written."""
-        with pytest.raises(ValueError):
-            SegmentationKind().validate_params({"model": TINY, "overlap_threshold": threshold})
+    @pytest.mark.parametrize("removed", [{"replace_previous": True}, {"overlap_threshold": 0.5}])
+    def test_cannot_be_asked_to_delete_masks_or_to_leave_some_out(self, removed: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+            SegmentationKind().validate_params({"model": TINY, **removed})
 
     def test_the_provenance_records_what_was_computed_not_how_the_engine_ran(self) -> None:
         kind = SegmentationKind()
 
-        recorded = kind.provenance_params(kind.validate_params({"model": TINY, "replace_previous": True}))
-
-        assert set(recorded) == {"model", "media", "overlap_threshold"}
+        assert set(kind.provenance_params(kind.validate_params({"model": TINY}))) == {"model", "media"}
 
 
 class _Tables:
@@ -382,13 +374,11 @@ class _Tables:
 
 
 class TestPlanning:
-    def test_a_dataset_without_a_masks_table_is_planned_on_every_image(self, scene: _Scene) -> None:
-        """An older dataset imported with boxes only has none: the job gives it one rather than refusing."""
+    def test_every_image_is_planned(self, scene: _Scene) -> None:
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
 
         chunks = list(scene.kind.plan(scene.reader(fresh=True), _params(scene)))
 
-        assert "masks" not in Dataset(scene.path).info.tables
         assert [chunk.payload for chunk in chunks] == [{"table": "images", "view_ids": ["v1", "v2"]}]
 
     def test_a_media_type_it_cannot_send_refuses_the_job(self, scene: _Scene) -> None:
@@ -397,10 +387,34 @@ class TestPlanning:
 
     @pytest.mark.parametrize("missing", ["bboxes", "entities"])
     def test_a_dataset_without_boxes_or_objects_is_refused(self, missing: str) -> None:
+        """Restarting Pixano would give it the table, empty: nothing to segment all the same."""
         reader = _Tables(*({"bboxes", "entities", "images"} - {missing}))
 
-        with pytest.raises(ValueError, match=f"'{missing}'"):
+        with pytest.raises(ValueError, match=NO_BOX_TO_SEGMENT):
             list(SegmentationKind().plan(reader, SegmentationKind().validate_params({"model": TINY})))  # type: ignore[arg-type]
+
+    def test_restarting_pixano_as_the_refusal_says_lets_the_job_run(
+        self, scene: _Scene, drop_tables: Callable[..., None]
+    ) -> None:
+        """On a dataset of an older layout too, which Pixano leaves as it is when it starts: planning upgrades it."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        drop_tables(scene.path, "mask")
+        info = json.loads((scene.path / "info.json").read_text())
+        (scene.path / "info.json").write_text(json.dumps(info | {"spec_version": info["spec_version"] - 1}))
+        create_missing_tables(scene.library)
+        with pytest.raises(ValueError, match="no 'masks' table. .* when it starts: restart it, then run"):
+            scene.plan(_params(scene))
+
+        create_missing_tables(scene.library)
+
+        assert len(scene.plan(_params(scene))) == 1
+
+    def test_a_masks_table_gone_from_the_disk_refuses_the_job_before_any_inference(self, scene: _Scene) -> None:
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        shutil.rmtree(scene.path / "db" / "masks.lance")
+
+        with pytest.raises(ValueError, match="'masks'"):
+            scene.plan(_params(scene))
 
     @pytest.mark.parametrize("boxes", ["none", "naming no object"])
     def test_a_dataset_with_no_box_to_segment_is_refused(self, scene: _Scene, boxes: str) -> None:
@@ -412,29 +426,11 @@ class TestPlanning:
         with pytest.raises(ValueError, match=NO_BOX_TO_SEGMENT):
             list(scene.kind.plan(scene.reader(fresh=True), _params(scene)))
 
-    def test_clearing_the_previous_masks_needs_no_box(self, scene: _Scene) -> None:
-        """Once every box is deleted, `replace_previous` is the only way to clear the masks the
-        model left pending; refusing it would leave them for good."""
-        assert list(scene.kind.plan(scene.reader(fresh=True), _params(scene, replace_previous=True)))
-
     def test_a_model_served_for_another_task_is_refused_with_those_served_for_this_one(self, scene: _Scene) -> None:
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
 
         with pytest.raises(ValueError, match=f"serves {SMALL}, {TINY}"):
             list(scene.kind.plan(scene.reader(fresh=True), _params(scene, model=DETECTOR)))
-
-    def test_a_refused_job_clears_nothing(self, scene: _Scene) -> None:
-        """The runner prepares only after a plan that produced work: everything that can refuse
-        the job refuses it before the pending masks are cleared."""
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        _run(scene)
-        before = _summary(scene)
-
-        with pytest.raises(ValueError, match="serves"):
-            list(scene.kind.plan(scene.reader(fresh=True), _params(scene, model=DETECTOR, replace_previous=True)))
-
-        assert before == [("e-b1", TINY, "pending", "model")]
-        assert _summary(scene) == before
 
 
 class TestTheRequest:
@@ -477,6 +473,16 @@ class TestTheRequest:
 
         assert len(scene.inference.calls[0].boxes) == len(statuses)
 
+    def test_a_box_drawn_since_the_worker_opened_the_dataset_prompts(self, scene: _Scene) -> None:
+        """By a person, or by another worker's detection: this worker read the image's boxes before."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        _process(scene, ["v1"])
+        _box(scene.as_a_person(), "b2", "v1", DOG_PX, "dog")
+
+        _process(scene, ["v1"])
+
+        assert scene.inference.calls[-1].boxes == [list(CAR_PX), list(DOG_PX)]
+
     def test_an_image_without_a_box_is_skipped_without_a_call(self, scene: _Scene) -> None:
         """SAM 2 answers a call without a box with a mask nobody asked for: none is made."""
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
@@ -496,42 +502,23 @@ class TestTheRequest:
         assert outcome.skipped == 1
 
     @pytest.mark.parametrize(
-        ("source_type", "review_status"),
-        [("human", ""), ("model", "accepted")],
+        ("source_type", "review_status"), [("human", ""), ("model", "accepted"), ("model", "pending")]
     )
-    def test_an_object_a_person_outlined_is_not_asked_about(
+    def test_an_object_outlined_already_is_asked_about_all_the_same(
         self, scene: _Scene, source_type: str, review_status: str
     ) -> None:
+        """By a person, or by another model: every box of the image prompts."""
         dataset = scene.as_a_person()
         car = _box(dataset, "b1", "v1", CAR_PX)
         _box(dataset, "b2", "v1", DOG_PX, "dog")
         model = SMALL if source_type == "model" else None
-        _person_masks(
+        _persons_mask(
             dataset, "m1", "v1", car, CAR_PX, source_type=source_type, review_status=review_status, model=model
         )
 
         _process(scene, ["v1"])
 
-        assert [request.boxes for request in scene.inference.calls] == [[list(DOG_PX)]]
-
-    def test_an_image_whose_every_object_a_person_outlined_is_skipped_without_a_call(self, scene: _Scene) -> None:
-        dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX)
-        _person_masks(dataset, "m1", "v1", car, CAR_PX)
-
-        _, outcome = _process(scene, ["v1"])
-
-        assert scene.inference.calls == []
-        assert outcome.skipped == 1
-
-    def test_another_models_pending_mask_holds_nothing_back(self, scene: _Scene) -> None:
-        dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX)
-        _person_masks(dataset, "m1", "v1", car, CAR_PX, source_type="model", review_status="pending", model=SMALL)
-
-        _process(scene, ["v1"])
-
-        assert len(scene.inference.calls) == 1
+        assert [request.boxes for request in scene.inference.calls] == [[list(CAR_PX), list(DOG_PX)]]
 
 
 class TestOutcomes:
@@ -591,7 +578,7 @@ class TestOutcomes:
         result, outcome = _process(two_cars, ["v1"])
 
         assert outcome.produced == 1
-        assert [mask["box_id"] for mask in result["media"][0]["masks"]] == ["b2"]
+        assert list(result["media"][0]["masks"]) == ["b2"]
 
     def test_an_image_whose_size_cannot_be_known_is_quarantined_without_a_call(
         self, two_cars: _Scene, tmp_path: Path
@@ -731,202 +718,150 @@ class TestAgainstRealLance:
                 TINY,
                 CHECKPOINTS[TINY],
             )
-            assert metadata["params"] == {"model": TINY, "media": ["image"], "overlap_threshold": 0.5}
+            assert metadata["params"] == {"model": TINY, "media": ["image"]}
 
-    def test_the_dataset_gains_its_masks_table_as_the_application_sees_it(self, scene: _Scene) -> None:
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        assert json.loads((scene.path / "info.json").read_text())["mask"] is None
+    @pytest.mark.parametrize(
+        ("first", "then"),
+        [
+            ({"b2": CAR_PX}, {"b1": DOG_PX, "b2": CAR_PX}),
+            ({"b1": DOG_PX, "b2": CAR_PX}, {"b2": CAR_PX}),
+            # Past the image's edge, a box prompts nothing.
+            ({"b1": (210, 10, 250, 50), "b2": CAR_PX}, {"b1": CAR_PX, "b2": DOG_PX}),
+        ],
+        ids=["a box drawn", "a box deleted with its object", "boxes moved"],
+    )
+    def test_a_chunk_run_again_leaves_one_mask_per_box_and_a_review_as_it_is(
+        self, scene: _Scene, first: dict[str, Any], then: dict[str, Any]
+    ) -> None:
+        """Its worker died after it wrote. Before another ran it again, a person accepted a mask, and changed
+        which boxes prompt one."""
+        for box_id, corners in first.items():
+            _box(scene.as_a_person(), box_id, "v1", corners, in_pixels=True)
+        _run(scene)
+        person = scene.as_a_person()
+        masks = {mask.entity_id: mask for mask in person.get_data("masks")}
+        person.update_data("masks", [masks["e-b2"].model_copy(update={"review_status": "accepted"})])
+        for box_id, corners in then.items():
+            _box(person, box_id, "v1", corners, in_pixels=True)
+        for box_id in first.keys() - then.keys():
+            # As the interface deletes an object: with every annotation that names it.
+            person.delete_data("masks", [masks[f"e-{box_id}"].id])
+            person.delete_data("bboxes", [box_id])
+            person.delete_data("entities", [f"e-{box_id}"])
+        reviewed = rows_of(scene.path)
 
         _run(scene)
 
-        opened = scene.as_a_person()
-        assert opened.info.mask is not None and issubclass(opened.info.mask, CompressedRLE)
-        assert json.loads((scene.path / "info.json").read_text())["mask"] is not None
-        assert len(opened.get_data("masks", limit=None)) == 1
+        assert reviewed <= rows_of(scene.path)
+        assert sorted(mask.entity_id for mask in _masks(scene)) == [f"e-{box_id}" for box_id in then]
 
-    def test_a_rerun_doubles_nothing_and_keeps_the_identifiers(self, scene: _Scene) -> None:
-        dataset = scene.as_a_person()
-        _box(dataset, "b1", "v1", CAR_PX)
-        _box(dataset, "b2", "v1", DOG_PX, "dog")
+    def test_two_boxes_of_one_object_each_get_their_mask(self, scene: _Scene) -> None:
+        """An object seen in two parts, the second one drawn before the chunk ran again."""
+        car = _box(scene.as_a_person(), "b2", "v1", CAR_PX)
         _run(scene)
-        first = sorted((mask.id, mask.entity_id, mask.counts) for mask in _masks(scene))
+        _box(scene.as_a_person(), "b1", "v1", DOG_PX, entity_id=car)
 
-        _run(scene, "job-2")
+        _run(scene)
 
-        assert sorted((mask.id, mask.entity_id, mask.counts) for mask in _masks(scene)) == first
+        assert sorted((mask.entity_id, _bounds(mask)) for mask in _masks(scene)) == [
+            (car, list(CAR_PX)),
+            (car, list(DOG_PX)),
+        ]
 
-    def test_a_second_model_adds_one_mask_per_object(self, scene: _Scene) -> None:
+    @pytest.mark.parametrize("model", [TINY, SMALL], ids=["the same model", "another model"])
+    def test_a_later_job_adds_a_mask_per_object_and_changes_nothing(self, scene: _Scene, model: str) -> None:
         dataset = scene.as_a_person()
         car = _box(dataset, "b1", "v1", CAR_PX)
         dog = _box(dataset, "b2", "v1", DOG_PX, "dog")
         _run(scene)
+        before = rows_of(scene.path)
 
-        _run(scene, "job-2", model=SMALL)
+        _run(scene, "job-2", model=model)
 
-        assert _summary(scene) == [
-            (car, SMALL, "pending", "model"),
-            (car, TINY, "pending", "model"),
-            (dog, SMALL, "pending", "model"),
-            (dog, TINY, "pending", "model"),
-        ]
-
-    @pytest.mark.parametrize(
-        ("source_type", "review_status"),
-        [("human", ""), ("model", "accepted")],
-    )
-    def test_an_object_a_person_outlined_gets_no_mask_from_any_model(
-        self, scene: _Scene, source_type: str, review_status: str
-    ) -> None:
-        dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX)
-        model = TINY if source_type == "model" else None
-        _person_masks(
-            dataset, "m1", "v1", car, CAR_PX, source_type=source_type, review_status=review_status, model=model
+        assert before <= rows_of(scene.path)
+        assert _summary(scene) == sorted(
+            (entity_id, found_by, "pending", "model") for entity_id in (car, dog) for found_by in (TINY, model)
         )
-        before = Dataset(scene.path).get_data("masks", ids=["m1"])[0].model_dump(exclude={"created_at", "updated_at"})
-
-        _run(scene)
-        _run(scene, "job-2", model=SMALL)
-
-        assert [mask.id for mask in _masks(scene)] == ["m1"]
-        assert _masks(scene)[0].model_dump(exclude={"created_at", "updated_at"}) == before
 
     @pytest.mark.parametrize(
-        ("persons_class", "written"),
-        [("car", False), ("", False), ("CAR", False), ("dog", True)],
-        ids=["same class", "no class stands for any", "class case aside", "another class"],
+        ("source_type", "review_status"), [("human", ""), ("model", "accepted")], ids=["drawn", "accepted"]
     )
-    def test_a_persons_mask_on_another_object_holds_back_a_mask_of_its_class(
-        self, scene: _Scene, persons_class: str, written: bool
+    @pytest.mark.parametrize("on_the_same_object", [True, False], ids=["its object", "another object"])
+    def test_a_mask_over_a_persons_is_written(
+        self, scene: _Scene, on_the_same_object: bool, source_type: str, review_status: str
     ) -> None:
-        """A person outlined the car without drawing its box; the model's car over it would say
-        again what they said."""
+        """At the very same place: the person compares the two, and chooses."""
         dataset = scene.as_a_person()
         car = _box(dataset, "b1", "v1", CAR_PX)
-        dataset.add_data("entities", [_entity(dataset, id="outlined", record_id="r1", category=persons_class)])
-        _person_masks(dataset, "m1", "v1", "outlined", CAR_PX)
+        outlined = car
+        if not on_the_same_object:
+            outlined = "outlined"
+            dataset.add_data("entities", [_entity(dataset, id=outlined, record_id="r1", category="car")])
+        model = SMALL if source_type == "model" else None
+        _persons_mask(
+            dataset, "m1", "v1", outlined, CAR_PX, source_type=source_type, review_status=review_status, model=model
+        )
+        before = rows_of(scene.path)
 
         _run(scene)
 
-        assert (car in {mask.entity_id for mask in _masks(scene)}) is written
+        assert before <= rows_of(scene.path)
+        assert sorted((mask.entity_id, _model_of(mask)) for mask in _masks(scene)) == sorted(
+            [(outlined, model or ""), (car, TINY)]
+        )
 
-    def test_below_the_threshold_it_is_written(self, scene: _Scene) -> None:
+    @pytest.mark.parametrize(
+        ("change", "outlined"),
+        [
+            ("box moved", ["e-b1", "e-b2"]),
+            ("box deleted", ["e-b1", "e-b2"]),
+            ("box given another object", ["e-b1", "e-b2"]),
+            ("object outlined", ["e-b1", "e-b2", "e-b2"]),
+            ("object deleted", ["e-b1"]),
+        ],
+    )
+    def test_only_an_object_deleted_while_the_model_ran_gets_no_mask(
+        self, scene: _Scene, change: str, outlined: list[str]
+    ) -> None:
+        """`process` runs outside the write lock. What changes meanwhile keeps no mask out, though `write`
+        could see it: only an object that is gone does, deleted through the application, since the mask
+        would name nothing. The other masks of the chunk are written all the same."""
         dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX)
-        dataset.add_data("entities", [_entity(dataset, id="outlined", record_id="r1", category="car")])
-        # The person's outline covers the box's left half: an overlap of one half.
-        _person_masks(dataset, "m1", "v1", "outlined", (20, 10, 40, 50))
-
-        _run(scene, overlap_threshold=0.6)
-
-        assert car in {mask.entity_id for mask in _masks(scene)}
-
-    @pytest.mark.parametrize("change", ["moved", "deleted", "reassigned", "object deleted"])
-    def test_a_box_changed_while_the_model_ran_gets_no_mask(self, scene: _Scene, change: str) -> None:
-        """`process` runs outside the write lock. A detection rerun in this worker meanwhile, or a
-        delete, leaves the answer about a box that no longer says the same."""
-        dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX)
+        _box(dataset, "b1", "v1", CAR_PX)
         dog = _box(dataset, "b2", "v1", DOG_PX, "dog", source_type="model", review_status="pending")
         params = _params(scene)
-        (chunk,) = list(scene.kind.plan(scene.reader(fresh=True), params))
-        scene.kind.prepare(scene.writer(params), params)
+        (chunk,) = scene.plan(params)
         result = scene.kind.process(scene.reader(), chunk.payload, params)
 
-        worker = scene.as_the_worker()
-        (box,) = worker.get_data("bboxes", ids=["b2"])
-        if change == "moved":
-            worker.update_data("bboxes", [box.model_copy(update={"coords": [0.0, 0.0, 0.2, 0.2]})])
-        elif change == "deleted":
-            worker.delete_data("bboxes", ["b2"])
-        elif change == "reassigned":
-            worker.add_data("entities", [_entity(worker, id="other", record_id="r1", category="cat")])
-            worker.update_data("bboxes", [box.model_copy(update={"entity_id": "other"})])
+        changed = scene.as_a_person() if change == "object deleted" else scene.as_the_worker()
+        (box,) = changed.get_data("bboxes", ids=["b2"])
+        if change == "box moved":
+            changed.update_data("bboxes", [box.model_copy(update={"coords": [0.0, 0.0, 0.2, 0.2]})])
+        elif change == "box deleted":
+            changed.delete_data("bboxes", ["b2"])
+        elif change == "box given another object":
+            changed.add_data("entities", [_entity(changed, id="other", record_id="r1", category="cat")])
+            changed.update_data("bboxes", [box.model_copy(update={"entity_id": "other"})])
+        elif change == "object outlined":
+            _persons_mask(changed, "m1", "v1", dog, DOG_PX)
         else:
-            worker.delete_data("entities", [dog])
+            changed.delete_data("entities", [dog])
         scene.kind.write(scene.writer(params), result, chunk.payload, params)
 
-        assert [mask.entity_id for mask in _masks(scene)] == [car]
+        assert sorted(mask.entity_id for mask in _masks(scene)) == outlined
 
-    def test_an_object_outlined_while_the_model_ran_gets_no_mask(self, scene: _Scene) -> None:
-        dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX)
-        params = _params(scene)
-        (chunk,) = list(scene.kind.plan(scene.reader(fresh=True), params))
-        scene.kind.prepare(scene.writer(params), params)
-        result = scene.kind.process(scene.reader(), chunk.payload, params)
-
-        # The person outlined only part of the car: by the overlap alone, the model's would pass.
-        _person_masks(scene.as_the_worker(), "m1", "v1", car, CAR_CORNER_PX)
-        scene.kind.write(scene.writer(params), result, chunk.payload, params)
-
-        assert [mask.id for mask in _masks(scene)] == ["m1"]
-
-    def test_an_image_whose_only_box_was_deleted_loses_its_pending_mask(self, scene: _Scene) -> None:
-        """A reject is the box's delete. Its image is skipped on the rerun — nothing left to ask —
-        and replaced with no mask: left, the mask would outline what the person said is not there."""
+    def test_an_image_whose_only_box_was_deleted_keeps_its_mask(self, scene: _Scene) -> None:
+        """Nothing is left to ask about it: a later job skips it, and has nothing to say of the mask an
+        earlier one proposed."""
         car = _box(scene.as_a_person(), "b1", "v1", CAR_PX, source_type="model", review_status="pending")
         _box(scene.as_a_person(), "b2", "v2", CAR_PX)
         _run(scene)
-        assert car in {mask.entity_id for mask in _masks(scene)}
         scene.as_a_person().delete_data("bboxes", ["b1"])
 
         (outcome,) = _run(scene, "job-2")
 
         assert outcome.skipped == 1
-        assert [mask.entity_id for mask in _masks(scene)] == ["e-b2"]
-
-    def test_a_worker_whose_dataset_predates_the_table_writes_into_it(self, scene: _Scene) -> None:
-        """Planning and preparation ran in one worker; the chunk runs in another, which opened the
-        dataset before the table existed and still holds its metadata without it."""
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        opened_before = Dataset(scene.path)
-        params = _params(scene)
-        (chunk,) = list(scene.kind.plan(scene.reader(fresh=True), params))
-        scene.kind.prepare(scene.writer(params), params)
-        runner._open_datasets[(scene.library, DATASET_ID)] = opened_before
-        assert "masks" not in opened_before.info.tables
-
-        result = scene.kind.process(scene.reader(), chunk.payload, params)
-        scene.kind.write(scene.writer(params), result, chunk.payload, params)
-
-        assert [mask.entity_id for mask in _masks(scene)] == ["e-b1"]
-
-    def test_preparing_gives_the_dataset_its_masks_table_once(self, scene: _Scene) -> None:
-        params = _params(scene)
-
-        scene.kind.prepare(scene.writer(params), params)
-        info = (scene.path / "info.json").read_text()
-        scene.kind.prepare(scene.writer(params), params)
-
-        assert "masks" in Dataset(scene.path).info.tables
-        assert (scene.path / "info.json").read_text() == info
-
-    def test_replacing_the_previous_masks_clears_the_pending_ones_of_every_model_and_nothing_else(
-        self, scene: _Scene
-    ) -> None:
-        dataset = scene.as_a_person()
-        car = _box(dataset, "b1", "v1", CAR_PX, source_type="model", review_status="pending")
-        _box(dataset, "b2", "v1", DOG_PX, "dog")
-        _run(scene)
-        _run(scene, "job-2", model=SMALL)
-        person = scene.as_a_person()
-        (accepted,) = [
-            mask for mask in person.get_data("masks", limit=None) if mask.entity_id == car and _model_of(mask) == TINY
-        ]
-        person.update_data("masks", [accepted.model_copy(update={"review_status": "accepted"})])
-        boxes = sorted(box.model_dump_json() for box in Dataset(scene.path).get_data("bboxes", limit=None))
-        entities = sorted(entity.model_dump_json() for entity in Dataset(scene.path).get_data("entities", limit=None))
-        params = _params(scene, replace_previous=True)
-
-        scene.plan(params, "job-3")
-
-        assert [(mask.id, mask.review_status) for mask in _masks(scene)] == [(accepted.id, "accepted")]
-        assert sorted(box.model_dump_json() for box in Dataset(scene.path).get_data("bboxes", limit=None)) == boxes
-        assert (
-            sorted(entity.model_dump_json() for entity in Dataset(scene.path).get_data("entities", limit=None))
-            == entities
-        )
+        assert sorted(mask.entity_id for mask in _masks(scene)) == sorted([car, "e-b2", "e-b2"])
 
 
 # What the real server answered, captured on 2026-10-08 from upstream pixano-inference: its

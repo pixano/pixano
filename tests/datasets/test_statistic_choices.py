@@ -270,7 +270,6 @@ class TestDefaultStatistics:
     def test_those_computed_are_no_longer_to_compute(self, tmp_path: Path) -> None:
         dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
         objects = default_statistics(dataset)[0]
-        dataset.ensure_statistic_columns(StatisticLevel.RECORD, {objects.name: "int"})
         dataset.record_computed_statistics(
             [ComputedStatistic(definition=objects, job_id="j", computed_at=COMPUTED_AT)]
         )
@@ -294,7 +293,6 @@ class TestDefaultStatistics:
     def test_the_label_the_dataset_gave_one_stays(self, tmp_path: Path) -> None:
         dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
         objects = default_statistics(dataset)[0].model_copy(update={"label": "Animals"})
-        dataset.ensure_statistic_columns(StatisticLevel.RECORD, {objects.name: "int"})
         dataset.record_computed_statistics(
             [ComputedStatistic(definition=objects, job_id="j", computed_at=COMPUTED_AT)]
         )

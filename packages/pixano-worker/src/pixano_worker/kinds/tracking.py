@@ -20,14 +20,12 @@ sent by windows, each one call short enough for the inference's limit; a window 
 previous one's last frame, prompted with the mask the model gave there, which carries each object
 from one window to the next. Between two windows the chunk says how far it got, and stops if its
 job was cancelled. Nothing is written before the video's end: an interrupted video is tracked
-again from its start, and its rows, keyed by video and object, replace rather than double those of
-the attempt before.
+again from its start, and none of it is written twice.
 
-A person's work is never contradicted: a frame on which the object holds a mask someone drew or
-accepted gets no model mask, one where it holds such a box no model box, and the keyframe's
-annotation stays as it is. A track from a later frame replaces what the model proposed after that
-frame only — and on it, when a person's annotation there prompts the track: what an earlier track
-proposed before it stays.
+Everything the model answers on the frames it follows an object to is written, beside what those frames
+hold already: a person's mask or box, or an earlier track's. A track started again from a later frame,
+where a person corrected a drift, adds its own masks or boxes, and its own tracklet. A person compares
+the tracks and chooses, or merges them; a job never does.
 """
 
 import logging
@@ -50,8 +48,17 @@ from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.utils.python import to_sql_list
 
 from ..reader import PAGE_SIZE, JobReader, MediaType
-from ..writer import ENTITY_TABLE, MODEL_SOURCE, Coverage, JobWriter, ModelIdentity, is_a_persons_work
-from .base import MODEL_TASK_MARKER, Chunk, JobKind, JobParams, Outcome, QuarantinedItem, TransientError
+from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity, is_a_persons_work
+from .base import (
+    MODEL_TASK_MARKER,
+    Chunk,
+    JobKind,
+    JobParams,
+    Outcome,
+    QuarantinedItem,
+    TransientError,
+    require_tables,
+)
 from .boxes import BOX_FORMAT
 from .inference import REFUSED_BY_THE_SERVER, InferenceServer, chunk_media, classify, quarantined_item, refusal_detail
 from .masks import is_empty, is_readable, normalized_bounds, pixel_prompt
@@ -69,22 +76,21 @@ MASK_TABLE = canonical_table_name_for_slot(MASK_SLOT)
 BBOX_SLOT = "bbox"
 BBOX_TABLE = canonical_table_name_for_slot(BBOX_SLOT)
 TRACKLET_SLOT = "tracklet"
+TRACKLET_TABLE = canonical_table_name_for_slot(TRACKLET_SLOT)
 
 #: What the job proposes on each frame it follows an object to: the object's mask, the box around
 #: that mask, or both.
 Output = Literal["masks", "boxes", "both"]
 #: Masks, all the job proposed before it could propose boxes: a job that does not ask proposes the same.
 DEFAULT_OUTPUT: Output = "masks"
-#: The tables each output writes into, by their slot.
-OUTPUT_SLOTS: dict[str, tuple[str, ...]] = {
-    "masks": (MASK_SLOT,),
-    "boxes": (BBOX_SLOT,),
-    "both": (MASK_SLOT, BBOX_SLOT),
+#: The tables each output writes into, by their slot, beside the tracklets'.
+OUTPUT_TABLES: dict[str, dict[str, str]] = {
+    "masks": {MASK_SLOT: MASK_TABLE},
+    "boxes": {BBOX_SLOT: BBOX_TABLE},
+    "both": {MASK_SLOT: MASK_TABLE, BBOX_SLOT: BBOX_TABLE},
 }
 #: Where a chunk's result holds an object's proposals for each table, by its slot.
 RESULT_FIELDS = {MASK_SLOT: "masks", BBOX_SLOT: "boxes"}
-#: The table of each slot the job proposes into.
-TABLE_OF_SLOT = {MASK_SLOT: MASK_TABLE, BBOX_SLOT: BBOX_TABLE}
 
 # Frames per call for one object. SAM 2.1 tiny's video predictor takes 15 to 29 s a frame through
 # the compose's inference on CPU, as the machine is loaded (2 CPUs, measured 2026-11-05 and 06):
@@ -185,8 +191,6 @@ class _Object:
     keyframe: int
     position: int
     prompt: TrackingPrompts | None = None
-    # The prompt is a person's annotation: what the model proposed on the keyframe gives way to it.
-    prompted_by_a_person: bool = False
     masks: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -212,23 +216,13 @@ class TrackingKind(JobKind[TrackingParams]):
         """The model's name, and the checkpoint the server loaded under it."""
         return self.server.model_identity(params.model)
 
-    def prepare(self, writer: JobWriter, params: TrackingParams) -> None:
-        """Give the dataset the tables of what the job writes, and of tracklets, where it has none.
-
-        A video annotated with boxes only has no table of masks: one is added only when masks are
-        asked for.
-        """
-        for slot in OUTPUT_SLOTS[params.output]:
-            writer.ensure_table(slot)
-        writer.ensure_table(TRACKLET_SLOT)
-
     def plan(self, reader: JobReader, params: TrackingParams) -> Iterable[Chunk]:
         """A chunk per video holding an object to track, from the earliest keyframe of its objects.
 
         Raises:
-            ValueError: Videos cannot be processed, the dataset has no frames or objects, an object
-                named cannot be tracked, nothing is left to track, or the inference serves no such
-                model.
+            ValueError: Videos cannot be processed, the dataset has no frames or objects, or lacks a
+                table the job writes into, an object named cannot be tracked, nothing is left to
+                track, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
         tables = reader.dataset.info.tables
@@ -236,6 +230,7 @@ class TrackingKind(JobKind[TrackingParams]):
             raise ValueError(NOT_A_VIDEO_DATASET)
         if ENTITY_TABLE not in tables:
             raise ValueError(NOTHING_TO_TRACK)
+        require_tables(reader, TRACKLET_TABLE, *OUTPUT_TABLES[params.output].values())
         self.server.require_served(params.model, TRACKING_CAPABILITY)
         keyframes = _named_keyframes(reader, params.objects) if params.objects else _persons_keyframes(reader)
         if not keyframes:
@@ -299,8 +294,6 @@ class TrackingKind(JobKind[TrackingParams]):
             "view": view,
             "first_frame_id": frames[0].id if frames else "",
             "objects": [],
-            # Every frame of the video, earlier ones included: a tracklet may span what an earlier
-            # track proposed before this one's keyframe.
             "frames": {
                 frame.frame_index: {"id": frame.id, "timestamp": float(getattr(frame, "timestamp", 0.0) or 0.0)}
                 for frame in frames
@@ -320,12 +313,10 @@ class TrackingKind(JobKind[TrackingParams]):
                 quarantined_item(result["first_frame_id"], refusal.reason, record_id, view=view, **refusal.detail)
             )
             return result
-        slots = OUTPUT_SLOTS[params.output]
+        slots = OUTPUT_TABLES[params.output]
         result["objects"] = [
             {
                 "entity_id": target.entity_id,
-                "keyframe": target.keyframe,
-                "prompted_by_a_person": target.prompted_by_a_person,
                 "masks": (
                     [{"frame_index": index, **mask} for index, mask in sorted(target.masks.items())]
                     if MASK_SLOT in slots
@@ -354,56 +345,16 @@ class TrackingKind(JobKind[TrackingParams]):
     ) -> None:
         """Write each object's masks, the boxes around them, or both, with the tracklet spanning them.
 
-        Read again first, as `process` ran outside this worker's write lock of the dataset — through
-        this worker's dataset, which sees what this worker wrote, not what a person saved meanwhile
-        (backend-processing §18): an object deleted gets nothing, and its model rows go; a frame on
-        which a person drew or accepted the object's mask gets no model mask, one on which they drew
-        or accepted its box no model box. Only the model's rows after the keyframe are replaced — the
-        keyframe's too when a person's annotation prompted the track, a correction of what the model
-        proposed there —, in the tables this run writes into: a run asked for boxes leaves the masks
-        an earlier run proposed, and the other way round — but an object deleted loses the model's
-        masks and boxes alike. The tracklet spans every mask that names it, those an earlier track
-        proposed before the keyframe and those a person accepted included, and every box this kind
-        wrote that names it.
+        Beside what the video holds, on every frame the object was followed to. The tracklet is this
+        job's own, and spans what this job wrote: what an earlier track proposed has its own.
         """
         started = time.perf_counter()
-        tables = {slot: writer.ensure_table(slot) for slot in OUTPUT_SLOTS[params.output]}
-        tracklets_table = writer.ensure_table(TRACKLET_SLOT)
+        tables = OUTPUT_TABLES[params.output]
         schemas = {slot: writer.table_schema(table) for slot, table in tables.items()}
-        tracklet_schema = writer.table_schema(tracklets_table)
-        # The tables of masks and boxes the dataset holds, whatever this run writes: an earlier run's
-        # rows of the other output name the object's tracklet too.
-        held_slots = [slot for slot, table in TABLE_OF_SLOT.items() if table in writer.dataset.info.tables]
-        # What names a tracklet, by table: every mask, as before boxes; a box only as this kind wrote
-        # it. A person's box joined to the model's tracklet is left out, as a job asked for masks
-        # always left it: counted, it would change what such a job writes.
-        naming = {
-            MASK_TABLE: "",
-            BBOX_TABLE: f" AND source_name IN {to_sql_list([self.name])}",
-        }
+        tracklet_schema = writer.table_schema(TRACKLET_TABLE)
         provenance = writer.provenance()
         record_id, view, first_frame_id = result["record_id"], result["view"], result["first_frame_id"]
-        frames = {int(index): frame for index, frame in result["frames"].items()}
-        entity_ids = [target["entity_id"] for target in result["objects"]]
-        present = (
-            {row.id for row in writer.read(ENTITY_TABLE, f"id IN {to_sql_list(entity_ids)}")} if entity_ids else set()
-        )
-        frame_ids = {frame["id"] for frame in frames.values()}
-        held = {slot: _persons_frames(writer.read, table, entity_ids, frame_ids) for slot, table in tables.items()}
-        set_aside = result.get("set_aside", 0)
-
-        def tracklet(entity_id: str, first: int, last: int) -> Any:
-            return tracklet_schema(
-                id="",
-                record_id=record_id,
-                view_id=first_frame_id,
-                entity_id=entity_id,
-                start_timestep=first,
-                end_timestep=last,
-                start_timestamp=frames[first]["timestamp"] if first in frames else 0.0,
-                end_timestamp=frames[last]["timestamp"] if last in frames else 0.0,
-                **provenance,
-            )
+        frames = result["frames"]
 
         def annotation(slot: str, entity_id: str, tracklet_id: str, proposal: dict[str, Any]) -> Any:
             shape = (
@@ -425,48 +376,31 @@ class TrackingKind(JobKind[TrackingParams]):
 
         written = dict.fromkeys(tables, 0)
         for target in result["objects"]:
-            entity_id, keyframe = target["entity_id"], target["keyframe"]
-            key = f"{record_id}:{view}:{entity_id}"
-            tracklet_key = _keyed(key, TRACKLET_SLOT)
-            if entity_id not in present:
-                # Gone, whatever this run proposes: nothing will track it again to clean what is left.
-                writer.replace(tracklets_table, tracklet_key, [])
-                for slot in held_slots:
-                    writer.replace(TABLE_OF_SLOT[slot], _keyed(key, slot), [])
+            entity_id = target["entity_id"]
+            proposals = {slot: target[RESULT_FIELDS[slot]] for slot in tables}
+            followed_to = [proposal["frame_index"] for found in proposals.values() for proposal in found]
+            if not followed_to:
                 continue
-            kept = {
-                slot: [
-                    proposal
-                    for proposal in target[RESULT_FIELDS[slot]]
-                    if proposal["frame_index"] in frames and proposal["frame_index"] not in held[slot][entity_id]
-                ]
-                for slot in tables
-            }
-            # Written first, so that the rows name it; its span is set once every row naming it is known.
-            last_new = max(
-                (proposal["frame_index"] for proposals in kept.values() for proposal in proposals), default=keyframe
+            first, last = min(followed_to), max(followed_to)
+            key = f"{record_id}:{view}:{entity_id}"
+            tracklet = tracklet_schema(
+                id="",
+                record_id=record_id,
+                view_id=first_frame_id,
+                entity_id=entity_id,
+                start_timestep=first,
+                end_timestep=last,
+                start_timestamp=frames[first]["timestamp"],
+                end_timestamp=frames[last]["timestamp"],
+                **provenance,
             )
-            [tracklet_id] = writer.replace(tracklets_table, tracklet_key, [tracklet(entity_id, keyframe, last_new)])
-            replaced = _from(keyframe) if target["prompted_by_a_person"] else _after(keyframe)
+            # Written first: the masks and boxes name it.
+            writer.add(TRACKLET_TABLE, _keyed(key, TRACKLET_SLOT), [tracklet])
             for slot, table in tables.items():
-                rows = [annotation(slot, entity_id, tracklet_id, proposal) for proposal in kept[slot]]
-                written[slot] += len(writer.replace(table, _keyed(key, slot), rows, covers=replaced))
-            named = sorted(
-                int(row.frame_index)
-                for slot in held_slots
-                for row in writer.read(
-                    TABLE_OF_SLOT[slot],
-                    f"entity_id IN {to_sql_list([entity_id])} AND tracklet_id IN {to_sql_list([tracklet_id])}"
-                    f"{naming[TABLE_OF_SLOT[slot]]}",
-                )
-            )
-            if not named:
-                writer.replace(tracklets_table, tracklet_key, [])
-            elif (min(keyframe, named[0]), named[-1]) != (keyframe, last_new):
-                # The same rank, so the same identifier: the rows still name it.
-                writer.replace(
-                    tracklets_table, tracklet_key, [tracklet(entity_id, min(keyframe, named[0]), named[-1])]
-                )
+                rows = [annotation(slot, entity_id, tracklet.id, proposal) for proposal in proposals[slot]]
+                # Ranked by frame: when the chunk runs again, the model may find the object on others.
+                ranks = [row.frame_index for row in rows]
+                written[slot] += len(writer.add(table, _keyed(key, slot), rows, ranks=ranks))
         phases = result.get("phases_s", {})
         log.info(
             "job %s: phases read %.3f s, inference %.3f s, write %.3f s "
@@ -479,7 +413,7 @@ class TrackingKind(JobKind[TrackingParams]):
             written.get(MASK_SLOT, 0),
             written.get(BBOX_SLOT, 0),
             len(result["objects"]),
-            set_aside,
+            result.get("set_aside", 0),
         )
 
     def _track(
@@ -546,8 +480,9 @@ class TrackingKind(JobKind[TrackingParams]):
                     grid = [int(getattr(frame, "height", 0) or 0), int(getattr(frame, "width", 0) or 0)]
                     for answer in tracked.objects:
                         target = by_track.get(answer.track_id)
-                        # Its keyframe holds the person's annotation; the window's first frame, a
-                        # carried object's mask from the window before.
+                        # An object is followed from its keyframe, not to it: the answer there gives
+                        # its prompt back. A window's first frame has a carried object's mask already,
+                        # from the window before.
                         if target is None or at <= target.position or answer.mask is None:
                             continue
                         if target.entity_id in carried and at == position:
@@ -601,10 +536,9 @@ def _of_video(record_id: str, view: str) -> str:
 def _keyed(key: str, slot: str) -> str:
     """The key of an object's rows in a table: its own for the masks, the table's slot added for the others.
 
-    A key's rows are numbered from zero in every table: keyed alike, the object's tracklet and its
-    first box would share their identifier with its first mask, and the interface finds an
-    annotation by its identifier, whatever its table. The masks keep the object's key, under which
-    every run wrote them before the job could propose boxes, and which a rerun replaces.
+    A key's rows take the same ranks in every table: keyed alike, an object's box on a frame would share
+    its identifier with its mask there, and the interface finds an annotation by its identifier,
+    whatever its table.
     """
     return key if slot == MASK_SLOT else f"{key}:{slot}"
 
@@ -619,16 +553,6 @@ def _boxes_around(masks: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
         left, top, right, bottom = corners
         boxes.append({"frame_index": index, "coords": [left, top, right - left, bottom - top]})
     return boxes
-
-
-def _after(keyframe: int) -> Coverage:
-    """The model's earlier masks or boxes a track from this keyframe replaces: those after it."""
-    return lambda row, _: int(row.frame_index) > keyframe
-
-
-def _from(keyframe: int) -> Coverage:
-    """The model's earlier masks or boxes a track a person prompted replaces: those after it, and the one on it."""
-    return lambda row, _: int(row.frame_index) >= keyframe
 
 
 def _call(
@@ -665,9 +589,10 @@ def _call(
 def _prompt(reader: JobReader, frames: Sequence[Any], objects: dict[str, _Object]) -> None:
     """Give each object the prompt its keyframe holds: a person's annotation first, a mask before a box.
 
-    A person's box drawn over what the model proposed on that frame — a drift corrected — prompts the
-    track, not the model's mask. An annotation is on the video when its `view_id` is one of the
-    video's frames, as planning reads it.
+    A person's box drawn over what a model proposed on that frame — a drift corrected — prompts the
+    track, not the model's mask. Of several models' annotations there, the same one prompts a video
+    tracked again. An annotation is on the video when its `view_id` is one of the video's frames, as
+    planning reads it.
     """
     if not objects:
         return
@@ -691,11 +616,11 @@ def _prompt(reader: JobReader, frames: Sequence[Any], objects: dict[str, _Object
             if row.entity_id == target.entity_id and int(row.frame_index) == target.keyframe
         ]
         for is_box, row in sorted(
-            on_keyframe, key=lambda candidate: (not is_a_persons_work(candidate[1]), candidate[0])
+            on_keyframe, key=lambda candidate: (not is_a_persons_work(candidate[1]), candidate[0], candidate[1].id)
         ):
             prompt = _box_prompt(reader, frame, row) if is_box else _mask_prompt(row)
             if prompt is not None:
-                target.prompt, target.prompted_by_a_person = prompt, is_a_persons_work(row)
+                target.prompt = prompt
                 break
 
 
@@ -791,23 +716,6 @@ def _video_names(reader: JobReader, view_ids: Sequence[str]) -> dict[str, str]:
         for frame in reader.rows(FRAME_TABLE, view_ids[offset : offset + PAGE_SIZE]):
             names[frame.id] = frame.logical_name
     return names
-
-
-def _persons_frames(
-    read: Any, table: str, entity_ids: Sequence[str], frame_ids: set[str]
-) -> defaultdict[str, set[int]]:
-    """The frames of the video on which a person drew or accepted each object's annotation in this table.
-
-    No model annotation goes there in the same table: no model mask where a person's mask is, no
-    model box where a person's box is.
-    """
-    held: defaultdict[str, set[int]] = defaultdict(set)
-    if not entity_ids:
-        return held
-    for annotation in read(table, f"entity_id IN {to_sql_list(list(entity_ids))} AND {PERSONS_WORK}"):
-        if is_a_persons_work(annotation) and annotation.view_id in frame_ids:
-            held[annotation.entity_id].add(int(annotation.frame_index))
-    return held
 
 
 def _text(counts: bytes | str) -> str:

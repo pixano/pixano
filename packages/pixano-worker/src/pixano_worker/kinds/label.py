@@ -22,7 +22,7 @@ from pixano.schemas.annotations.classification import Classification
 
 from ..reader import JobReader
 from ..writer import JobWriter
-from .base import Chunk, JobKind, JobParams
+from .base import Chunk, JobKind, JobParams, require_tables
 
 
 class LabelParams(JobParams):
@@ -54,7 +54,9 @@ class LabelKind(JobKind[LabelParams]):
     source_type = "other"
 
     def plan(self, reader: JobReader, params: LabelParams) -> Iterable[Chunk]:
-        """Split the selection into chunks. Nothing to read: the selection is given."""
+        """Split the selection into chunks. No row to read: the selection is given."""
+        if params.write_to:
+            require_tables(reader, params.write_to)
         ids = params.record_ids
         for start in range(0, len(ids), params.chunk_size):
             batch = ids[start : start + params.chunk_size]
@@ -67,8 +69,8 @@ class LabelKind(JobKind[LabelParams]):
     def write(self, writer: JobWriter, result: dict[str, Any], payload: dict[str, Any], params: LabelParams) -> None:
         """Write one classification per record.
 
-        One key per record, unlike the fake kind which uses one per chunk: relabelling a single
-        record must not depend on the splitting that processed it the first time.
+        One key per record, unlike the fake kind which uses one per chunk: the label a record gets
+        must not depend on how the selection was split.
         """
         if not params.write_to:
             return
@@ -80,4 +82,4 @@ class LabelKind(JobKind[LabelParams]):
                 confidences=[1.0],
                 **writer.provenance(),
             )
-            writer.replace(params.write_to, key=record_id, rows=[row])
+            writer.add(params.write_to, key=record_id, rows=[row])

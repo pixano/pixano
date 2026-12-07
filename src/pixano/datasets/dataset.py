@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import io
 import json
@@ -425,61 +426,29 @@ class Dataset:
             )
 
     @dataset_write
-    def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> str:
-        """Give the dataset the statistics table of a level, with a column per statistic.
+    def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> None:
+        """Add to the statistics table of a level the columns it lacks, one per statistic.
 
-        For a job computing statistics (backend-processing §22). The table is created empty the
-        first time, with its base schema, and declared in `info.json`; each column missing is added,
-        null for every row already there, typed as its statistic's values. Idempotent: what is there
-        already is left as it is, and `info.json` is not rewritten, so that a holder of the dataset is
-        not made to reopen it.
-
-        Under the write lock, `info.json` is read again when another instance changed it, and a
-        column another process added meanwhile is found rather than added twice.
+        For a job computing statistics (backend-processing §22). Each column is null for every row
+        already there, and typed as its statistic's values. Idempotent: what is there already is left as
+        it is, and a column another process added meanwhile is found rather than added twice.
 
         Args:
             level: The level of the statistics, which picks the table.
             columns: Each statistic's column, with the type of its values, `int` or `float`.
 
-        Returns:
-            The table's name.
-
         Raises:
+            DatasetAccessError: The dataset does not hold the table.
             ValueError: A column is no statistic's, holds values of another type, or is one every row
                 carries.
         """
         family = self._statistics_family(level)
-        slot = family.slot_name
         table_name = family.table_name
         self._check_statistic_columns(columns, set(family.base_schema.model_fields))
-        if table_name not in self.info.tables:
-            schema = family.base_schema
-            # The table before its declaration: a crash in between leaves an undeclared table, which
-            # the next call opens through `exist_ok`, rather than a declared table that is missing.
-            self._db_connection.create_table(name=table_name, schema=schema, exist_ok=True, embedding_functions=None)
-            setattr(self.info, slot, schema)
-            self.info.tables[table_name] = schema
-            self._patch_info_json({slot: _serialize_table_schema(schema)})
-            logger.info("Dataset %s: created the '%s' table", self.id, table_name)
-
-        schema = self.open_table(table_name).schema
-        self._check_statistic_types(table_name, schema, columns)
-        missing = {
-            column: self._STATISTIC_NULLS[value_type]
-            for column, value_type in columns.items()
-            if column not in schema.names
-        }
-        if missing:
-            try:
-                self.open_table(table_name).add_columns(missing)
-            except Exception:
-                # Another process may have added them meanwhile: only those still missing are an error.
-                self._table_handles.pop(table_name, None)
-                if set(missing) - set(self.open_table(table_name).schema.names):
-                    raise
-            finally:
-                self._table_handles.pop(table_name, None)
-        return table_name
+        self._check_statistic_types(table_name, self.open_table(table_name).schema, columns)
+        schema = self.info.tables[table_name]
+        nulls = {column: self._STATISTIC_NULLS[value_type] for column, value_type in columns.items()}
+        self._backfill_columns(lambda candidate: candidate is schema, nulls)
 
     @dataset_write
     def write_statistic_values(
@@ -620,45 +589,6 @@ class Dataset:
                 ]
             }
         )
-
-    @dataset_write
-    def ensure_annotation_table(self, slot: str) -> str:
-        """Give the dataset the annotation table of a slot it does not declare yet.
-
-        For a job that writes a kind of annotation the dataset was not built with — masks on a
-        dataset of boxes. The table is created empty, with the slot's base schema, and the slot
-        is declared in `info.json`, so the interface and the next opener see it like any other.
-        Idempotent: a slot already declared, whatever its schema, is left as it is and
-        `info.json` is not rewritten, so a holder of the dataset is not made to reopen it.
-
-        Under the write lock, `info.json` is read again when another instance changed it: a
-        table that the API created meanwhile is found, not created twice.
-
-        Args:
-            slot: The `DatasetInfo` slot of an annotation family, such as `mask`.
-
-        Returns:
-            The table's name.
-
-        Raises:
-            ValueError: The slot names no annotation family.
-        """
-        family = canonical_family_spec_for_slot(slot)
-        if family.schema_group is not SchemaGroup.ANNOTATION:
-            raise ValueError(f"Slot '{slot}' holds no annotations, so a job cannot add its table.")
-        table_name = family.table_name
-        if table_name in self.info.tables:
-            return table_name
-
-        schema = family.base_schema
-        # The table before its declaration: a crash in between leaves an undeclared table, which
-        # the next call opens through `exist_ok`, rather than a declared table that is missing.
-        self._db_connection.create_table(name=table_name, schema=schema, exist_ok=True, embedding_functions=None)
-        setattr(self.info, slot, schema)
-        self.info.tables[table_name] = schema
-        self._patch_info_json({slot: _serialize_table_schema(schema)})
-        logger.info("Dataset %s: created the '%s' table for the '%s' slot", self.id, table_name, slot)
-        return table_name
 
     def _patch_info_json(self, fields: dict[str, Any]) -> None:
         """Set top-level fields of `info.json`, leaving the rest of the document as written.
@@ -1115,6 +1045,20 @@ class Dataset:
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
         return self._db_connection.open_table(name)
+
+    def latest(self) -> Dataset:
+        """This dataset with table handles of its own, which see what other processes wrote until now.
+
+        Each table is opened at its latest version when it is first read, and stays on it. This
+        instance keeps the handles it had (:meth:`open_table`): another thread can write through it
+        while one reads through the dataset returned.
+        """
+        dataset = copy.copy(self)
+        # What this instance read of its tables, and the write another thread may be making through it.
+        dataset._table_handles = {}
+        dataset._num_rows_cache = None
+        dataset._write_depth = 0
+        return dataset
 
     @overload
     def get_data(
@@ -1582,6 +1526,13 @@ class Dataset:
         table.add(data)
         return None
 
+    def _check_row_type(self, table_name: str, data: list[LanceModel]) -> None:
+        """Refuse rows that are not all of one type, or whose fields are not the table's."""
+        if not all((isinstance(item, type(data[0])) for item in data)) or not set(
+            type(data[0]).model_fields.keys()
+        ) == set(self.info.tables[table_name].model_fields.keys()):
+            raise DatasetAccessError(f"All data must be instances of the table type {self.info.tables[table_name]}.")
+
     @dataset_write
     def add_data(
         self,
@@ -1603,12 +1554,7 @@ class Dataset:
         """
         actual_table_name = table_name
 
-        if not all((isinstance(item, type(data[0])) for item in data)) or not set(
-            type(data[0]).model_fields.keys()
-        ) == set(self.info.tables[actual_table_name].model_fields.keys()):
-            raise DatasetAccessError(
-                f"All data must be instances of the table type {self.info.tables[actual_table_name]}."
-            )
+        self._check_row_type(actual_table_name, data)
         _validate_raise_or_warn(raise_or_warn)
 
         table = self.open_table(actual_table_name)
@@ -2115,12 +2061,7 @@ class Dataset:
         """
         actual_table_name = table_name
 
-        if not all((isinstance(item, type(data[0])) for item in data)) or not set(
-            type(data[0]).model_fields.keys()
-        ) == set(self.info.tables[actual_table_name].model_fields.keys()):
-            raise DatasetAccessError(
-                f"All data must be instances of the table type {self.info.tables[actual_table_name]}."
-            )
+        self._check_row_type(actual_table_name, data)
         _validate_raise_or_warn(raise_or_warn)
 
         table = self.open_table(actual_table_name)
@@ -2168,6 +2109,47 @@ class Dataset:
                 updated_data.append(d)
 
         return updated_data, added_data
+
+    @dataset_write
+    def add_missing_data(self, table_name: str, data: list[LanceModel]) -> list[LanceModel]:
+        """Add the rows whose id a table does not hold yet, and leave every row it holds as it is.
+
+        The insert-only counterpart of :meth:`update_data`: whatever the data says of an id the table
+        holds, its row is neither updated nor deleted. Written twice, the same data adds nothing the
+        second time, and never writes over what was done to its rows since: what a job that may run a
+        chunk twice needs.
+
+        Only the rows to add are checked: a row the table holds already may name one deleted since, and
+        it is not written.
+
+        Args:
+            table_name: Table name.
+            data: Rows to add.
+
+        Returns:
+            The rows added.
+
+        Raises:
+            DatasetAccessError: The rows are not of the table's type.
+            DatasetIntegrityError: A row to add has no id or shares it with another, or names a row that
+                does not exist.
+        """
+        if not data:
+            return []
+        self._check_row_type(table_name, data)
+        stored = self._existing_ids(table_name, [row.id for row in data])
+        missing = [row for row in data if row.id not in stored]
+        if not missing:
+            # Merged all the same, they would add an empty version to the table.
+            return []
+        validate_batch(table_name, missing, known_ids={}, dataset=self)
+        table = self.open_table(table_name)
+        self._stamp_upsert_timestamps(table, missing)
+        # No clause for a row that matches: the merge inserts, and can do nothing else.
+        table.merge_insert("id").when_not_matched_insert_all().execute(self._in_table_order(table, missing))
+        if table_name == SchemaGroup.RECORD.value:
+            self._num_rows_cache = None
+        return missing
 
     @staticmethod
     def find(

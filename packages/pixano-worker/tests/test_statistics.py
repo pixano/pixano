@@ -267,6 +267,21 @@ class TestRerun:
 
         assert result["records"] == {"r1": {"bbox_count": 3}, "r2": {"bbox_count": 1}}
 
+    def test_a_dataset_imported_again_while_the_job_runs_gets_its_columns(self, library: Path, tmp_path: Path) -> None:
+        """Planning gave them to the tables of the dataset it replaced."""
+        imported_again = Path(shutil.copytree(library / DATASET_ID, tmp_path / "staging"))
+        kind, params = StatisticsKind(), _params([BOX_COUNT], chunk_size=2)
+        media = MediaResolver(str(library), str(library))
+        [chunk] = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-1", params, threading.Event())
+        shutil.rmtree(library / DATASET_ID)
+        imported_again.rename(library / DATASET_ID)
+
+        result = kind.process(runner._reader_for(library, DATASET_ID, media), chunk.payload, params)
+        kind.write(runner._writer_for(library, DATASET_ID, kind, "job-1", params), result, chunk.payload, params)
+
+        rows = _rows(library, "record_statistics")
+        assert {record: row["bbox_count"] for record, row in rows.items()} == {"r1": 3, "r2": 0}
+
     def test_an_object_deleted_between_its_measure_and_the_write_loses_its_row(self, library: Path) -> None:
         _run(library, [BOXES_PER_OBJECT])
         kind, params = StatisticsKind(), _params([BOXES_PER_OBJECT], chunk_size=2)
@@ -450,6 +465,24 @@ class TestRefused:
             "r1": 3,
             "r2": 0,
         }
+
+    @pytest.mark.parametrize(
+        ("statistic", "table", "other"),
+        [
+            (BOX_COUNT, "record_statistics", "entity_statistics"),
+            (BOXES_PER_OBJECT, "entity_statistics", "record_statistics"),
+        ],
+        ids=["per record", "per object"],
+    )
+    def test_on_a_dataset_without_the_table_of_its_level_alone(
+        self, library: Path, drop_tables: Callable[..., None], statistic: Any, table: str, other: str
+    ) -> None:
+        drop_tables(library / DATASET_ID, other)
+        _run(library, [statistic])
+
+        drop_tables(library / DATASET_ID, table)
+        with pytest.raises(ValueError, match=f"has no '{table}' table"):
+            _run(library, [statistic])
 
     def test_a_masks_area_by_name_its_geometry_not_read_yet(self, library: Path) -> None:
         with pytest.raises(ValueError, match=f"not measured yet: {MEAN_MASK_SHARE.label}"):

@@ -45,18 +45,25 @@ Failures fall into three families, and the engine handles each differently:
   it in quarantine.
 - **fatal** — any other exception. The chunk has failed, and the job with it.
 
+**A job only adds.** No kind deletes an annotation or an entity, nor writes over one, whoever made
+it, and none leaves out what its model found because of what the dataset holds: a person chooses
+among the proposals, a job never does. `write` adds them all, through `JobWriter.add`. No kind
+creates a table either, except the embeddings kind for its model's vectors: `plan` refuses a dataset
+that lacks one the job writes into (`require_tables`).
+
 `write` must be **idempotent**. Results go to LanceDB while progress goes to PostgreSQL: the
 two writes cannot share a transaction, so a worker that dies between the two will redo the
-chunk. The writer makes the replay harmless by deriving each row's identifier from the work —
-the kind, the model, the key, the rank — and never from the job: an identifier that carried
-the job would mint new rows at every submission instead of replacing the previous run's
-(`JobWriter.replace`).
+chunk. The writer makes the replay harmless: it derives the identifier of an annotation or an entity
+from the job and its work — the key, the rank —, and adds only the rows the dataset lacks. A vector or
+a statistic is written again in place, under an identifier that does not depend on the job.
 """
 
 from abc import ABC, abstractmethod
 from typing import Any, Generic, Iterable, Iterator, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
 from ..reader import JobReader
 from ..writer import JobWriter, ModelIdentity
@@ -238,8 +245,9 @@ class JobKind(ABC, Generic[ParamsT]):
 
         - **Idempotent.** Called twice, the dataset is in the same state as after once: a
           planner that died after `prepare` lets its lease expire, and the next one starts over.
-        - **Destroys nothing unless an explicit parameter asks for it.** A job launched with
-          the default parameters must never lose what the dataset holds.
+        - **Destroys nothing unless an explicit parameter asks for it**, and never an annotation
+          nor an entity, whatever the parameters: only what is computed, such as a model's vectors.
+          A job launched with the default parameters must never lose what the dataset holds.
 
         What must happen at the end of a job is `finalize`'s, not a mirror of this one.
 
@@ -330,12 +338,12 @@ class JobKind(ABC, Generic[ParamsT]):
         """Write the result, idempotently.
 
         The kind does not know how to open a dataset: it receives a writer, which is the
-        system's single point of writing, and reads through it only. A kind may read, decide,
-        then write here — which objects carry a person's work, which boxes still stand — and
-        those reads belong to the same serialisation as the write: the runner holds its
-        per-dataset write lock around the whole call. A writer role that serialises whole
-        `write` calls across workers, as the runner does within one, will need no change to a
-        single job kind (backend-processing §20).
+        system's single point of writing, and reads through it only. It writes everything
+        `process` found: the one thing the dataset decides is whether an entity a row names still
+        exists, and the writer reads it (`JobWriter.add`). What is read here belongs to the same
+        serialisation as the write: the runner holds its per-dataset write lock around the whole
+        call. A writer role that serialises whole `write` calls across workers, as the runner does
+        within one, will need no change to a single job kind (backend-processing §20).
 
         Args:
             writer: Where to write through, already bound to the dataset and the job.
@@ -365,6 +373,30 @@ class JobKind(ABC, Generic[ParamsT]):
     def validate_params(self, raw: dict[str, Any]) -> ParamsT:
         """Re-read the parameters stored in the database."""
         return self.params_model.model_validate(raw)
+
+
+def require_tables(reader: "JobReader", *tables: str) -> None:
+    """Refuse a dataset that lacks a table the job writes into: no job creates one (JOB-162).
+
+    When Pixano starts, it creates the tables every dataset holds where they are missing (DATA-54). For those,
+    the refusal says to restart it.
+
+    Args:
+        reader: Where planning reads the dataset from.
+        tables: The tables the job writes into.
+
+    Raises:
+        ValueError: The dataset lacks some, named in the message.
+    """
+    missing = [table for table in tables if table not in reader.dataset.info.tables]
+    if missing:
+        refusal = f"this dataset has no {' or '.join(map(repr, missing))} table"
+        if {family.table_name for family in FAMILIES_OF_EVERY_DATASET}.issuperset(missing):
+            refusal += ". Pixano creates the missing tables when it starts: restart it, then run the job again."
+        raise ValueError(refusal)
+    for table in tables:
+        # One that is declared, but gone from the disk, fails here rather than at the first write.
+        reader.count(table)
 
 
 def media_chunks(reader: "JobReader", media: Iterable[str], chunk_size: int) -> Iterator[Chunk]:

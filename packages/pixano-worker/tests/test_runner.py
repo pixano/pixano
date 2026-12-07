@@ -11,6 +11,7 @@ import json
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,7 +25,9 @@ from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
+from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
+from pixano.schemas import Classification, Record
 
 
 FAST = {"task_count": 200, "chunk_size": 20, "seconds_per_task": 0.0}
@@ -168,6 +171,9 @@ class _Opened(str):
     def is_stale(self) -> bool:
         return False
 
+    def latest(self) -> "_Opened":
+        return self
+
 
 class TestTheDatasetCache:
     """The worker serves a dataset from its cache, while no other process changed it."""
@@ -188,6 +194,20 @@ class TestTheDatasetCache:
         opened = runner._open_dataset(tmp_path, "ds")
 
         assert runner._open_dataset(tmp_path, "ds") is opened
+
+    def test_a_dataset_that_lacks_a_table_is_opened_again_once_pixano_created_it_and_not_before(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]
+    ) -> None:
+        """A worker opens a dataset again because another process changed it, never because of what it lacks."""
+        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+        dataset = Dataset.create(tmp_path / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+        drop_tables(dataset.path, "mask")
+        opened = runner._open_dataset(tmp_path, "ds")
+        assert runner._open_dataset(tmp_path, "ds") is opened
+
+        Dataset(dataset.path).create_missing_tables()
+
+        assert "masks" in runner._open_dataset(tmp_path, "ds").info.tables
 
 
 class TestPlanningSeesTheDatasetAsItIs:
@@ -666,6 +686,41 @@ class TestRecovery:
 
         state, done, total = _state(declared, job)
         assert (state, done) == ("done", total)
+
+    async def test_a_chunk_a_dead_worker_had_written_adds_and_changes_nothing(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The dataset is written before the queue hears of it: a worker that dies between the two has its
+        chunk run again, on rows a person may have changed since."""
+        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+        info = DatasetInfo(id="ds", name="ds", record=Record, classification=Classification)
+        Dataset.create(tmp_path / "ds", info).add_records({"records": [Record(id=f"task-{n}") for n in range(20)]})
+        job = _submit(declared, {"task_count": 20, "seconds_per_task": 0.0, "write_to": "classifications"})
+        await runner.plan_one(adb, registry, tmp_path)
+
+        async def dies(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        with monkeypatch.context() as dying:
+            dying.setattr(queue, "finish", dies)
+            await runner.run_batch(adb, registry, "worker-dead", 1, library=tmp_path)
+        person = Dataset(tmp_path / "ds")
+        (changed, *others) = person.get_data("classifications")
+        person.update_data("classifications", [changed.model_copy(update={"labels": ["a person's"]})])
+        left = Dataset(tmp_path / "ds").get_data("classifications")
+        assert len(others) == 19
+
+        await queue.release_own(adb, "worker-dead")
+        while await runner.run_batch(adb, registry, "worker-alive", 8, library=tmp_path):
+            pass
+
+        assert _state(declared, job) == ("done", 20, 20)
+        assert Dataset(tmp_path / "ds").get_data("classifications") == left
 
 
 class TestAbandonedChunk:

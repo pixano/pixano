@@ -39,8 +39,8 @@ from pixano.statistics.definitions import (
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list
 
 from ..reader import JobReader
-from ..writer import JobWriter, columns_by_level
-from .base import OWN_FORM_MARKER, Chunk, JobKind, JobParams
+from ..writer import JobWriter, columns_by_level, statistics_table
+from .base import OWN_FORM_MARKER, Chunk, JobKind, JobParams, require_tables
 
 
 #: Records per chunk. A chunk reads its records' annotations and writes one row each, with no
@@ -105,12 +105,14 @@ class StatisticsKind(JobKind[StatisticsParams]):
         Raises:
             ValueError: A statistic's measure is computed otherwise since it was composed, its values
                 would land in the column of the previous computation; or it measures a mask's area or
-                its share of its image, not measured yet; or, unless the dataset computed it before
-                under the same name and choices, it measures what the dataset does not hold, or
-                filters on an attribute its objects lack — named in the message.
+                its share of its image, not measured yet; or the dataset lacks the table its values go
+                to; or, unless the dataset computed it before under the same name and choices, it
+                measures what the dataset does not hold, or filters on an attribute its objects lack
+                — named in the message.
         """
         _refuse_outdated(params.statistics)
         _refuse_mask_areas(params.statistics)
+        require_tables(reader, *(statistics_table(level) for level in columns_by_level(params.statistics)))
         elements = {statistic.choices.element for statistic in params.statistics}
         if _needs_objects(params):
             elements.add(ENTITY_ELEMENT)
@@ -133,7 +135,7 @@ class StatisticsKind(JobKind[StatisticsParams]):
             yield Chunk(payload={"record_ids": batch}, task_count=len(batch))
 
     def prepare(self, writer: JobWriter, params: StatisticsParams) -> None:
-        """Give the dataset the tables and columns of the statistics, empty where they are new."""
+        """Give the dataset the columns of the statistics, empty where they are new."""
         writer.ensure_statistics(params.statistics)
 
     def process(self, reader: JobReader, payload: dict[str, Any], params: StatisticsParams) -> dict[str, Any]:

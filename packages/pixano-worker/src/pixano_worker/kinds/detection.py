@@ -10,11 +10,9 @@ Each medium is sent on its own — the inference's detection endpoint takes one 
 and every box comes back as a pre-annotation: a row in the boxes table, pending review, and the
 object it names in the entities table, its class in the field the interface reads a class from.
 
-A person's work is never contradicted. A box someone drew or accepted is left alone by a rerun,
-and a detection that mostly covers such a box, for the same class, is not written: the person has
-already said what is there. The same holds for a box still to review whose object a person worked
-on otherwise — outlined, pointed at — which a rerun keeps too. A box someone rejected was deleted:
-nothing keeps the model from proposing it again.
+Every box the model finds is written, beside those the image holds already: a person's, another
+model's, or this model's own from an earlier job. A person compares what several models propose and
+chooses, or merges them; a job never does.
 """
 
 import logging
@@ -29,12 +27,10 @@ from pydantic import Field
 
 from pixano.inference.types import TASK_TO_CAPABILITY, InferenceTask
 from pixano.schemas import DEFAULT_LABEL_FIELD, label_field_of
-from pixano.utils.python import to_sql_list
 
 from ..reader import JobReader, MediaType
-from ..writer import ENTITY_TABLE, MODEL_SOURCE, Coverage, JobWriter, ModelIdentity, is_a_persons_work
+from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity
 from .base import (
-    CONFIRM_MARKER,
     MODEL_TASK_MARKER,
     Chunk,
     JobKind,
@@ -43,8 +39,9 @@ from .base import (
     QuarantinedItem,
     TransientError,
     media_chunks,
+    require_tables,
 )
-from .boxes import BOX_FORMAT, Box, covered, normalized_corners, placed
+from .boxes import BOX_FORMAT, placed
 from .inference import (
     REFUSED_BY_THE_SERVER,
     InferenceServer,
@@ -80,17 +77,8 @@ class DetectionParams(JobParams):
             refuses the whole job.
         classes: The classes to look for. An open-vocabulary model is asked for them; any model
             keeps only those — a closed-vocabulary one ignores the request and answers with
-            every class it knows. Empty, the model finds the classes it was trained on. A job
-            with classes replaces only the boxes of those classes: asking for dogs, then for
-            bicycles, keeps the dogs.
+            every class it knows. Empty, the model finds the classes it was trained on.
         box_threshold: The score below which the model keeps no box.
-        overlap_threshold: A detection whose overlap (intersection over union) with a box a
-            person drew or accepted reaches this value, for the same class, is not written. At 1,
-            only an exact duplicate is dropped.
-        replace_previous: Delete, before detecting, every box this kind wrote that is still
-            pending review, whatever its model — of the classes asked for, when there are some.
-            Without it, a rerun of the same model replaces its own boxes and another model's
-            stay. Done once, at planning; the form asks for confirmation.
         chunk_size: Media per chunk — as many calls to the inference, one per medium.
         max_retries: Short retries of a call that failed transiently, done by the inference
             client before handing back. Beyond that, the chunk is handed back to the queue.
@@ -106,15 +94,6 @@ class DetectionParams(JobParams):
     media: list[MediaType] = Field(default=["image"], min_length=1)
     classes: list[str] = []
     box_threshold: float = Field(default=0.5, ge=0, le=1)
-    overlap_threshold: float = Field(default=0.5, gt=0, le=1)
-    replace_previous: bool = Field(
-        default=False,
-        json_schema_extra={
-            CONFIRM_MARKER: "This deletes every box a detection job wrote on this dataset that is still pending "
-            "review, whatever its model — only those of the classes asked for, if you set some — before detecting "
-            "again."
-        },
-    )
     chunk_size: int = Field(default=8, ge=1, le=256)
     max_retries: int = Field(default=3, ge=0, le=10)
     request_timeout_s: float = Field(default=300.0, gt=0)
@@ -131,12 +110,7 @@ class DetectionKind(JobKind[DetectionParams]):
     source_type = MODEL_SOURCE
 
     #: How the engine runs the job, not what it computes: absent from the provenance.
-    params_not_in_provenance = JobKind.params_not_in_provenance | {
-        "request_timeout_s",
-        "max_retries",
-        # What the job did to the dataset before detecting, not how a box was found.
-        "replace_previous",
-    }
+    params_not_in_provenance = JobKind.params_not_in_provenance | {"request_timeout_s", "max_retries"}
 
     def __init__(self, inference_url: str = "", api_key: str = "") -> None:
         """Bind this kind to the inference server the worker knows."""
@@ -147,29 +121,20 @@ class DetectionKind(JobKind[DetectionParams]):
         return self.server.model_identity(params.model)
 
     def prepare(self, writer: JobWriter, params: DetectionParams) -> None:
-        """Give the entities a field for their class, and clear the pending boxes when asked.
-
-        Both are idempotent: the field is added once, and a second clearing finds nothing left.
-        Destructive only on the explicit parameter, as the contract requires.
-        """
-        field = writer.ensure_label_field()
-        if params.replace_previous:
-            writer.drop_pending(BBOX_TABLE, with_entities=True, covers=_classes_covered(params.classes, field))
+        """Give the entities a field for their class, when they have none."""
+        writer.ensure_label_field()
 
     def plan(self, reader: JobReader, params: DetectionParams) -> Iterable[Chunk]:
         """Split the chosen media into batches, after checking the job can run at all.
 
         Raises:
-            ValueError: A chosen media type cannot be processed, the dataset has no table to
-                hold boxes or objects nor a field to hold a class, or the inference serves no
+            ValueError: A chosen media type cannot be processed, the dataset lacks a table to
+                hold boxes or objects, or a field to hold a class, or the inference serves no
                 such model.
         """
         self.refuse_unsupported_media(params.media)
-        tables = reader.dataset.info.tables
-        for table in (BBOX_TABLE, ENTITY_TABLE):
-            if table not in tables:
-                raise ValueError(f"this dataset has no '{table}' table to write detections into")
-        entity = tables[ENTITY_TABLE]
+        require_tables(reader, BBOX_TABLE, ENTITY_TABLE)
+        entity = reader.dataset.info.tables[ENTITY_TABLE]
         if label_field_of(entity) is None and DEFAULT_LABEL_FIELD in getattr(entity, "model_fields", {}):
             # The field a class would be added as exists with another type: every write would
             # fail on it, chunk after chunk. Said once, here.
@@ -233,8 +198,6 @@ class DetectionKind(JobKind[DetectionParams]):
                     {
                         "view_id": view.id,
                         "record_id": view.record_id,
-                        "width": size[0],
-                        "height": size[1],
                         "boxes": boxes,
                         "scores": scores,
                         "classes": classes,
@@ -266,15 +229,7 @@ class DetectionKind(JobKind[DetectionParams]):
     def write(
         self, writer: JobWriter, result: dict[str, Any], payload: dict[str, Any], params: DetectionParams
     ) -> None:
-        """Write each medium's boxes and their objects, replacing what the same model wrote there.
-
-        With classes asked for, only the boxes of those classes are replaced: the others the
-        same model wrote there stay.
-
-        A detection that overlaps, by `overlap_threshold` or more, a box a person drew or
-        accepted, for the same class, is dropped: that box already says what is there. A
-        person's box without a class stands for any class.
-        """
+        """Write each medium's boxes and the objects they name, beside those the dataset holds."""
         started = time.perf_counter()
         # Again here and not only at planning: a worker whose dataset was opened before the
         # field was added still holds the schema without it.
@@ -282,60 +237,35 @@ class DetectionKind(JobKind[DetectionParams]):
         bbox_schema = writer.table_schema(BBOX_TABLE)
         entity_schema = writer.table_schema(ENTITY_TABLE)
         provenance = writer.provenance()
-        scope = _classes_covered(params.classes, field)
-        written = dropped = 0
+        written = 0
         for medium in result["media"]:
-            protected = self._protected_boxes(writer, medium, field)
-            boxes, entities = [], []
-            for coords, score, name in zip(medium["boxes"], medium["scores"], medium["classes"], strict=True):
-                if covered(coords, name, protected, params.overlap_threshold):
-                    dropped += 1
-                    continue
-                boxes.append(
-                    bbox_schema(
-                        id="",
-                        record_id=medium["record_id"],
-                        view_id=medium["view_id"],
-                        coords=list(coords),
-                        format=BOX_FORMAT,
-                        is_normalized=True,
-                        confidence=min(max(score, 0.0), 1.0),
-                        **provenance,
-                    )
+            # By class, then by place, rather than in the model's order: two close scores may swap when
+            # the chunk runs again, and a box would then name the object an earlier attempt left for another.
+            found = sorted(zip(medium["classes"], medium["boxes"], medium["scores"], strict=True))
+            boxes = [
+                bbox_schema(
+                    id="",
+                    record_id=medium["record_id"],
+                    view_id=medium["view_id"],
+                    coords=list(coords),
+                    format=BOX_FORMAT,
+                    is_normalized=True,
+                    confidence=min(max(score, 0.0), 1.0),
+                    **provenance,
                 )
-                entities.append(entity_schema(id="", record_id=medium["record_id"], **{field: name}))
-            written += len(writer.replace(BBOX_TABLE, medium["view_id"], boxes, entities, covers=scope))
+                for _, coords, score in found
+            ]
+            objects = [entity_schema(id="", record_id=medium["record_id"], **{field: name}) for name, _, _ in found]
+            written += len(writer.add(BBOX_TABLE, medium["view_id"], boxes, objects))
         phases = result.get("phases_s", {})
         log.info(
-            "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d box(es), %d left to a person's box)",
+            "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d box(es))",
             writer.job_id,
             phases.get("read", 0.0),
             phases.get("inference", 0.0),
             time.perf_counter() - started,
             written,
-            dropped,
         )
-
-    @staticmethod
-    def _protected_boxes(writer: JobWriter, medium: dict[str, Any], field: str) -> list[tuple[Box, str]]:
-        """The boxes of a medium a detection must not contradict, with their class, "" if none.
-
-        A box a person drew — anything but a model's output — or one a person accepted. And a
-        model's box nobody reviewed whose object carries a person's work elsewhere — a mask they
-        accepted, a keypoint they placed, a child object: the writer keeps that object at its
-        rank, so the box stays, and proposing the object again would put a second box beside it.
-        """
-        on_view = writer.read(BBOX_TABLE, f"view_id IN {to_sql_list(medium['view_id'])}")
-        unreviewed = {row.entity_id for row in on_view if row.entity_id and not is_a_persons_work(row)}
-        held = writer.entities_with_a_persons_work(unreviewed, BBOX_TABLE) if unreviewed else set()
-        rows = [row for row in on_view if is_a_persons_work(row) or row.entity_id in held]
-        entity_ids = {row.entity_id for row in rows if row.entity_id}
-        entities = writer.read(ENTITY_TABLE, f"id IN {to_sql_list(entity_ids)}") if entity_ids else []
-        classes = {entity.id: getattr(entity, field, "") for entity in entities}
-        return [
-            (normalized_corners(row, medium["width"], medium["height"]), classes.get(row.entity_id, ""))
-            for row in rows
-        ]
 
     @staticmethod
     def _detect(client: SyncPixanoInferenceClient, reference: str, params: DetectionParams) -> Any:
@@ -347,16 +277,6 @@ class DetectionKind(JobKind[DetectionParams]):
             box_threshold=params.box_threshold,
         )
         return client.detection(request, timeout=params.request_timeout_s).data
-
-
-def _classes_covered(classes: list[str], field: str) -> Coverage | None:
-    """The previous boxes a job asked for these classes is about: those of its classes, case
-    aside. None — every box — when it asked for none.
-    """
-    if not classes:
-        return None
-    wanted = {name.casefold() for name in classes}
-    return lambda _box, entity: str(getattr(entity, field, "") or "").casefold() in wanted
 
 
 def _recorded_size(view: Any) -> tuple[int, int] | None:

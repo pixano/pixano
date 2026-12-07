@@ -6,7 +6,7 @@
 
 """Planning beside the other writers of its dataset, without PostgreSQL.
 
-A job's `prepare` may write into its dataset — a table added, or emptied before it is refilled —
+A job's `prepare` may write into its dataset — a column added, or a table emptied before it is refilled —
 while this worker's chunks of other jobs, a person's save or another worker may be writing it too.
 The dataset is a real one, and the planning is `runner.plan_one` itself, with the runner's
 writer; only PostgreSQL's part is scripted: one job waiting to be planned, and what the planning
@@ -39,7 +39,7 @@ from pixano_worker.writer import JobWriter
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.schemas import BBox, Entity, Image, Record
+from pixano.schemas import DEFAULT_LABEL_FIELD, BBox, Entity, Image, Record, label_field_of
 
 
 #: Someone else writing a dataset for the length of a block: the `writing` fixture (conftest.py).
@@ -155,18 +155,18 @@ class _ChunksJob:
         return _Answer(("pending",))
 
 
-class _AddsTheMasksTable(FakeKind):
-    """A kind whose `prepare` gives the dataset the masks table its chunks will write into, and
-    notes each time it starts."""
+class _AddsAClassField(FakeKind):
+    """A kind whose `prepare` gives the dataset's entities the field its chunks will write a class into,
+    and notes each time it starts."""
 
-    name = "adds-masks"
+    name = "adds-a-class-field"
 
     def __init__(self) -> None:
         self.prepared: list[str] = []
 
     def prepare(self, writer: JobWriter, params: FakeParams) -> None:
         self.prepared.append(writer.job_id)
-        writer.ensure_table("mask")
+        writer.ensure_label_field()
 
 
 class _RefusesItsDataset(FakeKind):
@@ -178,7 +178,7 @@ class _RefusesItsDataset(FakeKind):
         raise ValueError("this dataset cannot hold what the job writes")
 
 
-class _SplitsOnSilentStorage(_AddsTheMasksTable):
+class _SplitsOnSilentStorage(_AddsAClassField):
     """A kind whose split reads a dataset on storage that stopped answering, until it answers.
 
     Attributes:
@@ -213,14 +213,13 @@ def _boxes_dataset(library: Path, dataset_id: str) -> None:
 
 
 @pytest.fixture
-def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> Path:
-    """A library holding a dataset of boxes, with no masks table, as an older one imported with boxes only."""
+def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A library holding a dataset of boxes, whose entities have no field for a class."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     library = tmp_path / "library"
     _boxes_dataset(library, DATASET_ID)
-    drop_tables(library / DATASET_ID, "mask")
     return library
 
 
@@ -247,18 +246,20 @@ def _planning(kind: FakeKind) -> tuple[Registry, _JobsTable]:
     return registry, _JobsTable(kind.name, ONE_TASK)
 
 
-def _tables(library: Path) -> set[str]:
-    """The tables the dataset declares, as an instance opened now reads them."""
-    return set(Dataset(library / DATASET_ID).info.tables)
+def _class_field(library: Path) -> str | None:
+    """The field the dataset's entities hold a class in, as an instance opened now reads it."""
+    entity = Dataset(library / DATASET_ID).info.entity
+    assert entity is not None
+    return label_field_of(entity)
 
 
 async def test_prepare_waits_for_a_chunk_of_another_job_writing_the_same_dataset(
     library: Path, writing: Writing
 ) -> None:
-    """A job that adds a table, submitted while another job's chunk writes the same dataset:
+    """A job that adds a column, submitted while another job's chunk writes the same dataset:
     `prepare` ran beside the chunk, met the dataset's lock, which never waits, and the job failed.
     It now waits for the chunk's write, as another chunk's write does."""
-    kind = _AddsTheMasksTable()
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
 
     with writing(library / DATASET_ID, DATASET_ID) as write_done:
@@ -270,14 +271,14 @@ async def test_prepare_waits_for_a_chunk_of_another_job_writing_the_same_dataset
 
     assert jobs.state == "pending"
     assert kind.prepared == [JOB_ID]
-    assert "masks" in _tables(library)
+    assert _class_field(library) == DEFAULT_LABEL_FIELD
 
 
-async def test_a_table_already_there_is_ensured_while_a_person_saves(library: Path, writing: Writing) -> None:
-    """A second job writing masks, planned while a person saves: the table is already there,
-    nothing to create, so nothing to wait for, and the job is planned at once."""
-    Dataset(library / DATASET_ID).ensure_annotation_table("mask")
-    kind = _AddsTheMasksTable()
+async def test_a_field_already_there_is_ensured_while_a_person_saves(library: Path, writing: Writing) -> None:
+    """A second job writing classes, planned while a person saves: the field is already there,
+    nothing to add, so nothing to wait for, and the job is planned at once."""
+    Dataset(library / DATASET_ID).ensure_entity_text_field(DEFAULT_LABEL_FIELD)
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
 
     with writing(library / DATASET_ID):
@@ -288,9 +289,9 @@ async def test_a_table_already_there_is_ensured_while_a_person_saves(library: Pa
 
 
 async def test_a_dataset_busy_at_planning_leaves_the_job_to_be_planned_again(library: Path, writing: Writing) -> None:
-    """The table must be created while a person saves: the dataset refuses, and that says nothing
+    """The field must be added while a person saves: the dataset refuses, and that says nothing
     about the job. It stays to be planned, after a delay, instead of failing."""
-    kind = _AddsTheMasksTable()
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
 
     with writing(library / DATASET_ID):
@@ -298,13 +299,13 @@ async def test_a_dataset_busy_at_planning_leaves_the_job_to_be_planned_again(lib
 
         assert (jobs.state, jobs.lease) == ("planning", runner.PLANNING_RETRY_DELAY)
         assert runner.FAIL_JOB not in jobs.sent
-        assert "masks" not in _tables(library)
+        assert _class_field(library) is None
 
     jobs.lease_expires()
     assert await runner.plan_one(jobs, registry, library) == JOB_ID  # type: ignore[arg-type]
 
     assert jobs.state == "pending"
-    assert "masks" in _tables(library)
+    assert _class_field(library) == DEFAULT_LABEL_FIELD
     assert kind.prepared == [JOB_ID, JOB_ID], "the second planning prepared again"
 
 
@@ -328,7 +329,7 @@ async def test_a_write_of_this_worker_that_hangs_postpones_the_planning_of_its_d
     loop's next turn plans a job of another dataset."""
     monkeypatch.setattr(runner, "PLANNING_WRITE_LOCK_WAIT_S", SHORT_WAIT_S)
     _boxes_dataset(library, OTHER_DATASET_ID)
-    kind = _AddsTheMasksTable()
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
     other = _JobsTable(kind.name, ONE_TASK, job_id=OTHER_JOB_ID, dataset_id=OTHER_DATASET_ID)
 
@@ -374,7 +375,7 @@ async def test_a_planning_that_never_ends_fails_its_job_and_prepares_nothing_aft
     await _until_free(threads)
 
     assert kind.prepared == []
-    assert "masks" not in _tables(library)
+    assert _class_field(library) is None
 
 
 async def test_a_timeout_the_planning_meets_itself_is_its_failure_not_the_limit(

@@ -116,11 +116,10 @@ PLANNING_WRITE_LOCK_WAIT_S = 10.0
 # How long a chunk waits for this worker's other writes to its dataset before it is handed back
 # as after a transient failure. Far longer than planning's wait: giving up spends one of the
 # chunk's attempts (`queue.MAX_ATTEMPTS`), and the chunk holds no lock while it waits, only its own
-# slot. Five minutes outlast every write queued ahead of it and a `prepare` that clears the
-# pending rows of a large dataset (`JobWriter.drop_pending`, one pass over them), and stay far
-# below the chunk's time limit (`DEFAULT_CHUNK_TIMEOUT_S`, half an hour): a chunk behind a write
-# that hangs is handed back, and its thread freed, instead of waiting that whole limit out, five
-# times, and staying stuck on the lock for good.
+# slot. Five minutes outlast every write queued ahead of it, and stay far below the chunk's time
+# limit (`DEFAULT_CHUNK_TIMEOUT_S`, half an hour): a chunk behind a write that hangs is handed back,
+# and its thread freed, instead of waiting that whole limit out, five times, and staying stuck on
+# the lock for good.
 CHUNK_WRITE_LOCK_WAIT_S = 300.0
 
 # How long a chunk's write waits for another process writing its dataset — a person's save, a
@@ -597,7 +596,9 @@ def _reader_for(
     def open_dataset() -> Dataset:
         if library is None:
             raise RuntimeError("no dataset library configured: PIXANO_LIBRARY_DIR is empty")
-        return _reopen_dataset(library, dataset_id) if fresh else _open_dataset(library, dataset_id)
+        # Its rows as they are now: what a person, or another worker, wrote since this one opened the
+        # dataset does not make it stale, and the job works on it all the same.
+        return (_reopen_dataset if fresh else _open_dataset)(library, dataset_id).latest()
 
     return JobReader(open_dataset, media or MediaResolver.unconfigured(), progress)
 
@@ -932,7 +933,7 @@ async def _execute(
         params = kind.validate_params(raw_params)
         # Reopened outside the cache first: the final chunk must see what every worker wrote —
         # an embeddings table another worker created — not what this one had open. The reader
-        # and the writer then share that reopened dataset.
+        # and the writer then both start from that reopened dataset.
         if library is not None:
             _reopen_dataset(library, dataset_id)
         reader = _reader_for(library, dataset_id, media)
