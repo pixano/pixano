@@ -50,11 +50,13 @@ the root of this repository, with /srv/pixano replaced by where your files live:
 sam-2 is the commit pixano-inference's Dockerfile pins (SAM2_REF), Ultralytics the version
 docker-compose.inference.yml pins. The interpreter is named because `uv pip` would otherwise
 install into an activated environment. PIXANO_INFERENCE_MEDIA_ROOTS is the directory under which
-the server accepts media by path: the storage the worker reads under PIXANO_MEDIA_ROOT.
-PIXANO_INFERENCE_WEIGHTS_DIR is a writable directory for YOLO's weights. The CLIP and SAM weights
-are cached under HF_HOME, ~/.cache/huggingface unless set. The first start downloads them: wait
-for /health to answer. On fewer CPUs than the list reserves, --no-strict-startup starts the server
-with the models that fit, placed in list order: on six or seven, sam2.1-tiny-video is left out.
+the server accepts media by path: the storage the worker reads under PIXANO_MEDIA_ROOT, and the
+same directory as the worker's PIXANO_INFERENCE_MEDIA_ROOT, into which the worker translates each
+path before a call. PIXANO_INFERENCE_WEIGHTS_DIR is a writable directory for YOLO's weights. The
+CLIP and SAM weights are cached under HF_HOME, ~/.cache/huggingface unless set. The first start
+downloads them: wait for /health to answer. On fewer CPUs than the list reserves,
+--no-strict-startup starts the server with the models that fit, placed in list order: on six or
+seven, sam2.1-tiny-video is left out.
 """
 
 import os
