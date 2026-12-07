@@ -98,7 +98,7 @@ uv run pixano init ./my_data
 uv run pixano server run ./my_data
 ```
 
-For more details on running Pixano locally (frontend setup, testing, formatting), see [CONTRIBUTING.md](CONTRIBUTING.md).
+For the other development commands (the frontend dev servers, the tests), see [AGENTS.md](AGENTS.md#build-test-and-development-commands). To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md): its rules, and how to format and lint the code.
 
 # Using Pixano
 
