@@ -144,6 +144,8 @@ class DatasetImporter(ABC):
 
         Custom importers must opt in with an identity covering their dependencies.
         Built-in formats fingerprint local files or an immutable Hub revision.
+        ``analyze`` calls it before it reads the source (IO-128), so it must not depend on
+        state that ``analyze`` sets.
         """
         return ""
 

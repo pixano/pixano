@@ -90,9 +90,19 @@ class LeRobotImporter(DatasetImporter):
         if source.path is not None:
             return source.path
         if source.kind == "hf_hub" and source.url:
-            if getattr(self, "_hub_repo", None) != (source.url, source.revision):
-                self._hub_root = materialize_meta(source.url, revision=source.revision)
-                self._hub_repo = (source.url, source.revision)
+            repo = (source.url, source.revision)
+            failure = getattr(self, "_hub_failure", None)
+            if failure is not None and failure[0] == repo:
+                # analyze fingerprints the source before it analyzes it (IO-128): a repository that
+                # cannot be fetched answers both with one request to the Hub, not two.
+                raise failure[1]
+            if getattr(self, "_hub_repo", None) != repo:
+                try:
+                    self._hub_root = materialize_meta(source.url, revision=source.revision)
+                except MetadataError as error:
+                    self._hub_failure = (repo, error)
+                    raise
+                self._hub_repo = repo
                 commit = self._hub_root.name
                 self._hub_revision = (
                     commit
