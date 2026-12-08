@@ -13,6 +13,8 @@ models resolve dataset media and remap sequence-frame windows; the provider spea
 
 import base64
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -583,6 +585,25 @@ def _raise_http_from_request_error(exc: InferenceRequestError) -> None:
     raise HTTPException(status_code=status, detail=str(exc)) from exc
 
 
+@contextmanager
+def _provider_failures(provider_name: str) -> Iterator[None]:
+    """Answer the failure of a call to the provider, for the routes that INF-26 names.
+
+    An error of a `pixano-inference` provider passes on with its status, or 502 when it got no answer
+    (INF-26). Any provider that gave no answer is a bad gateway too (INF-27): the detail names the
+    provider by the name it is registered under, the one a request's `provider_name` takes, and the
+    cause goes to the log.
+    """
+    try:
+        yield
+    except InferenceRequestError as exc:
+        _raise_http_from_request_error(exc)
+    except ProviderConnectionError as exc:
+        logger.warning("Inference provider %s gave no answer: %r", provider_name, exc.__cause__)
+        detail = f"The inference provider '{provider_name}' gave no answer."
+        raise HTTPException(status_code=502, detail=detail) from exc
+
+
 def _build_video_mask_generation_input(
     request: VideoMaskGenerationRequest, settings: Settings
 ) -> tuple[VideoMaskGenerationInput, list[int]]:
@@ -763,10 +784,8 @@ async def list_inference_models(
 async def get_inference_server_info(settings: Annotated[Settings, Depends(get_settings)]) -> ServerInfoResponse:
     """Return server info (version + models mapped to tasks) for the default provider."""
     provider = _get_default_provider(settings)
-    try:
+    with _provider_failures(_get_provider_name(settings)):
         info = await provider.get_server_info()
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     return ServerInfoResponse(version=info.version, models=info.models, models_to_task=info.models_to_task)
 
 
@@ -787,10 +806,8 @@ async def vlm(request: VLMRequest, settings: Annotated[Settings, Depends(get_set
         max_new_tokens=request.max_new_tokens,
         temperature=request.temperature,
     )
-    try:
+    with _provider_failures(_get_provider_name(settings, request.provider_name)):
         result = await provider.vlm(input_data=input_data)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     return _serialize_vlm_result(result)
 
 
@@ -805,10 +822,8 @@ async def detect(request: DetectionRequest, settings: Annotated[Settings, Depend
         box_threshold=request.box_threshold,
         text_threshold=request.text_threshold,
     )
-    try:
+    with _provider_failures(_get_provider_name(settings, request.provider_name)):
         result = await provider.detection(input_data=input_data)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     return _serialize_detection_result(result)
 
 
@@ -819,10 +834,8 @@ async def embedding(request: EmbeddingRequest, settings: Annotated[Settings, Dep
     input_data = EmbeddingInput(
         model=request.model, image=request.image, text=request.text, normalize=request.normalize
     )
-    try:
+    with _provider_failures(_get_provider_name(settings, request.provider_name)):
         result = await provider.embedding(input_data=input_data)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     return {
         "data": {"embedding": result.data.embedding.to_dict(), "dim": result.data.dim},
         "timestamp": result.timestamp.isoformat(),
@@ -857,10 +870,8 @@ async def image_mask_generation(
         return_image_embedding=request.return_image_embedding,
         return_logits=request.return_logits,
     )
-    try:
+    with _provider_failures(_get_provider_name(settings, request.provider_name)):
         result = await provider.image_mask_generation(input_data=input_data)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     return _serialize_image_mask_generation_result(result)
 
 
@@ -872,10 +883,8 @@ async def video_mask_generation(
     provider = _get_provider(settings, request.provider_name)
     await _ensure_model_task(provider, request.model, InferenceTask.VIDEO_MASK_GENERATION)
     input_data, resolved_frame_indexes = _build_video_mask_generation_input(request, settings)
-    try:
+    with _provider_failures(_get_provider_name(settings, request.provider_name)):
         result = await provider.video_mask_generation(input_data=input_data)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     return _serialize_video_mask_generation_result(result, resolved_frame_indexes)
 
 
@@ -892,10 +901,8 @@ async def submit_video_mask_generation_job(
     provider = _get_provider(settings, provider_name)
     await _ensure_model_task(provider, request.model, InferenceTask.VIDEO_MASK_GENERATION)
     input_data, resolved_frame_indexes = _build_video_mask_generation_input(request, settings)
-    try:
+    with _provider_failures(provider_name):
         provider_status = await provider.submit_video_mask_generation_job(input_data=input_data)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     job_id = f"video-mask-generation-job-{uuid4().hex}"
     payload = _serialize_tracking_job_status(
         provider_status, job_id=job_id, resolved_frame_indexes=resolved_frame_indexes
@@ -925,10 +932,8 @@ async def get_video_mask_generation_job_status(
     if record.terminal_payload is not None:
         return record.terminal_payload
     provider = _get_provider(settings, record.provider_name)
-    try:
+    with _provider_failures(record.provider_name):
         provider_status = await provider.get_video_mask_generation_job(record.provider_job_id)
-    except InferenceRequestError as exc:
-        _raise_http_from_request_error(exc)
     payload = _serialize_tracking_job_status(
         provider_status, job_id=job_id, resolved_frame_indexes=record.resolved_frame_indexes
     )

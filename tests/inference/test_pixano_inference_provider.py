@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from pixano_inference.client import PixanoInferenceClient
 
-from pixano.inference.exceptions import InferenceRequestError
+from pixano.inference.exceptions import InferenceRequestError, ProviderConnectionError
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
 from pixano.inference.types import (
     EmbeddingInput,
@@ -449,3 +449,15 @@ async def test_embedding_returns_vector():
         assert len(result.data.embedding.values) == 512
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_a_transport_error_the_client_lets_through_is_no_answer():
+    """INF-27: a connection dropped before the answer, which the client does not retry, is no answer."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+
+    provider = _provider_with_transport(handler)
+    with pytest.raises(ProviderConnectionError):
+        await provider.embedding(EmbeddingInput(model="clip", text="a cat"))
