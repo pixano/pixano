@@ -10,8 +10,11 @@ Translates between Pixano's inference types and the wire schemas (`pixano_infere
 ML models run on the pixano-inference server; this process only speaks HTTP through the client.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
+import httpx
 import numpy as np
 from pixano_inference.client import PixanoInferenceClient, PixanoInferenceError
 from pixano_inference.schemas import (
@@ -185,10 +188,8 @@ class PixanoInferenceProvider(InferenceProvider):
 
     async def list_models(self, task: InferenceTask | None = None) -> list[ModelInfo]:
         """List available models, optionally filtered by Pixano task."""
-        try:
+        with self._server_call():
             models = await self._client.list_models()
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         infos: list[ModelInfo] = []
         for model in models:
             model_task = CAPABILITY_TO_TASK.get(model.capability)
@@ -211,10 +212,8 @@ class PixanoInferenceProvider(InferenceProvider):
 
     async def get_server_info(self) -> ServerInfo:
         """Get server version + loaded models mapped to Pixano tasks."""
-        try:
+        with self._server_call():
             info = await self._client.info()
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         version = str(info.get("appVersion") or info.get("version") or "unknown")
         models = await self.list_models()
         return ServerInfo(
@@ -252,10 +251,8 @@ class PixanoInferenceProvider(InferenceProvider):
             return_image_embedding=input_data.return_image_embedding,
             return_logits=input_data.return_logits,
         )
-        try:
+        with self._server_call():
             response = await self._client.segmentation(request, timeout=timeout)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
 
         data = response.data
         output = ImageMaskGenerationOutput(
@@ -388,10 +385,8 @@ class PixanoInferenceProvider(InferenceProvider):
     ) -> VideoMaskGenerationResult:
         """Generate masks for video frames (synchronous)."""
         request = self._build_tracking_request(input_data)
-        try:
+        with self._server_call():
             response = await self._client.tracking(request, timeout=timeout)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         return VideoMaskGenerationResult(
             data=_output_from_tracking(response.data),
             status=response.status.upper(),
@@ -408,10 +403,8 @@ class PixanoInferenceProvider(InferenceProvider):
     ) -> VideoMaskGenerationJobStatus:
         """Submit an asynchronous video mask generation job."""
         request = self._build_tracking_request(input_data)
-        try:
+        with self._server_call():
             job = await self._client.submit_tracking_job(request, timeout=timeout)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         return self._job_status(job)
 
     async def get_video_mask_generation_job(
@@ -420,10 +413,8 @@ class PixanoInferenceProvider(InferenceProvider):
         timeout: float = 30.0,
     ) -> VideoMaskGenerationJobStatus:
         """Fetch the status of a video mask generation job."""
-        try:
+        with self._server_call():
             job = await self._client.get_job(job_id)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         return self._job_status(job)
 
     async def cancel_video_mask_generation_job(
@@ -432,10 +423,8 @@ class PixanoInferenceProvider(InferenceProvider):
         timeout: float = 30.0,
     ) -> VideoMaskGenerationJobStatus:
         """Cancel a video mask generation job."""
-        try:
+        with self._server_call():
             job = await self._client.cancel_job(job_id)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         return self._job_status(job)
 
     @staticmethod
@@ -482,10 +471,8 @@ class PixanoInferenceProvider(InferenceProvider):
             box_threshold=input_data.box_threshold,
             text_threshold=input_data.text_threshold,
         )
-        try:
+        with self._server_call():
             response = await self._client.detection(request, timeout=timeout)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         data = response.data
         output = DetectionOutput(boxes=data.boxes, scores=data.scores, classes=data.classes)
         return DetectionResult(
@@ -512,10 +499,8 @@ class PixanoInferenceProvider(InferenceProvider):
             max_new_tokens=input_data.max_new_tokens if input_data.max_new_tokens is not None else 512,
             temperature=input_data.temperature,
         )
-        try:
+        with self._server_call():
             response = await self._client.vlm(request, timeout=timeout)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         data = response.data
         usage = data.usage
         output = VLMOutput(
@@ -550,10 +535,8 @@ class PixanoInferenceProvider(InferenceProvider):
             text=input_data.text,
             normalize=input_data.normalize,
         )
-        try:
+        with self._server_call():
             response = await self._client.embedding(request, timeout=timeout)
-        except PixanoInferenceError as exc:
-            raise self._request_error(exc) from exc
         data = response.data
         return EmbeddingResult(
             data=EmbeddingOutput(embedding=_ndarray_to_data(data.embeddings), dim=data.dim),
@@ -565,6 +548,23 @@ class PixanoInferenceProvider(InferenceProvider):
         )
 
     # --- Errors ---
+
+    @contextmanager
+    def _server_call(self) -> Iterator[None]:
+        """Call the server through the client, and translate its failures into Pixano's exceptions.
+
+        Raises:
+            InferenceRequestError: When the client raises its own error: an error status of the server, no
+                answer (status 0), or an answer it cannot read against its schema.
+            ProviderConnectionError: When the client lets a transport error through, such as a connection
+                dropped before the answer: the server gave no answer.
+        """
+        try:
+            yield
+        except PixanoInferenceError as exc:
+            raise self._request_error(exc) from exc
+        except httpx.TransportError as exc:
+            raise ProviderConnectionError(f"pixano-inference at {self.url} gave no answer: {exc}") from exc
 
     @staticmethod
     def _request_error(exc: PixanoInferenceError) -> InferenceRequestError:

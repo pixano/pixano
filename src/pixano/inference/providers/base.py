@@ -69,7 +69,7 @@ class HTTPProvider(InferenceProvider):
             The HTTP response.
 
         Raises:
-            ProviderConnectionError: If the request fails.
+            ProviderConnectionError: If the request gets no answer: the connection fails, times out or drops.
             InferenceError: If the server returns an error.
         """
         client = await self._get_client()
@@ -99,6 +99,9 @@ class HTTPProvider(InferenceProvider):
             raise ProviderConnectionError(f"Failed to connect to {url}: {e}") from e
         except httpx.TimeoutException as e:
             raise ProviderConnectionError(f"Request to {url} timed out: {e}") from e
+        except httpx.TransportError as e:
+            # Any other transport failure, such as a connection dropped before the answer: no answer either.
+            raise ProviderConnectionError(f"The {self.name} provider gave no answer: {e}") from e
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         """Raise an exception if the response indicates an error.
