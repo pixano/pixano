@@ -23,6 +23,7 @@ import type { KeypointAnnotation } from "$lib/types/shapeTypes";
 import type { EntityProperties, MView } from "$lib/types/workspace";
 import { tryGetTopEntity } from "$lib/utils/entityLookupUtils";
 import { templates } from "$lib/utils/keyPointsTemplates";
+import { modelScoreOf } from "$lib/utils/reviewStatus";
 import { getDefaultDisplayFeat } from "$lib/utils/workspaceDefaultFeatures";
 
 type HighlightState = "all" | "self" | "none";
@@ -71,10 +72,13 @@ const isPreAnnotation = (sourceName: string): boolean => {
 const defineTooltip = (bbox: BBox, entity: Entity): string | null => {
   if (!(bbox && bbox.is_type(BaseSchema.BBox))) return null;
 
+  // A box with no score holds a mark, not a score: it shows none (UI-53).
+  const score = modelScoreOf(bbox);
   const confidence =
-    bbox.data.confidence !== 0.0 &&
+    score !== null &&
+    score !== 0.0 &&
     !(bbox.data.source_type === "ground_truth" || bbox.data.source_name === "Pixano")
-      ? bbox.data.confidence.toFixed(2)
+      ? score.toFixed(2)
       : null;
 
   const displayFeat = getDefaultDisplayFeat(entity);
