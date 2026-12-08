@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-02
+**Last agreed change:** 2026-12-07
 **Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/`
 
 ## Purpose and concepts
@@ -19,10 +19,15 @@ The words this spec uses:
 - A **plane** is a group of components with one role. Pixano has six, listed below.
 - A **provider** is a server of models that Pixano calls: a `pixano-inference` server, or an external one (vLLM, OpenAI, Gemini, Ollama, any HTTP endpoint).
 - A **snapshot** is one version of a dataset. It never changes once it is published.
-- A **manifest** is a file written beside the tables of a snapshot. It describes the snapshot, so that a program can read it without PostgreSQL.
+- A **manifest** is a file written beside the Lance tables of a snapshot. It describes the snapshot, so that a program can read it without PostgreSQL.
 - A **write lease** is the right to write to one dataset. One writer holds it at a time, for a limited time.
 - A **fencing token** is a number that only grows. Each lease gets a higher one, and a write that carries an old one is refused. A writer that lost its lease can then no longer write.
 - A **read-through cache** keeps a copy of what was read, to answer faster the next time. It can be lost at any moment.
+- A **Lance table** is a table stored in Lance (ARCH-11). A dataset is a set of Lance tables: its records, its views, its entities, its annotations, its time series, its embeddings and its statistics. The library keeps one Lance table of its own, `statistic_definitions`, with the statistics people compose.
+- A **PostgreSQL table** is a table of the control plane (ARCH-5). Today PostgreSQL holds the tables of the queue of jobs, in the schema `pixano_jobs`, and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, those of the history of the runs, in the schema `pixano_history`, which the worker owns and migrates until ARCH-6. A PostgreSQL table never holds the rows of a dataset.
+- A **SQLite table** is a table of the store of import and export jobs, `<data_dir>/.pixano/jobs.sqlite`, or of a temporary file that a large import spills to. ARCH-5 (target) moves the import and export jobs to PostgreSQL.
+
+Every spec uses these three words in the sense given here.
 
 The six planes:
 
@@ -71,19 +76,19 @@ _Today:_ nothing checks it. The code reaches the internet at least on request: f
 
 _Why:_ with one transactional store, the replicas of the API, the command line and the workers cannot disagree on the state.
 
-_Today:_ PostgreSQL holds the queue of the worker's jobs and nothing else: the six tables of the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`). Import and export jobs are in a SQLite file, `<data_dir>/.pixano/jobs.sqlite` (`src/pixano/datasets/io/jobs.py`, `docs/specs/data-import-export.md`). The providers are in the memory of the app. There is no catalogue, no account, no right and no audit log.
+_Today:_ PostgreSQL holds the queue of the worker's jobs, the six tables of the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`), and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, in the schema `pixano_history`, and nothing else. Import and export jobs are in a SQLite file, `<data_dir>/.pixano/jobs.sqlite` (`src/pixano/datasets/io/jobs.py`, `docs/specs/data-import-export.md`). The providers are in the memory of the app. There is no catalogue, no account, no right and no audit log.
 
 **ARCH-6 (target).** `pixano-api` MUST be the only component that connects to PostgreSQL, and it owns the schema. `pixano-worker`, `pixano-mcp`, the interface, the command line and the SDK MUST NOT hold PostgreSQL credentials or send SQL to it.
 
 _Why:_ one owner means one place for the SQL and for the migrations. The credentials of the database stay off remote GPU machines, and the control plane can be migrated without breaking the workers.
 
-_Today:_ the worker connects to PostgreSQL, claims its work with SQL and owns the schema. The app and the command line connect too, to submit jobs and to read them (`docs/specs/backend-processing.md` §2 to §4: "The worker shares nothing with the API but PostgreSQL and the storage"). That stays the rule for the worker until this mark is removed.
+_Today:_ the worker connects to PostgreSQL, claims its work with SQL and owns the schema of the queue, and, once [JOB-164](./jobs.md#the-history-of-the-runs) (target) is reached, the schema of the history of the runs, which it migrates. The app and the command line connect too, to submit jobs and to read them (`docs/specs/backend-processing.md` §2 to §4: "The worker shares nothing with the API but PostgreSQL and the storage"). That stays the rule for the worker until this mark is removed.
 
 **ARCH-7 (target).** Every change to the schema of the control plane MUST go through a migration that is versioned and only goes forward. The schema MUST NOT be dropped and recreated to change it.
 
 _Why:_ in production, PostgreSQL holds what cannot be rebuilt: the catalogue, lineage, the rights, the audit log and the history of the jobs.
 
-_Today:_ there is no migration engine, on purpose. A changed schema is wiped and recreated, and `SCHEMA_VERSION` makes a worker refuse a stale one (`docs/specs/backend-processing.md` §5, which plans the runner for the day the database holds something that cannot be rebuilt).
+_Today:_ the queue's schema has no migration engine, on purpose. A changed schema is wiped and recreated, and `SCHEMA_VERSION` makes a worker refuse a stale one (`docs/specs/backend-processing.md` §5, which plans the runner for the day the database holds something that cannot be rebuilt). Once [JOB-164](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, the first thing PostgreSQL holds that cannot be rebuilt, changes only through numbered migrations that go forward, which the worker applies at startup.
 
 **ARCH-8 (target).** `pixano-api` MUST NOT keep shared state in the memory of one process: no map of providers, no registry of jobs, no thread that runs a job. Any replica MUST be able to answer any request.
 
@@ -125,7 +130,7 @@ _Why:_ a file lock fails on NFS and does not exist on S3, so two writers corrupt
 
 _Today:_ a file lock beside the dataset, skipped for an S3 path (`dataset_mutation_lock`, `src/pixano/datasets/locking.py`). In a worker, one thread lock per dataset (`docs/specs/backend-processing.md` §12).
 
-**ARCH-15 (target).** Opening, listing or reading a dataset MUST NOT write to it: no change of schema, no migration of the storage layout, no table created. Each of these is an explicit write, under a write lease.
+**ARCH-15 (target).** Opening, listing or reading a dataset MUST NOT write to it: no change of the dataset's schema, no migration of its storage layout, no Lance table created. Each of these is an explicit write, under a write lease.
 
 _Why:_ a read that writes creates races when an API, a command line and a worker of different versions open the same storage, and it fails on read-only storage.
 
@@ -195,7 +200,7 @@ _Today:_ the kinds are registered in code (`default_registry`, `packages/pixano-
 
 _Why:_ in a pool of different machines, a worker that claims a job it cannot run blocks that job.
 
-_Today:_ a worker declares its kinds at startup, in the table `job_kinds`, and claims the pending chunks in the order of their ids, whatever their kind (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`, `packages/pixano-worker/src/pixano_worker/queue.py`). There is no registry of workers.
+_Today:_ a worker declares its kinds at startup, in the PostgreSQL table `job_kinds`, and claims the pending chunks in the order of their ids, whatever their kind (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`, `packages/pixano-worker/src/pixano_worker/queue.py`). There is no registry of workers.
 
 **ARCH-27 (target).** The planning of a job and the execution of each of its chunks MUST be fenced by tokens that only grow.
 
@@ -421,13 +426,13 @@ flowchart LR
     UI["Legacy app (ui/apps/pixano), in the browser"]
     APP["The app: pixano server run (src/pixano)"]
     W["pixano-worker (packages/pixano-worker)"]
-    PG[("PostgreSQL: the queue of jobs")]
+    PG[("PostgreSQL: the queue of jobs, and the history of the runs once JOB-163 is reached")]
     L[("Storage: Lance tables and media files")]
     INF["pixano-inference (its own repository)"]
 
     UI -->|"HTTP and SSE"| APP
     APP -->|"SQL: submit and read jobs"| PG
-    W -->|"SQL: claim work, write events"| PG
+    W -->|"SQL: claim work, write events, and read and record the history once JOB-165 is reached"| PG
     PG -.->|"LISTEN/NOTIFY"| APP
     APP <-->|"read and write"| L
     W <-->|"read and write"| L
@@ -543,3 +548,5 @@ Details that this spec leaves to the spec of a part:
 - 2026-11-22: `pixano.schemas` holds schemas only, Pydantic and Lance models (ARCH-48). `pixano-api` starts, is ready and serves what needs no model when the inference cannot be reached (ARCH-59) ([#867](https://github.com/pixano/pixano/pull/867)).
 - 2026-11-26: every export and training view records the source snapshot and the user's selection for replay (ARCH-18) ([#876](https://github.com/pixano/pixano/pull/876)).
 - 2026-12-02: moved from `specs/architecture.md` to `specs/architecture/overview.md`, next to the other specs of the parts. No rule changes ([#884](https://github.com/pixano/pixano/pull/884)).
+- 2026-12-02: the words of this spec define a Lance table, a PostgreSQL table and a SQLite table, for every spec, and the manifest, ARCH-15 and the `_Today:_` line of ARCH-26 say which kind of table they mean. No rule changes its meaning ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-07: once [JOB-163](./jobs.md#the-history-of-the-runs) to JOB-165 (targets) are reached, PostgreSQL also holds the history of the worker's runs, in a schema of its own, `pixano_history`, which changes only through migrations that are numbered and only go forward (ARCH-7). Until ARCH-6 is reached, the worker owns that schema and migrates it, as it owns the queue's: an interim that gives the worker more SQL to send before ARCH-6 takes it away. Then both schemas move to `pixano-api`, with their migrations. The definition of a PostgreSQL table, the `_Today:_` lines of ARCH-5, ARCH-6 and ARCH-7 and the diagram of [The repository today](#the-repository-today) say so; no rule changes its meaning. Decided by @vmulet-benzo, for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
