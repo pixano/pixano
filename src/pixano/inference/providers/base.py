@@ -5,13 +5,19 @@
 # =====================================
 
 
+import logging
 from abc import abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Literal
 
 import httpx
 
-from ..exceptions import InferenceError, ProviderConnectionError
+from ..exceptions import InferenceError, InferenceRequestError, ProviderConnectionError
 from ..provider import InferenceProvider
+
+
+logger = logging.getLogger(__name__)
 
 
 class HTTPProvider(InferenceProvider):
@@ -102,6 +108,28 @@ class HTTPProvider(InferenceProvider):
         except httpx.TransportError as e:
             # Any other transport failure, such as a connection dropped before the answer: no answer either.
             raise ProviderConnectionError(f"The {self.name} provider gave no answer: {e}") from e
+
+    @contextmanager
+    def _reading_answer(self) -> Iterator[None]:
+        """Read a successful answer of the server, which no schema checks.
+
+        The caller's answer names the provider and the type and message of the error; the traceback goes to the
+        server log. The block holds only reads of the answer: Pixano's own objects are built after it, so that a
+        fault of Pixano's code is not reported as the provider's.
+
+        Raises:
+            InferenceRequestError: 502 ``invalid_response`` when the answer is not JSON, or lacks what the
+                adapter reads from it: the fault is the provider's (INF-35).
+        """
+        try:
+            yield
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            logger.warning("The %s provider gave an answer Pixano cannot read", self.name, exc_info=exc)
+            raise InferenceRequestError(
+                status_code=502,
+                code="invalid_response",
+                message=f"The {self.name} provider gave an answer Pixano cannot read ({type(exc).__name__}: {exc}).",
+            ) from exc
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         """Raise an exception if the response indicates an error.
