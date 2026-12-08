@@ -274,6 +274,7 @@ class LeRobotImporter(DatasetImporter):
         except MetadataError as error:
             plan.report.add("invalid_layout", Provenance(file=str(root)), suggestion=str(error))
             return plan
+        self._report_shared_view_names(layout, root, plan)
         is_hub = source.kind == "hf_hub"
 
         if spec.schema_ is not None and spec.schema_manifest is None:
@@ -348,6 +349,34 @@ class LeRobotImporter(DatasetImporter):
         plan.splits["train"] = len(episodes)
         plan.totals.records = len(episodes)
         return plan
+
+    @staticmethod
+    def _report_shared_view_names(layout: LeRobotLayout, root: Path, plan: ImportPlan) -> None:
+        """Make an error finding of the cameras whose keys end with the same segment (IO-131).
+
+        Each camera becomes the view named after that segment, so two of them would write one view.
+        """
+        cameras_by_view: dict[str, list[str]] = {}
+        for key in layout.video_keys:
+            cameras_by_view.setdefault(camera_view_name(key), []).append(key)
+        shared = {view_name: keys for view_name, keys in cameras_by_view.items() if len(keys) > 1}
+        if not shared:
+            return
+        suggestion = (
+            "; ".join(
+                f"the cameras {', '.join(keys)} would all become the view '{name}'" for name, keys in shared.items()
+            )
+            + ". Pixano names each camera's view after the last segment of its key, so it cannot import this "
+            "dataset while two camera keys end the same way."
+        )
+        info_file = str(root / "meta" / "info.json")
+        for keys in shared.values():
+            for key in keys:
+                plan.report.add(
+                    "duplicate_view_name",
+                    Provenance(file=info_file, json_pointer=f"/features/{key}"),
+                    suggestion=suggestion,
+                )
 
     @staticmethod
     def _select_episodes(layout: LeRobotLayout, spec: ImportSpec) -> list[Episode]:
