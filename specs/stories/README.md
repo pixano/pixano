@@ -49,7 +49,7 @@ _Why:_ tests, cards and pull requests cite a story by its ID. A reused or change
 
 _Why:_ a tool reads the frontmatter and the criteria of every story, so they have one format. A story without a criterion would be verified with no test.
 
-**STORY-4.** Each criterion MUST be checkable by an automated test that CI runs, with the tools the repository has when the story is written. It MUST describe something that Pixano does not do yet. A story with a criterion that breaks this MUST NOT be `ready`: the criterion is rewritten as a measurable one, moved to a story of its own, or the story waits.
+**STORY-4.** When the story is written, each criterion MUST be checkable by an automated test that CI runs, with the tools the repository has, and MUST describe something that Pixano does not do yet. A story with a criterion that breaks this MUST NOT be `ready`: the criterion is rewritten as a measurable one, moved to a story of its own, or the story waits.
 
 _Why:_ a story is validated by code only (STORY-10). A criterion that no test can check would be accepted on someone's word. A criterion that Pixano already meets has tests that pass before the code, so they cannot be locked (STORY-12). For example, "the error is clear" is not a criterion. "The answer has the status `404`, and its message names the missing dataset" is one.
 
@@ -73,7 +73,7 @@ _Why:_ the cited rules tell whoever writes the tests and the code what else to r
 
 _Why:_ each kind answers one question for its reviewer: is this the feature, are these the right tests, do these changes pass them. A pull request that mixes two kinds hides one change behind the other.
 
-**STORY-7.** A story MUST be implemented in one implementation PR. Another pull request MUST NOT add what its criteria describe. A story that does not fit in one pull request is split by the product owner, after an unlock PR if its tests are locked.
+**STORY-7.** A story MUST be implemented in one implementation PR. While the story is `ready` or `tests_locked`, another pull request MUST NOT add what its criteria describe. A story that does not fit in one pull request is split by the product owner, after an unlock PR if its tests are locked.
 
 _Why:_ the tests of a locked story are strict expected failures: a pull request that makes some of them pass, and not all, fails CI. One pull request per story keeps its scope and its review whole.
 
@@ -91,7 +91,7 @@ _Why:_ a session that wrote the tests would write the code to fit them, and a se
 
 _Why:_ what the product owner asked for holds as far as something checks it. A test runs on every pull request, and a manual check runs once.
 
-**STORY-11.** Each live criterion MUST be checked by at least one acceptance test that names it. Each acceptance test MUST name the criteria it checks, and only criteria of its own story: a pytest test with the marker `@pytest.mark.criterion("AC-<n>")` on its function, one marker per criterion; a browser test with the tag `@AC-<n>`. The IDs MUST be written as literal strings.
+**STORY-11.** Each live criterion of a `tests_locked` or `verified` story MUST be checked by at least one acceptance test that names it. Each acceptance test MUST name the criteria it checks, and only criteria of its own story: a pytest test with the marker `@pytest.mark.criterion("AC-<n>")` on its function, one marker per criterion; a browser test with the tag `@AC-<n>`. The IDs MUST be written as literal strings.
 
 _Why:_ a criterion that no test names is not validated, and a test that names no criterion checks something that nobody asked for. Literal IDs let a tool check this without running the tests.
 
