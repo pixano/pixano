@@ -783,3 +783,154 @@ describe("retimeKeyframe", () => {
     }
   });
 });
+
+describe("an edit of a model's row in the video workspace", () => {
+  // The server keeps a model's source through a person's edit (API-40): a source changed on the
+  // screen alone showed another provenance than the dataset holds (UI-55).
+  const MODEL_SOURCE = {
+    source_type: "model",
+    source_name: "tracking",
+    source_metadata: '{"model": "sam2"}',
+  };
+  const PIXANO_SOURCE = { source_type: "other", source_name: "Pixano", source_metadata: "{}" };
+
+  function fromModel<T extends Annotation>(annotation: T): T {
+    Object.assign(annotation.data, MODEL_SOURCE);
+    return annotation;
+  }
+
+  const sourceOf = (annotation: Annotation) => ({
+    source_type: annotation.data.source_type,
+    source_name: annotation.data.source_name,
+    source_metadata: annotation.data.source_metadata,
+  });
+
+  /** The source a staged write sends for this row. */
+  const sentSourceOf = (id: string) => {
+    const body = staged().get(id)?.body ?? {};
+    return {
+      source_type: body.source_type,
+      source_name: body.source_name,
+      source_metadata: body.source_metadata,
+    };
+  };
+
+  const defaultViews = mockViewsStore.value;
+
+  beforeEach(async () => {
+    const { lastFrameIndex } = await import("$lib/stores/videoStores.svelte");
+    lastFrameIndex.value = 9;
+    mockViewsStore.value = { camera: frames("camera", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) };
+    mockAnnotationsStore.value = [];
+    mockEntitiesStore.value = [];
+    mockEditedTrackletId.value = null;
+    mockSaveDataStore.value = [];
+    mockSaveQueue.reset();
+  });
+
+  afterEach(async () => {
+    const { lastFrameIndex } = await import("$lib/stores/videoStores.svelte");
+    lastFrameIndex.value = 0;
+    mockViewsStore.value = defaultViews;
+  });
+
+  it("keeps the model's source on a box whose shape is edited", async () => {
+    const { editKeyItemInTracklet } = await import("$lib/utils/videoShapeEditing");
+    const entity = makeEntity();
+    const box = fromModel(makeBBox("bbox-0", entity, 0, "track-1", [0.1, 0.2, 0.2, 0.2]));
+    const shape: EditShape = {
+      status: "editing",
+      type: ShapeType.bbox,
+      shapeId: box.id,
+      viewRef: { id: "camera-frame-0", name: "camera" },
+      coords: [0.15, 0.2, 0.2, 0.2],
+      highlighted: "self",
+    };
+
+    const result = editKeyItemInTracklet([box], shape, 0, [], []);
+
+    expect(result.save_data.change_type).toBe("update");
+    expect(sourceOf(result.save_data.data as Annotation)).toEqual(MODEL_SOURCE);
+  });
+
+  it("still gives a person's source to a person's box whose shape is edited", async () => {
+    const { editKeyItemInTracklet } = await import("$lib/utils/videoShapeEditing");
+    const entity = makeEntity();
+    const box = makeBBox("bbox-0", entity, 0, "track-1", [0.1, 0.2, 0.2, 0.2]);
+    const shape: EditShape = {
+      status: "editing",
+      type: ShapeType.bbox,
+      shapeId: box.id,
+      viewRef: { id: "camera-frame-0", name: "camera" },
+      coords: [0.15, 0.2, 0.2, 0.2],
+      highlighted: "self",
+    };
+
+    const result = editKeyItemInTracklet([box], shape, 0, [], []);
+
+    expect(sourceOf(result.save_data.data as Annotation)).toEqual(PIXANO_SOURCE);
+  });
+
+  it("keeps the model's source on the track that survives a glue", async () => {
+    const { glueTracklets } = await import("$lib/utils/trackletOperations");
+    const entity = makeEntity();
+    const left = [makeBBox("bbox-0", entity, 0, "track-1", [0.1, 0.2, 0.2, 0.2])];
+    const right = [makeBBox("bbox-2", entity, 2, "track-2", [0.3, 0.2, 0.2, 0.2])];
+    const track1 = fromModel(makeTracklet("track-1", entity, left));
+    const track2 = makeTracklet("track-2", entity, right);
+    load(entity, [track1, track2, ...left, ...right]);
+
+    glueTracklets(track1, track2, entity.id);
+
+    expect(sourceOf(track1)).toEqual(MODEL_SOURCE);
+    expect(sentSourceOf("track-1")).toEqual(MODEL_SOURCE);
+  });
+
+  it("keeps the model's source on what a keyframe's move takes along and on its track", async () => {
+    const { retimeKeyframe } = await import("$lib/utils/trackletOperations");
+    const entity = makeEntity();
+    const bbox0 = makeBBox("bbox-0", entity, 0, "track-1", [0.1, 0.2, 0.2, 0.2]);
+    const bbox4 = fromModel(makeBBox("bbox-4", entity, 4, "track-1", [0.3, 0.2, 0.2, 0.2]));
+    const track = fromModel(trackOf("track-1", entity, [bbox0, bbox4]));
+    load(entity, [track, bbox0, bbox4]);
+
+    const outcome = retimeKeyframe(
+      { entityId: entity.id, frame: 4, trackletIds: ["track-1"], target: 6 },
+      { seek: vi.fn() },
+    );
+
+    expect(outcome.ok).toBe(true);
+    expect(sentSourceOf("bbox-4")).toEqual(MODEL_SOURCE);
+    expect(sentSourceOf("track-1")).toEqual(MODEL_SOURCE);
+  });
+
+  it("keeps the model's source on the half of a track a split keeps", async () => {
+    const { splitTrackInTwo } = await import("$lib/utils/videoOperations");
+    const entity = makeEntity();
+    const childs = [0, 1, 2, 3].map((frameIndex) =>
+      makeBBox(`bbox-${frameIndex}`, entity, frameIndex, "track-1", [0.1, 0.2, 0.2, 0.2]),
+    );
+    const tracklet = fromModel(makeTracklet("track-1", entity, childs));
+
+    const rightTracklet = splitTrackInTwo(tracklet, 1, 2);
+
+    expect(sentSourceOf("track-1")).toEqual(MODEL_SOURCE);
+    // The new half is a create, a person's row.
+    expect(sentSourceOf(rightTracklet.id)).toEqual(PIXANO_SOURCE);
+  });
+
+  it("keeps the model's source on the track whose range the delete of a frame's box changes", async () => {
+    const { onDeleteTrackItemClick } = await import("$lib/utils/entityDeletion");
+    const entity = makeEntity();
+    const bbox0 = makeBBox("bbox-0", entity, 0, "track-1", [0.1, 0.2, 0.2, 0.2]);
+    const bbox2 = makeBBox("bbox-2", entity, 2, "track-1", [0.2, 0.2, 0.2, 0.2]);
+    const bbox4 = makeBBox("bbox-4", entity, 4, "track-1", [0.3, 0.2, 0.2, 0.2]);
+    const track = fromModel(trackOf("track-1", entity, [bbox0, bbox2, bbox4]));
+    load(entity, [track, bbox0, bbox2, bbox4]);
+
+    onDeleteTrackItemClick(track, 4);
+
+    expect(track.data.end_frame).toBe(2);
+    expect(sentSourceOf("track-1")).toEqual(MODEL_SOURCE);
+  });
+});

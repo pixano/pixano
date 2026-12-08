@@ -7,7 +7,7 @@ License: CECILL-C
 import { annotations, entities, merges, selectedTool } from "$lib/stores/workspaceStores.svelte";
 import { ToolType } from "$lib/tools";
 import { Annotation, BaseSchema, Entity, entityHasTracklets, Tracklet } from "$lib/types/dataset";
-import { applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
+import { applyEditSourceFields } from "$lib/utils/entityLookupUtils";
 import { removeAnnotationsByIds } from "$lib/utils/entityOperations";
 import { saveTo } from "$lib/utils/saveItemUtils";
 import { commitNormalizedWorkspaceRuntime } from "$lib/utils/workspaceRuntimeMutations";
@@ -155,7 +155,7 @@ export const onDeleteTrackItemClick = (
   }
 
   if (changedTrack) {
-    applyPixanoSourceFields(track);
+    applyEditSourceFields(track);
     saveTo("update", track);
   }
 };
