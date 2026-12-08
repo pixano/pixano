@@ -13,6 +13,7 @@ tqdm sink; the REST layer does the same with a job-store sink.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
@@ -32,6 +33,9 @@ from .plan import AnalyzeLimits, ImportPlan
 from .progress import ProgressSink
 from .registry import FORMATS
 from .spec import ExportSpec, ImportSpec
+
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_importer(source: SourceRef, spec: ImportSpec, importer: DatasetImporter | None) -> DatasetImporter:
@@ -60,10 +64,23 @@ def analyze(
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
+    # Taken before the analysis reads the source, so that a source changed while it is analyzed no
+    # longer matches its plan (IO-128). An invalid source may fail to fingerprint: its findings
+    # explain it, and the error only surfaces when the analysis finds the source valid.
+    source_fingerprint = ""
+    fingerprint_error: Exception | None = None
+    try:
+        source_fingerprint = resolved.source_fingerprint(source_ref, spec)
+    except Exception as error:  # noqa: BLE001 - re-raised below when the plan is valid
+        fingerprint_error = error
     plan = resolved.analyze(source_ref, spec, limits or AnalyzeLimits())
     plan.spec_fingerprint = spec.fingerprint()
     if plan.report.is_valid:
-        plan.source_fingerprint = resolved.source_fingerprint(source_ref, spec)
+        if fingerprint_error is not None:
+            raise fingerprint_error
+        plan.source_fingerprint = source_fingerprint
+    elif fingerprint_error is not None:
+        logger.debug("The fingerprint of the invalid source %s failed: %s", source_ref.location(), fingerprint_error)
     if plan.inferred_schema is None:
         # The schema the import would create, shown for confirmation (spec §4);
         # when it cannot resolve, the plan's findings already explain why.

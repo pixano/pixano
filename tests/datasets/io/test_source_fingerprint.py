@@ -5,6 +5,7 @@
 # =====================================
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -140,6 +141,51 @@ def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path)
     with pytest.raises(PlanMismatchError, match="source changed after analysis"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
     assert not (tmp_path / "data").exists()
+
+
+def test_source_changed_while_analyzed_rejects_the_plan(tmp_path: Path):
+    """IO-128: the fingerprint is taken before the analysis reads the source."""
+    source = tmp_path / "source"
+    _write_records(source, ["one"])
+
+    class ChangedWhileAnalyzed(PixanoJsonlImporter):
+        def analyze(self, source_ref, spec, limits):
+            plan = super().analyze(source_ref, spec, limits)
+            _write_records(source, ["one", "unreviewed"])
+            return plan
+
+    plan = analyze(source, _spec(), importer=ChangedWhileAnalyzed())
+    assert plan.report.is_valid and plan.totals.records == 1
+
+    with pytest.raises(PlanMismatchError, match="source changed after analysis"):
+        import_dataset(source, tmp_path / "data", _spec(), plan=plan)
+    assert not (tmp_path / "data").exists()
+
+
+def test_invalid_source_reports_findings_although_it_cannot_be_fingerprinted(tmp_path: Path, caplog):
+    """An error of the fingerprint taken before the analysis leaves the findings of an invalid source."""
+
+    class Unfingerprintable(PixanoJsonlImporter):
+        def source_fingerprint(self, source_ref, spec):
+            raise SpecValidationError("cannot fingerprint")
+
+    with caplog.at_level(logging.DEBUG, logger="pixano.datasets.io.api"):
+        plan = analyze(tmp_path / "missing", _spec(), importer=Unfingerprintable())
+    assert not plan.report.is_valid
+    assert plan.source_fingerprint == ""
+    assert "cannot fingerprint" in caplog.text  # dropped from the plan, but traced
+
+
+def test_valid_source_that_cannot_be_fingerprinted_still_raises(tmp_path: Path):
+    source = tmp_path / "source"
+    _write_records(source, ["one"])
+
+    class Unfingerprintable(PixanoJsonlImporter):
+        def source_fingerprint(self, source_ref, spec):
+            raise SpecValidationError("cannot fingerprint")
+
+    with pytest.raises(SpecValidationError, match="cannot fingerprint"):
+        analyze(source, _spec(), importer=Unfingerprintable())
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -294,3 +340,23 @@ def test_hub_resume_of_a_plan_downloads_the_commit_its_analysis_read(tmp_path: P
 
     assert Dataset(result.dataset_path).open_table("records").count_rows() == 2
     assert fake_hub["downloaded"] == [_COMMIT_A, _COMMIT_A]
+
+
+def test_hub_repository_that_cannot_be_fetched_is_asked_once_by_analyze(tmp_path: Path, monkeypatch):
+    """The fingerprint taken before the analysis (IO-128) does not fetch a failing repository twice."""
+    import pixano.datasets.io.formats.lerobot.importer as importer_module
+    from pixano.datasets.io.errors import MetadataError
+
+    calls: list[str | None] = []
+
+    def materialize_meta(repo, revision=None):
+        calls.append(revision)
+        raise MetadataError(f"Could not fetch '{repo}' from the Hugging Face Hub: offline")
+
+    monkeypatch.setattr(importer_module, "materialize_meta", materialize_meta)
+
+    plan = analyze("hub://acme/missing", _hub_spec())
+
+    assert "invalid_source" in plan.report.findings
+    assert plan.source_fingerprint == ""
+    assert calls == [None]
