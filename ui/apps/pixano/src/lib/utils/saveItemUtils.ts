@@ -4,9 +4,13 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
-import { toResourceMutation, type ResourceMutation } from "$lib/api/resourcePayloads";
+import {
+  toDeleteIfUnnamedMutation,
+  toResourceMutation,
+  type ResourceMutation,
+} from "$lib/api/resourcePayloads";
 import { workspaceSaveQueue } from "$lib/stores/workspaceStores.svelte";
-import type { SaveItem, Schema } from "$lib/types/dataset";
+import type { Entity, SaveItem, Schema } from "$lib/types/dataset";
 
 function toMutationOp(changeType: SaveItem["change_type"]): ResourceMutation["op"] {
   if (changeType === "add") return "create";
@@ -15,4 +19,9 @@ function toMutationOp(changeType: SaveItem["change_type"]): ResourceMutation["op
 
 export function saveTo(changeType: SaveItem["change_type"], data: Schema): void {
   workspaceSaveQueue.stage(toResourceMutation(toMutationOp(changeType), data));
+}
+
+/** Stage the delete of an entity that the server makes only when no stored row names it. */
+export function saveDeleteIfUnnamed(entity: Entity): void {
+  workspaceSaveQueue.stage(toDeleteIfUnnamedMutation(entity));
 }
