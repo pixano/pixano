@@ -13,6 +13,7 @@ tqdm sink; the REST layer does the same with a job-store sink.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -121,6 +122,9 @@ def import_dataset(
 
     if plan is None:
         plan = analyze(source, spec, importer=resolved)
+    if plan.source_revision and source_ref.kind == "hf_hub":
+        # The ingest reads the commit its analysis read, not the latest one (IO-132).
+        source_ref = replace(source_ref, revision=plan.source_revision)
     if not plan.report.is_valid:
         raise SpecValidationError(
             f"Analysis found {plan.report.error_count} error(s); fix the source or inspect the plan report."

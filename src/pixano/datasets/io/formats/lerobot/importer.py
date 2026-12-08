@@ -90,9 +90,9 @@ class LeRobotImporter(DatasetImporter):
         if source.path is not None:
             return source.path
         if source.kind == "hf_hub" and source.url:
-            if getattr(self, "_hub_repo", None) != source.url:
-                self._hub_root = materialize_meta(source.url)
-                self._hub_repo = source.url
+            if getattr(self, "_hub_repo", None) != (source.url, source.revision):
+                self._hub_root = materialize_meta(source.url, revision=source.revision)
+                self._hub_repo = (source.url, source.revision)
                 commit = self._hub_root.name
                 self._hub_revision = (
                     commit
@@ -276,6 +276,9 @@ class LeRobotImporter(DatasetImporter):
             return plan
         self._report_shared_view_names(layout, root, plan)
         is_hub = source.kind == "hf_hub"
+        if is_hub:
+            # The import downloads the commit read here, whatever is pushed meanwhile (IO-132).
+            plan.source_revision = getattr(self, "_hub_revision", None) or ""
 
         if spec.schema_ is not None and spec.schema_manifest is None:
             try:
