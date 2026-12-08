@@ -116,6 +116,20 @@ def test_legacy_or_unverifiable_checkpoint_refuses_resume(tmp_path: Path, legacy
     assert _files(staging) == before
 
 
+def test_resume_of_an_import_started_before_the_mask_sidecar_ids_changed_is_refused(tmp_path: Path):
+    """IO-62 with IO-125: a JSONL import started under importer 1.0.0 derived other sidecar ids."""
+    source, data_dir = tmp_path / "source", tmp_path / "data"
+    _write_records(source, ["one", "two"])
+    cursor = _interrupt(source, data_dir, _spec())
+    guard = state_dir(data_dir) / "sources" / "sourcejob.json"
+    payload = json.loads(guard.read_text())
+    payload["importer_version"] = "1.0.0"
+    guard.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(PlanMismatchError, match="importer changed"):
+        import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
+
+
 def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path):
     source = tmp_path / "source"
     _write_records(source, ["one"])
