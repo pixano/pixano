@@ -19,7 +19,7 @@ What this spec does not cover:
 
 - The routes the app calls, what they answer, and the review rules the server applies to what the app sends. That is [`rest-api.md`](./rest-api.md) (`API`).
 - The import engine, the plan of an import, and when an import queues its follow-ups. That is the import and export spec (`IO`), not moved yet: until then, `docs/specs/data-import-export.md`.
-- The job kinds, their parameters and the markers their parameter schemas carry. That is the jobs spec (`JOB`), not moved yet: until then, `docs/specs/backend-processing.md` and `docs/specs/writing-a-job-kind.md`.
+- The job kinds, their parameters and the markers their parameter schemas carry. That is [`jobs.md`](./jobs.md) (`JOB`).
 - What the rows of a dataset hold, and the values `review_status` takes. That is [`data-model.md`](./data-model.md) (`DATA`).
 
 What `docs/specs/backend-processing.md` says of the legacy app (the review of the legacy interface, the import form, the overview and the explorer's statistics) was a source of this spec, which replaces it for `ui/apps/pixano/`.
