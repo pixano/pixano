@@ -28,7 +28,12 @@ from pydantic import BaseModel, Field, SecretStr
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
 from pixano.datasets.utils.errors import DatasetAccessError
-from pixano.inference.exceptions import InferenceRequestError, ProviderConnectionError, ProviderNotFoundError
+from pixano.inference.exceptions import (
+    InferenceRequestError,
+    ProviderConnectionError,
+    ProviderNotFoundError,
+    TaskNotSupportedError,
+)
 from pixano.inference.media import detect_image_mime
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
@@ -592,12 +597,15 @@ def _provider_failures(provider_name: str) -> Iterator[None]:
     An error of a `pixano-inference` provider passes on with its status, or 502 when it got no answer
     (INF-26). Any provider that gave no answer is a bad gateway too (INF-27): the detail names the
     provider by the name it is registered under, the one a request's `provider_name` takes, and the
-    cause goes to the log.
+    cause goes to the log. A task the provider does not serve is refused with 400, as a model it lists
+    under another task is (INF-29).
     """
     try:
         yield
     except InferenceRequestError as exc:
         _raise_http_from_request_error(exc)
+    except TaskNotSupportedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ProviderConnectionError as exc:
         logger.warning("Inference provider %s gave no answer: %r", provider_name, exc.__cause__)
         detail = f"The inference provider '{provider_name}' gave no answer."

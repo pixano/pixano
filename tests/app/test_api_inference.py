@@ -1275,3 +1275,38 @@ class TestProviderAnswerPixanoCannotRead:
         assert response.json() == {
             "detail": "The pixano-inference server's answer to GET /v1/info is not a JSON object."
         }
+
+
+class TestTaskTheProviderDoesNotServe:
+    """INF-29: a request for a task that its provider does not serve is answered 400."""
+
+    @pytest.mark.parametrize(
+        ("path", "body", "task"),
+        [
+            ("/inference/detection", _DETECTION_BODY, "detection"),
+            ("/inference/embedding", {"model": "a-vlm", "text": "a cat"}, "embedding"),
+        ],
+    )
+    def test_an_external_provider_refuses_a_task_other_than_vlm(self, path, body, task):
+        provider = _external_provider(OpenAIProvider, _refuse_connection)
+
+        response = _client_for(provider).post(path, json=body)
+
+        assert response.status_code == 400
+        assert response.json() == {"detail": f"Provider 'openai' does not support {task}"}
+
+    def test_a_mask_route_refuses_a_model_its_provider_does_not_list(self):
+        # The task check lets through a model that no list of the provider names; the provider refuses it.
+        provider = _external_provider(OpenAIProvider, _answer_with(b'{"data": []}'))
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, _, image_id, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            "/inference/image_mask_generation",
+            json={"model": "sam2", "dataset_id": dataset_id, "view_id": image_id, "points": [[[4, 4]]]},
+        )
+
+        assert response.status_code == 400
+        assert response.json() == {"detail": "Provider 'openai' does not support image mask generation"}
