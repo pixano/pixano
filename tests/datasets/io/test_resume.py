@@ -101,6 +101,8 @@ class TestEngineResume:
             """Embedded images, then images by their address, then records without an image."""
 
             def iter_batches(self, source, spec, plan, cursor=None):
+                namespace = self.effective_namespace(spec, source)
+                numbers = {stable_id(namespace, "image", number): number for number in range(10)}
                 for bundle in super().iter_batches(source, spec, plan, cursor=cursor):
                     for image in bundle.tables["images"]:
                         ordinal = numbers[image.id]
@@ -109,7 +111,6 @@ class TestEngineResume:
                             image.uri = f"https://example.com/{ordinal}.png" if ordinal < embedded + by_uri else ""
                     yield bundle
 
-        numbers = {stable_id("toy", "image", number): number for number in range(10)}
         cursors: list[dict] = []
 
         def checkpoint(cursor: dict, _: dict) -> None:
