@@ -45,11 +45,15 @@ Cursor = dict[str, Any]
 
 @dataclass(frozen=True)
 class SourceRef:
-    """A reference to an import source."""
+    """A reference to an import source.
+
+    ``revision`` pins a Hub source to the commit an import reads; ``None`` reads its latest commit.
+    """
 
     kind: Literal["local_dir", "local_file", "hf_hub"]
     path: Path | None = None
     url: str | None = None
+    revision: str | None = None
 
     @classmethod
     def from_string(cls, source: str) -> "SourceRef":
