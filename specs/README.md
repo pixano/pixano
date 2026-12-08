@@ -2,14 +2,14 @@
 
 **Status:** Accepted
 **Owner:** @jrabary
-**Last agreed change:** 2026-11-22
-**Covers:** `specs/`
+**Last agreed change:** 2026-12-02
+**Covers:** `specs/`, `.github/workflows/specs.yml`, `.github/scripts/check_specs_pr.py`
 
 This file says how the specs work. It follows the template it defines, and its own rules are numbered `SPEC-1`, `SPEC-2`, and so on.
 
 ## Purpose and concepts
 
-The specs in this directory are the only source of truth on what Pixano is and how it is built. They bind everyone who changes the code, developers and AI agents alike.
+The specs in this directory are the only source of truth on what Pixano is and how it is built. They bind everyone who changes the code, developers and AI agents alike. Next to them, the stories in [`stories/`](./stories/README.md) say what Pixano must do for the people who use it, and how to tell that it does. The specs come first (SPEC-2).
 
 AI agents write most of Pixano's code, and an agent follows what it reads. A design decision that is written nowhere, or in a place the agent does not read, gets broken sooner or later. The specs are the place where decisions are written, and the first thing to read.
 
@@ -17,14 +17,16 @@ Specs are for the people and the agents who build Pixano. They are read here, in
 
 The words used in every spec:
 
-- A **spec** is one file of this directory. It describes one part of Pixano: what it is, and the rules its code follows.
+- A **spec** is a file of this directory that the [index](#index) lists. It describes one part of Pixano: what it is, and the rules its code follows. The specs of the parts of Pixano are in `architecture/`.
 - A **rule** is one design decision, written so that it can be checked. It says what the code MUST or MUST NOT do, and why.
 - A **rule ID** names a rule: the prefix of its spec, then a number, as in `JOB-12`.
 - A **target rule** is a rule that the code does not follow yet. It says where Pixano goes. It carries the mark `(target)` after its ID, and a line `_Today:_` that says what the code does instead.
 - An **open question** is something that is not decided yet.
 - The **decision log** of a spec lists the changes that were agreed, one line each.
-- A **spec PR** is a pull request that changes files in `specs/` and nothing else. A **code PR** is any other pull request.
+- A **story** is a feature that the product owner decided, with the acceptance criteria that tell when it is done. Each story is one **story file** of `stories/`, named as STORY-2 says. A story file is not a spec: SPEC-3, SPEC-4, SPEC-5 and SPEC-12 do not bind it. The [story rules](./stories/README.md) (`STORY`) do.
+- A **spec PR** is a pull request that changes files in `specs/`, but no story file, and nothing else. A **code PR** is any other pull request.
 - The **tech lead** is the code owner of `specs/`, named in [`.github/CODEOWNERS`](../.github/CODEOWNERS).
+- The **product owner** decides what Pixano does for the people who use it, and writes the stories. They are the code owner of `specs/stories/`.
 
 A spec has one of three statuses:
 
@@ -36,13 +38,13 @@ A spec has one of three statuses:
 
 ## Rules
 
-**SPEC-1.** A design decision MUST be recorded in a spec.
+**SPEC-1.** A design decision MUST be recorded in a spec. The interface of one feature, as its clients see it, MAY be recorded in the story of that feature instead, as STORY-5 says.
 
-_Why:_ a decision written in an issue, a chat, a PR description or a code comment is not found by the next person or the next agent. It binds nobody.
+_Why:_ a decision written in an issue, a chat, a PR description or a code comment is not found by the next person or the next agent. It binds nobody. A story is read next to the specs, and its tests hold its feature to the interface it states.
 
-**SPEC-2.** When two sources disagree, the spec MUST be followed before `AGENTS.md`, and `AGENTS.md` before the existing code. Existing code that contradicts a spec is a bug. It MUST NOT be taken as an example.
+**SPEC-2.** When two sources disagree, the spec MUST be followed before a story, a story before `AGENTS.md`, and `AGENTS.md` before the existing code. Existing code that contradicts a spec is a bug. It MUST NOT be taken as an example. A story that contradicts a spec MUST NOT be built until a story PR or a spec PR removes the conflict: whoever finds it stops, as SPEC-10 says.
 
-_Why:_ an agent copies the code it finds. Without an order of precedence, one mistake becomes the pattern.
+_Why:_ an agent copies the code it finds. Without an order of precedence, one mistake becomes the pattern. A story says what to build, and the specs how. Built against a rule, a story would break that rule on purpose.
 
 **SPEC-3.** Every spec MUST follow the [template](#template), with its five parts in the same order.
 
@@ -64,11 +66,11 @@ _Why:_ a guess that ships becomes a decision that nobody took.
 
 _Why:_ a rule that is not read is not followed. The cited IDs tell the reviewer which rules to check the change against.
 
-**SPEC-8.** A spec MUST change only through a spec PR. A spec PR changes files in `specs/` and nothing else, carries the `spec-change` label, and is approved by the tech lead after discussion with the developers.
+**SPEC-8.** Every file of `specs/`, a new one included, MUST change only through a spec PR, except a story file, which changes only as the story rules say. A spec PR changes files in `specs/` and nothing else, and no story file. It carries the `spec-change` label, and is approved by the tech lead after discussion with the developers.
 
-_Why:_ a change to a spec is a design decision. Next to code, it is reviewed as a detail of that code, or not reviewed at all.
+_Why:_ a change to a spec is a design decision. Next to code, it is reviewed as a detail of that code, or not reviewed at all. A story is the one exception: its status follows its tests and its code, so it changes in their pull requests. Anything else that a code PR could add to `specs/` would be a rule that nobody agreed.
 
-**SPEC-9.** A spec PR MUST be merged before the code that relies on it. A code PR MUST NOT change `specs/`.
+**SPEC-9.** A spec PR MUST be merged before the code that relies on it. A code PR MUST NOT change `specs/`, except story files, as the story rules allow.
 
 _Why:_ a spec edited to match code that already broke it is no longer a decision. It is a description of the code.
 
@@ -96,16 +98,17 @@ _Why:_ a decision about where Pixano goes must be written where agents read it, 
 
 Find the code paths you are about to change in the last column, and read the spec of that row.
 
-| Part of Pixano          | Prefix | Spec                                                                                                                                                                                          | Code paths                                                                                                                                                                                                                      |
-| ----------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| How the specs work      | `SPEC` | This file. Accepted.                                                                                                                                                                          | `specs/`                                                                                                                                                                                                                        |
-| Overall architecture    | `ARCH` | [`architecture.md`](./architecture.md). Draft.                                                                                                                                                | The components, how they reach each other and what they may import: `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/` |
-| Data model and database | `DATA` | [`data-model.md`](./data-model.md). Draft.                                                                                                                                                    | `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`                                                                                                                                              |
-| REST API                | `API`  | [`rest-api.md`](./rest-api.md). Draft.                                                                                                                                                        | `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`) and `src/pixano/api/routers/inference.py` (`INF`)                                        |
-| Worker and jobs         | `JOB`  | `jobs.md`, not moved yet. Until then: [`docs/specs/backend-processing.md`](../docs/specs/backend-processing.md) and [`docs/specs/writing-a-job-kind.md`](../docs/specs/writing-a-job-kind.md) | `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`                                                                                                                   |
-| Import and export       | `IO`   | `import-export.md`, not moved yet. Until then: [`docs/specs/data-import-export.md`](../docs/specs/data-import-export.md)                                                                      | `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`                                                                                                                                        |
-| Legacy app              | `UI`   | [`legacy-app.md`](./legacy-app.md). Draft. It replaces what [`docs/specs/backend-processing.md`](../docs/specs/backend-processing.md) says of the legacy app.                                 | `ui/apps/pixano/`                                                                                                                                                                                                               |
-| Inference               | `INF`  | `inference.md`, not written yet                                                                                                                                                               | `src/pixano/inference/`, `src/pixano/api/routers/inference.py`, `docker/inference/`                                                                                                                                             |
+| Part of Pixano          | Prefix  | Spec                                                                                                                                                                                                       | Code paths                                                                                                                                                                                                                      |
+| ----------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| How the specs work      | `SPEC`  | This file. Accepted.                                                                                                                                                                                       | `specs/`, `.github/workflows/specs.yml`, `.github/scripts/check_specs_pr.py`                                                                                                                                                    |
+| User stories            | `STORY` | [`stories/README.md`](./stories/README.md). Draft.                                                                                                                                                         | `specs/stories/`, `tests/acceptance/`, `ui/apps/pixano/e2e/acceptance/`, `scripts/verify_story.py`                                                                                                                              |
+| Overall architecture    | `ARCH`  | [`architecture/overview.md`](./architecture/overview.md). Draft.                                                                                                                                           | The components, how they reach each other and what they may import: `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/` |
+| Data model and database | `DATA`  | [`architecture/data-model.md`](./architecture/data-model.md). Draft.                                                                                                                                       | `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`                                                                                                                                              |
+| REST API                | `API`   | [`architecture/rest-api.md`](./architecture/rest-api.md). Draft.                                                                                                                                           | `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`) and `src/pixano/api/routers/inference.py` (`INF`)                                        |
+| Worker and jobs         | `JOB`   | `architecture/jobs.md`, not moved yet. Until then: [`docs/specs/backend-processing.md`](../docs/specs/backend-processing.md) and [`docs/specs/writing-a-job-kind.md`](../docs/specs/writing-a-job-kind.md) | `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`                                                                                                                   |
+| Import and export       | `IO`    | `architecture/import-export.md`, not moved yet. Until then: [`docs/specs/data-import-export.md`](../docs/specs/data-import-export.md)                                                                      | `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`                                                                                                                                        |
+| Legacy app              | `UI`    | [`architecture/legacy-app.md`](./architecture/legacy-app.md). Draft. It replaces what [`docs/specs/backend-processing.md`](../docs/specs/backend-processing.md) says of the legacy app.                                                                                                                                                              | `ui/apps/pixano/`                                                                                                                                                                                                               |
+| Inference               | `INF`   | `architecture/inference.md`, not written yet                                                                                                                                                               | `src/pixano/inference/`, `src/pixano/api/routers/inference.py`, `docker/inference/`                                                                                                                                             |
 
 A path that no row lists has no spec yet. Neither has a row whose spec is not written yet. SPEC-11 applies to both.
 
@@ -113,7 +116,7 @@ The new UI, `ui/apps/web`, gets no spec here. It is leaving the repository, and 
 
 ### During the move
 
-Three specs were written before this directory existed. They are still in `docs/specs/`, and the index names them. Until each one moves here:
+Three specs were written before this directory existed. They are still in `docs/specs/`, and the index names them. Until each one moves to `architecture/`:
 
 - it keeps the weight it has today;
 - it is still edited the way it was, in code PRs. SPEC-8 and SPEC-9 bind a spec from the day it is in `specs/`.
@@ -122,7 +125,7 @@ No new spec is added under `docs/`. This section goes away when `docs/` does.
 
 ## Template
 
-Copy this block to start a spec. Add its row to the [index](#index) in the same spec PR.
+Copy this block to start a spec. The spec of a part of Pixano goes in `architecture/`. Add its row to the [index](#index) in the same spec PR.
 
 ```markdown
 # <The part of Pixano this spec covers>
@@ -179,17 +182,17 @@ How to fill it:
 
 ## How a spec changes
 
-1. **Open a spec PR.** It changes files in `specs/` and nothing else. Give it the `spec-change` label. In its description, say what changes, why, and which code will rely on it.
+1. **Open a spec PR.** It changes files in `specs/` and nothing else, and no story file. Give it the `spec-change` label. In its description, say what changes, why, and which code will rely on it.
 2. **Discuss it with the developers**, in the PR.
 3. **The tech lead approves it.**
 4. **Merge it.**
 5. **Then write the code**, in a code PR that cites the rules it follows.
 
-A new spec follows the same steps.
+A new spec follows the same steps. A story does not: it changes in code PRs, as the [story rules](./stories/README.md) say.
 
 Two things enforce them:
 
-- The `Specs` check fails a pull request that changes `specs/` together with anything else, or without the `spec-change` label.
+- The `Specs` check fails a pull request that changes `specs/` together with anything else, or without the `spec-change` label. It does not know story files yet, and treats them like any other file of `specs/` ([STORY-20](./stories/README.md#gates)).
 - [`.github/CODEOWNERS`](../.github/CODEOWNERS) asks for the tech lead's review on every change under `specs/`.
 
 ## Open questions
@@ -202,3 +205,4 @@ Two things enforce them:
 
 - 2026-11-18: first version, with the rules about specs, the template and the index ([#862](https://github.com/pixano/pixano/pull/862)).
 - 2026-11-22: a rule that the code does not follow yet is a target rule, marked `(target)`, with a `_Today:_` line (SPEC-14) ([#866](https://github.com/pixano/pixano/pull/866)).
+- 2026-12-02: user stories go in `stories/`, under their own rules (`STORY`). A story file is not a spec, and it is the only file of `specs/` that a code PR may change (SPEC-8, SPEC-9): every other file stays protected, a new one included. Stories come after the specs and before `AGENTS.md` (SPEC-2), and a story may record the interface of its own feature (SPEC-1). The specs of the parts move to `architecture/`, where `architecture.md` becomes `overview.md` ([#884](https://github.com/pixano/pixano/pull/884)).
