@@ -19,9 +19,17 @@ from typing import Any
 
 import pytest
 from conftest import rows_of
+from pixano_worker.history import DatasetKey, Processed
 from pixano_worker.media import MediaResolver
 from pixano_worker.reader import JobReader
-from pixano_worker.writer import JobWriter, ModelIdentity, derive_id, derive_row_id, is_a_persons_work
+from pixano_worker.writer import (
+    JobWriter,
+    ModelIdentity,
+    derive_id,
+    derive_request_id,
+    derive_row_id,
+    is_a_persons_work,
+)
 
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
 from pixano.datasets.utils.errors import DatasetAccessError, DatasetBusyError
@@ -170,6 +178,27 @@ class TestIdentifiers:
 
         assert re.fullmatch("[0-9a-f]{16}-[0-9a-f]{16}", row_id)
         assert row_id != derive_row_id("job-1", "img-1", f"{box_id}2")
+
+    def test_what_is_asked_about_a_key_keeps_the_identifier_it_is_listed_under(self) -> None:
+        """The history of the runs keeps what was processed under these: derived otherwise, every job would run
+        once more."""
+        asked = derive_request_id("segmentation", {"model": "sam", "media": ["image"]}, "img-1", ["e1", 0.5])
+
+        assert asked == derive_request_id("segmentation", {"media": ["image"], "model": "sam"}, "img-1", ["e1", 0.5])
+        assert asked == "767617292884cbdd"
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            ("tracking", {"model": "sam"}, "img-1", None),
+            ("segmentation", {"model": "sam2"}, "img-1", None),
+            ("segmentation", {"model": "sam"}, "img-2", None),
+            ("segmentation", {"model": "sam"}, "img-1", ["e1"]),
+        ],
+        ids=["kind", "parameter", "key", "prompt"],
+    )
+    def test_another_kind_parameter_key_or_prompt_asks_another_thing(self, other: tuple[Any, ...]) -> None:
+        assert derive_request_id("segmentation", {"model": "sam"}, "img-1") != derive_request_id(*other)
 
 
 class TestAdding:
@@ -599,6 +628,99 @@ class TestDetectedObjects:
             self._detect(scene, ["dog"], "job-2")
 
         assert rows_of(scene.path) == before
+
+
+class TestWhatWasProcessed:
+    """A job lists what it processed, for the engine to record in the history of the runs (JOB-161, JOB-165)."""
+
+    @pytest.fixture
+    def scene(self, tmp_path):
+        from pixano.datasets import Dataset
+        from pixano.datasets.dataset_info import DatasetInfo
+        from pixano.schemas import Record
+
+        dataset = Dataset.create(tmp_path / "scene", DatasetInfo(id="scene", name="Scene", record=Record))
+        dataset.add_records({"records": [Record(id="r1"), Record(id="r2")]})
+        return dataset
+
+    @staticmethod
+    def _writer(scene, kind: str = "detection") -> JobWriter:
+        return JobWriter(lambda: scene, kind, "job-1", "model", model=ModelIdentity("yolo", "yolo26s.pt"))
+
+    @staticmethod
+    def _files(scene) -> list[tuple[str, int]]:
+        """Every file of the dataset, with its size: a write to a Lance table adds some."""
+        return sorted((str(path.relative_to(scene.path)), path.stat().st_size) for path in scene.path.rglob("*"))
+
+    def test_the_list_names_the_dataset_by_its_identifier_and_creation_date_with_the_model(self, scene) -> None:
+        """The dataset whose rows answer the requests, and the model a job planned before the history existed gets
+        as its run."""
+        writer = self._writer(scene)
+
+        writer.record_processed({"b": ("r2", "v2"), "a": ("r1", "v1")})
+
+        assert writer.listed == Processed(
+            DatasetKey("scene", scene.info.creation_date), {"a": ("r1", "v1"), "b": ("r2", "v2")}, "yolo", "yolo26s.pt"
+        )
+        assert scene.info.creation_date
+
+    def test_listing_writes_nothing_into_the_dataset(self, scene) -> None:
+        """The engine records the list in PostgreSQL: the dataset gains no table, and no version of one."""
+        before = self._files(scene)
+
+        self._writer(scene).record_processed({"a": ("r1", "v1")})
+
+        assert self._files(scene) == before
+
+    def test_a_write_replayed_lists_each_request_once(self, scene) -> None:
+        """Past a person's save, the runner tries the whole write again."""
+        writer = self._writer(scene)
+
+        writer.record_processed({"a": ("r1", "v1")})
+        writer.record_processed({"a": ("r1", "v1"), "b": ("r2", "v2")})
+
+        assert writer.listed is not None
+        assert writer.listed.requests == {"a": ("r1", "v1"), "b": ("r2", "v2")}
+
+    def test_nothing_listed_is_nothing_to_record(self, scene) -> None:
+        writer = self._writer(scene)
+        assert writer.listed is None
+
+        writer.record_processed({})
+
+        assert writer.listed is None
+
+    def test_a_request_whose_rows_name_an_object_deleted_meanwhile_is_left_out(self, scene) -> None:
+        """`add` left those rows out: the dataset holds no answer to the request (JOB-85)."""
+        scene.add_data("entities", [scene.info.entity(id="kept", record_id="r1")])
+        scene.add_data("entities", [scene.info.entity(id="deleted", record_id="r1")])
+        type(scene)(scene.path).delete_data("entities", ["deleted"])
+        writer = self._writer(scene, "segmentation")
+
+        writer.record_processed(
+            {"a": ("r1", "v1"), "b": ("r1", "v1"), "c": ("r1", "v1")}, {"a": "kept", "b": "deleted"}
+        )
+
+        assert writer.listed is not None
+        assert list(writer.listed.requests) == ["a", "c"]
+
+    def test_a_listing_that_names_no_object_reads_nothing_and_takes_no_lock(self, scene, writing) -> None:
+        """In the `finally` of a kind's `write`, the dataset's lock, which never waits, would refuse the chunk for a
+        person's save. It decides only on the objects the rows name (JOB-148): a record deleted since is no
+        reason to leave a request out."""
+        type(scene)(scene.path).delete_records(["r2"])
+        writer = self._writer(scene)
+
+        with writing(scene.path):
+            writer.record_processed({"a": ("r1", "v1"), "b": ("r2", "v2")})
+
+        assert writer.listed is not None
+        assert list(writer.listed.requests) == ["a", "b"]
+
+    def test_processing_nothing_takes_no_lock(self, scene, writing) -> None:
+        """As a write that found nothing: a person's save would refuse the chunk."""
+        with writing(scene.path):
+            self._writer(scene, "segmentation").record_processed({}, {"a": "kept"})
 
 
 class TestStatisticColumns:

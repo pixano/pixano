@@ -9,17 +9,20 @@ box beside those an image holds."""
 
 import io
 import json
+from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from conftest import rows_of
+from conftest import History, rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError
 from pixano_worker.kinds import MODEL_TASK_MARKER, DetectionKind, TransientError
+from pixano_worker.kinds.inference import witness_image
 from pixano_worker.media import ResolvedMedia
 from pixano_worker.writer import JobWriter, ModelIdentity
 
+from pixano.inference.media import bytes_to_data_uri
 from pixano.schemas import Entity
 
 
@@ -74,7 +77,7 @@ def _png(width: int, height: int) -> bytes:
 
 class _Reader:
     """Images of 200 × 100 pixels, designated by path; some missing, some whose size the dataset
-    does not record, some of those unreadable.
+    does not record, some of those unreadable, and the requests an earlier job processed: none by default.
 
     As in a real dataset, a view designated by path carries no bytes of its own: the dataset
     offers none, and only its file can be read, through `open_media`.
@@ -85,14 +88,17 @@ class _Reader:
         missing: set[str] = frozenset(),  # type: ignore[assignment]
         unsized: set[str] = frozenset(),  # type: ignore[assignment]
         unreadable: set[str] = frozenset(),  # type: ignore[assignment]
+        earlier: set[str] = frozenset(),  # type: ignore[assignment]
     ) -> None:
-        self.missing, self.unsized, self.unreadable = missing, unsized, unreadable
-        self.dataset = SimpleNamespace(
-            info=SimpleNamespace(tables={"bboxes": object, "entities": Entity, "images": object}),
-        )
+        self.missing, self.unsized, self.unreadable, self.earlier = missing, unsized, unreadable, earlier
+        tables = {"bboxes": object, "entities": Entity, "images": object}
+        self.dataset = SimpleNamespace(info=SimpleNamespace(tables=tables))
 
     def count(self, table_name: str) -> int:
         return 0
+
+    def processed(self, request_ids: Iterable[str]) -> set[str]:
+        return set(request_ids) & self.earlier
 
     def open_media(self, table_name: str, view: Any) -> Any:
         """The file a view names, as this worker reads it."""
@@ -148,6 +154,35 @@ class TestParameters:
         assert set(KIND.provenance_params(PARAMS)) == {"model", "media", "classes", "box_threshold"}
 
 
+class TestWhatItAsks:
+    """What tells whether an earlier job asked the same (JOB-161)."""
+
+    @staticmethod
+    def _asked(view_id: str = "a", **params: Any) -> str:
+        return KIND.request_id(KIND.validate_params({"model": "yolo", "classes": ["cat", "dog"], **params}), view_id)
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"classes": ["dog", "cat"]},
+            {"classes": ["cat", "dog", "cat"]},
+            {"media": ["image"], "box_threshold": 0.5},
+            {"chunk_size": 1, "max_retries": 0, "request_timeout_s": 1},
+        ],
+        ids=["classes in another order", "a class twice", "defaults given", "how the engine runs it"],
+    )
+    def test_the_same_parameters_given_otherwise_ask_the_same(self, params: dict[str, Any]) -> None:
+        assert self._asked(**params) == self._asked()
+
+    @pytest.mark.parametrize(
+        "other",
+        [{"model": "detr"}, {"box_threshold": 0.4}, {"classes": ["cat"]}, {"classes": []}, {"view_id": "b"}],
+        ids=["model", "threshold", "classes", "every class", "image"],
+    )
+    def test_another_parameter_or_image_asks_another_thing(self, other: dict[str, Any]) -> None:
+        assert self._asked(**other) != self._asked()
+
+
 class TestPlacement:
     def test_pixel_corners_become_a_normalised_top_left_and_size(self, inference: _Inference) -> None:
         inference.answers["/medias/a.jpg"] = [([20, 10, 120, 60], 0.9, "car")]
@@ -197,6 +232,34 @@ class TestFailures:
         assert outcome.produced == 2
         assert [(item.item_id, item.detail["record_id"]) for item in outcome.quarantined] == [("b", "rec-b")]
 
+    def test_a_server_that_refuses_every_medium_it_was_asked_about_is_asked_whether_it_is_at_fault(
+        self, inference: _Inference
+    ) -> None:
+        """The same job submitted again skips those the first processed: the server is not asked about them, and
+        they say nothing of it now. Refusing all it was asked about, even the witness, it hands the chunk back
+        rather than send the medium to the quarantine (JOB-45)."""
+        inference.status_for_everything = 500
+        earlier = {KIND.request_id(PARAMS, view_id) for view_id in ("a", "c")}
+
+        with pytest.raises(TransientError, match="witness"):
+            _process(_Reader(earlier=earlier), ["a", "b", "c"])
+
+        assert [call.image for call in inference.calls] == ["/medias/b.jpg", witness_image()]
+
+    def test_a_medium_refused_even_as_bytes_beside_those_an_earlier_job_processed_costs_only_itself(
+        self, inference: _Inference
+    ) -> None:
+        """The witness passes, and so does nothing of the medium, by path or as the bytes of its file: the medium is
+        at fault, and goes to the quarantine beside those the first job processed."""
+        as_bytes = bytes_to_data_uri(_png(WIDTH, HEIGHT))
+        inference.bad = {"/medias/b.jpg", as_bytes}
+        earlier = {KIND.request_id(PARAMS, view_id) for view_id in ("a", "c")}
+
+        _, outcome = _process(_Reader(earlier=earlier), ["a", "b", "c"])
+
+        assert (outcome.produced, outcome.skipped, [item.item_id for item in outcome.quarantined]) == (0, 2, ["b"])
+        assert [call.image for call in inference.calls] == ["/medias/b.jpg", witness_image(), as_bytes]
+
     def test_a_medium_where_the_model_sees_nothing_is_produced(self, inference: _Inference) -> None:
         """No box is an answer."""
         _, outcome = _process(_Reader(), ["a"])
@@ -213,7 +276,7 @@ class TestFailures:
         assert result["media"][0]["boxes"] == [[0.1, 0.1, 0.5, 0.5]]
 
     def test_the_size_of_an_image_imported_by_uri_is_read_from_its_file(
-        self, inference: _Inference, tmp_path: Any
+        self, inference: _Inference, tmp_path: Any, history: History
     ) -> None:
         """Such a view carries no bytes, and the first version
         of this fallback read only bytes — every image of voc_2007_uri went to quarantine."""
@@ -237,7 +300,9 @@ class TestFailures:
             [Image(id="a", record_id="r1", logical_name="image", uri=str(media / "a.png"), width=0, height=0)],
             raise_or_warn="none",
         )
-        reader = JobReader(lambda: dataset, MediaResolver(str(media), "/inference-media"))
+        reader = JobReader(
+            lambda: dataset, MediaResolver(str(media), "/inference-media"), history=history.lookup("job-1")
+        )
         inference.answers["/inference-media/a.png"] = [([20, 10, 120, 60], 0.9, "car")]
 
         result, outcome = _process(reader, ["a"])  # type: ignore[arg-type]
@@ -319,7 +384,7 @@ class TestFailures:
 class TestPlanning:
     def test_a_dataset_without_a_box_table_is_refused(self, inference: _Inference) -> None:
         reader = _Reader()
-        reader.dataset.info.tables = {"entities": object, "images": object}
+        del reader.dataset.info.tables["bboxes"]
 
         with pytest.raises(ValueError, match="'bboxes'"):
             list(KIND.plan(reader, PARAMS))  # type: ignore[arg-type]
@@ -330,11 +395,7 @@ class TestPlanning:
         from pydantic import create_model
 
         reader = _Reader()
-        reader.dataset.info.tables = {
-            "bboxes": object,
-            "images": object,
-            "entities": create_model("E", __base__=Entity, category=(int, 0)),
-        }
+        reader.dataset.info.tables["entities"] = create_model("E", __base__=Entity, category=(int, 0))
 
         with pytest.raises(ValueError, match="'category' field that is not text"):
             list(KIND.plan(reader, PARAMS))  # type: ignore[arg-type]
@@ -379,7 +440,7 @@ class TestAgainstRealLance:
             "scores": [0.9] * len(found),
             "classes": [name for _, name in found],
         }
-        KIND.write(writer, {"media": [medium], "quarantined": []}, {}, checked)
+        KIND.write(writer, {"media": [medium], "quarantined": [], "processed": {}}, {}, checked)
 
     @staticmethod
     def _boxes(scene) -> list[tuple[str, str, str]]:
@@ -429,12 +490,16 @@ class TestAgainstRealLance:
         assert self._boxes(scene) == sorted([(name, "", status), ("car", "yolo", "pending")])
         assert before <= rows_of(scene.path)
 
-    @pytest.mark.parametrize("model", ["yolo", "detr"], ids=["the same model", "another model"])
-    def test_a_later_job_adds_beside_and_changes_nothing(self, scene, model: str) -> None:
+    @pytest.mark.parametrize(
+        ("model", "asked"),
+        [("yolo", {"box_threshold": 0.4}), ("detr", {})],
+        ids=["the same model, asked otherwise", "another model"],
+    )
+    def test_a_later_job_adds_beside_and_changes_nothing(self, scene, model: str, asked: dict[str, Any]) -> None:
         self._detect(scene, [(self.PLACE, "car"), ([0.6, 0.1, 0.2, 0.2], "dog")])
         before = rows_of(scene.path)
 
-        self._detect(scene, [(self.PLACE, "car")], "job-2", model)
+        self._detect(scene, [(self.PLACE, "car")], "job-2", model, **asked)
 
         assert self._boxes(scene) == sorted(
             [("car", "yolo", "pending"), ("dog", "yolo", "pending"), ("car", model, "pending")]
@@ -464,6 +529,25 @@ class TestAgainstRealLance:
         found = [(classes[box.entity_id], box.coords[0]) for box in scene.get_data("bboxes", limit=None)]
         assert sorted(found) == [("cat", 0.0), ("dog", 0.6)]
 
+    def test_a_write_that_fails_on_an_image_lists_the_images_written_before_it(self, scene) -> None:
+        """An image whose record was deleted through the application cannot hold an object: it fails the write,
+        and the chunk, whose failure records what was listed. Submitted again, the job proposes nothing it wrote
+        before twice, and asks again about the images it did not write."""
+        from pixano.datasets.utils.errors import DatasetIntegrityError
+
+        images = {"v1": "r1", "v2": "gone", "v3": "r1"}
+        found = {"boxes": [self.PLACE], "scores": [0.9], "classes": ["car"]}
+        media = [{"view_id": view_id, "record_id": record_id, **found} for view_id, record_id in images.items()]
+        requests = {KIND.request_id(PARAMS, view_id): (record_id, view_id) for view_id, record_id in images.items()}
+        writer = JobWriter(lambda: scene, "detection", "job-1", "model", model=ModelIdentity("yolo"))
+
+        with pytest.raises(DatasetIntegrityError):
+            KIND.write(writer, {"media": media, "quarantined": [], "processed": requests}, {}, PARAMS)
+
+        assert self._boxes(scene) == [("car", "yolo", "pending")]
+        assert writer.listed is not None
+        assert writer.listed.requests == {KIND.request_id(PARAMS, "v1"): ("r1", "v1")}
+
     def test_a_job_for_other_classes_keeps_the_boxes_of_the_first(self, scene) -> None:
         """Asked for dogs, then for people and finding none, the second job has nothing to add."""
         self._detect(scene, [(self.PLACE, "dog")], classes=["dog"])
@@ -471,16 +555,3 @@ class TestAgainstRealLance:
         self._detect(scene, [], "job-2", classes=["person"])
 
         assert self._boxes(scene) == [("dog", "yolo", "pending")]
-
-    def test_a_box_a_person_rejected_is_proposed_again(self, scene) -> None:
-        """Decided: a reject deletes the box, and its object when nothing else names it — what the
-        application's delete with `prune_orphan_entity` leaves. Nothing keeps a later job from
-        proposing it again, pending (test_review_then_rerun.py goes through the application)."""
-        self._detect(scene, [(self.PLACE, "car")])
-        (box,) = scene.get_data("bboxes", limit=None)
-        scene.delete_data("bboxes", [box.id])
-        scene.delete_data("entities", [box.entity_id])
-
-        self._detect(scene, [(self.PLACE, "car")], "job-2")
-
-        assert self._boxes(scene) == [("car", "yolo", "pending")]

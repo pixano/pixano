@@ -11,7 +11,7 @@ process, no memory, no file system — everything goes through PostgreSQL. This 
 it run on a different machine than the application, which is the normal situation as soon
 as we leave local mode.
 
-Startup is synchronous — waiting for dependencies, installing the schema and declaring its
+Startup is synchronous — waiting for dependencies, installing the schemas and declaring its
 kinds happens once and in order. Only the work loop is asynchronous.
 """
 
@@ -30,6 +30,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from . import queue, runner
 from .config import MAX_HEARTBEAT_AGE_S, MissingConfigurationError, WorkerConfig
+from .history import HistoryVersionError, migrate_history
 from .kinds import Registry, default_registry
 from .media import MediaResolver
 from .schema import SchemaVersionError, ensure_schema
@@ -117,17 +118,19 @@ def main() -> int:
     alive()
     wait_for_database(config.database_url, alive)
 
-    # The schema is checked before waiting for the inference: an incompatible schema is fatal,
-    # and the operator must learn it in two seconds, not after five minutes of politely
-    # waiting for a server this worker will never use.
+    # The schemas are installed before waiting for the inference: the queue's, then the history
+    # of the runs' migrations (JOB-28, JOB-164). Either refusing is fatal, and the operator must
+    # learn it in two seconds, not after five minutes of politely waiting for a server this
+    # worker will never use. A wait for another worker's migrations beats the heartbeat.
     try:
         with psycopg.connect(config.database_url, connect_timeout=CONNECT_TIMEOUT_S) as conn:
             ensure_schema(conn)
-    except SchemaVersionError as exc:
+            migrate_history(conn, alive)
+    except (SchemaVersionError, HistoryVersionError) as exc:
         log.error("%s", exc)
         return 1
     except psycopg.Error as exc:
-        log.error("cannot install the schema: %s", exc)
+        log.error("cannot install the schemas: %s", exc)
         return 1
 
     alive()

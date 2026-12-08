@@ -17,7 +17,10 @@ anything (`ChunkCancelled`). A chunk is still the atomic unit: nothing it comput
 The loop is asynchronous, the job kinds' code is not. `plan`, `process`, `write` and `finalize`
 are ordinary functions — that is the published contract, and LanceDB reads and writes are
 blocking anyway. So they go to a thread; the loop keeps for itself what benefits from being
-asynchronous: the database, the delays and the lease.
+asynchronous: the database, the delays and the lease. A kind's thread holds no connection: what
+it asks of the history of the runs — which of its requests an earlier job processed —, the loop
+answers on the chunk's connection (`_ChunkConnection`), and what it listed as processed, the loop
+records when the chunk's attempt ends (JOB-165).
 """
 
 import asyncio
@@ -41,11 +44,12 @@ from psycopg_pool import AsyncConnectionPool
 from pixano.datasets import Dataset
 from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
 
-from . import queue
+from . import history, queue
+from .history import ProcessedLookup
 from .kinds import Chunk, JobKind, JobParams, Outcome, Registry, TransientError
 from .media import MediaResolver
 from .progress import JOB_CANCELLED, NOT_AWAITED, TAKEN_OVER, ChunkCancelled, ChunkProgress
-from .reader import JobReader
+from .reader import NO_HISTORY, JobReader
 from .schema import SCHEMA_NAME
 from .threads import TimeLimitExceeded, WorkerThreads
 from .writer import JobWriter
@@ -54,7 +58,11 @@ from .writer import JobWriter
 log = logging.getLogger("pixano-worker")
 
 # What an unreachable database raises: connection dropped, server restarted, pool with no
-# connection available. Nothing a job kind does — only access to the queue.
+# connection available. Nothing a job kind does itself — only access to the queue, and to the
+# history of the runs, which lets a lost connection alone out (`history.connection_lost`): its
+# writes survive every other error, and a kind's lookup of it, which the loop answers on the
+# chunk's connection, raises any other as `history.HistoryLookupError`, which fails the chunk. A
+# lost connection there leaves the chunk to its lease, as on any outage (JOB-24).
 DATABASE_UNAVAILABLE = (psycopg.OperationalError, psycopg.InterfaceError)
 
 # Spacing of the attempts when the database stops answering. Capped low, like the listener on
@@ -347,17 +355,21 @@ async def plan_one(
     async def refresh() -> bool:
         return (await conn.execute(REFRESH_PLANNING, (queue.LEASE_TTL, job_id))).rowcount > 0
 
+    # What the history of the runs records of the job, filled as its planning learns it: in its
+    # thread, the dataset it reads and the model it runs (JOB-163).
+    run = history.Run()
     # Set as soon as the loop no longer waits for the planning's thread, whatever ended the wait,
     # before anything else is awaited: a thread that finished has nothing left to run, and one
     # still running must not start a `prepare` nobody awaits any more.
     abandoned = threading.Event()
     try:
         params = kind.validate_params(raw_params)
+        run.params = params.model_dump(mode="json")
         async with _kept_alive(refresh, f"planning of job {job_id}"):
             pool = threads or default_threads()
             try:
                 chunks = await pool.run(
-                    lambda: _plan_and_prepare(kind, library, dataset_id, media, job_id, params, abandoned),
+                    lambda: _plan_and_prepare(kind, library, dataset_id, media, job_id, params, abandoned, run),
                     PLANNING_TIMEOUT_S,
                 )
             finally:
@@ -384,27 +396,37 @@ async def plan_one(
         # tries (backend-processing §10), and leave one more thread stuck each time. Failing says
         # it once. Its `prepare`, if it had not started, never will (`abandoned`); one already
         # running holds the dataset's write lock, so a job submitted again waits for it.
-        await _fail_job(conn, job_id, {"reason": PLANNING_TIMED_OUT, "timeout_s": PLANNING_TIMEOUT_S})
+        await _fail_job(conn, job_id, {"reason": PLANNING_TIMED_OUT, "timeout_s": PLANNING_TIMEOUT_S}, run)
         log.error("job %s: planning still running after %ss, the job fails", job_id, PLANNING_TIMEOUT_S)
         return job_id
     except Exception as error:
-        await _fail_job(conn, job_id, {"reason": "planning failed", "detail": str(error)})
+        await _fail_job(conn, job_id, {"reason": "planning failed", "detail": str(error)}, run)
         log.exception("job %s: planning failed", job_id)
         return job_id
 
     if not chunks:
-        await _fail_job(conn, job_id, {"reason": "planning produced no work"})
+        await _fail_job(conn, job_id, {"reason": "planning produced no work"}, run)
         return job_id
 
+    if run.dataset is not None and not run.dataset.creation_date:
+        log.warning(
+            "job %s: dataset %s has no creation date — what its jobs process is kept under its "
+            "identifier alone, until `pixano data fix-creation-dates` gives it one and its history "
+            "starts over",
+            job_id,
+            dataset_id,
+        )
     try:
-        recorded = await record_plan(conn, job_id, chunks, final=kind.finalizes)
+        recorded = await record_plan(conn, job_id, chunks, final=kind.finalizes, run=run)
     except DATABASE_UNAVAILABLE:
         raise
     except Exception as error:
         # A chunk the schema refuses — with no task, a payload that does not serialise — is a
         # fault of the job kind, not of the worker: the job fails and says so, the worker goes
         # on. Left to propagate, it killed the worker and left the job in planning under its lease.
-        await _fail_job(conn, job_id, {"reason": "the planned chunks were refused by the queue", "detail": str(error)})
+        await _fail_job(
+            conn, job_id, {"reason": "the planned chunks were refused by the queue", "detail": str(error)}, run
+        )
         log.exception("job %s: chunks refused at recording", job_id)
         return job_id
     if recorded:
@@ -422,6 +444,7 @@ def _plan_and_prepare(
     job_id: str,
     params: JobParams,
     abandoned: threading.Event,
+    run: history.Run | None = None,
 ) -> list[Chunk]:
     """Split a job on its dataset reopened, then prepare the dataset: the planning's own work.
 
@@ -439,6 +462,8 @@ def _plan_and_prepare(
     when someone else writes it.
 
     Runs in a thread: planning reads the dataset, and the writer asks the inference for its model.
+    What the job's run records of them is learned here, into `run`: the dataset the plan read, even
+    when it refused, and the model the writer names, at planning (JOB-163).
 
     Args:
         kind: The job's kind.
@@ -448,6 +473,7 @@ def _plan_and_prepare(
         job_id: The job, for the writer's provenance.
         params: The job's validated parameters.
         abandoned: Set when the loop no longer waits for this planning.
+        run: What the history of the runs records of the job, filled as the planning learns it.
 
     Returns:
         The chunks, empty when the job has nothing to do — then nothing was prepared.
@@ -456,10 +482,18 @@ def _plan_and_prepare(
         DatasetBusyError: This worker's write lock of the dataset was not free in time.
         PlanningAbandoned: The loop stopped waiting before `prepare` started; nothing was prepared.
     """
-    chunks = list(kind.plan(_reader_for(library, dataset_id, media, fresh=True), params))
+    # No history: a kind asks which of its requests an earlier job processed while it processes a chunk.
+    reader = _reader_for(library, dataset_id, media, fresh=True, job_id=job_id, history=NO_HISTORY)
+    try:
+        chunks = list(kind.plan(reader, params))
+    finally:
+        if run is not None:
+            run.dataset = reader.dataset_key
     if chunks:
         # Built outside the lock: asking the inference for the model is no write.
         writer = _writer_for(library, dataset_id, kind, job_id, params)
+        if run is not None and writer.model is not None:
+            run.model, run.checkpoint = writer.model.name, writer.model.version
         with _holding_write_lock(dataset_id, PLANNING_WRITE_LOCK_WAIT_S, busy=DatasetBusyError):
             # Checked under the lock. A planning the loop gave up on is failed, or planned again
             # once its lease expires; a `prepare` started now would run behind its back — after
@@ -472,17 +506,28 @@ def _plan_and_prepare(
     return chunks
 
 
-async def record_plan(conn: psycopg.AsyncConnection, job_id: str, chunks: list[Chunk], final: bool = False) -> bool:
-    """Record a job's chunks and move it to pending, if it is still in planning.
+async def record_plan(
+    conn: psycopg.AsyncConnection,
+    job_id: str,
+    chunks: list[Chunk],
+    final: bool = False,
+    run: history.Run | None = None,
+) -> bool:
+    """Record a job's chunks and move it to pending, if it is still in planning, with its run.
 
     The job update goes first: it locks its row, so that a second planner waits, then finds
-    that the job is no longer to be planned.
+    that the job is no longer to be planned. The job's run is recorded in the same transaction
+    (JOB-31, JOB-165), by the planner that records the chunks. It replaces the run of the job's
+    refusal at planning, when a retry put the refused job back to planning, and no other run
+    (JOB-163). A history that refuses it is said in the log, and the plan is recorded all the same.
 
     Args:
         conn: The planner's connection.
         job_id: The job planned.
         chunks: Its chunks of work.
         final: Its kind finalizes: a final chunk is recorded with the others, waiting for them.
+        run: What its planning learned of it. None: only what the queue's row says, its
+            parameters as submitted.
 
     Returns:
         False if the job was no longer in planning — already split by another worker —, in
@@ -493,6 +538,7 @@ async def record_plan(conn: psycopg.AsyncConnection, job_id: str, chunks: list[C
         finished = await (await conn.execute(FINISH_PLANNING, (total, job_id))).fetchone()
         if finished is None:
             return False
+        await history.record_run(conn, job_id, run if run is not None else history.Run())
         await conn.execute(
             INSERT_CHUNKS,
             (
@@ -511,10 +557,33 @@ async def record_plan(conn: psycopg.AsyncConnection, job_id: str, chunks: list[C
     return True
 
 
-async def _fail_job(conn: psycopg.AsyncConnection, job_id: str, error: dict[str, Any]) -> None:
+async def _fail_job(
+    conn: psycopg.AsyncConnection, job_id: str, error: dict[str, Any], run: history.Run | None = None
+) -> None:
+    """Fail a job still in planning, with its state event and its run (JOB-163).
+
+    A refused job's run keeps its parameters as submitted, and what its planning had learned when
+    it refused: the dataset's date and the model, each none when it did not get that far. It is
+    recorded as a refusal's, which the planning of a retry that goes through replaces, and only
+    if the job has no run: a job refused again keeps the run of its first refusal. A job no
+    longer in planning — cancelled meanwhile — is left as it is, without a run.
+
+    Args:
+        conn: The planner's connection.
+        job_id: The job refused.
+        error: Why, as the job says it.
+        run: What its planning had learned of it.
+    """
+    learned = run if run is not None else history.Run()
     async with conn.transaction():
         if await (await conn.execute(FAIL_JOB, (Jsonb(error), job_id))).fetchone() is not None:
             await queue.record_event(conn, job_id, "state", {"state": "error", **error})
+            await history.record_run(
+                conn,
+                job_id,
+                history.Run(model=learned.model, checkpoint=learned.checkpoint, dataset=learned.dataset),
+                refused=True,
+            )
 
 
 # The open datasets, few at a time: a worker rarely handles more than a handful in a same
@@ -577,6 +646,8 @@ def _reader_for(
     media: MediaResolver | None,
     fresh: bool = False,
     progress: ChunkProgress | None = None,
+    job_id: str = "",
+    history: ProcessedLookup = NO_HISTORY,
 ) -> JobReader:
     """Bind a reader to a job's dataset, opened only if the kind uses it.
 
@@ -591,6 +662,10 @@ def _reader_for(
             cache holds, opened again once another process changed the dataset.
         progress: The running chunk's progress, for a long chunk to report and to stop on a
             cancellation; none when planning.
+        job_id: The job, which tells what it processed itself from what an earlier one did.
+        history: How the engine answers which requests an earlier job processed: a running chunk's
+            lookup (`_ChunkConnection.lookup`). By default `NO_HISTORY`, which refuses to answer: a
+            planning's, a closing step's.
     """
 
     def open_dataset() -> Dataset:
@@ -600,7 +675,7 @@ def _reader_for(
         # dataset does not make it stale, and the job works on it all the same.
         return (_reopen_dataset if fresh else _open_dataset)(library, dataset_id).latest()
 
-    return JobReader(open_dataset, media or MediaResolver.unconfigured(), progress)
+    return JobReader(open_dataset, media or MediaResolver.unconfigured(), progress, job_id, history)
 
 
 def _writer_for(library: Path | None, dataset_id: str, kind: JobKind, job_id: str, params: JobParams) -> JobWriter:
@@ -908,10 +983,19 @@ async def _execute(
     if chunk.previous_progress:
         # Claimed again, the chunk is redone whole: its job's bar steps back now, not at its next report.
         await queue.announce_progress(conn, chunk.job_id)
+    # Shared, a turn at a time, by the chunk's keeper and by its kind's lookups of the history, which
+    # its reader sends from the kind's thread for the loop to answer here.
+    chunk_conn = _ChunkConnection(conn)
+    lookup = chunk_conn.lookup(chunk.job_id, progress)
+    # The work's writer, once built: what the kind listed through it as processed is recorded when
+    # the chunk's attempt ends, whether it finished, failed or was handed back (JOB-165).
+    writer: JobWriter | None = None
 
     def work() -> Outcome:
+        nonlocal writer
         params = kind.validate_params(raw_params)
-        result = kind.process(_reader_for(library, dataset_id, media, progress=progress), chunk.payload, params)
+        reader = _reader_for(library, dataset_id, media, progress=progress, job_id=chunk.job_id, history=lookup)
+        result = kind.process(reader, chunk.payload, params)
         outcome = kind.outcome(result, chunk.payload, chunk.task_count)
         if outcome.total != chunk.task_count:
             # A wrong outcome would distort everything displayed about the job; better a failed
@@ -921,13 +1005,17 @@ async def _execute(
                 f"the chunk counts {chunk.task_count}"
             )
         # Built before taking the lock: naming the model may ask the inference, which is no write.
-        writer = _writer_for(library, dataset_id, kind, chunk.job_id, params)
+        writer = built = _writer_for(library, dataset_id, kind, chunk.job_id, params)
         # A write of this worker that keeps the dataset past the wait says nothing about this
         # chunk: handed back as transient, it is written once that write is over — or set aside
         # after its last attempt, if that write hangs for good.
         with _holding_write_lock(dataset_id, CHUNK_WRITE_LOCK_WAIT_S, busy=TransientError):
-            _write_past_saves(lambda: kind.write(writer, result, chunk.payload, params))
+            _write_past_saves(lambda: kind.write(built, result, chunk.payload, params))
         return outcome
+
+    def listed() -> history.Processed | None:
+        """What the work's kind listed as processed, once its thread is over: none before its writer."""
+        return writer.listed if writer is not None else None
 
     def finalize() -> Outcome:
         params = kind.validate_params(raw_params)
@@ -936,11 +1024,12 @@ async def _execute(
         # and the writer then both start from that reopened dataset.
         if library is not None:
             _reopen_dataset(library, dataset_id)
-        reader = _reader_for(library, dataset_id, media)
-        writer = _writer_for(library, dataset_id, kind, chunk.job_id, params)
+        # No history: the closing step asks nothing of what an earlier job processed, and lists nothing.
+        reader = _reader_for(library, dataset_id, media, job_id=chunk.job_id, history=NO_HISTORY)
+        closing = _writer_for(library, dataset_id, kind, chunk.job_id, params)
         with _holding_write_lock(dataset_id, CHUNK_WRITE_LOCK_WAIT_S, busy=TransientError):
             try:
-                kind.finalize(reader, writer, params)
+                kind.finalize(reader, closing, params)
             except DatasetBusyError as error:
                 # Another process writing the dataset — a person's save — says nothing about the
                 # job, whose chunks are all done: the closing step waits for its turn, as a
@@ -952,15 +1041,19 @@ async def _execute(
     # The limit follows the work: a chunk weighing several calls gets as many limits.
     limit_s = timeout_s * chunk.weight if timeout_s is not None else None
     try:
-        async with _chunk_kept_alive(conn, chunk, progress, f"chunk {chunk.seq} of job {chunk.job_id}"):
+        async with _chunk_kept_alive(chunk_conn, chunk, progress, f"chunk {chunk.seq} of job {chunk.job_id}"):
             try:
                 outcome = await threads.run(finalize if chunk.final else work, limit_s)
-            except (TimeoutError, asyncio.CancelledError):
+            except (TimeLimitExceeded, asyncio.CancelledError):
                 # Nobody waits for the thread any more — past its limit, or the worker stopping: a kind
                 # that heeds its progress stops at its next step, instead of running on to its end
                 # beside the attempt that takes it over.
                 progress.cancel(NOT_AWAITED)
                 raise
+            finally:
+                # The attempt is over, or nobody waits for it any more: a lookup its thread still sends is
+                # refused, and never reaches the connection that ends the chunk, or that the pool lends next.
+                chunk_conn.close()
     except ChunkCancelled:
         # The kind stopped between two steps, and has written nothing. A chunk whose job was cancelled
         # leaves the queue as one it had not started; one taken over by another worker is that one's.
@@ -968,26 +1061,46 @@ async def _execute(
             await queue.cancel_chunk(conn, chunk)
         log.info("chunk %s of job %s stopped: %s", chunk.seq, chunk.job_id, progress.why)
         return
-    except TimeoutError:
+    except TimeLimitExceeded:
         # The thread does not stop: a blocked call cannot be interrupted from the outside. The
         # chunk is handed back, and if the thread eventually completes, its result will be
         # refused by the fencing token — and its write, idempotent, will have doubled nothing. The
         # pool counts this thread as stuck; if there are too many, the loop will stop the worker.
+        # What it listed is not recorded: it may still be writing, and the next attempt records
+        # what it writes.
         await _retry_later(conn, chunk, {"reason": "time limit exceeded", "timeout_s": limit_s})
         return
+    except TimeoutError:
+        # A timeout the kind's code met itself — a socket's —, which the pool lets through as it is: the
+        # thread is over, and what it wrote before is recorded with the chunk handed back, as after a
+        # transient failure. Reported as the time limit all the same, until JOB-67 (target) tells them apart.
+        await _retry_later(conn, chunk, {"reason": "time limit exceeded", "timeout_s": limit_s}, listed())
+        return
     except TransientError as error:
-        await _retry_later(conn, chunk, {"reason": "transient failure", "detail": str(error)})
+        # What it wrote before — the images before a write that stayed busy — is recorded with it.
+        await _retry_later(conn, chunk, {"reason": "transient failure", "detail": str(error)}, listed())
         return
     except DATABASE_UNAVAILABLE:
-        # Never a failure of the job kind: the chunk keeps its lease, recovery will hand it back.
+        # Never a failure of the job kind: the chunk keeps its lease, recovery will hand it back. Nor
+        # is a lookup of the history whose connection was lost: the history's other errors come as
+        # `history.HistoryLookupError`, which fails the chunk below.
         raise
     except Exception as error:
-        await queue.fail(conn, chunk, {"reason": str(error), "trace": traceback.format_exc(limit=3)})
+        # What it wrote before it failed is recorded with the failure: a job submitted again
+        # proposes none of it a second time.
+        await queue.fail(
+            conn, chunk, {"reason": str(error), "trace": traceback.format_exc(limit=3)}, processed=listed()
+        )
         log.warning("chunk %s of job %s failed: %s", chunk.seq, chunk.job_id, error)
         return
 
     finished = await queue.finish(
-        conn, chunk, produced=outcome.produced, skipped=outcome.skipped, quarantined=outcome.quarantined
+        conn,
+        chunk,
+        produced=outcome.produced,
+        skipped=outcome.skipped,
+        quarantined=outcome.quarantined,
+        processed=listed(),
     )
     if finished is None:
         # The lease had expired and another worker took the chunk over: its result is
@@ -998,8 +1111,13 @@ async def _execute(
         log.info("chunk %s of job %s: %d item(s) quarantined", chunk.seq, chunk.job_id, len(outcome.quarantined))
 
 
-async def _retry_later(conn: psycopg.AsyncConnection, chunk: queue.Chunk, error: dict[str, Any]) -> None:
-    state = await queue.retry_later(conn, chunk, error)
+async def _retry_later(
+    conn: psycopg.AsyncConnection,
+    chunk: queue.Chunk,
+    error: dict[str, Any],
+    processed: history.Processed | None = None,
+) -> None:
+    state = await queue.retry_later(conn, chunk, error, processed=processed)
     if state == "pending":
         log.info(
             "chunk %s of job %s handed back to the queue (%s), attempt %d",
@@ -1065,9 +1183,82 @@ async def _kept_alive(refresh: Callable[[], Awaitable[bool]], label: str) -> Asy
 PROGRESS_INTERVAL_S = 2.0
 
 
+class _ChunkConnection:
+    """A running chunk's connection, shared by its keeper and by its kind's lookups of the history of the runs.
+
+    psycopg runs one statement at a time on a connection, but not one transaction at a time: a lookup sent
+    while the keeper is between two statements of a round — recording the chunk's progress takes a
+    transaction — would run inside it, and abort it if it failed. So the keeper's rounds and the lookups take
+    the connection's turn, each for all its statements.
+
+    Once the chunk's attempt is over, the connection no longer serves the kind (`close`): a thread the engine
+    stopped waiting for may still look something up, and its lookup must reach neither the statements that
+    end the chunk nor the next chunk the pool lends the connection to. A lookup already sent is a single
+    statement, which psycopg ends before the next one starts. Until the worker reaches PostgreSQL through
+    `pixano-api` (ARCH-6, ARCH-24), this is the one place a lookup meets the database, and where a working
+    connection would replace one an outage broke (JOB-20).
+
+    Attributes:
+        conn: The chunk's connection.
+        turn: Held by a round of the keeper, or by a lookup, for all its statements.
+        open: Whether the connection still serves the chunk's kind.
+    """
+
+    def __init__(self, conn: psycopg.AsyncConnection) -> None:
+        """Share a chunk's connection, open to its kind until its attempt is over."""
+        self.conn = conn
+        self.turn = asyncio.Lock()
+        self.open = True
+
+    def close(self) -> None:
+        """Serve the chunk's kind no more: its attempt is over, or the engine no longer waits for it."""
+        self.open = False
+
+    async def processed(self, dataset: history.DatasetKey, job_id: str, request_ids: list[str]) -> set[str]:
+        """Those of these requests another job recorded on the dataset (`history.processed_by_other_jobs`).
+
+        Raises:
+            ChunkCancelled: The connection no longer serves the chunk's kind: nothing was sent.
+            HistoryLookupError: The history did not answer, on a connection still there: the chunk fails.
+            psycopg.Error: The connection was lost: the chunk is left to its lease.
+        """
+        async with self.turn:
+            if not self.open:
+                raise ChunkCancelled("the chunk's attempt is over: the history is no longer looked up for it")
+            return await history.processed_by_other_jobs(self.conn, dataset, job_id, request_ids)
+
+    def lookup(self, job_id: str, progress: ChunkProgress) -> ProcessedLookup:
+        """The lookup a running chunk's reader is given: called from the kind's thread, answered on the loop.
+
+        To build on the loop, which answers: the thread waits for the answer, one statement on the primary key
+        of the history's table. Nothing bounds that wait but the chunk's own time limit, as it bounds the rest
+        of its work.
+
+        Args:
+            job_id: The chunk's job, whose own records do not count (JOB-82).
+            progress: The chunk's progress: a chunk told to stop looks nothing up.
+        """
+        loop = asyncio.get_running_loop()
+
+        def processed(dataset: history.DatasetKey, request_ids: list[str]) -> set[str]:
+            try:
+                calling = asyncio.get_running_loop()
+            except RuntimeError:
+                calling = None
+            if calling is loop:
+                raise RuntimeError(
+                    "the history is looked up from a kind's thread, never from the loop's own: it would wait for "
+                    "itself"
+                )
+            progress.stop_if_cancelled()
+            return asyncio.run_coroutine_threadsafe(self.processed(dataset, job_id, request_ids), loop).result()
+
+        return processed
+
+
 @asynccontextmanager
 async def _chunk_kept_alive(
-    conn: psycopg.AsyncConnection, chunk: queue.Chunk, progress: ChunkProgress, label: str
+    chunk_conn: _ChunkConnection, chunk: queue.Chunk, progress: ChunkProgress, label: str
 ) -> AsyncIterator[None]:
     """Keep a running chunk's lease, record its progress, and pass its job's cancellation on to it.
 
@@ -1075,13 +1266,16 @@ async def _chunk_kept_alive(
     must hear of a cancellation, go through this keeper, which holds the chunk's. As `_kept_alive`,
     it stops on a signal, never by a cancellation that could leave the connection unusable, and a
     database unreachable at one of its rounds is no error of the chunk: the next round tries again.
+    Each round takes the connection's turn for all its statements: a lookup of the history the kind
+    sends meanwhile waits for the round's end, and never lands inside its transaction.
 
     Args:
-        conn: The chunk's connection.
+        chunk_conn: The chunk's connection, shared with its kind's lookups of the history.
         chunk: The running chunk.
         progress: Where its kind reports its progress and reads a cancellation.
         label: What the keeper serves, for the log.
     """
+    conn = chunk_conn.conn
     stop = asyncio.Event()
 
     async def keep() -> None:
@@ -1097,18 +1291,19 @@ async def _chunk_kept_alive(
             except TimeoutError:
                 pass
             try:
-                if time.monotonic() - last_lease >= lease_every:
-                    last_lease = time.monotonic()
-                    if not await queue.refresh_lease(conn, chunk):
-                        log.warning("%s: lease lost while running", label)
-                        # Another worker has it, or will: this one's thread stops at its next step.
-                        progress.cancel(TAKEN_OVER)
-                        return
-                done = progress.done
-                if done != recorded and await queue.record_progress(conn, chunk, done):
-                    recorded = done
-                if not progress.cancelled and await queue.is_cancelled(conn, chunk.job_id):
-                    progress.cancel(JOB_CANCELLED)
+                async with chunk_conn.turn:
+                    if time.monotonic() - last_lease >= lease_every:
+                        last_lease = time.monotonic()
+                        if not await queue.refresh_lease(conn, chunk):
+                            log.warning("%s: lease lost while running", label)
+                            # Another worker has it, or will: this one's thread stops at its next step.
+                            progress.cancel(TAKEN_OVER)
+                            return
+                    done = progress.done
+                    if done != recorded and await queue.record_progress(conn, chunk, done):
+                        recorded = done
+                    if not progress.cancelled and await queue.is_cancelled(conn, chunk.job_id):
+                        progress.cancel(JOB_CANCELLED)
             except DATABASE_UNAVAILABLE as error:
                 log.warning("%s: progress not recorded, database unreachable (%s)", label, error)
 

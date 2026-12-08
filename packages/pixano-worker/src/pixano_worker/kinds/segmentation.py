@@ -14,15 +14,18 @@ about it.
 
 Each mask names the object of the box that prompted it: the object carries its box and its mask,
 and a person who fixes its class fixes both. Masks arrive pending review, beside those the object
-holds already: a person's, another model's, or this model's own from an earlier job. A person compares
-what several models propose and chooses, or merges them; a job never does.
+holds already: a person's, another model's, or this model's own, from before its box moved. A person
+compares what several models propose and chooses, or merges them; a job never does.
+
+A box that an earlier job asked the same model about, with the same parameters, gets no second mask: only a
+box added or moved since prompts the model.
 """
 
 import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Sequence
 
 import httpx
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
@@ -34,7 +37,7 @@ from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.utils.python import to_sql_list
 
 from ..reader import JobReader, MediaType
-from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity
+from ..writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, ModelIdentity, batched
 from .base import (
     MODEL_TASK_MARKER,
     Chunk,
@@ -46,6 +49,7 @@ from .base import (
     media_chunks,
     require_tables,
 )
+from .boxes import drawn
 from .inference import (
     REFUSED_BY_THE_SERVER,
     WITNESS_IMAGE_SIDE,
@@ -93,10 +97,6 @@ MAX_RETRIES = 10
 # chunk is replayed. Twice that here, so that the server's answer always arrives before the client
 # gives up on it.
 DEFAULT_REQUEST_TIMEOUT_S = 120.0
-
-# How many identifiers a filter names at most when reading the objects a chunk's boxes name: a long
-# filter is slow to parse. A chunk of eight images rarely names more than a few dozen.
-IDS_PER_READ = 1_000
 
 # Why an image goes to quarantine, as its record in the queue says it.
 IMAGE_SIZE_UNKNOWN = "image size unknown"
@@ -166,7 +166,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
 
         Raises:
             ValueError: A chosen media type cannot be processed, the dataset holds no box to segment
-                or lacks a table of masks, or the inference serves no such model.
+                or lacks a table the job writes into, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
         tables = reader.dataset.info.tables
@@ -179,12 +179,12 @@ class SegmentationKind(JobKind[SegmentationParams]):
     def process(self, reader: JobReader, payload: dict[str, Any], params: SegmentationParams) -> dict[str, Any]:
         """Segment the boxes of each image of a batch, and return the masks, with the fate of each image.
 
-        One call per image, with all its boxes: the model encodes the image once and answers each
-        box from that. An image without a box to segment is **skipped**, with no call. One that
-        cannot be found, whose size cannot be known — its boxes could not be placed in pixels — or
-        that the inference refuses goes to **quarantine**, its record in the detail; so does one
-        whose answer does not fit it: not one mask per box, or masks of another size than the image.
-        Otherwise it is **produced**, even when every mask came back empty.
+        One call per image, with all its boxes but those an earlier job asked about: the model encodes
+        the image once and answers each box from that. An image without a box left to segment is
+        **skipped**, with no call. One that cannot be found, whose size cannot be known — its boxes could
+        not be placed in pixels — or that the inference refuses goes to **quarantine**, its record in the
+        detail; so does one whose answer does not fit it: not one mask per box, or masks of another size
+        than the image. Otherwise it is **produced**, even when every mask came back empty.
 
         Raises:
             TransientError: The inference does not answer, or refuses every image through no
@@ -192,21 +192,21 @@ class SegmentationKind(JobKind[SegmentationParams]):
         """
         table: str = payload["table"]
         started = time.perf_counter()
-        found = chunk_media(reader, table, payload["view_ids"])
+        left = self._left_to_ask(reader, payload["view_ids"], params)
+        found = chunk_media(reader, table, list(left))
         quarantined = found.quarantined
-        view_ids = [view.id for view, _ in found.media]
-        boxes = _prompting_boxes(reader, view_ids)
-        skipped = 0
+        skipped = len(payload["view_ids"]) - len(left)
         calls: list[tuple[Any, str, tuple[int, int], list[tuple[Any, list[int]]]]] = []
         for view, reference in found.media:
-            if not boxes[view.id]:
+            boxes = [box for box in left[view.id].values() if box is not None]
+            if not boxes:
                 skipped += 1
                 continue
             size = reader.image_size(table, view)
             if size is None:
                 quarantined.append(quarantined_item(view.id, IMAGE_SIZE_UNKNOWN, view.record_id))
                 continue
-            prompts = [(box, corners) for box in boxes[view.id] if (corners := pixel_prompt(box, *size)) is not None]
+            prompts = [(box, corners) for box in boxes if (corners := pixel_prompt(box, *size)) is not None]
             if not prompts:
                 skipped += 1
                 continue
@@ -242,6 +242,8 @@ class SegmentationKind(JobKind[SegmentationParams]):
                     {
                         "view_id": view.id,
                         "record_id": view.record_id,
+                        # What its masks answer: listed once they are written.
+                        "requests": list(left[view.id]),
                         # Each under the box that prompted it. An empty mask outlines nothing: there is
                         # nothing to review, so nothing to write.
                         "masks": {
@@ -254,7 +256,8 @@ class SegmentationKind(JobKind[SegmentationParams]):
             inference_s = time.perf_counter() - started
 
             # Every image the server was asked about was refused, and it answered none: the
-            # witness tells an outage from a chunk of bad images.
+            # witness tells an outage from a chunk of bad images (JOB-45). Those an earlier job
+            # processed were not asked about, and say nothing of the server now.
             if refused and not answered:
                 blame_the_server_or_the_media(
                     lambda reference: self._segment(client, reference, [WITNESS_PROMPT], params),
@@ -266,10 +269,22 @@ class SegmentationKind(JobKind[SegmentationParams]):
         quarantined.extend(
             quarantined_item(view.id, REFUSED_BY_THE_SERVER, view.record_id, **detail) for view, detail in refused
         )
+        unanswered = {item["item_id"] for item in quarantined}
+        settled = [view for view, _ in found.media if view.id not in unanswered]
         return {
             "media": media,
             "skipped": skipped,
             "quarantined": quarantined,
+            # Each box answered, by what was asked about it: its record, and the image it was asked about.
+            "processed": {request_id: (view.record_id, view.id) for view in settled for request_id in left[view.id]},
+            # The object each box's mask names. One deleted meanwhile gets no mask (`JobWriter.add`), and its box is
+            # not listed: given another object, it is asked about again.
+            "entities": {
+                request_id: box.entity_id
+                for view in settled
+                for request_id, box in left[view.id].items()
+                if box is not None
+            },
             "phases_s": {"read": read_s, "inference": inference_s},
         }
 
@@ -288,14 +303,21 @@ class SegmentationKind(JobKind[SegmentationParams]):
         started = time.perf_counter()
         schema = writer.table_schema(MASK_TABLE)
         provenance = writer.provenance()
-        written = 0
-        for medium in result["media"]:
-            rows = [
-                schema(id="", record_id=medium["record_id"], view_id=medium["view_id"], **mask, **provenance)
-                for mask in medium["masks"].values()
-            ]
-            # Ranked by box: when the chunk runs again, a person may have drawn, moved or deleted some.
-            written += len(writer.add(MASK_TABLE, medium["view_id"], rows, ranks=list(medium["masks"])))
+        written = done = 0
+        try:
+            for medium in result["media"]:
+                rows = [
+                    schema(id="", record_id=medium["record_id"], view_id=medium["view_id"], **mask, **provenance)
+                    for mask in medium["masks"].values()
+                ]
+                # Ranked by box: when the chunk runs again, a person may have drawn, moved or deleted some.
+                written += len(writer.add(MASK_TABLE, medium["view_id"], rows, ranks=list(medium["masks"])))
+                done += 1
+        finally:
+            # Also when a later image fails the write: submitted again, the job asks nothing it wrote twice.
+            pending = {request_id for medium in result["media"][done:] for request_id in medium["requests"]}
+            listed = {key: record for key, record in result["processed"].items() if key not in pending}
+            writer.record_processed(listed, result["entities"])
         phases = result.get("phases_s", {})
         log.info(
             "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d mask(s))",
@@ -305,6 +327,27 @@ class SegmentationKind(JobKind[SegmentationParams]):
             time.perf_counter() - started,
             written,
         )
+
+    def _left_to_ask(
+        self, reader: JobReader, view_ids: Sequence[str], params: SegmentationParams
+    ) -> dict[str, dict[str, Any]]:
+        """The boxes of each image that no earlier job asked about at their place, by what identifies the request.
+
+        An image without a box is a request too, which asks nothing: None stands for its box. An image left with
+        no request is not returned.
+        """
+        boxes = _prompting_boxes(reader, view_ids)
+        asked = {
+            view_id: {self.request_id(params, view_id, [box.id, *drawn(box)]): box for box in boxes[view_id]}
+            or {self.request_id(params, view_id): None}
+            for view_id in view_ids
+        }
+        processed = reader.processed(request_id for requests in asked.values() for request_id in requests)
+        left = {
+            view_id: {request_id: box for request_id, box in requests.items() if request_id not in processed}
+            for view_id, requests in asked.items()
+        }
+        return {view_id: requests for view_id, requests in left.items() if requests}
 
     @staticmethod
     def _segment(
@@ -366,17 +409,10 @@ def _prompting_boxes(reader: JobReader, view_ids: Sequence[str]) -> defaultdict[
     boxes = [box for box in reader.read(BBOX_TABLE, f"view_id IN {to_sql_list(list(view_ids))}") if box.entity_id]
     existing = {
         entity.id
-        for batch in _batched({box.entity_id for box in boxes})
+        for batch in batched({box.entity_id for box in boxes})
         for entity in reader.read(ENTITY_TABLE, f"id IN {to_sql_list(batch)}")
     }
     for box in sorted(boxes, key=lambda box: box.id):
         if box.entity_id in existing:
             by_view[box.view_id].append(box)
     return by_view
-
-
-def _batched(ids: Iterable[str]) -> Iterator[list[str]]:
-    """Identifiers in groups of at most `IDS_PER_READ`, in a stable order."""
-    ordered = sorted(ids)
-    for start in range(0, len(ordered), IDS_PER_READ):
-        yield ordered[start : start + IDS_PER_READ]

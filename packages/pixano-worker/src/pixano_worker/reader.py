@@ -14,23 +14,27 @@ the writer instead, under the write lock.
 
 The dataset is opened on first use: a kind whose work fits in its parameters has nothing to
 read, and must not require a dataset to exist.
+
+What an earlier job processed is not in the dataset: the engine answers it from the history of the runs, in
+PostgreSQL, which it hands a chunk's reader as a lookup (`JobReader.processed`, JOB-165).
 """
 
 import io
 import logging
 import os
-from typing import Any, BinaryIO, Callable, Iterator, Sequence
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Sequence
 
 from PIL import Image, UnidentifiedImageError
 
 from pixano.schemas import MEDIA_TYPES, MediaType, media_type_of
 
+from .history import DatasetKey, ProcessedLookup
 from .media import MediaResolver, ResolvedMedia
 from .progress import ChunkProgress
 from .writer import DatasetReadSource
 
 
-__all__ = ["MEDIA_TYPES", "JobReader", "MediaType", "media_type_of"]
+__all__ = ["MEDIA_TYPES", "NO_HISTORY", "JobReader", "MediaType", "media_type_of"]
 
 
 logger = logging.getLogger("pixano-worker")
@@ -38,6 +42,24 @@ logger = logging.getLogger("pixano-worker")
 # How many rows we fetch per request when enumerating a table. Enough to amortise the round
 # trip, small enough that a dataset of several million items is never held in memory at once.
 PAGE_SIZE = 2_000
+
+
+def _no_history(dataset: DatasetKey, request_ids: list[str]) -> set[str]:
+    """The history of a reader that has none, which refuses to answer.
+
+    Raises:
+        RuntimeError: Always: answering that nothing was processed would make the kind ask its model again what
+            an earlier job asked, without a word.
+    """
+    raise RuntimeError(
+        "this reader has no history of the runs: a kind asks which of its requests an earlier job processed while "
+        "it processes a chunk, not when it plans a job or closes one (JOB-161)"
+    )
+
+
+#: The history of a reader that has none: planning's, the closing step's, one built without the engine. Asked,
+#: it refuses rather than say that nothing was processed.
+NO_HISTORY: ProcessedLookup = _no_history
 
 
 class JobReader:
@@ -48,6 +70,7 @@ class JobReader:
         progress: The running chunk's progress: a long chunk says here how far it got, and stops
             between two of its steps when its job was cancelled. Planning has no chunk: its
             progress counts nothing.
+        job_id: The job it reads for.
     """
 
     def __init__(
@@ -55,12 +78,25 @@ class JobReader:
         open_dataset: Callable[[], DatasetReadSource],
         media: MediaResolver,
         progress: ChunkProgress | None = None,
+        job_id: str = "",
+        history: ProcessedLookup = NO_HISTORY,
     ) -> None:
-        """Bind a reader to a dataset, to the way its media are resolved, and to a running chunk."""
+        """Bind a reader to a dataset, to the way its media are resolved, and to a job's running chunk.
+
+        Args:
+            open_dataset: Opens the dataset, on first use.
+            media: How its media are designated for the inference.
+            progress: The running chunk's progress; none when planning.
+            job_id: The job it reads for.
+            history: How the engine answers which requests an earlier job processed on a dataset, for a
+                running chunk (JOB-165). By default none, which refuses to answer (`NO_HISTORY`).
+        """
         self._open_dataset = open_dataset
         self._dataset: DatasetReadSource | None = None
         self.media = media
         self.progress = progress if progress is not None else ChunkProgress(0)
+        self.job_id = job_id
+        self._history = history
 
     @property
     def dataset(self) -> DatasetReadSource:
@@ -68,6 +104,14 @@ class JobReader:
         if self._dataset is None:
             self._dataset = self._open_dataset()
         return self._dataset
+
+    @property
+    def dataset_key(self) -> DatasetKey | None:
+        """The dataset as the history of the runs names it (`history.DatasetKey`); None while it was never opened.
+
+        A job's run records the dataset as its planning read it, and no date when the planning never opened it.
+        """
+        return None if self._dataset is None else DatasetKey.of(self._dataset)
 
     def count(self, table_name: str, where: str | None = None) -> int:
         """How many rows a table contains, without materialising it."""
@@ -105,6 +149,42 @@ class JobReader:
         views, not a whole table; `ids` enumerates a table by pages.
         """
         return self.dataset.get_data(table_name, where=where)
+
+    def processed(self, request_ids: Iterable[str]) -> set[str]:
+        """Those of these requests that an earlier job processed on the dataset (JOB-161).
+
+        For a kind to skip them before it reads a medium or calls the inference. The engine answers from the
+        history of the runs (JOB-165): what other jobs recorded on this dataset, by its identifier and creation
+        date. What this very job recorded does not count: a chunk that runs again does its work again (JOB-82).
+        Unless an identical job ran at the same time and recorded the request before the chunk ran again —
+        either job's chunk alike: the chunk skips it then, counts as skipped what it wrote before, and does not
+        add what its first attempt did not, such as the boxes of objects whose worker died before them.
+
+        Asking about nothing asks the engine nothing, and opens no dataset.
+
+        Args:
+            request_ids: What identifies each request (`JobKind.request_id`).
+
+        Raises:
+            RuntimeError: The reader has no history: planning's and the closing step's have none (`NO_HISTORY`).
+            ChunkCancelled: The chunk was told to stop meanwhile, or the engine no longer waits for it.
+            HistoryLookupError: The history did not answer, on a connection still there: the chunk fails.
+            psycopg.Error: The engine lost its connection to the database: for it to handle as any outage around
+                the chunk.
+        """
+        asked = sorted(set(request_ids))
+        if not asked:
+            return set()
+        processed = self._history(DatasetKey.of(self.dataset), asked)
+        if processed:
+            # What it skips is the kind's to say: a track may start from another annotation of its keyframe.
+            logger.info(
+                "job %s: an earlier job processed %d of the %d request(s) looked up",
+                self.job_id,
+                len(processed),
+                len(asked),
+            )
+        return processed
 
     def image_size(self, table_name: str, view: Any) -> tuple[int, int] | None:
         """An image's width and height, in pixels: as the dataset records them, else from its header.

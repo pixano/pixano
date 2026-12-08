@@ -87,6 +87,8 @@ class TestEnsureSchema:
         assert len(after) == 1
 
     def test_refuses_an_unknown_version(self, db: psycopg.Connection) -> None:
+        """The command it gives drops the queue's schema and nothing else: the history of the runs
+        stays, and the message says so (JOB-6)."""
         db.execute(f"UPDATE {SCHEMA_NAME}.schema_version SET version = %s", (SCHEMA_VERSION + 1,))
 
         with pytest.raises(SchemaVersionError) as raised:
@@ -96,6 +98,9 @@ class TestEnsureSchema:
         assert str(SCHEMA_VERSION) in message
         assert str(SCHEMA_VERSION + 1) in message
         assert "DROP SCHEMA pixano_jobs CASCADE" in message
+        assert message.count("DROP") == 1
+        assert "The history of the runs, in pixano_history, stays" in message
+        assert "docker compose down -v, which would also wipe the history of the runs" in message
 
     def test_a_refusal_writes_nothing(self, db: psycopg.Connection) -> None:
         """The refusal must be harmless: we do not touch a database we do not understand."""
@@ -124,8 +129,8 @@ class TestEnsureSchema:
     def test_the_whole_schema_is_all_or_nothing(self, blank_db: psycopg.Connection, postgres_url: str) -> None:
         """PostgreSQL's DDL is transactional, and the whole strategy rests on it.
 
-        This is what makes it possible to do without a migration engine: there is no
-        half-applied state to reason about.
+        This is what makes it possible to do without a migration engine for the queue: there is
+        no half-applied state to reason about.
         """
         with psycopg.connect(postgres_url) as conn:
             conn.execute(read_schema_sql())

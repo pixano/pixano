@@ -16,7 +16,7 @@ import json
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +24,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
-from conftest import rows_of
+from conftest import History, rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -42,6 +42,7 @@ from pixano_worker.kinds.tracking import (
 )
 from pixano_worker.media import MediaResolver
 from pixano_worker.progress import ChunkCancelled, ChunkProgress
+from pixano_worker.reader import JobReader
 from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
@@ -148,6 +149,8 @@ class _Scene:
     media: MediaResolver
     inference: _Inference
     kind: TrackingKind
+    # What the engine recorded of what the scene's jobs processed.
+    history: History = field(default_factory=History)
 
     def dataset(self) -> Dataset:
         return Dataset.find(DATASET_ID, self.library)
@@ -157,18 +160,25 @@ class _Scene:
             self.kind, self.library, DATASET_ID, self.media, "job-1", params, threading.Event()
         )
 
+    def reader(self, job_id: str = "job-1", progress: ChunkProgress | None = None) -> Any:
+        """The reader of a chunk of the job, which learns from the scene's history what other jobs processed."""
+        return runner._reader_for(
+            self.library, DATASET_ID, self.media, progress=progress, job_id=job_id, history=self.history.lookup(job_id)
+        )
+
     def run(self, params: TrackingParams, job_id: str = "job-1", progress: ChunkProgress | None = None) -> list[Any]:
-        """Plan, process and write every chunk as the runner does; the outcomes."""
+        """Plan, process and write every chunk as the runner does, and record what it listed as processed as
+        the engine does when the chunk ends; the outcomes."""
         outcomes = []
         for chunk in self.plan(params):
-            reader = runner._reader_for(
-                self.library, DATASET_ID, self.media, progress=progress or ChunkProgress(chunk.task_count)
-            )
+            reader = self.reader(job_id, progress or ChunkProgress(chunk.task_count))
             result = self.kind.process(reader, chunk.payload, params)
             outcomes.append(self.kind.outcome(result, chunk.payload, chunk.task_count))
-            self.kind.write(
-                runner._writer_for(self.library, DATASET_ID, self.kind, job_id, params), result, chunk.payload, params
-            )
+            writer = runner._writer_for(self.library, DATASET_ID, self.kind, job_id, params)
+            try:
+                self.kind.write(writer, result, chunk.payload, params)
+            finally:
+                self.history.record(writer)
         return outcomes
 
     def masks(self, entity_id: str = "car") -> list[Any]:
@@ -515,8 +525,7 @@ class TestTrack:
         [chunk] = scene.plan(params)
         runner._open_datasets[(scene.library, DATASET_ID)] = opened
 
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media)
-        result = scene.kind.process(reader, chunk.payload, params)
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
 
         assert scene.kind.outcome(result, chunk.payload, chunk.task_count).produced == 6
 
@@ -640,7 +649,7 @@ class TestFailures:
 
         monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", SyncPixanoInferenceClient)
         monkeypatch.setattr(httpx.Client, "request", timed_out)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = scene.reader(progress=ChunkProgress(chunk.task_count))
 
         with pytest.raises(TransientError):
             scene.kind.process(reader, chunk.payload, params)
@@ -676,12 +685,13 @@ class TestWrite:
         assert [box.frame_index for box in scene.boxes()] == list(range(1, 7))
 
     def test_a_later_job_adds_its_own_track_beside(self, scene: _Scene) -> None:
+        # With other parameters: asked the same, the model would not be asked again.
         _annotate(scene)
         scene.run(_params(objects=[_target()]))
         before = scene.rows()
         [first] = scene.tracklets()
 
-        scene.run(_params(objects=[_target()]), job_id="job-2")
+        scene.run(_params(objects=[_target()], window=4), job_id="job-2")
 
         assert before < scene.rows()
         [other] = [tracklet for tracklet in scene.tracklets() if tracklet.id != first.id]
@@ -727,7 +737,7 @@ class TestWrite:
         scene.run(_params(objects=[_target("car")], output="boxes"))
         params = _params(objects=[_target("car"), _target("van")], output="both")
         [chunk] = scene.plan(params)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = scene.reader("job-2", ChunkProgress(chunk.task_count))
         result = scene.kind.process(reader, chunk.payload, params)
         scene.dataset().delete_data("entities", ["car"])
         before = scene.rows()
@@ -848,6 +858,149 @@ class TestTrackAgain:
 
         prompts = scene.inference.calls[0].keyframes[0].prompts
         assert prompts.box is not None and prompts.mask is None
+
+
+class TestWhatAnEarlierJobFollowed:
+    """An object is not followed again from an annotation that prompted an earlier job (JOB-161)."""
+
+    @pytest.mark.parametrize("as_mask", [False, True], ids=["from its box", "from its mask"])
+    def test_an_object_followed_from_the_same_annotation_is_skipped(self, scene: _Scene, as_mask: bool) -> None:
+        _annotate(scene, as_mask=as_mask)
+        scene.run(_params(objects=[_target()]))
+        before = scene.rows()
+        scene.inference.calls.clear()
+
+        # As the Jobs panel submits it: naming no object, it follows those a person annotated.
+        [outcome] = scene.run(_params(), job_id="job-2")
+
+        assert (outcome.produced, outcome.skipped, scene.inference.calls) == (0, 6, [])
+        assert scene.rows() == before
+
+    def test_the_frame_it_starts_from_is_not_read(self, scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+        # One that records no size is opened to place the box that prompts a track.
+        _annotate(scene)
+        [frame] = scene.dataset().get_data("sequence_frames", ids=[_frame_id("r1", 0)])
+        scene.dataset().update_data("sequence_frames", [frame.model_copy(update={"width": 0, "height": 0})])
+        [first] = scene.run(_params(objects=[_target()]))
+        assert first.produced == 6
+        monkeypatch.setattr(JobReader, "open_media", lambda *_args: pytest.fail("a frame was read"))
+
+        [outcome] = scene.run(_params(objects=[_target()]), job_id="job-2")
+
+        assert outcome.skipped == 6
+
+    def test_a_box_moved_on_its_keyframe_starts_another_track(self, scene: _Scene) -> None:
+        _annotate(scene)
+        scene.run(_params(objects=[_target()]))
+        before = {row for row in scene.rows() if row[0] != "bboxes"}
+        [box] = scene.boxes(source_type="human")
+        scene.dataset().update_data("bboxes", [box.model_copy(update={"coords": _normalized_xywh(_car(1))})])
+
+        scene.run(_params(objects=[_target()]), job_id="job-2")
+
+        assert before < scene.rows()
+        assert [(tracklet.start_timestep, tracklet.end_timestep) for tracklet in scene.tracklets()] == [(1, 6)] * 2
+
+    def test_a_mask_redrawn_on_its_keyframe_starts_another_track(self, scene: _Scene) -> None:
+        _annotate(scene, as_mask=True)
+        scene.run(_params(objects=[_target()]))
+        [mask] = [mask for mask in scene.masks() if mask.source_type == "human"]
+        scene.dataset().update_data("masks", [mask.model_copy(update=_rle(_car(1)))])
+        scene.inference.calls.clear()
+
+        scene.run(_params(objects=[_target()]), job_id="job-2")
+
+        assert [call.keyframes[0].prompts.mask is not None for call in scene.inference.calls[:1]] == [True]
+        assert len(scene.tracklets()) == 2
+
+    def test_a_mask_drawn_over_the_box_it_was_followed_from_starts_another_track(self, scene: _Scene) -> None:
+        """A person's mask prompts before a box: the track starts from what an earlier job was not asked about."""
+        _annotate(scene)
+        scene.run(_params(objects=[_target()]))
+        _annotate(scene, as_mask=True)
+        scene.inference.calls.clear()
+
+        scene.run(_params(objects=[_target()]), job_id="job-2")
+
+        assert [call.keyframes[0].prompts.mask is not None for call in scene.inference.calls[:1]] == [True]
+        assert len(scene.tracklets()) == 2
+
+    def test_an_object_drawn_in_another_video_of_its_record_is_followed_there(self, scene: _Scene) -> None:
+        """At the same place, on the same frame: what is asked is about a video."""
+        _annotate(scene, "car", "r1", 1)
+        scene.run(_params())
+        _annotate(scene, "car", "r1", 1, view=BACK)
+
+        scene.run(_params(), job_id="job-2")
+
+        assert sorted(tracklet.view_id for tracklet in scene.tracklets()) == sorted(
+            [_frame_id("r1", 0), _frame_id("r1", 0, BACK)]
+        )
+
+    def test_an_object_drawn_at_the_same_place_on_another_frame_is_followed_from_there(self, scene: _Scene) -> None:
+        # A parked car.
+        _annotate(scene)
+        _annotate(scene, frame_index=3)
+        first, second = scene.boxes(source_type="human")
+        scene.dataset().update_data("bboxes", [second.model_copy(update={"coords": first.coords})])
+        scene.run(_params(objects=[_target()]))
+
+        scene.run(_params(objects=[_target(frame_index=3)]), job_id="job-2")
+
+        assert [(tracklet.start_timestep, tracklet.end_timestep) for tracklet in scene.tracklets()] == [(1, 6), (4, 6)]
+
+    def test_the_other_objects_of_the_video_are_followed(self, scene: _Scene) -> None:
+        # The van is drawn after the car was followed: the second job follows it alone, from its keyframe.
+        _annotate(scene, "car")
+        scene.run(_params(objects=[_target("car")]))
+        before = scene.rows()
+        _annotate(scene, "van", frame_index=3)
+        scene.inference.calls.clear()
+
+        [outcome] = scene.run(_params(), job_id="job-2")
+
+        assert {len(call.objects_ids) for call in scene.inference.calls} == {1}
+        assert before < scene.rows()
+        assert (len(scene.tracklets("car")), [mask.frame_index for mask in scene.masks("van")]) == (1, [4, 5, 6])
+        assert (outcome.produced, outcome.skipped) == (3, 3)
+
+    def test_an_object_the_model_lost_at_once_is_not_followed_again(self, scene: _Scene) -> None:
+        # It left nothing to tell.
+        _annotate(scene)
+        scene.inference.lost_after = 0
+        scene.run(_params(objects=[_target()]))
+        scene.inference.calls.clear()
+
+        scene.run(_params(objects=[_target()]), job_id="job-2")
+
+        assert (scene.inference.calls, scene.tracklets()) == ([], [])
+
+    def test_an_object_left_with_nothing_to_prompt_it_is_listed(self, scene: _Scene) -> None:
+        """Its annotation was deleted once the video was planned: skipped, it was processed all the same (JOB-161)."""
+        _annotate(scene)
+        params = _params(objects=[_target()])
+        [chunk] = scene.plan(params)
+        [box] = scene.boxes(source_type="human")
+        scene.dataset().delete_data("bboxes", [box.id])
+        writer = runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params)
+
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
+        scene.kind.write(writer, result, chunk.payload, params)
+
+        assert (scene.kind.outcome(result, chunk.payload, chunk.task_count).skipped, scene.inference.calls) == (6, [])
+        assert writer.listed is not None
+        assert list(writer.listed.requests.values()) == [("r1", f"r1:{VIDEO}:car")]
+
+    def test_a_video_in_quarantine_is_tracked_again(self, scene: _Scene) -> None:
+        _annotate(scene)
+        scene.inference.status = 500
+        [first] = scene.run(_params(objects=[_target()]))
+        assert len(first.quarantined) == 1
+        scene.inference.status = None
+
+        [outcome] = scene.run(_params(objects=[_target()]), job_id="job-2")
+
+        assert (outcome.produced, outcome.quarantined) == (6, [])
 
 
 class TestBoxes:

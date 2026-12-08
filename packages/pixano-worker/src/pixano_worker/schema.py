@@ -6,10 +6,11 @@
 
 """Installation of the job queue schema.
 
-There is deliberately no migration engine. Until this database holds irreplaceable data —
-user accounts, at step 6 — "wipe and recreate" is the migration strategy retained: jobs are
-disposable, their results live in LanceDB. This module therefore only applies an idempotent
-file and records a version number.
+There is deliberately no migration engine for the queue: its schema holds nothing irreplaceable —
+jobs are disposable, their results live in LanceDB —, so "wipe and recreate" is its migration
+strategy. This module therefore only applies an idempotent file and records a version number.
+What cannot be rebuilt lives beside it, in the history of the runs (`pixano_history`,
+history.py), whose migrations only go forward and which nothing here drops.
 
 That number is not decoration: `CREATE TABLE IF NOT EXISTS` creates a missing table but never
 alters an existing one. Without it, a worker would happily run on a schema that is no longer
@@ -102,15 +103,18 @@ def _install(conn: psycopg.Connection) -> int | None:
 
         if installed is not None and installed != SCHEMA_VERSION:
             raise SchemaVersionError(
-                f"incompatible database schema: the database holds version {installed}, "
-                f"this worker expects version {SCHEMA_VERSION}.\n"
-                "No migration is provided at this stage — the job queue holds nothing "
-                "irreplaceable, it is recreated empty at the next startup. Drop the schema, "
-                "then restart the worker:\n"
+                f"incompatible database schema: the database holds version {installed} of the job "
+                f"queue's schema, this worker expects version {SCHEMA_VERSION}.\n"
+                "The job queue has no migration, on purpose — it holds nothing irreplaceable, and "
+                "it is recreated empty at the next startup. Drop its schema, then restart the "
+                "worker:\n"
                 '  psql "$PIXANO_DATABASE_URL" -c "DROP SCHEMA pixano_jobs CASCADE"\n'
+                "The history of the runs, in pixano_history, stays: this command leaves it as it "
+                "is, and the worker keeps it.\n"
                 '(With the compose: docker compose exec postgres psql -U pixano -d pixano -c "...", '
                 "then docker compose restart pixano-worker — not docker compose down -v, which "
-                "would also wipe the downloaded weights of the inference model.)"
+                "would also wipe the history of the runs and the downloaded weights of the "
+                "inference model.)"
             )
 
         # Replay the file even when the version matches: it is a handful of `IF NOT EXISTS`

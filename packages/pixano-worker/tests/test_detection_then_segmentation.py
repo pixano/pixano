@@ -4,8 +4,8 @@
 # License: CECILL-C
 # =====================================
 
-"""A detection, then a segmentation of its boxes, on a dataset that had no masks; a person
-reviews; both run again, and add their proposals beside what the person decided.
+"""A detection, then a segmentation of its boxes, on a dataset that had no masks; a person reviews; both are
+submitted again, and add proposals only where they are asked something new, beside what the person decided.
 
 Each side runs its own code. The jobs run as the worker's runner composes them, without the
 queue: planned on the dataset reopened for the job, then prepared, then each chunk processed and
@@ -18,14 +18,14 @@ sends its requests and parses the answers, shaped as the real server shapes them
 import json
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 import numpy as np
 import pytest
-from conftest import rows_of
+from conftest import History, rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import SyncPixanoInferenceClient
 from pixano_inference.schemas import NDArrayFloat
@@ -174,13 +174,14 @@ class _Inference:
 @dataclass
 class _Deployment:
     """The library the worker and the application share, how the worker designates its media, the
-    inference, and the worker's two kinds."""
+    inference, the worker's two kinds, and what the engine recorded of what their jobs processed."""
 
     library: Path
     media: MediaResolver
     inference: _Inference
     detection: DetectionKind
     segmentation: SegmentationKind
+    history: History = field(default_factory=History)
 
     @property
     def path(self) -> Path:
@@ -238,7 +239,8 @@ def _run(deployment: _Deployment, kind: JobKind, job_id: str, **params: Any) -> 
     Planning is the runner's own (`_plan_and_prepare`): the job split on the dataset reopened,
     bypassing the worker's cache, then `prepare` under the dataset's write lock. Then each chunk is
     processed and written through the runner's own reader and writer, which serve that reopened
-    dataset from the cache.
+    dataset from the cache, and what it listed as processed is recorded in the deployment's history,
+    as the engine records it when the chunk ends.
 
     Returns:
         Each chunk's outcome.
@@ -249,19 +251,21 @@ def _run(deployment: _Deployment, kind: JobKind, job_id: str, **params: Any) -> 
     )
     outcomes = []
     for chunk in chunks:
-        result = kind.process(
-            runner._reader_for(deployment.library, DATASET_ID, deployment.media), chunk.payload, checked
-        )
+        lookup = deployment.history.lookup(job_id)
+        reader = runner._reader_for(deployment.library, DATASET_ID, deployment.media, job_id=job_id, history=lookup)
+        result = kind.process(reader, chunk.payload, checked)
         outcomes.append(kind.outcome(result, chunk.payload, chunk.task_count))
-        kind.write(
-            runner._writer_for(deployment.library, DATASET_ID, kind, job_id, checked), result, chunk.payload, checked
-        )
+        writer = runner._writer_for(deployment.library, DATASET_ID, kind, job_id, checked)
+        try:
+            kind.write(writer, result, chunk.payload, checked)
+        finally:
+            deployment.history.record(writer)
     return outcomes
 
 
-def _detect(deployment: _Deployment, job_id: str) -> None:
-    (outcome,) = _run(deployment, deployment.detection, job_id, model=DETECTOR)
-    assert outcome.produced == 1, "the detector did not answer for the image"
+def _detect(deployment: _Deployment, job_id: str, **params: Any) -> Any:
+    (outcome,) = _run(deployment, deployment.detection, job_id, model=DETECTOR, **params)
+    return outcome
 
 
 def _segment(deployment: _Deployment, job_id: str, model: str) -> Any:
@@ -374,7 +378,7 @@ class TestDetectionThenSegmentation:
     """Masks on the objects a detection found, pending review, on a dataset that had no masks."""
 
     def test_each_box_gets_a_pending_mask_on_its_object(self, deployment: _Deployment) -> None:
-        _detect(deployment, "detect-1")
+        assert _detect(deployment, "detect-1").produced == 1
 
         outcome = _segment(deployment, "segment-1", TINY)
 
@@ -516,29 +520,35 @@ class TestReviewThenRerun:
         assert [box.review_status for box in changed.boxes] == ["accepted"]
         assert sorted(mask.review_status for mask in changed.masks) == ["accepted", "accepted"]
 
-    def test_every_model_run_again_adds_beside_and_changes_nothing(
+    def test_the_same_jobs_submitted_again_ask_nothing_and_change_nothing(
         self, deployment: _Deployment, reviewed: _Reviewed
     ) -> None:
-        """A segmentation outlines again every object that still has a box, those a person outlined
-        included; a detection proposes every object again, on objects of its own."""
+        """What the person rejected, masks and boxes, does not come back."""
+        before, requests = rows_of(deployment.path), len(deployment.inference.requests)
+
+        outcomes = [_detect(deployment, "detect-2"), _segment(deployment, "segment-3", TINY)]
+
+        assert [(outcome.produced, outcome.skipped) for outcome in outcomes] == [(0, 1), (0, 1)]
+        assert rows_of(deployment.path) == before
+        assert len(deployment.inference.requests) == requests
+
+    def test_a_detector_asked_otherwise_adds_objects_which_alone_get_their_masks(
+        self, deployment: _Deployment, reviewed: _Reviewed
+    ) -> None:
+        """It proposes every object again, on objects of its own, and the segmentation model is asked about
+        their boxes only: every other keeps the masks it had."""
         before = rows_of(deployment.path)
 
+        _detect(deployment, "detect-2", box_threshold=0.4)
         _segment(deployment, "segment-3", TINY)
-        _detect(deployment, "detect-2")
 
         assert before < rows_of(deployment.path)
         objects = _objects(deployment)
-        first = {role: objects[found.entity.id] for role, found in reviewed.reviewed.items()}
-        # No box prompts the object whose box was rejected: it keeps the masks it had.
-        assert {role: sorted(_model_of(mask) for mask in found.masks) for role, found in first.items()} == {
-            "mask accepted": [SMALL, TINY, TINY],
-            "mask moved": [SMALL, TINY, TINY],
-            "mask rejected": [SMALL, TINY],
-            "class changed": [SMALL, TINY, TINY],
-            "box rejected": [SMALL, TINY],
-            "untouched": [SMALL, TINY, TINY],
+        assert {role: objects[found.entity.id].masks for role, found in reviewed.reviewed.items()} == {
+            role: found.masks for role, found in reviewed.reviewed.items()
         }
         proposed_again = [found for entity_id, found in objects.items() if entity_id not in reviewed.entity_ids]
-        assert sorted((found.label, found.boxes[0].review_status, found.masks) for found in proposed_again) == sorted(
-            (name, "pending", []) for _, _, name in DETECTIONS.values()
-        )
+        assert sorted(
+            (found.label, found.boxes[0].review_status, [_model_of(mask) for mask in found.masks])
+            for found in proposed_again
+        ) == sorted((name, "pending", [TINY]) for _, _, name in DETECTIONS.values())

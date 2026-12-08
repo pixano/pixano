@@ -166,6 +166,26 @@ gets its tables at the next start. Until then, a job that needs one of them is r
 restart the app, not the worker, then run the job again. The legacy app reads a dataset's tables once,
 when it opens the dataset: reload a page left open on it, or it does not show what the job wrote.
 
+A detection, segmentation or tracking job skips what an earlier one processed with the same model and the
+same settings: the Jobs panel counts it as skipped, and the worker's log says why. A model is known by its
+name. To run new weights on images already processed, serve them under another name.
+
+What jobs processed, and the jobs that ran — their dataset, kind, model, checkpoint and settings —, are kept
+in PostgreSQL, in the schema `pixano_history`, which the worker creates and upgrades when it starts and never
+drops. Emptying or dropping the queue (`pixano_jobs`) keeps it; `docker compose down -v` deletes it with the
+database. A dataset is known there by its identifier and its creation date, the `id` and `creation_date` of
+its `info.json`: a dataset imported again starts with nothing processed. A dataset made before Pixano recorded
+creation dates is known by its identifier alone, until `pixano data fix-creation-dates` gives it one; its next
+jobs then process everything once more. To make the jobs forget what they processed on one dataset, while no
+job of that dataset is in flight:
+
+```sh
+psql "$PIXANO_DATABASE_URL" -c "DELETE FROM pixano_history.processed \
+  WHERE dataset_id = '<id>' AND dataset_creation_date = '<creation_date>'"
+```
+
+The runs stay: they say which jobs ran, whatever they processed.
+
 The Jobs panel does not start the statistics job. If the one an import queued was refused, run it
 again by its `id`, which `GET /jobs` lists:
 
@@ -186,7 +206,8 @@ uv run --directory packages/pixano-worker python scripts/prepare_demo.py \
 Then the demo runs as written, with `kill -9` on the worker's process where it says
 `docker compose kill`, and a restart of the worker where it says `docker compose start`.
 Empty the queue with `psql "$PIXANO_DATABASE_URL" -c 'TRUNCATE pixano_jobs.jobs CASCADE'` and
-restart the worker before each run.
+restart the worker before each run. That keeps the history of the runs, which the prepared
+datasets do not share: the script gives them new identifiers.
 
 ## Stopping
 

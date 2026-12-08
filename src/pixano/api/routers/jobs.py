@@ -56,7 +56,7 @@ class JobResponse(BaseModel):
             bar.
         produced: Tasks that gave a result.
         skipped: Tasks the kind does not apply to, such as a record without an image for an
-            image job. Not a failure.
+            image job, or that an earlier job already processed. Not a failure.
         quarantined: Tasks that failed, readable one by one from the quarantine endpoint.
         error: Why the job failed, when it did: its own failure — planning — or the first of
             its chunks that failed. Carries at least a `reason`.

@@ -106,24 +106,26 @@ uv run --directory packages/pixano-worker pytest
 Both suites have tests that talk to the job queue. They read `PIXANO_TEST_DATABASE_URL` and
 skip when it is unset — never `PIXANO_DATABASE_URL`, so that running the tests cannot wipe
 the database of a running stack. The worker suite goes further and refuses outright a database
-that already holds jobs, since it drops the schema.
+that already holds jobs, or any row of a history of the runs, whatever the queue holds, since
+it drops both of its schemas.
 
 **Point the two suites at two different databases.** The worker suite drops and recreates the
-`pixano_jobs` schema around each test, while the application suite needs it to exist — the
-worker owns the schema and the application never creates it. Sharing one database means
-whichever suite runs second skips everything. CI gives each job its own database for the same
-reason.
+`pixano_jobs` and `pixano_history` schemas around each test, while the application suite needs
+the queue's, `pixano_jobs`, to exist — the worker owns both schemas and the application never
+creates them. Sharing one database means whichever suite runs second skips everything. CI gives
+each job its own database for the same reason.
 
 ```sh
 # Once, against the compose PostgreSQL.
 docker compose exec postgres psql -U pixano -d postgres \
   -c 'CREATE DATABASE pixano_worker_test' -c 'CREATE DATABASE pixano_api_test'
 
-# The worker suite manages its own schema.
+# The worker suite manages its own schemas.
 PIXANO_TEST_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano_worker_test \
   uv run --directory packages/pixano-worker pytest
 
-# The application suite needs the schema installed first, as in production.
+# The application suite needs the queue's schema installed first, as in production. It never
+# reads the history of the runs.
 PIXANO_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano_api_test \
   uv run --directory packages/pixano-worker python -c \
   "import os, psycopg; from pixano_worker.schema import ensure_schema; \
@@ -133,11 +135,15 @@ PIXANO_TEST_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano_api_
 ```
 
 Any change to the DDL of `packages/pixano-worker/src/pixano_worker/sql/schema.sql` means
-bumping `SCHEMA_VERSION` in the same commit; a change to its comments alone does not. There is
-no migration engine on purpose: until the database holds something irreplaceable, wiping and
-recreating is the migration strategy, and the version marker is what turns a stale schema into
-a clear refusal at startup instead of a failure far from its cause. See
-[docs/specs/backend-processing.md](./docs/specs/backend-processing.md).
+bumping `SCHEMA_VERSION` in the same commit; a change to its comments alone does not. The
+queue's schema, `pixano_jobs`, has no migration engine on purpose: it holds nothing that cannot
+be rebuilt, so wiping and recreating it is its migration strategy, and the version marker is
+what turns a stale schema into a clear refusal at startup instead of a failure far from its
+cause. The history of the runs, `pixano_history`, holds what cannot be rebuilt: it changes only
+through a new numbered file in `packages/pixano-worker/src/pixano_worker/sql/history/`, which
+the worker applies at startup, and whose first line names the oldest workers it lets start
+(`-- compatible_down_to: N`). Never edit a migration once released, and never drop that schema.
+See [docs/specs/backend-processing.md](./docs/specs/backend-processing.md), §5.
 
 For frontend development, start the dev server for the app you are working on:
 

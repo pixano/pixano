@@ -25,7 +25,8 @@ again from its start, and none of it is written twice.
 Everything the model answers on the frames it follows an object to is written, beside what those frames
 hold already: a person's mask or box, or an earlier track's. A track started again from a later frame,
 where a person corrected a drift, adds its own masks or boxes, and its own tracklet. A person compares
-the tracks and chooses, or merges them; a job never does.
+the tracks and chooses, or merges them; a job never does. An object that an earlier job followed from the
+same annotation, with the same model and parameters, is not followed again.
 """
 
 import logging
@@ -59,7 +60,7 @@ from .base import (
     TransientError,
     require_tables,
 )
-from .boxes import BOX_FORMAT
+from .boxes import BOX_FORMAT, drawn
 from .inference import REFUSED_BY_THE_SERVER, InferenceServer, chunk_media, classify, quarantined_item, refusal_detail
 from .masks import is_empty, is_readable, normalized_bounds, pixel_prompt
 
@@ -184,12 +185,13 @@ class TrackingParams(JobParams):
 
 @dataclass
 class _Object:
-    """An object of a video being tracked: where it starts, and what prompts it there."""
+    """An object of a video being tracked: where it starts, what is asked about it, and what prompts it."""
 
     entity_id: str
     track_id: int
     keyframe: int
     position: int
+    request_id: str
     prompt: TrackingPrompts | None = None
     masks: dict[int, dict[str, Any]] = field(default_factory=dict)
 
@@ -265,9 +267,10 @@ class TrackingKind(JobKind[TrackingParams]):
         asked for; the boxes are drawn around them once the video is tracked.
 
         A frame after the earliest keyframe is **produced** when an object got a mask on it,
-        **skipped** when none did — every object lost, or not started yet. A video one of whose
-        frames cannot be found, or that the inference refuses, goes to **quarantine** whole, its
-        other frames skipped: an object cannot be carried across a missing frame.
+        **skipped** when none did — every object lost, not started yet, or followed by an earlier job from
+        the same annotation. A video one of whose frames cannot be found, or that the inference refuses,
+        goes to **quarantine** whole, its other frames skipped: an object cannot be carried across a
+        missing frame.
 
         Raises:
             TransientError: The inference does not answer, or asks to come back later.
@@ -283,12 +286,15 @@ class TrackingKind(JobKind[TrackingParams]):
             for target in payload["objects"]
             if target["frame_index"] in positions
         ]
+
+        def request_id(entity_id: str, prompt: Any = None) -> str:
+            return self.request_id(params, _track_key(record_id, view, entity_id), prompt)
+
         objects = {
-            entity_id: _Object(entity_id, track, keyframe, positions[keyframe])
+            entity_id: _Object(entity_id, track, keyframe, positions[keyframe], request_id(entity_id))
             for track, (entity_id, keyframe) in enumerate(sorted(targets), start=1)
         }
-        _prompt(reader, frames, objects)
-        objects = {entity_id: target for entity_id, target in objects.items() if target.prompt is not None}
+        objects = _prompt(reader, frames, objects, request_id)
         result: dict[str, Any] = {
             "record_id": record_id,
             "view": view,
@@ -299,7 +305,13 @@ class TrackingKind(JobKind[TrackingParams]):
                 for frame in frames
             },
             "quarantined": [],
+            # Each object followed, by what was asked about it: its record, and the track it was asked about.
+            "processed": {
+                target.request_id: (record_id, _track_key(record_id, view, target.entity_id))
+                for target in objects.values()
+            },
         }
+        objects = {entity_id: target for entity_id, target in objects.items() if target.prompt is not None}
         if not objects:
             return result
         start = min(target.position for target in objects.values())
@@ -312,6 +324,7 @@ class TrackingKind(JobKind[TrackingParams]):
             result["quarantined"].append(
                 quarantined_item(result["first_frame_id"], refusal.reason, record_id, view=view, **refusal.detail)
             )
+            result["processed"] = {}
             return result
         slots = OUTPUT_TABLES[params.output]
         result["objects"] = [
@@ -382,7 +395,7 @@ class TrackingKind(JobKind[TrackingParams]):
             if not followed_to:
                 continue
             first, last = min(followed_to), max(followed_to)
-            key = f"{record_id}:{view}:{entity_id}"
+            key = _track_key(record_id, view, entity_id)
             tracklet = tracklet_schema(
                 id="",
                 record_id=record_id,
@@ -401,6 +414,7 @@ class TrackingKind(JobKind[TrackingParams]):
                 # Ranked by frame: when the chunk runs again, the model may find the object on others.
                 ranks = [row.frame_index for row in rows]
                 written[slot] += len(writer.add(table, _keyed(key, slot), rows, ranks=ranks))
+        writer.record_processed(result["processed"])
         phases = result.get("phases_s", {})
         log.info(
             "job %s: phases read %.3f s, inference %.3f s, write %.3f s "
@@ -533,6 +547,11 @@ def _of_video(record_id: str, view: str) -> str:
     return f"record_id IN {to_sql_list([record_id])} AND logical_name IN {to_sql_list([view])}"
 
 
+def _track_key(record_id: str, view: str, entity_id: str) -> str:
+    """What a track is about: an object in a video."""
+    return f"{record_id}:{view}:{entity_id}"
+
+
 def _keyed(key: str, slot: str) -> str:
     """The key of an object's rows in a table: its own for the masks, the table's slot added for the others.
 
@@ -586,16 +605,28 @@ def _call(
         raise _VideoRefused(REFUSED_BY_THE_SERVER, refusal_detail(error)) from error  # type: ignore[arg-type]
 
 
-def _prompt(reader: JobReader, frames: Sequence[Any], objects: dict[str, _Object]) -> None:
+def _prompt(
+    reader: JobReader, frames: Sequence[Any], objects: dict[str, _Object], request_id: Callable[[str, Any], str]
+) -> dict[str, _Object]:
     """Give each object the prompt its keyframe holds: a person's annotation first, a mask before a box.
 
     A person's box drawn over what a model proposed on that frame — a drift corrected — prompts the
     track, not the model's mask. Of several models' annotations there, the same one prompts a video
     tracked again. An annotation is on the video when its `view_id` is one of the video's frames, as
     planning reads it.
+
+    Args:
+        reader: Where the annotations are read.
+        frames: The video's frames.
+        objects: The objects to prompt, by identifier.
+        request_id: Identifies what is asked about an object, given what prompts it.
+
+    Returns:
+        The objects but those an earlier job followed from that very prompt. One that nothing on its
+        keyframe can prompt is among them, without a prompt.
     """
     if not objects:
-        return
+        return objects
     frame_at = {frame.frame_index: frame for frame in frames}
     frame_ids = {frame.id for frame in frames}
     keyframes = ", ".join(str(index) for index in sorted({target.keyframe for target in objects.values()}))
@@ -608,20 +639,30 @@ def _prompt(reader: JobReader, frames: Sequence[Any], objects: dict[str, _Object
         for row in reader.read(table, where)
         if row.view_id in frame_ids
     ]
-    for target in objects.values():
-        frame = frame_at[target.keyframe]
-        on_keyframe = [
-            (is_box, row)
+    candidates.sort(key=lambda candidate: (not is_a_persons_work(candidate[1]), candidate[0], candidate[1].id))
+    on_keyframe = {
+        target.entity_id: [
+            (request_id(target.entity_id, [target.keyframe, *_drawn(is_box, row)]), is_box, row)
             for is_box, row in candidates
             if row.entity_id == target.entity_id and int(row.frame_index) == target.keyframe
         ]
-        for is_box, row in sorted(
-            on_keyframe, key=lambda candidate: (not is_a_persons_work(candidate[1]), candidate[0], candidate[1].id)
-        ):
-            prompt = _box_prompt(reader, frame, row) if is_box else _mask_prompt(row)
-            if prompt is not None:
-                target.prompt = prompt
-                break
+        for target in objects.values()
+    }
+    processed = reader.processed(asked for annotations in on_keyframe.values() for asked, _, _ in annotations)
+    for target in objects.values():
+        for asked, is_box, row in on_keyframe[target.entity_id]:
+            if asked not in processed:
+                target.prompt = _box_prompt(reader, frame_at[target.keyframe], row) if is_box else _mask_prompt(row)
+                if target.prompt is None:
+                    continue
+            target.request_id = asked
+            break
+    return {entity_id: target for entity_id, target in objects.items() if target.request_id not in processed}
+
+
+def _drawn(is_box: bool, row: Any) -> list[Any]:
+    """What an annotation draws, which is what prompts a track from it."""
+    return drawn(row) if is_box else [*row.size, _text(row.counts)]
 
 
 def _mask_prompt(mask: Any) -> TrackingPrompts | None:

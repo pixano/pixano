@@ -6,8 +6,12 @@
 
 """Tests of the worker's startup sequence."""
 
+import logging
+import os
+
 import pytest
 from pixano_worker import __main__ as entrypoint
+from pixano_worker.history import HistoryVersionError
 from pixano_worker.schema import SchemaVersionError
 
 
@@ -32,6 +36,7 @@ def steps(monkeypatch: pytest.MonkeyPatch, tmp_path) -> list[str]:
     monkeypatch.setattr(entrypoint, "wait_for_inference", lambda *a: order.append("inference"))
     monkeypatch.setattr(entrypoint, "psycopg", _FakePsycopg())
     monkeypatch.setattr(entrypoint, "ensure_schema", lambda conn: order.append("schema"))
+    monkeypatch.setattr(entrypoint, "migrate_history", lambda conn, alive: order.append("history"))
     monkeypatch.setattr(entrypoint, "default_registry", _FakeRegistry)
 
     async def _stop(*_args: object) -> None:
@@ -64,32 +69,47 @@ class _FakeConnection:
 
 
 class _FakePsycopg:
-    Error = Exception
+    class Error(Exception):
+        """A database error, and only that, as `psycopg.Error` catches: not a refusal of the worker's own."""
 
     def connect(self, *_args, **_kwargs) -> _FakeConnection:
         return _FakeConnection()
 
 
-def test_the_schema_is_checked_between_the_two_waits(steps: list[str]) -> None:
+def test_the_schemas_are_installed_between_the_two_waits(steps: list[str]) -> None:
     """An incompatible schema is fatal: the operator must learn it right away, not after a
-    long wait for an inference server this worker will not use."""
+    long wait for an inference server this worker will not use. The history of the runs is
+    migrated once the queue's schema is installed (JOB-164)."""
     with pytest.raises(KeyboardInterrupt):
         entrypoint.main()
 
-    assert steps == ["database", "schema", "inference", "loop"]
+    assert steps == ["database", "schema", "history", "inference", "loop"]
 
 
-def test_an_incompatible_schema_stops_the_worker(steps: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the worker logged as errors."""
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_an_incompatible_schema_stops_the_worker(
+    steps: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its refusal says what to run: logged as it is, not as a database that failed."""
+
     def refuse(_conn: object) -> None:
         raise SchemaVersionError("version 1 ≠ version 2")
 
     monkeypatch.setattr(entrypoint, "ensure_schema", refuse)
 
-    assert entrypoint.main() == 1
+    with caplog.at_level(logging.ERROR):
+        assert entrypoint.main() == 1
     assert "inference" not in steps
+    assert _errors(caplog) == ["version 1 ≠ version 2"]
 
 
-def test_a_database_failure_stops_the_worker(steps: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_database_failure_stops_the_worker(
+    steps: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """A database unreachable at the time of the DDL is no reason to carry on."""
 
     def fail(_conn: object) -> None:
@@ -97,8 +117,65 @@ def test_a_database_failure_stops_the_worker(steps: list[str], monkeypatch: pyte
 
     monkeypatch.setattr(entrypoint, "ensure_schema", fail)
 
-    assert entrypoint.main() == 1
+    with caplog.at_level(logging.ERROR):
+        assert entrypoint.main() == 1
     assert "inference" not in steps
+    assert _errors(caplog) == ["cannot install the schemas: permission denied"]
+
+
+def test_a_history_this_worker_does_not_know_stops_the_worker(
+    steps: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A newer worker migrated the history past what this one may run beside: it says so, and
+    goes no further, as for a queue's schema it does not know (JOB-164)."""
+
+    def refuse(_conn: object, _alive: object) -> None:
+        raise HistoryVersionError("migration 2 unknown to this worker")
+
+    monkeypatch.setattr(entrypoint, "migrate_history", refuse)
+
+    with caplog.at_level(logging.ERROR):
+        assert entrypoint.main() == 1
+    assert "inference" not in steps
+    assert _errors(caplog) == ["migration 2 unknown to this worker"]
+
+
+def test_a_database_failure_while_migrating_the_history_stops_the_worker(
+    steps: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A migration that fails, or still waits for a lock at its last try, stops the worker:
+    its supervisor starts it again (JOB-27)."""
+
+    def fail(_conn: object, _alive: object) -> None:
+        raise entrypoint.psycopg.Error("lock timeout")
+
+    monkeypatch.setattr(entrypoint, "migrate_history", fail)
+
+    with caplog.at_level(logging.ERROR):
+        assert entrypoint.main() == 1
+    assert steps == ["database", "schema"]
+    assert _errors(caplog) == ["cannot install the schemas: lock timeout"]
+
+
+def test_a_worker_waiting_for_the_history_beats_its_heartbeat(
+    steps: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Another worker applying the migrations makes this one wait: the wait touches the
+    heartbeat, so that a worker waiting is not declared dead."""
+    heartbeat = tmp_path / "heartbeat"
+    touched: list[float] = []
+
+    def migrate(_conn: object, alive) -> None:
+        os.utime(heartbeat, (0, 0))
+        alive()
+        touched.append(heartbeat.stat().st_mtime)
+
+    monkeypatch.setattr(entrypoint, "migrate_history", migrate)
+
+    with pytest.raises(KeyboardInterrupt):
+        entrypoint.main()
+
+    assert len(touched) == 1 and touched[0] > 0
 
 
 def test_the_worker_exits_without_waiting_for_its_threads(steps: list[str], monkeypatch: pytest.MonkeyPatch) -> None:

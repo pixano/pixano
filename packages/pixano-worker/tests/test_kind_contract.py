@@ -22,7 +22,7 @@ import shutil
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,11 +31,13 @@ from typing import Any
 import lancedb
 import numpy as np
 import pytest
+from conftest import History
 from pixano_worker import runner
+from pixano_worker.history import DatasetKey
 from pixano_worker.kinds import CONFIRM_MARKER, JobParams, default_registry
-from pixano_worker.kinds.base import Chunk, JobKind
+from pixano_worker.kinds.base import Chunk, JobKind, Outcome
 from pixano_worker.media import MediaResolver
-from pixano_worker.reader import JobReader
+from pixano_worker.reader import NO_HISTORY, JobReader
 from pixano_worker.writer import JobWriter, statistics_table
 from pycocotools import mask as mask_api
 from pydantic import BaseModel, create_model
@@ -108,6 +110,14 @@ ADDED_COLUMNS: dict[str, dict[str, set[str]]] = {
     },
 }
 
+#: The models the simulated inference serves beside those of the examples, by kind.
+OTHER_MODELS = {
+    "embeddings": "siglip",
+    "detection": "detr",
+    "segmentation": "sam-large",
+    "tracking": "sam-large-video",
+}
+
 #: The kinds that know how to write nothing, and how to ask them to.
 QUIET_EXAMPLES: dict[str, dict[str, Any]] = {
     "fake": {**CONTRACT_EXAMPLES["fake"], "write_to": None},
@@ -118,6 +128,10 @@ REGISTRY = default_registry(demo_kinds=True)
 
 #: The tables every dataset holds, empty until something fills them: those a job writes into.
 TABLES_OF_EVERY_DATASET = {family.table_name: family.base_schema for family in FAMILIES_OF_EVERY_DATASET}
+
+#: The contract's dataset as the history of the runs names it: its source and its target are one dataset, which
+#: a chunk reads and writes into.
+CONTRACT_DATASET = DatasetKey("contract", "2026-12-07T09:00:00+00:00")
 
 
 def _registered(name: str) -> JobKind:
@@ -194,7 +208,14 @@ class _Target:
         }
         # The embeddings spaces, kept by the real description: the double decides nothing of its own.
         self.spaces = EmbeddingSpaces()
-        self.info = SimpleNamespace(tables=dict(TABLES_OF_EVERY_DATASET), entity=Entity)
+        self.info = SimpleNamespace(
+            id=CONTRACT_DATASET.id,
+            creation_date=CONTRACT_DATASET.creation_date,
+            tables=dict(TABLES_OF_EVERY_DATASET),
+            entity=Entity,
+        )
+        # What the engine recorded of what the jobs that wrote into it processed (`_execute`).
+        self.history = History()
         # The statistic columns of each statistics table, and what the dataset records it computed.
         self.statistic_columns: dict[str, dict[str, str]] = {}
         self.computed_statistics: dict[tuple[Any, str], Any] = {}
@@ -484,6 +505,8 @@ class _Source:
     # are those a person drew (`_seeded_prompts`), which segmentation outlines and statistics count.
     # It recorded no statistic as computed, which the statistics' planning reads.
     info = SimpleNamespace(
+        id=CONTRACT_DATASET.id,
+        creation_date=CONTRACT_DATASET.creation_date,
         tables={"records": Record, "images": Image, "sequence_frames": SequenceFrame, **TABLES_OF_EVERY_DATASET},
         statistics=[],
     )
@@ -535,8 +558,14 @@ class _Source:
         return None
 
 
-def _reader() -> JobReader:
-    return JobReader(lambda: _Source(), MediaResolver("/medias", "/medias"))
+def _reader(target: _Target | None = None, job_id: str = "job-1") -> JobReader:
+    """A reader as the runner builds it.
+
+    A chunk's, given its target, learns from the engine what other jobs that wrote into it processed. Without
+    one, a planning's or a closing step's, which has no history: it refuses to answer, as the runner's does.
+    """
+    history = target.history.lookup(job_id) if target is not None else NO_HISTORY
+    return JobReader(lambda: _Source(), MediaResolver("/medias", "/medias"), job_id=job_id, history=history)
 
 
 def _writer(kind: JobKind, target: _Target, job_id: str, params: JobParams | None = None) -> JobWriter:
@@ -570,22 +599,36 @@ def _execute(
     prepare_times: int = 1,
     params: JobParams | None = None,
     finalize_times: int = 1,
-) -> None:
-    """A whole job, as the engine runs it: split, prepare, every chunk, then finalize.
+) -> list[Outcome]:
+    """A whole job, as the engine runs it: split, prepare, every chunk, then finalize; each chunk's outcome.
+
+    What a chunk's kind listed as processed is recorded once its `write` returned or failed, as the engine
+    records it with the chunk's end or its failure.
 
     `finalize_times` above one is a worker that died while finalizing, and the next one running
     the final chunk again; zero stops the job before its closing step.
     """
     params = _params(kind) if params is None else params
+    outcomes = []
     for chunk in _plan_and_prepare(kind, target, job_id, params, prepare_times):
-        kind.write(
-            _writer(kind, target, job_id, params),
-            kind.process(_reader(), chunk.payload, params),
-            chunk.payload,
-            params,
-        )
+        result = kind.process(_reader(target, job_id), chunk.payload, params)
+        writer = _writer(kind, target, job_id, params)
+        try:
+            kind.write(writer, result, chunk.payload, params)
+        finally:
+            target.history.record(writer)
+        outcomes.append(kind.outcome(result, chunk.payload, chunk.task_count))
     for _ in range(finalize_times if kind.finalizes else 0):
         kind.finalize(_reader(), _writer(kind, target, job_id, params), params)
+    return outcomes
+
+
+def _proposes(kind: JobKind) -> bool:
+    """Whether a kind writes what a model answers for a person to review: annotations, not derived data."""
+    target = _Target()
+    drawn = len(target.annotations())
+    _execute(kind, target, "job-1")
+    return kind.model_identity(_params(kind)) is not None and len(target.annotations()) > drawn
 
 
 #: Width of the vectors the simulated inference returns.
@@ -593,13 +636,14 @@ FAKE_DIM = 8
 
 
 @pytest.fixture(autouse=True)
-def _offline_inference(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Answer in place of the inference.
+def asked(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Answer in place of the inference; every request it was sent.
 
     The contract exercises the shape of a kind, not the quality of a model: it must run without
     a server, in one second, on anybody's machine. What the real model produces is checked end
     to end elsewhere.
     """
+    requests: list[Any] = []
 
     class _Client:
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
@@ -617,10 +661,15 @@ def _offline_inference(monkeypatch: pytest.MonkeyPatch) -> None:
                 SimpleNamespace(name="yolo", model_path="yolo26s.pt", capability="detection"),
                 SimpleNamespace(name="sam", model_path="facebook/sam2.1-hiera-tiny", capability="segmentation"),
                 SimpleNamespace(name="sam-video", model_path="facebook/sam2.1-hiera-tiny", capability="tracking"),
+                SimpleNamespace(name=OTHER_MODELS["embeddings"], model_path="siglip2", capability="embedding"),
+                SimpleNamespace(name=OTHER_MODELS["detection"], model_path="detr-r50", capability="detection"),
+                SimpleNamespace(name=OTHER_MODELS["segmentation"], model_path="sam2.1", capability="segmentation"),
+                SimpleNamespace(name=OTHER_MODELS["tracking"], model_path="sam2.1", capability="tracking"),
             ]
 
         def tracking(self, request: Any, **_kwargs: Any) -> Any:
             """Each prompted object on every frame of the window from its prompt on, at the box a person drew."""
+            requests.append(request)
             left, top, right, bottom = PERSONS_BOX_PX
             pixels = np.zeros((IMAGE_HEIGHT, IMAGE_WIDTH), dtype=np.uint8, order="F")
             pixels[top:bottom, left:right] = 1
@@ -640,10 +689,12 @@ def _offline_inference(monkeypatch: pytest.MonkeyPatch) -> None:
             return SimpleNamespace(data=SimpleNamespace(frames=frames))
 
         def detection(self, request: Any, **_kwargs: Any) -> Any:
+            requests.append(request)
             return SimpleNamespace(data=SimpleNamespace(boxes=[PERSONS_BOX_PX], scores=[0.8], classes=["thing"]))
 
         def segmentation(self, request: Any, **_kwargs: Any) -> Any:
             """One mask per box, filling the box, on the image's grid, as SAM answers one per box."""
+            requests.append(request)
             masks = []
             for left, top, right, bottom in request.boxes:
                 pixels = np.zeros((IMAGE_HEIGHT, IMAGE_WIDTH), dtype=np.uint8, order="F")
@@ -653,11 +704,13 @@ def _offline_inference(monkeypatch: pytest.MonkeyPatch) -> None:
             return SimpleNamespace(data=SimpleNamespace(masks=masks))
 
         def embedding(self, request: Any, **_kwargs: Any) -> Any:
+            requests.append(request)
             count = len(request.image) if isinstance(request.image, list) else 1
             vectors = np.full((count, FAKE_DIM), 0.1, dtype=np.float32)
             return SimpleNamespace(data=SimpleNamespace(embeddings=SimpleNamespace(to_numpy=lambda: vectors)))
 
     monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", _Client)
+    return requests
 
 
 @pytest.fixture(params=REGISTRY.names())
@@ -842,40 +895,126 @@ class TestExecution:
         params = _params(kind)
 
         for chunk in kind.plan(_reader(), params):
-            kind.process(_reader(), chunk.payload, params)
+            kind.process(_reader(_Target()), chunk.payload, params)
 
     def test_its_outcome_accounts_for_every_task(self, kind: JobKind) -> None:
         """The engine refuses an outcome that does not add up; better to learn it here than in production."""
         params = _params(kind)
 
         for chunk in kind.plan(_reader(), params):
-            result = kind.process(_reader(), chunk.payload, params)
+            result = kind.process(_reader(_Target()), chunk.payload, params)
             assert kind.outcome(result, chunk.payload, chunk.task_count).total == chunk.task_count
 
-    def test_writing_twice_changes_nothing(self, kind: JobKind) -> None:
-        """Idempotence, required of all: results go to LanceDB and progress to PostgreSQL,
-        so a worker that dies between the two redoes the chunk."""
+    def test_writing_twice_changes_nothing(self, kind: JobKind, asked: list[Any]) -> None:
+        """Idempotence, required of all: results go to LanceDB and progress to PostgreSQL, so a worker that
+        dies between the two redoes the chunk — all its work, whatever it listed as processed."""
         target = _Target()
-        _execute(kind, target, "job-1")
-        first = (len(target.rows), target.snapshot())
+        outcomes = _execute(kind, target, "job-1")
+        first, requests = (len(target.rows), target.snapshot()), list(asked)
 
-        _execute(kind, target, "job-1")
+        assert _execute(kind, target, "job-1") == outcomes
 
         assert (len(target.rows), target.snapshot()) == first
+        assert asked == requests * 2
 
     def test_a_later_job_adds_its_annotations_beside(self, kind: JobKind) -> None:
-        """Even of the same kind, model and parameters: what the first job wrote stays as it is, and the
+        """Of another model, when the kind runs one: what the first job wrote stays as it is, and the
         second's comes beside, for a person to compare."""
         target = _Target()
         drawn = len(target.annotations())
         _execute(kind, target, "job-1")
         first = target.annotations()
 
-        _execute(kind, target, "job-2")
+        model = {"model": OTHER_MODELS[kind.name]} if kind.name in OTHER_MODELS else {}
+        _execute(kind, target, "job-2", params=_params(kind, **model))
 
         after = target.annotations()
         assert {row: content for row, content in after.items() if row in first} == first
         assert len(after) - len(first) == len(first) - drawn
+
+    def test_a_later_job_that_asks_the_same_asks_nothing_and_writes_nothing(
+        self, kind: JobKind, asked: list[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A model would propose again what a person is already comparing (JOB-161). Nor does the job take the
+        dataset's lock, which would refuse it during a person's save."""
+        if not _proposes(kind):
+            pytest.skip(f"'{kind.name}' proposes nothing a model found")
+        target = _Target()
+        _execute(kind, target, "job-1")
+        before = target.snapshot()
+        asked.clear()
+        monkeypatch.setattr(target, "write_lock", lambda: pytest.fail("the lock was taken with nothing to write"))
+
+        outcomes = _execute(kind, target, "job-2")
+
+        assert {(outcome.produced, len(outcome.quarantined)) for outcome in outcomes} == {(0, 0)}
+        assert (asked, target.snapshot()) == ([], before)
+
+    @pytest.mark.parametrize("name", ["embeddings", "statistics"])
+    def test_a_later_job_computes_again_what_is_derived(self, name: str, asked: list[Any]) -> None:
+        """It is no proposal, and what it derives from may have changed: no job lists it as processed."""
+        kind, target = _registered(name), _Target()
+        first = _execute(kind, target, "job-1")
+        requests = list(asked)
+
+        assert _execute(kind, target, "job-2") == first
+
+        assert {outcome.skipped for outcome in first} == {0}
+        assert asked == requests * 2
+        assert target.history.rows == set()
+
+    @pytest.mark.parametrize("dies_in", ["add", "record_processed"])
+    def test_a_worker_that_dies_while_it_writes_lists_nothing_as_processed(
+        self, kind: JobKind, dies_in: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The rows come first. Listed before them, what was never written would be skipped by every later job."""
+        died: list[str] = []
+
+        def dies(*_args: Any, **_kwargs: Any) -> None:
+            died.append(dies_in)
+            raise RuntimeError("the worker died")
+
+        once, interrupted = _Target(), _Target()
+        _execute(kind, once, "job-1")
+        with monkeypatch.context() as dying, suppress(RuntimeError):
+            dying.setattr(JobWriter, dies_in, dies)
+            _execute(kind, interrupted, "job-1")
+        if not died:
+            assert not _proposes(kind), f"'{kind.name}' proposes without calling `{dies_in}`"
+            pytest.skip(f"'{kind.name}' does not call `{dies_in}`: no worker dies there")
+        assert not interrupted.history.rows
+
+        _execute(kind, interrupted, "job-1")
+
+        assert interrupted.snapshot() == once.snapshot()
+
+    def test_two_jobs_that_ask_the_same_at_once_each_write_what_they_found(
+        self, kind: JobKind, asked: list[Any]
+    ) -> None:
+        """Neither could know of the other's. A third, later, finds that it was asked."""
+        proposes = _proposes(kind)
+        target, params = _Target(), _params(kind)
+        drawn = len(target.annotations())
+        jobs = {job_id: _plan_and_prepare(kind, target, job_id, params) for job_id in ("job-1", "job-2")}
+        found = {
+            job_id: [kind.process(_reader(target, job_id), chunk.payload, params) for chunk in chunks]
+            for job_id, chunks in jobs.items()
+        }
+        for job_id, chunks in jobs.items():
+            for chunk, result in zip(chunks, found[job_id], strict=True):
+                writer = _writer(kind, target, job_id, params)
+                kind.write(writer, result, chunk.payload, params)
+                target.history.record(writer)
+        alone = _Target()
+        _execute(kind, alone, "job-1")
+        assert len(target.annotations()) - drawn == 2 * (len(alone.annotations()) - drawn)
+        if proposes:
+            before = target.snapshot()
+            asked.clear()
+
+            _execute(kind, target, "job-3")
+
+            assert (asked, target.snapshot()) == ([], before)
 
     def test_a_later_job_computes_derived_data_again_in_place(self, kind: JobKind) -> None:
         """A vector or a statistic is no proposal: two of one thing would both be found, or counted."""
@@ -892,7 +1031,7 @@ class TestExecution:
         target = _Target()
         params = _params(kind)
         chunks = _plan_and_prepare(kind, target, "job-1", params)
-        results = [kind.process(_reader(), chunk.payload, params) for chunk in chunks]
+        results = [kind.process(_reader(target), chunk.payload, params) for chunk in chunks]
         target.tables["entities"].clear()
 
         for chunk, result in zip(chunks, results, strict=True):
@@ -941,7 +1080,7 @@ class TestExecution:
 
         for chunk in kind.plan(_reader(), params):
             writer = JobWriter(lambda: target, kind.name, "job-1", kind.source_type)
-            kind.write(writer, kind.process(_reader(), chunk.payload, params), chunk.payload, params)
+            kind.write(writer, kind.process(_reader(target), chunk.payload, params), chunk.payload, params)
 
         assert target.rows == {}
 
@@ -1008,10 +1147,14 @@ class TestTheTablesOfADataset:
 
     def _work(self, kind: JobKind, library: Path, chunks: list[Chunk]) -> None:
         """Every chunk, then the closing step, on the dataset reopened."""
-        params = _params(kind)
+        params, history = _params(kind), History()
         for chunk in chunks:
-            result = kind.process(runner._reader_for(library, DATASET_ID, self.MEDIA), chunk.payload, params)
-            kind.write(runner._writer_for(library, DATASET_ID, kind, "job-1", params), result, chunk.payload, params)
+            lookup = history.lookup("job-1")
+            reader = runner._reader_for(library, DATASET_ID, self.MEDIA, job_id="job-1", history=lookup)
+            result = kind.process(reader, chunk.payload, params)
+            writer = runner._writer_for(library, DATASET_ID, kind, "job-1", params)
+            kind.write(writer, result, chunk.payload, params)
+            history.record(writer)
         if kind.finalizes:
             runner._reopen_dataset(library, DATASET_ID)
             reader = runner._reader_for(library, DATASET_ID, self.MEDIA)
