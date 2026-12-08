@@ -9,7 +9,7 @@ import { ToolType } from "$lib/tools";
 import { Annotation, BaseSchema, Entity, entityHasTracklets, Tracklet } from "$lib/types/dataset";
 import { applyEditSourceFields } from "$lib/utils/entityLookupUtils";
 import { removeAnnotationsByIds } from "$lib/utils/entityOperations";
-import { saveTo } from "$lib/utils/saveItemUtils";
+import { saveDeleteIfUnnamed, saveTo } from "$lib/utils/saveItemUtils";
 import { commitNormalizedWorkspaceRuntime } from "$lib/utils/workspaceRuntimeMutations";
 
 function listsAreEqual(list1: string[], list2: string[]): boolean {
@@ -88,6 +88,33 @@ export const deleteEntity = (entity: Entity, child: Annotation | null = null): v
       nextEntities,
     );
   }
+};
+
+/**
+ * Delete a model's row a person rejected, and its object only when no stored row names it
+ * (UI-32). The server decides that (`only_if_unnamed`, API-35): it sees every table, and this app
+ * one record. The object's delete is asked once the workspace shows nothing else that names it,
+ * no other annotation and no sub-object, and the object then leaves the screen; its sub-objects
+ * are never deleted with it. That check reads only `entity_id` and `parent_id`, which is what the
+ * still-image workspace shows; the server's own check, wider, decides what stays stored.
+ */
+export const deleteRejectedRow = (entity: Entity, row: Annotation): void => {
+  saveTo("delete", row);
+  const isNamedOnScreen =
+    annotations.value.some((ann) => ann.id !== row.id && ann.data.entity_id === entity.id) ||
+    entities.value.some((ent) => ent.data.parent_id === entity.id);
+  if (!isNamedOnScreen) saveDeleteIfUnnamed(entity);
+
+  const nextEntities = isNamedOnScreen
+    ? entities.value.map((ent) => {
+        if (ent.id === entity.id) ent.ui.childs = removeAnnotationsByIds(ent.ui.childs, [row.id]);
+        return ent;
+      })
+    : entities.value.filter((ent) => ent.id !== entity.id);
+  commitNormalizedWorkspaceRuntime(
+    annotations.value.filter((ann) => ann.id !== row.id),
+    nextEntities,
+  );
 };
 
 export const onDeleteTrackItemClick = (

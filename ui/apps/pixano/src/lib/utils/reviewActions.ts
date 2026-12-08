@@ -24,7 +24,7 @@ import {
 } from "$lib/stores/workspaceStores.svelte";
 import { ToolType } from "$lib/tools";
 import type { Annotation, Entity } from "$lib/types/dataset";
-import { deleteEntity } from "$lib/utils/entityDeletion";
+import { deleteRejectedRow } from "$lib/utils/entityDeletion";
 import { clearFocusedEntity } from "$lib/utils/highlightOperations";
 import { isPendingReview, pendingReviewOf } from "$lib/utils/reviewStatus";
 import { saveTo } from "$lib/utils/saveItemUtils";
@@ -94,16 +94,16 @@ export function acceptAnnotations(toAccept: readonly Annotation[]): void {
 }
 
 /**
- * Reject these annotations, each still to review: each is deleted, with its object once it was
- * the object's last annotation, as the inspector's delete does. Those already accepted, or not
- * reviewed here, are left as they are.
+ * Reject these annotations, each still to review: each is deleted, and its object only when no
+ * stored row names it (`deleteRejectedRow`). Those already accepted, or not reviewed here, are
+ * left as they are.
  */
 export function rejectAnnotations(toReject: readonly Annotation[]): void {
   if (!canTakeReviewDecision()) return;
   for (const annotation of toReject.filter(isPendingReview)) {
     // Looked up for each: a delete rebuilds the object's list of annotations.
     const entity = entities.value.find((candidate) => candidate.id === annotation.data.entity_id);
-    if (entity) deleteEntity(entity, annotation);
+    if (entity) deleteRejectedRow(entity, annotation);
   }
   // A focus left on an object deleted would fade every annotation (`getEffectiveHighlight`).
   const focusedId = highlightedEntity.value;
