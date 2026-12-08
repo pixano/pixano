@@ -1310,3 +1310,90 @@ class TestTaskTheProviderDoesNotServe:
 
         assert response.status_code == 400
         assert response.json() == {"detail": "Provider 'openai' does not support image mask generation"}
+
+
+def _discovery_only(request: httpx.Request) -> httpx.Response:
+    """A pixano-inference server that lists no model, and must receive no inference call."""
+    if request.method == "GET" and request.url.path == "/v1/models":
+        return httpx.Response(200, json=[])
+    if request.method == "GET" and request.url.path == "/v1/info":
+        return httpx.Response(200, json={"version": "0.7.1"})
+    raise AssertionError(f"{request.method} {request.url.path} must not be sent")
+
+
+class TestBodyThatCannotBecomeAWireRequest:
+    """INF-30: a body the wire schema refuses, or that Pixano cannot convert to it, is answered 422."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param({"model": "clip", "image": "data:image/png;base64,AAAA", "text": "a cat"}, id="both"),
+            pytest.param({"model": "clip"}, id="neither"),
+        ],
+    )
+    def test_an_embedding_without_exactly_one_input_is_refused(self, body):
+        provider = _pixano_inference_provider(_discovery_only)
+
+        response = _client_for(provider).post("/inference/embedding", json=body)
+
+        assert response.status_code == 422
+        assert "exactly one of 'image' or 'text'" in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        ("prompts", "message"),
+        [
+            pytest.param({"boxes": [[1, 2, 3]]}, "Each box should have 4 coordinates", id="box-of-3"),
+            pytest.param({"points": [[[1, 2, 3]]], "labels": [[1]]}, "Each point should have 2", id="point-of-3"),
+            pytest.param(
+                {"mask_input": {"values": [1.0, 2.0], "shape": [3]}}, "cannot reshape", id="values-not-filling-shape"
+            ),
+        ],
+    )
+    def test_a_mask_request_that_cannot_become_a_wire_request_is_refused(self, prompts, message):
+        provider = _pixano_inference_provider(_discovery_only)
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, _, image_id, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            "/inference/image_mask_generation",
+            json={"model": "sam2", "dataset_id": dataset_id, "view_id": image_id, **prompts},
+        )
+
+        assert response.status_code == 422
+        assert message in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        ("prompts", "message"),
+        [
+            pytest.param({"boxes": [[1, 2, 3]]}, "boxes[0]: a box has 4 coordinates", id="flat-box-of-3"),
+            pytest.param({"points": [[[1]]]}, "points[0][0]: a point has 2 coordinates", id="flat-point-of-1"),
+            pytest.param({"points": [[[1, 2], [3, 4]]], "labels": [[1]]}, "labels[0]: point 1", id="label-missing"),
+        ],
+    )
+    @pytest.mark.parametrize("path", ["/inference/video_mask_generation", "/inference/video_mask_generation/jobs"])
+    def test_a_flat_tracking_prompt_that_cannot_be_converted_is_refused(self, path, prompts, message):
+        provider = _pixano_inference_provider(_discovery_only)
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            path,
+            json={
+                "model": "sam2-video",
+                "dataset_id": dataset_id,
+                "record_id": record_id,
+                "view_name": "camera",
+                "start_frame_index": 0,
+                "frame_count": 1,
+                "objects_ids": [7],
+                "prompt_frame_indexes": [0],
+                **prompts,
+            },
+        )
+
+        assert response.status_code == 422
+        assert message in response.json()["detail"]

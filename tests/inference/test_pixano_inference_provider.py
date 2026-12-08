@@ -16,14 +16,20 @@ import httpx
 import numpy as np
 import pytest
 from pixano_inference.client import PixanoInferenceClient
+from pixano_inference.schemas import DetectionRequest, VLMRequest
+from pydantic import model_validator
 
 from pixano.inference.exceptions import InferenceRequestError, ProviderConnectionError
+from pixano.inference.providers import pixano_inference as pixano_inference_module
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
 from pixano.inference.types import (
+    DetectionInput,
     EmbeddingInput,
     ImageMaskGenerationInput,
     InferenceTask,
+    NDArrayData,
     VideoMaskGenerationInput,
+    VLMInput,
 )
 
 
@@ -476,3 +482,112 @@ async def test_server_info_that_is_not_a_json_object_is_invalid(body: bytes):
         await provider.get_server_info()
 
     assert (raised.value.status_code, raised.value.code) == (502, "invalid_response")
+
+
+def _refuse_to_send(request: httpx.Request) -> httpx.Response:
+    raise AssertionError("a request that cannot become a valid wire request must not be sent")
+
+
+async def _assert_refused_with_422(call) -> InferenceRequestError:
+    with pytest.raises(InferenceRequestError) as raised:
+        await call
+    assert (raised.value.status_code, raised.value.code) == (422, "invalid_request")
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "input_data",
+    [
+        pytest.param(EmbeddingInput(model="clip", image=_FRAME, text="a cat"), id="image-and-text"),
+        pytest.param(EmbeddingInput(model="clip"), id="neither-image-nor-text"),
+    ],
+)
+async def test_an_embedding_without_exactly_one_input_is_refused_before_any_request(input_data: EmbeddingInput):
+    """INF-30: a body the wire schema refuses is the caller's error, 422."""
+    provider = _provider_with_transport(_refuse_to_send)
+
+    await _assert_refused_with_422(provider.embedding(input_data))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"points": [[[1, 2, 3]]], "labels": [[1]]}, id="point-of-3-coordinates"),
+        pytest.param({"boxes": [[1, 2, 3]]}, id="box-of-3-coordinates"),
+        pytest.param({"mask_input": NDArrayData(values=[1.0, 2.0], shape=[3])}, id="values-do-not-fill-the-shape"),
+        pytest.param({"mask_input": NDArrayData(values=[1.0], shape=[])}, id="empty-shape"),
+        pytest.param({"mask_input": NDArrayData(values=[], shape=[2, 0])}, id="shape-holding-0"),
+    ],
+)
+async def test_a_mask_request_that_cannot_become_a_wire_request_is_refused_before_any_request(fields: dict):
+    """INF-30: a body the wire schema refuses, or that Pixano cannot convert to it, is the caller's error, 422."""
+    provider = _provider_with_transport(_refuse_to_send)
+
+    await _assert_refused_with_422(
+        provider.image_mask_generation(ImageMaskGenerationInput(model="sam2", image=b"image-bytes", **fields))
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompts", "message"),
+    [
+        pytest.param({"boxes": [[1, 2, 3]]}, "boxes[0]: a box has 4 coordinates", id="box-of-3-coordinates"),
+        pytest.param({"points": [[[1]]]}, "points[0][0]: a point has 2 coordinates", id="point-of-1-coordinate"),
+        pytest.param(
+            {"points": [[[1, 2], [3, 4]]], "labels": [[1]]}, "labels[0]: point 1", id="point-left-without-label"
+        ),
+    ],
+)
+async def test_a_flat_tracking_prompt_that_cannot_be_converted_is_refused_before_any_request(prompts, message):
+    """INF-30: Pixano cannot convert these flat prompts to a keyframe; the caller is told which one."""
+    provider = _provider_with_transport(_refuse_to_send)
+    input_data = VideoMaskGenerationInput(
+        video=[_FRAME], model="sam2-video", objects_ids=[1], frame_indexes=[0], **prompts
+    )
+
+    error = await _assert_refused_with_422(provider.video_mask_generation(input_data))
+
+    assert message in str(error)
+
+
+class _StricterDetectionRequest(DetectionRequest):
+    """A wire schema stricter than the route's types, as a later pixano-inference release may be."""
+
+    @model_validator(mode="after")
+    def _refuse(self):
+        raise ValueError("refused by the wire schema")
+
+
+class _StricterVLMRequest(VLMRequest):
+    """A wire schema stricter than the route's types, as a later pixano-inference release may be."""
+
+    @model_validator(mode="after")
+    def _refuse(self):
+        raise ValueError("refused by the wire schema")
+
+
+@pytest.mark.asyncio
+async def test_a_detection_the_wire_schema_refuses_is_refused_before_any_request(monkeypatch):
+    """INF-30: every wire request is built under the guard, detection included."""
+    monkeypatch.setattr(pixano_inference_module, "DetectionRequest", _StricterDetectionRequest)
+    provider = _provider_with_transport(_refuse_to_send)
+
+    error = await _assert_refused_with_422(
+        provider.detection(DetectionInput(model="a-detector", image="http://example.com/image.jpg", classes=["cat"]))
+    )
+
+    assert "refused by the wire schema" in str(error)
+
+
+@pytest.mark.asyncio
+async def test_a_vlm_request_the_wire_schema_refuses_is_refused_before_any_request(monkeypatch):
+    """INF-30: every wire request is built under the guard, VLM included."""
+    monkeypatch.setattr(pixano_inference_module, "VLMRequest", _StricterVLMRequest)
+    provider = _provider_with_transport(_refuse_to_send)
+
+    error = await _assert_refused_with_422(provider.vlm(VLMInput(model="a-vlm", prompt="Describe the image.")))
+
+    assert "refused by the wire schema" in str(error)
