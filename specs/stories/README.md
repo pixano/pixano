@@ -9,7 +9,7 @@
 
 A user story says what Pixano must do for the people who use it, and how to tell that it does. The product owner decides it and writes it. Agents then write its acceptance tests, and the code that makes them pass. They cannot reinterpret the story: its tests are approved and locked before the code exists, and the code is accepted only when they pass in CI.
 
-A story says what to build. The specs say how Pixano is built, and they come first ([SPEC-2](../README.md#rules)). Every accepted story is validated by code: each of its criteria has a test, and the tests run on every pull request for as long as the story stays in Pixano. No manual check and no approval replaces them.
+A story says what to build. The specs say how Pixano is built, and they come first ([SPEC-2](../README.md#rules)). Every accepted story is validated by code: each of its criteria has a test, and that test runs on every pull request until a later story replaces the criterion. No manual check and no approval replaces them.
 
 The words used here:
 
@@ -24,12 +24,12 @@ The words used here:
 
 A story has one of four statuses:
 
-| Status         | Meaning                                                                                                                    |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `ready`        | The story is merged, and each of its criteria can be checked by a test. It has no acceptance test yet.                     |
-| `tests_locked` | Its acceptance tests are merged, at least one for each criterion, and they fail. On `main`, they run as expected failures. |
-| `verified`     | The code is merged, and the acceptance tests pass in CI. From then on, they run on every pull request and every push.      |
-| `dropped`      | The product owner gave the story up. Its tests are deleted. Its file stays, so that its ID is never used again.            |
+| Status         | Meaning                                                                                                                                |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`        | The story is merged, and each of its criteria can be checked by a test. It has no acceptance test yet.                                 |
+| `tests_locked` | Its acceptance tests are merged, at least one for each criterion, and they fail. On `main`, they run as expected failures.             |
+| `verified`     | The code is merged, and the acceptance tests pass in CI. From then on, they run on every pull request and every push.                  |
+| `dropped`      | The product owner gave the story up before it was verified. Its tests are deleted. Its file stays, so that its ID is never used again. |
 
 A story being drafted is an open story PR: it has no status of its own. A story in progress is a story whose implementation PR is open. Its card shows it.
 
@@ -61,15 +61,15 @@ _Why:_ the cited rules tell whoever writes the tests and the code what else to r
 
 **STORY-6.** A pull request that changes a story file, a test folder, the shared helpers or the quarantine list MUST be exactly one of the kinds in this table, and MUST NOT change anything that its row does not list. `dropped` is final.
 
-| Kind              | Status change                           | What it may change, and nothing else                                                                                                                                      |
-| ----------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Story PR          | None. A new story starts `ready`.       | New stories. `ready` stories, but not their status. The `allowed_paths` of a `tests_locked` story.                                                                        |
-| Tests PR          | One story, `ready` → `tests_locked`.    | In that story, `status` and `allowed_paths`. Its test folders, which it creates. The shared helpers. The tests of the stories that its `replaces` names, as STORY-8 says. |
-| Implementation PR | One story, `tests_locked` → `verified`. | In that story, `status`. The paths that STORY-19 allows. In the stories that its `replaces` names, what STORY-8 says.                                                     |
-| Unlock PR         | One story, `tests_locked` → `ready`.    | In that story, `status`. It deletes the test folders of the story.                                                                                                        |
-| Drop PR           | One story, any status → `dropped`.      | In that story, `status`. It deletes the test folders of the story, if it has any.                                                                                         |
-| Maintenance PR    | None.                                   | The shared helpers. The tests of `tests_locked` and `verified` stories, each test still naming the same criteria.                                                         |
-| Quarantine PR     | None.                                   | The entries of the quarantine list.                                                                                                                                       |
+| Kind              | Status change                                     | What it may change, and nothing else                                                                                                                                      |
+| ----------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Story PR          | None. A new story starts `ready`.                 | New stories. `ready` stories, but not their status. The `allowed_paths` of a `tests_locked` story.                                                                        |
+| Tests PR          | One story, `ready` → `tests_locked`.              | In that story, `status` and `allowed_paths`. Its test folders, which it creates. The shared helpers. The tests of the stories that its `replaces` names, as STORY-8 says. |
+| Implementation PR | One story, `tests_locked` → `verified`.           | In that story, `status`. The paths that STORY-19 allows. In the stories that its `replaces` names, what STORY-8 says.                                                     |
+| Unlock PR         | One story, `tests_locked` → `ready`.              | In that story, `status`. It deletes the test folders of the story.                                                                                                        |
+| Drop PR           | One story, `ready` or `tests_locked` → `dropped`. | In that story, `status`. It deletes the test folders of the story, if it has any.                                                                                         |
+| Maintenance PR    | None.                                             | The shared helpers. The tests of `tests_locked` and `verified` stories, each test still naming the same criteria.                                                         |
+| Quarantine PR     | None.                                             | The entries of the quarantine list.                                                                                                                                       |
 
 _Why:_ each kind answers one question for its reviewer: is this the feature, are these the right tests, do these changes pass them. A pull request that mixes two kinds hides one change behind the other.
 
@@ -77,9 +77,9 @@ _Why:_ each kind answers one question for its reviewer: is this the feature, are
 
 _Why:_ the tests of a locked story are strict expected failures: a pull request that makes some of them pass, and not all, fails CI. One pull request per story keeps its scope and its review whole.
 
-**STORY-8.** A behaviour that a criterion of a `verified` story fixes MUST change only through a new story whose `replaces` names that criterion. The tests PR of the new story MAY regroup the tests of the old story, so that each test that names a replaced criterion names no other, and MUST NOT change them otherwise. Its implementation PR MUST delete the tests that name only replaced criteria, and MUST mark each replaced criterion in place, as `**AC-<k>.** Replaced by [US-<m>](./US-<m>-<slug>.md) on YYYY-MM-DD.` It MUST NOT change anything else in the old story. A replaced criterion keeps its ID, and needs no test.
+**STORY-8.** A behaviour that a criterion of a `verified` story fixes MUST change only through a new story whose `replaces` names that criterion, even when the change removes the behaviour: the criteria of the new story then say what a client sees instead. The tests PR of the new story MAY regroup the tests of the old story, so that each test that names a replaced criterion names no other, and MUST NOT change them otherwise. Its implementation PR MUST delete the tests that name only replaced criteria, and MUST mark each replaced criterion in place, as `**AC-<k>.** Replaced by [US-<m>](./US-<m>-<slug>.md) on YYYY-MM-DD.` It MUST NOT change anything else in the old story. A replaced criterion keeps its ID, and needs no test. A `verified` story MUST NOT be dropped: once all its criteria are replaced, it stays `verified`, with no test left.
 
-_Why:_ the old tests keep guarding the old behaviour until the pull request that changes it. A new story that is unlocked or dropped before its code leaves the old story whole.
+_Why:_ the old tests keep guarding the old behaviour until the pull request that changes it. A new story that is unlocked or dropped before its code leaves the old story whole. A verified story that could be dropped would take its tests with it, and its behaviour could then change with no story to say so.
 
 **STORY-9.** The acceptance tests and the implementation of a story MUST be written in different sessions. Each tests PR, implementation PR and maintenance PR MUST be audited by a session that starts fresh and changes nothing, against the story and the rules it cites. The findings of the audit go in the pull request.
 
