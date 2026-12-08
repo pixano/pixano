@@ -33,5 +33,7 @@ class OllamaProvider(OpenAICompatibleProvider):
         if task is not None and task != InferenceTask.VLM:
             return []
         response = await self.get("/api/tags")
-        data = response.json()
-        return [ModelInfo(name=model["name"], task=InferenceTask.VLM.value) for model in data.get("models", [])]
+        with self._reading_answer():
+            data = response.json()
+            names = [model["name"] for model in data.get("models", [])]
+        return [ModelInfo(name=name, task=InferenceTask.VLM.value) for name in names]

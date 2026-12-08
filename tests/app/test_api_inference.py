@@ -1243,3 +1243,35 @@ class TestProviderGaveNoAnswer:
         assert response.status_code == 502
         assert response.json() == {"detail": "The inference provider 'pixano-inference' gave no answer."}
 
+
+def _answer_with(body: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    return handler
+
+
+class TestProviderAnswerPixanoCannotRead:
+    """INF-35: an answer that no schema of the client checks, and that Pixano cannot read, is a bad gateway."""
+
+    @pytest.mark.parametrize(
+        ("provider_class", "body"),
+        [(OpenAIProvider, b'{"choices": []}'), (GeminiProvider, b"<html>maintenance</html>")],
+    )
+    def test_an_external_vlm_answer_that_lacks_what_the_adapter_reads_is_a_bad_gateway(self, provider_class, body):
+        provider = _external_provider(provider_class, _answer_with(body))
+
+        response = _client_for(provider).post("/inference/vlm", json=_VLM_BODY)
+
+        assert response.status_code == 502
+        assert "cannot read" in response.json()["detail"]
+
+    def test_server_info_whose_info_answer_is_not_a_json_object_is_a_bad_gateway(self):
+        provider = _pixano_inference_provider(_answer_with(b"<html>maintenance</html>"))
+
+        response = _client_for(provider).get("/inference/models/server-info")
+
+        assert response.status_code == 502
+        assert response.json() == {
+            "detail": "The pixano-inference server's answer to GET /v1/info is not a JSON object."
+        }

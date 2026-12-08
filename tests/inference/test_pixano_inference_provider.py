@@ -461,3 +461,18 @@ async def test_a_transport_error_the_client_lets_through_is_no_answer():
     provider = _provider_with_transport(handler)
     with pytest.raises(ProviderConnectionError):
         await provider.embedding(EmbeddingInput(model="clip", text="a cat"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"<html>maintenance</html>", b'["not", "an", "object"]', b'"1.0"'])
+async def test_server_info_that_is_not_a_json_object_is_invalid(body: bytes):
+    """INF-35: the client reads /v1/info without a schema; an answer that is not a JSON object is a bad gateway."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    provider = _provider_with_transport(handler)
+    with pytest.raises(InferenceRequestError) as raised:
+        await provider.get_server_info()
+
+    assert (raised.value.status_code, raised.value.code) == (502, "invalid_response")

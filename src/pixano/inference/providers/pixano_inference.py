@@ -211,9 +211,24 @@ class PixanoInferenceProvider(InferenceProvider):
         return infos
 
     async def get_server_info(self) -> ServerInfo:
-        """Get server version + loaded models mapped to Pixano tasks."""
+        """Get server version + loaded models mapped to Pixano tasks.
+
+        Raises:
+            InferenceRequestError: 502 ``invalid_response`` when the answer to ``GET /v1/info`` is not a JSON
+                object (INF-35), and as `_server_call` says otherwise.
+        """
         with self._server_call():
-            info = await self._client.info()
+            try:
+                info = await self._client.info()
+            except ValueError:
+                # The client reads this answer without a schema: a body that is not JSON reaches us as is.
+                info = None
+        if not isinstance(info, dict):
+            raise InferenceRequestError(
+                status_code=502,
+                code="invalid_response",
+                message="The pixano-inference server's answer to GET /v1/info is not a JSON object.",
+            )
         version = str(info.get("appVersion") or info.get("version") or "unknown")
         models = await self.list_models()
         return ServerInfo(
