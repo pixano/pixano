@@ -24,6 +24,8 @@ import yaml
 from lancedb.pydantic import LanceModel
 
 from pixano.datasets.dataset import Dataset
+from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.dataset_schema import serialize_dataset_info_schema
 from pixano.schemas import Entity, EntityDynamicState, Record
 from pixano.schemas.annotations.entity_annotation import EntityAnnotation
 from pixano.schemas.annotations.per_frame_annotation import PerFrameAnnotation
@@ -62,6 +64,18 @@ _PFA_BASE_FIELDS = set(PerFrameAnnotation.model_fields)
 
 # Per-frame annotation kinds carry extra temporal fields that must be excluded.
 _PFA_KINDS = {"bbox", "mask", "keypoints", "multi_path"}
+
+
+def _schema_manifest(info: DatasetInfo) -> dict[str, Any]:
+    """The `schema_manifest` of a dataset whose schema the shorthand cannot write (IO-138).
+
+    It holds every slot the shorthand would declare, as `info.json` stores it: the record, the
+    entity, the per-frame states of an entity when the dataset has them, the annotation slots and
+    the views. The statistics are left out: an import takes none (IO-10). The slots are those the
+    dataset's schema shows everywhere else (`serialize_dataset_info_schema`), less its workspace,
+    which `dataset.yaml` writes under `dataset`.
+    """
+    return {slot: schema for slot, schema in serialize_dataset_info_schema(info).items() if slot != "workspace"}
 
 
 def _json_default(obj: Any) -> Any:
@@ -130,19 +144,13 @@ class PixanoJsonlExporter:
             export_options["review_statuses"] = list(self.reader.review_statuses)
         if export_options:
             spec_payload["options"] = export_options
+        # The shorthand and the manifest it falls back on declare the slots of the same info (IO-138).
+        info = dataset.info
         try:
-            schema = SchemaSpec.from_dataset_info(dataset.info)
+            schema = SchemaSpec.from_dataset_info(info)
             spec_payload["schema"] = schema.model_dump(exclude_defaults=True, exclude_none=True)
         except SpecValidationError:
-            from pixano.datasets.dataset_schema import _serialize_table_schema
-
-            manifest: dict[str, Any] = {"views": {}}
-            for slot_name, schema_cls in dataset.info.tables.items():
-                if slot_name == "records":
-                    manifest["record"] = _serialize_table_schema(schema_cls)
-            for logical_name, view_cls in dataset.info.views.items():
-                manifest["views"][logical_name] = _serialize_table_schema(view_cls)
-            spec_payload["schema_manifest"] = manifest
+            spec_payload["schema_manifest"] = _schema_manifest(info)
         (destination / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False), encoding="utf-8")
 
     # ------------------------------------------------------------------

@@ -7,14 +7,18 @@
 import json
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
+from lancedb.pydantic import FixedSizeListMixin, Vector
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.dataset_schema import _serialize_table_schema
 from pixano.datasets.io import ImportSpec, SpecValidationError, export_dataset, ffprobe_available, import_dataset
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.reader import RecordBundleReader
+from pixano.datasets.io.spec import IdPolicy
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, EntityDynamicState, Image, Record, Relation, Tracklet
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
@@ -691,3 +695,164 @@ class TestVideoWindowEnds:
         exported = export_dataset(dataset, tmp_path / "out", media="uris")
         assert "to_timestamp" not in _record_line(exported)["views"]["camera"]
         assert "-1" not in (exported / "train" / "metadata.jsonl").read_text(encoding="utf-8")
+
+
+# A served image: the export writes it as it is (media "uris"), and the import takes it back.
+SERVED_IMAGE_URI = "https://cdn.example.com/outside_shorthand/img.jpg"
+OUTSIDE_SHORTHAND_NAMESPACE = "outside_shorthand"
+
+
+class VectorEntity(Entity):
+    """An entity with a fixed-size vector, a field type the schema shorthand cannot declare."""
+
+    embedding: Vector(2) = [0.0, 0.0]  # type: ignore[valid-type]
+
+
+class ReviewedEntityState(EntityDynamicState):
+    """Per-frame states of an entity with a field of their own, so that an export declares them even when no
+    state was written (API-94)."""
+
+    reviewed: bool = False
+
+
+# Each schema the shorthand cannot write, with the attrs its entity and its box carry in the source.
+OUTSIDE_SHORTHAND_CASES = pytest.mark.parametrize(
+    ("entity", "bbox", "states", "entity_attrs", "box_attrs"),
+    [
+        (VectorEntity, BBox, ReviewedEntityState, {"embedding": [0.5, 0.25]}, {}),
+        (VectorEntity, BBox, None, {"embedding": [0.5, 0.25]}, {}),
+    ],
+    ids=["fixed-size-vector", "without-entity-states"],
+)
+
+
+def _source_outside_the_shorthand(
+    path: Path,
+    entity: type[Entity],
+    bbox: type[BBox],
+    states: type[EntityDynamicState] | None,
+    entity_attrs: dict,
+    box_attrs: dict,
+) -> Path:
+    """A JSONL source of one record, whose dataset.yaml declares with `schema_manifest` a schema the
+    shorthand cannot write: an entity, its per-frame states when `states` is given, and its box."""
+    manifest = {
+        "record": _serialize_table_schema(Record),
+        "entity": _serialize_table_schema(entity),
+        "bbox": _serialize_table_schema(bbox),
+        "views": {"image": _serialize_table_schema(Image)},
+    }
+    if states is not None:
+        manifest["entity_dynamic_state"] = _serialize_table_schema(states)
+    spec = {
+        "pixano": 2,
+        "dataset": {"name": OUTSIDE_SHORTHAND_NAMESPACE, "workspace": "image"},
+        "format": "pixano_jsonl",
+        "media": {"mode": "uri"},
+        "schema_manifest": manifest,
+    }
+    box = {
+        "kind": "bbox",
+        "id": "box",
+        "view": "image",
+        "coords": [0.1, 0.1, 0.2, 0.2],
+        "format": "xywh",
+        "is_normalized": True,
+    }
+    if box_attrs:
+        box["attrs"] = box_attrs
+    line = {
+        "id": "rec",
+        "views": {"image": {"uri": SERVED_IMAGE_URI, "width": 8, "height": 8}},
+        "entities": [{"id": "ent", "attrs": entity_attrs, "annotations": [box]}],
+    }
+    (path / "train").mkdir(parents=True)
+    (path / "dataset.yaml").write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+    (path / "train" / "metadata.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
+    return path
+
+
+def _declared_slots(source: Path) -> set[str]:
+    """The slots a source's `schema_manifest` declares, its views aside."""
+    manifest = yaml.safe_load((source / "dataset.yaml").read_text(encoding="utf-8"))["schema_manifest"]
+    return set(manifest) - {"views"}
+
+
+def _import_with_spec_of(source: Path, data_dir: Path) -> Dataset:
+    """Import a source with the dataset.yaml it holds, under the namespace of both imports (IO-35)."""
+    spec = ImportSpec.from_yaml(source / "dataset.yaml").model_copy(
+        update={"ids": IdPolicy(namespace=OUTSIDE_SHORTHAND_NAMESPACE)}
+    )
+    result = import_dataset(source, data_dir, spec, importer=PixanoJsonlImporter())
+    return Dataset(result.dataset_path)
+
+
+class TestExportedSchemaManifest:
+    """A schema the shorthand cannot write exports as a `schema_manifest` of every slot (IO-138)."""
+
+    @OUTSIDE_SHORTHAND_CASES
+    def test_the_manifest_holds_every_slot_as_info_json_stores_it(
+        self,
+        entity: type[Entity],
+        bbox: type[BBox],
+        states: type[EntityDynamicState] | None,
+        entity_attrs: dict,
+        box_attrs: dict,
+        tmp_path: Path,
+    ):
+        source = _source_outside_the_shorthand(tmp_path / "src", entity, bbox, states, entity_attrs, box_attrs)
+        dataset = _import_with_spec_of(source, tmp_path / "data1")
+
+        exported = export_dataset(dataset, tmp_path / "exported", media="uris")
+
+        written = yaml.safe_load((exported / "dataset.yaml").read_text(encoding="utf-8"))
+        assert "schema" not in written
+        manifest = written["schema_manifest"]
+        # The slots of the source, each of which holds a row or has fields of its own (API-94).
+        slots = _declared_slots(source)
+        assert set(manifest) == slots | {"views"}
+        for slot in slots:
+            assert manifest[slot] == _serialize_table_schema(getattr(dataset.info, slot))
+
+    @OUTSIDE_SHORTHAND_CASES
+    def test_the_export_imports_again_with_its_own_dataset_yaml(
+        self,
+        entity: type[Entity],
+        bbox: type[BBox],
+        states: type[EntityDynamicState] | None,
+        entity_attrs: dict,
+        box_attrs: dict,
+        tmp_path: Path,
+    ):
+        source = _source_outside_the_shorthand(tmp_path / "src", entity, bbox, states, entity_attrs, box_attrs)
+        first = _import_with_spec_of(source, tmp_path / "data1")
+
+        second = _import_with_spec_of(export_dataset(first, tmp_path / "exported", media="uris"), tmp_path / "data2")
+
+        assert _sorted_ids(second) == _sorted_ids(first)
+        for slot in _declared_slots(source):
+            assert _serialize_table_schema(getattr(second.info, slot)) == _serialize_table_schema(
+                getattr(first.info, slot)
+            )
+        (reimported_entity,) = second.get_data("entities")
+        (reimported_box,) = second.get_data("bboxes")
+        assert _attrs_of(reimported_entity, entity_attrs) == entity_attrs
+        assert _attrs_of(reimported_box, box_attrs) == box_attrs
+
+    def test_a_schema_the_shorthand_writes_still_exports_as_the_shorthand(self, tmp_path: Path):
+        source = _source_outside_the_shorthand(tmp_path / "src", Entity, BBox, ReviewedEntityState, {}, {})
+        dataset = _import_with_spec_of(source, tmp_path / "data1")
+
+        exported = export_dataset(dataset, tmp_path / "exported", media="uris")
+
+        written = yaml.safe_load((exported / "dataset.yaml").read_text(encoding="utf-8"))
+        assert "schema_manifest" not in written
+        assert written["schema"]["annotations"] == ["bbox"]
+
+
+def _attrs_of(row: Any, expected: dict) -> dict:
+    """The values a row holds for the attrs a test expects, a fixed-size vector read as a list."""
+    return {
+        name: list(value) if isinstance(value, FixedSizeListMixin) else value
+        for name, value in ((name, getattr(row, name)) for name in expected)
+    }

@@ -313,7 +313,7 @@ def _serialize_table_schema(schema: type[LanceModel]) -> dict[str, Any]:
 
 
 def serialize_dataset_info_schema(info: Any) -> dict[str, Any]:
-    """Serialize a DatasetInfo's resolved schema for display (plan ``inferred_schema``, REST).
+    """Serialize a DatasetInfo's resolved schema (plan ``inferred_schema``, REST, export ``schema_manifest``).
 
     The payload mirrors what ``GET /datasets/{id}/info`` serves per slot: the
     workspace, each logical view, and every non-``None`` schema slot but the statistics' as a
