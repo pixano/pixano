@@ -55,7 +55,10 @@ from pixano.datasets.description import Description
 from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import (
+    DatasetBusyError,
+    DatasetIntegrityError,
     DatasetNotFoundError,
+    DatasetReplacedError,
     DatasetSpecVersionError,
     NameTakenError,
     require_library,
@@ -66,10 +69,20 @@ from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, sc
 from pixano.schemas.views.image import _generate_preview
 from pixano.utils import to_snake_case
 
-from .errors import JobStateError, PlanMismatchError, ResumeError, SpecValidationError, UnsupportedStorageError
+from .errors import (
+    ImportBusyError,
+    ImportIntegrityError,
+    ImportReplacedError,
+    JobStateError,
+    PixanoDataError,
+    PlanMismatchError,
+    ResumeError,
+    SpecValidationError,
+    UnsupportedStorageError,
+)
 from .ids import IdLedger
 from .importer import Cursor, DatasetImporter, SourceRef
-from .plan import ImportPlan, fingerprint
+from .plan import ImportPlan, Provenance, fingerprint
 from .progress import ProgressEvent, ProgressSink
 from .source_fingerprint import verify_import_source
 from .spec import ImportSpec
@@ -424,10 +437,27 @@ class ImportEngine:
         discoverable for resume); ``resume_cursor`` re-enters the importer past
         already-committed work — requires ``importer.supports_resume`` and
         ``deterministic_ids`` (boundary flushes upsert, so replays converge).
+
+        The errors of integrity and of the write lock the engine meets are
+        raised as ``ImportIntegrityError`` and ``ImportBusyError`` (or
+        ``ImportReplacedError`` for a dataset replaced under the import), all
+        ``PixanoDataError`` (IO-116), an integrity error with the location in
+        the source of the row that broke it when its importer gave one. Other
+        errors, such as a ``ValueError`` of parsing, still pass through as
+        they are.
         """
         required = not self.create_library or self.catalogue.is_library_set_up()
         with unless_library_lost(self.library_dir, required=required):
-            return self._run(importer, source, spec, plan, info, sinks, job_id or shortuuid.uuid(), resume_cursor)
+            try:
+                return self._run(importer, source, spec, plan, info, sinks, job_id or shortuuid.uuid(), resume_cursor)
+            except PixanoDataError:
+                raise
+            except DatasetIntegrityError as error:
+                raise ImportIntegrityError(str(error), rows=error.rows) from error
+            except DatasetReplacedError as error:
+                raise ImportReplacedError(str(error)) from error
+            except DatasetBusyError as error:
+                raise ImportBusyError(str(error)) from error
 
     def _run(
         self,
@@ -780,6 +810,8 @@ class ImportEngine:
     ) -> Iterator[Cursor]:
         """Consume importer bundles through bounded buffers; yield committed cursors."""
         row_buffers: dict[str, list[LanceModel]] = {}
+        # Where each buffered row came from in the source, by (table, row id), when its bundle says.
+        row_provenances: dict[tuple[str, str], Provenance] = {}
         buffered_rows = 0
         buffered_bytes = 0
         pending_cursor: Cursor | None = None
@@ -788,8 +820,12 @@ class ImportEngine:
             nonlocal buffered_rows, buffered_bytes
             if not row_buffers:
                 return
-            self._flush_rows(dataset, row_buffers, ledger, table_counts, census, add_mode)
+            try:
+                self._flush_rows(dataset, row_buffers, ledger, table_counts, census, add_mode)
+            except DatasetIntegrityError as error:
+                raise _located_integrity_error(error, row_provenances.get) from error
             row_buffers.clear()
+            row_provenances.clear()
             buffered_rows = 0
             buffered_bytes = 0
             self._emit_progress(sinks, plan, table_counts)
@@ -801,12 +837,21 @@ class ImportEngine:
                     has_arrow = True
                     # Arrow payloads are pre-batched by the importer: write through.
                     flush()
-                    self._flush_arrow(dataset, table_name, payload, ledger, table_counts, census, add_mode)
+                    try:
+                        self._flush_arrow(
+                            dataset, table_name, payload, ledger, table_counts, census, add_mode, bundle.provenance
+                        )
+                    except DatasetIntegrityError as error:
+                        raise ImportIntegrityError(str(error), bundle.provenance, error.rows) from error
                     self._emit_progress(sinks, plan, table_counts)
                     continue
                 rows = payload if isinstance(payload, list) else [payload]
                 if not rows:
                     continue
+                if bundle.provenance is not None:
+                    # The last bundle to give an id wins: of two rows with the same id, the later
+                    # one is the duplicate.
+                    row_provenances.update({(table_name, row.id): bundle.provenance for row in rows if row.id})
                 row_buffers.setdefault(table_name, []).extend(rows)
                 buffered_rows += len(rows)
                 buffered_bytes += sum(_approx_row_bytes(row) for row in rows)
@@ -875,7 +920,20 @@ class ImportEngine:
         table_counts: dict[str, int],
         census: "_MediaCensus",
         add_mode: bool,
+        provenance: Provenance | None = None,
     ) -> None:
+        """Write one Arrow batch of an importer through to its table, checked first.
+
+        Args:
+            dataset: The dataset written.
+            table_name: The batch's table.
+            payload: The batch.
+            ledger: The ids written so far, by table.
+            table_counts: The rows written so far, by table, updated here.
+            census: What the batch's media are, updated here.
+            add_mode: Whether the import adds to an existing dataset.
+            provenance: Where the batch came from in the source, which the errors it raises carry (IO-116).
+        """
         arrow_table = pa.Table.from_batches([payload]) if isinstance(payload, pa.RecordBatch) else payload
         if arrow_table.num_rows == 0:
             return
@@ -892,7 +950,7 @@ class ImportEngine:
                     schema_cls.model_validate(arrow_table.slice(0, 1).to_pylist()[0])
                 except Exception as exc:
                     raise SpecValidationError(
-                        f"Arrow batch for table '{table_name}' does not match the schema: {exc}"
+                        f"Arrow batch for table '{table_name}' does not match the schema: {exc}", provenance
                     ) from None
 
         # Cross-flush duplicate detection stays ledger-based (no DB scans);
@@ -900,7 +958,7 @@ class ImportEngine:
         duplicate_ids = [id for id, found in ledger.fk_lookup(table_name, set(ids)).items() if found]
         if duplicate_ids and not add_mode:
             raise JobStateError(
-                f"Duplicate ids across flushes in table '{table_name}': {sorted(duplicate_ids)[:5]} ..."
+                f"Duplicate ids across flushes in table '{table_name}': {sorted(duplicate_ids)[:5]} ...", provenance
             )
         validate_arrow_batch(
             table_name,
@@ -1058,6 +1116,19 @@ def _fingerprint_of(info: DatasetInfo) -> str:
 def _table_versions(dataset: Dataset) -> dict[str, int]:
     """The version of each table of a dataset."""
     return {name: dataset.open_table(name).version for name in dataset.info.tables}
+
+
+def _located_integrity_error(
+    error: DatasetIntegrityError, locate: Callable[[tuple[str, str]], Provenance | None]
+) -> ImportIntegrityError:
+    """The integrity error a write raised, as an import's error, located at the first row it names that has a place.
+
+    Args:
+        error: What the write raised.
+        locate: Where a row, given as `(table, row id)`, came from in the source, or None.
+    """
+    provenance = next((found for row in error.rows if (found := locate(row)) is not None), None)
+    return ImportIntegrityError(str(error), provenance, error.rows)
 
 
 def ledger_spilled(ledger: IdLedger) -> bool:

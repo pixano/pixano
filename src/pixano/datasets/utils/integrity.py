@@ -254,7 +254,9 @@ def handle_integrity_errors(
             )
 
     if raise_or_warn == "raise":
-        raise DatasetIntegrityError(message)
+        raise DatasetIntegrityError(
+            message, rows=tuple((table_name, schema_id) for _, table_name, _, schema_id, _ in check_errors)
+        )
     warnings.warn(message, category=UserWarning)
 
 
