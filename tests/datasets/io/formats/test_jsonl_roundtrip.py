@@ -708,6 +708,18 @@ class VectorEntity(Entity):
     embedding: Vector(2) = [0.0, 0.0]  # type: ignore[valid-type]
 
 
+class NullableEntity(Entity):
+    """An entity with a field that may be null, which the schema shorthand has no key for."""
+
+    note: str | None = None
+
+
+class NullableBBox(BBox):
+    """A box with an attribute that may be null."""
+
+    reviewer: str | None = None
+
+
 class ReviewedEntityState(EntityDynamicState):
     """Per-frame states of an entity with a field of their own, so that an export declares them even when no
     state was written (API-94)."""
@@ -721,8 +733,10 @@ OUTSIDE_SHORTHAND_CASES = pytest.mark.parametrize(
     [
         (VectorEntity, BBox, ReviewedEntityState, {"embedding": [0.5, 0.25]}, {}),
         (VectorEntity, BBox, None, {"embedding": [0.5, 0.25]}, {}),
+        (NullableEntity, BBox, ReviewedEntityState, {"note": None}, {}),
+        (Entity, NullableBBox, ReviewedEntityState, {}, {"reviewer": None}),
     ],
-    ids=["fixed-size-vector", "without-entity-states"],
+    ids=["fixed-size-vector", "without-entity-states", "nullable-entity-field", "nullable-annotation-field"],
 )
 
 
