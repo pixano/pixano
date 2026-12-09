@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetIntegrityError, DatasetReplacedError
+
 
 if TYPE_CHECKING:
     from .plan import Provenance
@@ -61,3 +63,32 @@ class JobStateError(PixanoDataError):
 
 class ResumeError(PixanoDataError):
     """The job cannot be resumed (e.g. its importer has no deterministic ids)."""
+
+
+class ImportIntegrityError(PixanoDataError, DatasetIntegrityError):
+    """The rows an import writes break the dataset's integrity: a missing or duplicate id, a dangling reference.
+
+    Still a `DatasetIntegrityError`, with the `rows` of the error it wraps, so that whoever caught the error
+    the dataset raised still catches it, and reads the same.
+    """
+
+    def __init__(self, message: str, provenance: "Provenance | None" = None, rows: tuple[tuple[str, str], ...] = ()):
+        """Initialize the error with its message, its location in the source and the rows that broke the check."""
+        super().__init__(message, provenance)
+        self.rows = rows
+
+
+class ImportBusyError(PixanoDataError, DatasetBusyError):
+    """An import could not take the write lock of its dataset, or of its staging, held by another writer.
+
+    Still a `DatasetBusyError`, with its `code` (`dataset_busy`), so that whoever caught the error the lock
+    raised still catches it.
+    """
+
+
+class ImportReplacedError(ImportBusyError, DatasetReplacedError):
+    """The dataset an import writes was replaced under it, and must be reopened before it is written.
+
+    Still a `DatasetReplacedError`, with its `code` (`dataset_replaced`), so that a caller that fails on a
+    replaced dataset but retries a busy one still tells the two apart.
+    """
