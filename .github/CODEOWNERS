@@ -7,3 +7,12 @@
 /.github/CODEOWNERS                 @jrabary
 /.github/workflows/specs.yml        @jrabary
 /.github/scripts/check_specs_pr.py  @jrabary
+
+# The user stories and their acceptance tests go to the product owner, who accepts the stories,
+# their tests and their results. The verifier of the story rules goes to the tech lead (STORY-21).
+# Today they are the same person. Some of these paths do not exist yet: each has its owner from
+# its first file.
+/specs/stories/                     @jrabary
+/tests/acceptance/                  @jrabary
+/ui/apps/pixano/e2e/acceptance/     @jrabary
+/scripts/verify_story.py            @jrabary

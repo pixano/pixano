@@ -25,7 +25,9 @@ The specifications in [`specs/`](./specs/README.md) say what Pixano is and how i
 3. The tech lead approves it. [`.github/CODEOWNERS`](./.github/CODEOWNERS) asks for this review.
 4. Once it is merged, write the code in another pull request, and cite the rules it follows.
 
-The `Specs` check fails a pull request that changes `specs/` together with anything else, or without the label.
+The `Specs` check fails a pull request that changes a specification together with anything else, or without the label.
+
+A user story is the one exception. The stories in [`specs/stories/`](./specs/stories/README.md) say what Pixano must do for the people who use it, and the product owner writes them. A story file, `specs/stories/US-<n>-<slug>.md`, changes in the same pull request as its tests or its code, without the label, and only as [the story rules](./specs/stories/README.md) allow. Everything else under `specs/` stays a specification, the story rules and their template included.
 
 When your change needs a design decision that no specification states, ask before writing the code. [`specs/README.md`](./specs/README.md) has the full rules, the index of the specifications and their template.
 
