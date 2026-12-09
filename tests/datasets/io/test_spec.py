@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from pixano.datasets.io import ExportSpec, ImportSpec, SpecValidationError, workspace_preset
-from pixano.datasets.io.spec import MelEntity
+from pixano.datasets.io.spec import MelEntity, read_spec_file
 from pixano.datasets.workspaces import WorkspaceType
 
 
@@ -84,6 +84,47 @@ class TestImportSpec:
         spec_file = tmp_path / "dataset.yaml"
         spec_file.write_text("pixano: [unclosed")
         with pytest.raises(SpecValidationError, match=str(spec_file)):
+            ImportSpec.from_yaml(spec_file)
+
+    def test_a_refused_spec_names_each_key_at_fault(self):
+        """IO-115: the error names the keys at fault, each with why."""
+        with pytest.raises(SpecValidationError) as refused:
+            ImportSpec.from_payload({"medai": {}, "media": {"mode": "copy"}, "dataset": {"name": "ok"}})
+
+        message = str(refused.value)
+        assert "medai: Extra inputs are not permitted" in message
+        assert "media.mode: Input should be 'embed' or 'uri'" in message
+        assert "dataset" not in message
+
+    def test_a_spec_that_is_no_mapping_is_refused(self):
+        with pytest.raises(SpecValidationError, match="must be a mapping"):
+            ImportSpec.from_payload(["format", "coco"])
+
+    def test_invalid_yaml_says_where_without_quoting_the_file(self, tmp_path: Path):
+        spec_file = tmp_path / "dataset.yaml"
+        spec_file.write_text("pixano: [unclosed\nsecond_line: abc\n")
+
+        with pytest.raises(SpecValidationError) as refused:
+            read_spec_file(spec_file)
+
+        message = str(refused.value)
+        assert "Invalid YAML at line 2, column 12: expected ',' or ']'" in message
+        assert "second_line" not in message
+
+    def test_a_dataset_yaml_that_is_not_utf8_is_refused(self, tmp_path: Path):
+        """IO-115: a file that is no text is an invalid spec, not an error the caller cannot map."""
+        spec_file = tmp_path / "dataset.yaml"
+        spec_file.write_bytes(b"\xff\xfe pixano: 2\n")
+
+        with pytest.raises(SpecValidationError, match="not UTF-8 text"):
+            read_spec_file(spec_file)
+
+    def test_an_empty_dataset_yaml_reads_as_nothing(self, tmp_path: Path):
+        spec_file = tmp_path / "dataset.yaml"
+        spec_file.write_text("")
+
+        assert read_spec_file(spec_file) is None
+        with pytest.raises(SpecValidationError, match="YAML mapping"):
             ImportSpec.from_yaml(spec_file)
 
     def test_fingerprint_changes_with_content(self):

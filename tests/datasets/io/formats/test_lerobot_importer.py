@@ -647,8 +647,6 @@ class TestLeRobotCustomSchema:
             ({"entity": {"attrs": {"id": "int"}}}, "cannot override source metadata: id"),
             ({"entity": {"attrs": {"model_dump": "str"}}}, "not a valid custom field name"),
             ({"entity": {"attrs": {"_hidden": "str"}}}, "not a valid custom field name"),
-            ({"entity": {"attrs": ["category"]}}, "attrs must be a mapping"),
-            ({"entity": {"attrs": {"category": 42}}}, "Invalid LeRobot schema"),
             ({"annotations": {"bbox": {"attrs": {"coords": "str"}}}}, "cannot override source metadata: coords"),
             ({"views": {"other": {"kind": "sequence_frames"}}}, "does not match a source camera"),
             ({"views": {"top": {"kind": "image"}}}, "must use kind 'sequence_frames'"),

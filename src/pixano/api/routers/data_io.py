@@ -51,6 +51,7 @@ from pixano.datasets.io import FORMATS, ExportSpec, ImportSpec, PixanoDataError,
 from pixano.datasets.io.errors import JobStateError, SpecValidationError
 from pixano.datasets.io.jobs import FollowUp, JobRecord, JobRunner, JobStore
 from pixano.datasets.io.media import VIDEO_EXTENSIONS
+from pixano.datasets.io.spec import read_spec_file
 from pixano.inference.types import InferenceTask
 from pixano.schemas import ReviewStatus
 from pixano.utils import to_snake_case
@@ -74,22 +75,54 @@ def _data_dir(settings: Settings) -> Path:
 
 
 def _spec_payload_for_source(source: str, overrides: dict[str, Any]) -> dict[str, Any]:
-    """Merge the source's dataset.yaml (if any) under the request's spec overrides."""
+    """Merge the source's dataset.yaml (if any) under the request's spec overrides.
+
+    Raises:
+        SpecValidationError: The dataset.yaml is not valid YAML, or holds no mapping (IO-115).
+    """
     manifest = Path(source) / "dataset.yaml"
     payload: dict[str, Any] = {}
     if manifest.is_file():
-        import yaml
-
-        loaded = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
-        if isinstance(loaded, dict):
-            payload = loaded
+        payload = read_spec_file(manifest) or {}
     for key, value in overrides.items():
         if isinstance(value, dict) and isinstance(payload.get(key), dict):
             payload[key] = {**payload[key], **value}
         else:
             payload[key] = value
-    payload.pop("pixano", None)
     return payload
+
+
+def _validated(payload: dict[str, Any]) -> ImportSpec:
+    """An import spec, validated, and its format looked up when it names one.
+
+    Raises:
+        HTTPException: 422 naming the keys at fault: an import spec that is not valid, or that names
+            a format no importer registers, is refused before any job starts (IO-115).
+    """
+    try:
+        spec = ImportSpec.from_payload(payload)
+    except SpecValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    if spec.format != "auto":
+        try:
+            FORMATS.get(spec.format)
+        except SpecValidationError as error:
+            raise HTTPException(status_code=422, detail=f"Invalid import spec: format: {error}") from None
+    return spec
+
+
+def _validated_spec(source: str, overrides: dict[str, Any]) -> tuple[dict[str, Any], ImportSpec]:
+    """The import spec of a request, merged over the source's dataset.yaml, and validated.
+
+    Raises:
+        HTTPException: 422 naming the keys at fault, when the merged spec or the dataset.yaml is not
+            valid: it is refused before any job starts (IO-115).
+    """
+    try:
+        payload = _spec_payload_for_source(source, overrides)
+    except SpecValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    return payload, _validated(payload)
 
 
 def _runner(settings: Settings) -> tuple[JobStore, JobRunner]:
@@ -372,8 +405,8 @@ def analyze_source(request: AnalyzeRequest, settings: Annotated[Settings, Depend
     store, _ = _runner(settings)
     if "importer" in request.spec or "info_py" in request.spec:
         raise HTTPException(status_code=400, detail="The REST API does not execute user Python (CLI-only options).")
+    _, spec = _validated_spec(request.source, request.spec)
     try:
-        spec = ImportSpec.model_validate(_spec_payload_for_source(request.source, request.spec))
         plan = analyze(request.source, spec)
     except PixanoDataError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
@@ -448,8 +481,8 @@ def _checked_import(
     if request.plan_id and stored is None:
         raise HTTPException(status_code=409, detail=f"Plan '{request.plan_id}' not found or expired (re-analyze).")
     source = request.source or (stored or (None, ""))[1]
-    spec_payload = _spec_payload_for_source(source, request.spec)
-    if not (spec_payload.get("dataset") or {}).get("name"):
+    spec_payload, spec = _validated_spec(source, request.spec)
+    if not spec.dataset.name:
         try:
             staged = Path(source).resolve().is_relative_to(_uploads_root(settings).resolve())
         except (OSError, ValueError):

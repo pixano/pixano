@@ -93,16 +93,26 @@ _KIND_BY_VIEW: dict[type[View], str] = {cls: kind for kind, cls in _VIEW_KINDS.i
 _ZERO_DEFAULTS: dict[str, Any] = {"str": "", "int": 0, "float": 0.0, "bool": False}
 
 
-def _attr_field(attr_name: str, value: Any) -> tuple[Any, Any]:
-    """Turn one shorthand attr into a pydantic (annotation, default) pair."""
+def _attr_field(attr_name: str, value: Any, owner: str = "") -> tuple[Any, Any]:
+    """Turn one shorthand attr into a pydantic (annotation, default) pair.
+
+    ``owner`` is the view or the annotation slot that declares the attr, named in the error.
+
+    Raises:
+        SpecValidationError: The declaration is neither a type name nor a mapping, its type is not
+            declarable in a spec, or its collection default is not a list.
+    """
     from pixano.datasets.dataset_schema import _MANIFEST_TYPES
 
+    label = f"Attr '{attr_name}'" + (f" in '{owner}'" if owner else "")
+    if value is not None and not isinstance(value, (str, dict)):
+        raise SpecValidationError(f"{label}: a declaration is a type name or a mapping, got {value!r}.")
     payload = {"type": value} if isinstance(value, str) else dict(value or {})
     type_name = payload.get("type")
     if not isinstance(type_name, str) or type_name not in _MANIFEST_TYPES:
         known = ", ".join(sorted(_MANIFEST_TYPES))
         raise SpecValidationError(
-            f"Attr '{attr_name}': type {type_name!r} is not declarable in a spec (known: {known}). "
+            f"{label}: type {type_name!r} is not declarable in a spec (known: {known}). "
             "Nested dict/object attrs need a custom Python importer (spec §4)."
         )
     annotation: Any = _MANIFEST_TYPES[type_name]
@@ -113,9 +123,7 @@ def _attr_field(attr_name: str, value: Any) -> tuple[Any, Any]:
         return annotation, ...
     if "default" in payload:
         if payload.get("collection") and not isinstance(payload["default"], list):
-            raise SpecValidationError(
-                f"Attr '{attr_name}': a collection default must be a list, got {payload['default']!r}."
-            )
+            raise SpecValidationError(f"{label}: a collection default must be a list, got {payload['default']!r}.")
         return annotation, payload["default"]
     if payload.get("collection"):
         # A plain [] default (pydantic v2 deep-copies) — default_factory does not
@@ -179,6 +187,57 @@ def _refuse_unknown_schema_keys(mapping: Any, name: str = "") -> None:
         raise ValueError(f"unknown key(s) {unknown}{where} (allowed: {allowed}).")
 
 
+def _refuse_unknown_view_kind(view_spec: Any, name: str) -> None:
+    """Refuse a view whose kind no format takes, before any job starts (IO-115).
+
+    A view that names no kind is left to the format: LeRobot gives each camera its own.
+    """
+    if isinstance(view_spec, str):
+        kind: Any = view_spec
+    elif isinstance(view_spec, dict):
+        kind = view_spec.get("kind")
+    else:
+        return  # not a view declaration: the schema compiler refuses it
+    if kind is not None and (not isinstance(kind, str) or kind not in _VIEW_KINDS):
+        known = ", ".join(sorted(_VIEW_KINDS))
+        raise ValueError(f"unknown kind {kind!r} in '{name}' (known: {known}).")
+
+
+def _refuse_invalid_attrs(mapping: Any, name: str = "") -> None:
+    """Refuse the `attrs` of a mapping inside `schema` that the schema compiler would refuse (IO-115).
+
+    Each declaration goes through the parser the compiler uses, without building the class: the
+    error names the attr, and the view or the annotation slot ``name`` when there is one. Empty
+    `attrs` declare nothing, as for the compiler. A value that is no mapping holds no `attrs`.
+    """
+    if not isinstance(mapping, dict) or not mapping.get("attrs"):
+        return
+    attrs = mapping["attrs"]
+    if not isinstance(attrs, dict):
+        where = f" in '{name}'" if name else ""
+        raise ValueError(f"attrs{where} must be a mapping, got {attrs!r}.")
+    for attr_name, declaration in attrs.items():
+        try:
+            _attr_field(str(attr_name), declaration, name)
+        except SpecValidationError as error:
+            raise ValueError(str(error)) from None
+
+
+def _annotation_slots() -> frozenset[str]:
+    """The slots `schema.annotations` may declare."""
+    from pixano.schemas import supported_dataset_info_slots
+
+    return frozenset(supported_dataset_info_slots()) - _NOT_ANNOTATION_SLOTS
+
+
+def _refuse_unknown_annotation_slots(annotations: list[str] | dict[str, Any]) -> None:
+    """Refuse an annotation slot no format takes, before any job starts (IO-115)."""
+    slots = _annotation_slots()
+    unknown = sorted(str(slot) for slot in annotations if slot not in slots)
+    if unknown:
+        raise ValueError(f"unknown slot(s) {unknown} (known: {', '.join(sorted(slots))}).")
+
+
 class SchemaSpec(BaseModel):
     """Hand-authorable schema shorthand (spec §4), compiled onto the manifest dialect."""
 
@@ -194,6 +253,7 @@ class SchemaSpec(BaseModel):
     @classmethod
     def _slot_keys(cls, mapping: dict[str, Any] | None) -> dict[str, Any] | None:
         _refuse_unknown_schema_keys(mapping)
+        _refuse_invalid_attrs(mapping)
         return mapping
 
     @field_validator("views")
@@ -201,6 +261,8 @@ class SchemaSpec(BaseModel):
     def _view_keys(cls, views: dict[str, Any]) -> dict[str, Any]:
         for logical_name, view_spec in views.items():
             _refuse_unknown_schema_keys(view_spec, logical_name)
+            _refuse_unknown_view_kind(view_spec, logical_name)
+            _refuse_invalid_attrs(view_spec, logical_name)
         return views
 
     @field_validator("annotations")
@@ -209,6 +271,8 @@ class SchemaSpec(BaseModel):
         if isinstance(annotations, dict):
             for slot, slot_spec in annotations.items():
                 _refuse_unknown_schema_keys(slot_spec, slot)
+                _refuse_invalid_attrs(slot_spec, slot)
+        _refuse_unknown_annotation_slots(annotations)
         return annotations
 
     def compile(self, workspace: WorkspaceType = WorkspaceType.UNDEFINED) -> DatasetInfo:
@@ -250,7 +314,7 @@ class SchemaSpec(BaseModel):
             slot_specs = (
                 {slot: {} for slot in self.annotations} if isinstance(self.annotations, list) else self.annotations
             )
-            annotation_slots = set(supported_dataset_info_slots()) - _NOT_ANNOTATION_SLOTS
+            annotation_slots = _annotation_slots()
             for slot in annotation_slots:
                 payload[slot] = None  # the spec's annotation list replaces the preset's
             for slot, slot_spec in slot_specs.items():
@@ -291,7 +355,13 @@ class SchemaSpec(BaseModel):
 
     @classmethod
     def from_dataset_info(cls, info: DatasetInfo) -> "SchemaSpec":
-        """Inverse of :meth:`compile`: recover the shorthand from a `DatasetInfo`."""
+        """Inverse of :meth:`compile`: recover the shorthand from a `DatasetInfo`.
+
+        Raises:
+            SpecValidationError: A table is outside the declarative dialect, or the shorthand
+                recovered from it is one an import would refuse, such as a collection whose
+                default is not a list.
+        """
         from pixano.schemas import supported_dataset_info_slots
 
         views: dict[str, Any] = {}
@@ -318,21 +388,70 @@ class SchemaSpec(BaseModel):
             base = supported_slot_schema(slot)
             annotations[slot] = {"attrs": _attrs_from_schema(schema_cls)} if schema_cls is not base else {}
 
-        return cls(
-            views=views,
-            record={"attrs": _attrs_from_schema(info.record)} if info.record and info.record is not Record else {},
-            entity={"attrs": _attrs_from_schema(info.entity)} if info.entity and info.entity is not Entity else {},
-            entity_dynamic_state=(
-                None
-                if info.entity_dynamic_state is None
-                else (
-                    {"attrs": _attrs_from_schema(info.entity_dynamic_state)}
-                    if info.entity_dynamic_state is not EntityDynamicState
-                    else {}
-                )
-            ),
-            annotations=(sorted(annotations) if all(not payload for payload in annotations.values()) else annotations),
+        record = {"attrs": _attrs_from_schema(info.record)} if info.record and info.record is not Record else {}
+        entity = {"attrs": _attrs_from_schema(info.entity)} if info.entity and info.entity is not Entity else {}
+        entity_dynamic_state = (
+            None
+            if info.entity_dynamic_state is None
+            else (
+                {"attrs": _attrs_from_schema(info.entity_dynamic_state)}
+                if info.entity_dynamic_state is not EntityDynamicState
+                else {}
+            )
         )
+        try:
+            return cls(
+                views=views,
+                record=record,
+                entity=entity,
+                entity_dynamic_state=entity_dynamic_state,
+                annotations=(
+                    sorted(annotations) if all(not payload for payload in annotations.values()) else annotations
+                ),
+            )
+        except ValidationError as error:
+            # An import validates the spec it reads (IO-115): a shorthand it would refuse cannot
+            # describe this dataset, which then leaves through schema_manifest instead.
+            raise SpecValidationError(f"Outside the declarative dialect: {keys_at_fault(error)}") from None
+
+
+def keys_at_fault(error: ValidationError) -> str:
+    """Name each key a validation error refuses, with why: ``media.mode: ...; medai: ...`` (IO-115)."""
+    reasons = []
+    for item in error.errors():
+        where = ".".join(str(part) for part in item["loc"]) or "spec"
+        reasons.append(f"{where}: {str(item['msg']).removeprefix('Value error, ')}")
+    return "; ".join(reasons)
+
+
+def _where_yaml_fails(error: yaml.YAMLError) -> str:
+    """Where a YAML file fails and why, by line and column (1-based), without quoting its lines."""
+    problem = getattr(error, "problem", None)
+    mark = getattr(error, "problem_mark", None)
+    if problem is None or mark is None:
+        return ""
+    return f" at line {mark.line + 1}, column {mark.column + 1}: {problem}"
+
+
+def read_spec_file(path: Path) -> dict[str, Any] | None:
+    """Read a `dataset.yaml` file: its mapping, or None when it holds nothing.
+
+    Raises:
+        SpecValidationError: The file is missing, is not UTF-8 text, is not valid YAML, or holds
+            something other than a mapping.
+    """
+    provenance = Provenance(file=str(path))
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SpecValidationError("Spec file not found.", provenance) from None
+    except UnicodeDecodeError:
+        raise SpecValidationError("Spec file is not UTF-8 text.", provenance) from None
+    except yaml.YAMLError as exc:
+        raise SpecValidationError(f"Invalid YAML{_where_yaml_fails(exc)}.", provenance) from None
+    if payload is not None and not isinstance(payload, dict):
+        raise SpecValidationError("Spec file must contain a YAML mapping.", provenance)
+    return payload
 
 
 class ImportSpec(BaseModel):
@@ -354,19 +473,28 @@ class ImportSpec(BaseModel):
     @classmethod
     def from_yaml(cls, path: Path) -> "ImportSpec":
         """Load a spec from a `dataset.yaml` file with provenance-carrying errors."""
-        provenance = Provenance(file=str(path))
-        try:
-            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raise SpecValidationError("Spec file not found.", provenance) from None
-        except yaml.YAMLError as exc:
-            raise SpecValidationError(f"Invalid YAML: {exc}", provenance) from None
+        payload = read_spec_file(path)
+        if payload is None:
+            raise SpecValidationError("Spec file must contain a YAML mapping.", Provenance(file=str(path)))
+        return cls.from_payload(payload, Provenance(file=str(path)))
+
+    @classmethod
+    def from_payload(cls, payload: Any, provenance: Provenance | None = None) -> "ImportSpec":
+        """Validate an import spec, or refuse it with the keys at fault (IO-115).
+
+        Args:
+            payload: The import spec, as a `dataset.yaml` or a request body writes it.
+            provenance: Where the payload comes from, such as the file it was read from.
+
+        Raises:
+            SpecValidationError: The payload is no mapping, or a key of it is not valid.
+        """
         if not isinstance(payload, dict):
-            raise SpecValidationError("Spec file must contain a YAML mapping.", provenance)
+            raise SpecValidationError("An import spec must be a mapping.", provenance)
         try:
             return cls.model_validate(payload)
-        except ValidationError as exc:
-            raise SpecValidationError(f"Invalid import spec: {exc}", provenance) from None
+        except ValidationError as error:
+            raise SpecValidationError(f"Invalid import spec: {keys_at_fault(error)}", provenance) from None
 
     def fingerprint(self) -> str:
         """Stable fingerprint of the spec (identity of the import configuration)."""

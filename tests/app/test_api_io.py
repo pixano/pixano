@@ -600,6 +600,65 @@ class TestIoRoutes:
         response = client.post("/io/analyze", json={"source": str(source), "spec": {"importer": "evil.py:Cls"}})
         assert response.status_code == 400
 
+    @pytest.mark.parametrize(
+        "spec, key",
+        [
+            ({"medai": {"mode": "uri"}}, "medai"),
+            ({"media": {"mode": "copy"}}, "media.mode"),
+            ({"dataset": "photos"}, "dataset"),
+            ({"schema": {"views": {"image": {"kind": "image", "atrs": {}}}}}, "schema.views"),
+            ({"schema": {"views": {"image": {"kind": "imgae"}}}}, "unknown kind 'imgae'"),
+            ({"schema": {"views": {"image": {"kind": ["image"]}}}}, "unknown kind ['image']"),
+            ({"schema": {"annotations": ["bboxx"]}}, "unknown slot(s) ['bboxx']"),
+            ({"format": "pixano_jsnl"}, "Unknown data format 'pixano_jsnl'"),
+            ({"schema": {"record": {"attrs": {"x": "flaot"}}}}, "Attr 'x': type 'flaot' is not declarable"),
+            ({"schema": {"views": {"image": {"kind": "image", "attrs": [1]}}}}, "attrs in 'image' must be a mapping"),
+            ({"schema": {"entity": {"attrs": "category"}}}, "schema.entity: attrs must be a mapping"),
+        ],
+    )
+    def test_an_invalid_import_spec_is_refused_before_any_job(self, client_and_dirs, spec: dict, key: str):
+        """IO-115: refused by analyze and by the import with the keys at fault, and no job starts."""
+        client, _, source = client_and_dirs
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": spec})
+        started = client.post("/io/imports", json={"source": str(source), "spec": spec})
+
+        assert (analyzed.status_code, started.status_code) == (422, 422)
+        assert key in analyzed.json()["detail"]
+        assert key in started.json()["detail"]
+        assert client.get("/io/jobs").json() == []
+
+    @pytest.mark.parametrize(
+        "content, reason",
+        [
+            (b"pixano: [unclosed", "Invalid YAML"),
+            (b"- a list\n- not a mapping\n", "YAML mapping"),
+            (b"pixano: 2\nmedia_root: /somewhere\n", "media_root"),
+            (b"pixano: 3\n", "pixano"),
+            (b"\xff\xfe pixano: 2\n", "not UTF-8"),
+        ],
+    )
+    def test_an_invalid_dataset_yaml_is_refused_before_any_job(self, client_and_dirs, content: bytes, reason: str):
+        """IO-115: a source's dataset.yaml that is not valid is refused by analyze and by the import."""
+        client, _, source = client_and_dirs
+        (source / "dataset.yaml").write_bytes(content)
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {}})
+        started = client.post("/io/imports", json={"source": str(source), "spec": {}})
+
+        assert (analyzed.status_code, started.status_code) == (422, 422)
+        assert reason in analyzed.json()["detail"]
+        assert reason in started.json()["detail"]
+        assert client.get("/io/jobs").json() == []
+
+    def test_analyze_names_the_misspelled_key(self, client_and_dirs):
+        client, _, source = client_and_dirs
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {"medai": {}}})
+
+        assert analyzed.status_code == 422
+        assert "medai" in analyzed.json()["detail"]
+
     def test_import_with_unknown_plan_conflicts(self, client_and_dirs):
         client, _, source = client_and_dirs
         response = client.post("/io/imports", json={"plan_id": "ghost", "source": str(source)})

@@ -303,7 +303,12 @@ def import_command(
         typer.echo(f"Error: source '{source}' is neither a local directory nor a Hub dataset id.", err=True)
         raise typer.Exit(code=1)
 
-    spec = _build_spec(source_path, spec_file, format, name, workspace, mode, media, namespace)
+    try:
+        spec = _build_spec(source_path, spec_file, format, name, workspace, mode, media, namespace)
+    except PixanoDataError as error:
+        # An import spec that is not valid is refused with the keys at fault, like analyze's errors (IO-115).
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from None
     option_updates = dict(spec.options)
     if episodes is not None:
         option_updates["episodes"] = episodes
