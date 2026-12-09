@@ -2,12 +2,12 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-02
+**Last agreed change:** 2026-12-09
 **Covers:** `specs/stories/`, `tests/acceptance/`, `ui/apps/pixano/e2e/acceptance/`, `scripts/verify_story.py`
 
 ## Purpose and concepts
 
-A user story says what Pixano must do for the people who use it, and how to tell that it does. The product owner decides it and writes it. Agents then write its acceptance tests, and the code that makes them pass. They cannot reinterpret the story: its tests are approved and locked before the code exists, and the code is accepted only when they pass in CI.
+A user story says what Pixano must do for the people who use it, and how to tell that it does. The product owner decides it and writes it. Agents then write its acceptance tests, and the code that makes them pass. They cannot reinterpret the story: its tests are approved and locked before the code exists, and the code is accepted only when they pass in CI. A story can also describe what Pixano already does, so that it is written down and guarded from then on: its tests then show that Pixano meets it (STORY-22).
 
 A story says what to build. The specs say how Pixano is built, and they come first ([SPEC-2](../README.md#rules)). Every accepted story is validated by code: each of its criteria has a test, and that test runs on every pull request until a later story replaces the criterion. No manual check and no approval replaces them.
 
@@ -24,14 +24,14 @@ The words used here:
 
 A story has one of four statuses:
 
-| Status         | Meaning                                                                                                                                |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `ready`        | The story is merged, and each of its criteria can be checked by a test. It has no acceptance test yet.                                 |
-| `tests_locked` | Its acceptance tests are merged, at least one for each criterion, and they fail. On `main`, they run as expected failures.             |
-| `verified`     | The code is merged, and the acceptance tests pass in CI. From then on, they run on every pull request and every push.                  |
-| `dropped`      | The product owner gave the story up before it was verified. Its tests are deleted. Its file stays, so that its ID is never used again. |
+| Status         | Meaning                                                                                                                                                                                   |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`        | The story is merged, and each of its criteria can be checked by a test. It has no acceptance test yet.                                                                                    |
+| `tests_locked` | Its acceptance tests are merged, at least one for each criterion, and they fail. On `main`, they run as expected failures.                                                                |
+| `verified`     | The acceptance tests pass in CI, with the code that the story asked for, or with the code that was already there (STORY-22). From then on, they run on every pull request and every push. |
+| `dropped`      | The product owner gave the story up before it was verified. Its tests are deleted. Its file stays, so that its ID is never used again.                                                    |
 
-A story being drafted is an open story PR: it has no status of its own. A story in progress is a story whose implementation PR is open. Its card shows it.
+A story being drafted is an open story PR: it has no status of its own. A story in progress is a story whose implementation PR or verification PR is open. Its card shows it.
 
 ## Rules
 
@@ -49,9 +49,9 @@ _Why:_ tests, cards and pull requests cite a story by its ID. A reused or change
 
 _Why:_ a tool reads the frontmatter and the criteria of every story, so they have one format. A story without a criterion would be verified with no test.
 
-**STORY-4.** When the story is written, each criterion MUST be checkable by an automated test that CI runs, with the tools the repository has, and MUST describe something that Pixano does not do yet. A story with a criterion that breaks this MUST NOT be `ready`: the criterion is rewritten as a measurable one, moved to a story of its own, or the story waits.
+**STORY-4.** When the story is written, each criterion MUST be checkable by an automated test that CI runs, with the tools the repository has. It MUST say what Pixano must do, as the product owner wants it, whether Pixano does it already or not. A story with a criterion that breaks this MUST NOT be `ready`: the criterion is rewritten as a measurable one, moved to a story of its own, or the story waits.
 
-_Why:_ a story is validated by code only (STORY-10). A criterion that no test can check would be accepted on someone's word. A criterion that Pixano already meets has tests that pass before the code, so they cannot be locked (STORY-12). For example, "the error is clear" is not a criterion. "The answer has the status `404`, and its message names the missing dataset" is one.
+_Why:_ a story is validated by code only (STORY-10). A criterion that no test can check would be accepted on someone's word. A criterion read off the code would turn its bugs into features. For example, "the error is clear" is not a criterion. "The answer has the status `404`, and its message names the missing dataset" is one.
 
 **STORY-5.** A story MUST list in `specs` the IDs of the rules it relies on. It MAY fix the interface of its own feature, as its clients see it: a route, a payload, a status code, a command and what it prints. That interface MUST follow the rules that apply to it, and the tech lead MUST approve it. A story MUST NOT state a rule that binds other code: such a rule goes to a spec first (SPEC-1, SPEC-11).
 
@@ -66,14 +66,15 @@ _Why:_ the cited rules tell whoever writes the tests and the code what else to r
 | Story PR          | None. A new story starts `ready`.                 | New stories. `ready` stories, but not their status. The `allowed_paths` of a `tests_locked` story.                                                                        |
 | Tests PR          | One story, `ready` → `tests_locked`.              | In that story, `status` and `allowed_paths`. Its test folders, which it creates. The shared helpers. The tests of the stories that its `replaces` names, as STORY-8 says. |
 | Implementation PR | One story, `tests_locked` → `verified`.           | In that story, `status`. The paths that STORY-19 allows. In the stories that its `replaces` names, what STORY-8 says.                                                     |
+| Verification PR   | One story, `ready` → `verified`.                  | In that story, `status`. Its test folders, which it creates. The shared helpers.                                                                                          |
 | Unlock PR         | One story, `tests_locked` → `ready`.              | In that story, `status`. It deletes the test folders of the story.                                                                                                        |
 | Drop PR           | One story, `ready` or `tests_locked` → `dropped`. | In that story, `status`. It deletes the test folders of the story, if it has any.                                                                                         |
 | Maintenance PR    | None.                                             | The shared helpers. The tests of `tests_locked` and `verified` stories, each test still naming the same criteria.                                                         |
 | Quarantine PR     | None.                                             | The entries of the quarantine list.                                                                                                                                       |
 
-_Why:_ each kind answers one question for its reviewer: is this the feature, are these the right tests, do these changes pass them. A pull request that mixes two kinds hides one change behind the other.
+_Why:_ each kind answers one question for its reviewer: is this the feature, are these the right tests, do these changes pass them, does Pixano already pass them. A pull request that mixes two kinds hides one change behind the other.
 
-**STORY-7.** A story MUST be implemented in one implementation PR. While the story is `ready` or `tests_locked`, another pull request MUST NOT add what its criteria describe. A story that does not fit in one pull request is split by the product owner, after an unlock PR if its tests are locked.
+**STORY-7.** A story MUST be implemented in one implementation PR, or verified in one verification PR. While the story is `ready` or `tests_locked`, another pull request MUST NOT add what its criteria describe. A story that does not fit in one pull request is split by the product owner, after an unlock PR if its tests are locked.
 
 _Why:_ the tests of a locked story are strict expected failures: a pull request that makes some of them pass, and not all, fails CI. One pull request per story keeps its scope and its review whole.
 
@@ -81,15 +82,19 @@ _Why:_ the tests of a locked story are strict expected failures: a pull request 
 
 _Why:_ the old tests keep guarding the old behaviour until the pull request that changes it. A new story that is unlocked or dropped before its code leaves the old story whole. A verified story that could be dropped would take its tests with it, and its behaviour could then change with no story to say so.
 
-**STORY-9.** The acceptance tests and the implementation of a story MUST be written in different sessions. Each tests PR, implementation PR and maintenance PR MUST be audited by a session that starts fresh and changes nothing, against the story and the rules it cites. The findings of the audit go in the pull request.
+**STORY-9.** The acceptance tests and the implementation of a story MUST be written in different sessions. Each tests PR, implementation PR, verification PR and maintenance PR MUST be audited by a session that starts fresh and changes nothing, against the story and the rules it cites. The findings of the audit go in the pull request.
 
-_Why:_ a session that wrote the tests would write the code to fit them, and a session that reviews its own work reads what it meant, not what it wrote. The audit of a tests PR also checks that the tests invent no design (STORY-17).
+_Why:_ a session that wrote the tests would write the code to fit them, and a session that reviews its own work reads what it meant, not what it wrote. The audit of a tests PR or of a verification PR also checks that the tests invent no design (STORY-17).
 
 ### Validated by code
 
-**STORY-10.** A story MUST be set to `verified` only by its implementation PR, and only when its acceptance tests pass in CI. A manual check or an approval MUST NOT replace them. The product owner's approval of the tests PR accepts the tests, and their approval of the implementation PR accepts the result.
+**STORY-10.** A story MUST be set to `verified` only by its implementation PR or its verification PR, and only when its acceptance tests pass in CI. A manual check or an approval MUST NOT replace them. The product owner's approval of the tests PR accepts the tests, and their approval of the implementation PR accepts the result. Their approval of a verification PR accepts both.
 
 _Why:_ what the product owner asked for holds as far as something checks it. A test runs on every pull request, and a manual check runs once.
+
+**STORY-22.** A verification PR MUST be used only for a `ready` story whose `replaces` is empty. Its acceptance tests MUST be written from the criteria, not from the code. For each criterion, the description of the pull request MUST show that its tests fail when the behaviour it describes is broken on purpose, by a change to the code that the pull request does not carry. A test that fails because Pixano does not do what its criterion says MUST NOT be changed to pass: the criterion is a gap, reported in the pull request. The product owner then moves it to a story of its own, or rewrites it, in a story PR. When every criterion of the story is a gap, its tests MAY lock it instead, in a tests PR.
+
+_Why:_ the tests of a verification PR are never seen failing first, and a test that never failed may check nothing: a wrong route or a weak assertion passes too. Breaking the behaviour on purpose shows that the test sees it. A test bent to pass would record what the code does, bugs included, as what the product owner asked for. A story that replaces criteria changes a behaviour, so it takes the locked path, where the old tests guard the old behaviour until the code changes (STORY-8).
 
 **STORY-11.** Each live criterion of a `tests_locked` or `verified` story MUST be checked by at least one acceptance test that names it. Each acceptance test MUST name the criteria it checks, and only criteria of its own story: a pytest test with the marker `@pytest.mark.criterion("AC-<n>")` on its function, one marker per criterion; a browser test with the tag `@AC-<n>`. The IDs MUST be written as literal strings.
 
@@ -153,13 +158,11 @@ _Why:_ an area lets the code take the shape it needs, where a list of files woul
 
 _Why:_ a gate holds when no agent can skip it. A rule that no check enforces is followed only by whoever remembers it.
 
-_Today:_ the check knows no story file, and treats one like any other file of `specs/` (`.github/scripts/check_specs_pr.py`). A story PR passes only with the `spec-change` label, and a pull request that changes a story file and anything else fails: no story can be locked yet.
+_Today:_ the check tells a story file from a specification (`.github/scripts/check_specs_pr.py`): a story file changes without the `spec-change` label, next to tests and code, and a name that is almost a story name stays protected. It does not read what a pull request does to a story: `scripts/verify_story.py` does not exist yet, and only the product owner's review guards the other story rules. Nothing is checked on a push to `main`.
 
-**STORY-21 (target).** CODEOWNERS MUST ask for the product owner's review on `specs/stories/`, `tests/acceptance/` and `ui/apps/pixano/e2e/acceptance/`, and for the tech lead's review on `scripts/verify_story.py`.
+**STORY-21.** CODEOWNERS MUST ask for the product owner's review on `specs/stories/`, `tests/acceptance/` and `ui/apps/pixano/e2e/acceptance/`, and for the tech lead's review on `scripts/verify_story.py`.
 
 _Why:_ the product owner accepts the stories, their tests and their results (STORY-10). The verifier decides what passes.
-
-_Today:_ `/specs/` goes to the tech lead, who is also the product owner, and the other paths have no code owner ([`.github/CODEOWNERS`](../../.github/CODEOWNERS)).
 
 ## How a story moves
 
@@ -168,6 +171,8 @@ _Today:_ `/specs/` goes to the tech lead, who is also the product owner, and the
 3. **Implementation.** In another session, ideally with another tool, an agent makes the tests pass. It changes no acceptance test, and only the paths that the story allows. The pull request sets the story to `verified`, and closes its card.
 4. **Audit.** A fresh session audits the implementation PR against the story and the rules it cites.
 5. **Verified.** The acceptance tests pass in CI: that is the validation. The product owner approves, and the pull request merges. From then on, the tests run on every pull request.
+
+A story that Pixano may already meet takes a shorter path. After step 1, an agent writes its acceptance tests in a verification PR, shows that each of them fails when its behaviour is broken on purpose, and sets the story to `verified`. A fresh session audits the pull request. When the tests pass in CI and the product owner approves, the story is verified. A test that fails is a gap: the product owner moves its criterion to a story of its own, which takes steps 2 to 5 (STORY-22).
 
 ## The template
 
@@ -192,7 +197,6 @@ How to fill it:
 
 - Two story PRs can take the same number before either merges, since a branch need not be up to date to merge. The check on pushes to `main` catches it after the fact, and STORY-2 lets the later `ready` story take a free number. Is that enough?
 - Acceptance tests never skip, so a story whose criteria need the job queue or a worker needs PostgreSQL wherever its tests run. How do they run on a developer's machine?
-- A story cannot pin a behaviour that Pixano already has: its tests pass at once, and cannot be locked (STORY-4). Should such a story go straight from `ready` to `verified`?
 - Browser acceptance tests wait for a CI job that runs browser tests. Their folder and the tag `@AC-<n>` are to be confirmed then.
 - Outside of stories, which pull requests may change the files that run the checks, and who approves them?
 - Should a quarantine entry expire? If it does, what happens when it expires while nobody works on the repository?
@@ -200,3 +204,4 @@ How to fill it:
 ## Decision log
 
 - 2026-12-02: first version: the stories, their statuses, the kinds of pull request that change them, their acceptance tests, and the checks that enforce them (`STORY-1` to `STORY-21`) ([#884](https://github.com/pixano/pixano/pull/884)).
+- 2026-12-09: a story may describe what Pixano already does. A verification PR writes its tests, shows that they can fail, and sets the story `verified` when they pass (STORY-22, STORY-4, STORY-6, STORY-7, STORY-9, STORY-10). STORY-21 is no longer a target: CODEOWNERS follows it since [#903](https://github.com/pixano/pixano/pull/903) ([#904](https://github.com/pixano/pixano/pull/904)).
