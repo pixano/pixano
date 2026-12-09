@@ -55,6 +55,17 @@ from .spec import HEADER_KEY, EntitySpec, SidecarSpec
 
 METADATA_FILENAME = "metadata.jsonl"
 
+# Why an import that extracts the frames of a video needs ffmpeg and ffprobe (IO-29).
+_FRAME_EXTRACTION_REQUIRES_FFMPEG = (
+    'Frame extraction needs ffmpeg+ffprobe on PATH; install ffmpeg or use options {"frames": "reference"}.'
+)
+
+# Why an import that embeds a local video needs ffprobe (IO-130).
+_FFPROBE_REQUIRED = (
+    "Embedded videos are probed with ffprobe for their size and their end; install ffmpeg (which ships "
+    "ffprobe) on PATH, or reference the videos by URI."
+)
+
 
 def _splits_of(source_dir: Path) -> list[Path]:
     return sorted(p for p in source_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
@@ -194,6 +205,7 @@ class PixanoJsonlImporter(DatasetImporter):
         total_records = 0
         media_probes = 0
         truncated = False
+        can_probe_video = ffprobe_available()
 
         for split_dir in _splits_of(source.path):
             context = _LineContext(info, spec, split_dir, namespace)
@@ -213,6 +225,8 @@ class PixanoJsonlImporter(DatasetImporter):
                     self._check_attrs(context, line, plan.report)
                     self._check_kinds(context, line, plan.report)
                     self._check_line_uri_refusals(context, line, plan.report)
+                    if not can_probe_video:
+                        self._check_line_video_probes(context, line, plan.report)
                     if media_probes < limits.max_media_probes:
                         media_probes += self._check_media(context, line, plan.report)
                     if len(plan.previews) < limits.max_previews:
@@ -250,13 +264,14 @@ class PixanoJsonlImporter(DatasetImporter):
             layout = discover_layout(source.path, None, plan.report, folder_frames=folder_frames)
             extracts_frames = "video" in layout.view_kinds.values() and mode == "extract"
 
+        # One finding names every reason the tools are needed: a finding keeps its first suggestion only.
+        tool_reasons = []
         if extracts_frames and not (ffmpeg_available() and ffprobe_available()):
-            plan.report.add(
-                "ffmpeg_required",
-                Provenance(file=source.location()),
-                suggestion="Frame extraction needs ffmpeg+ffprobe on PATH; install ffmpeg or use "
-                'options {"frames": "reference"}.',
-            )
+            tool_reasons.append(_FRAME_EXTRACTION_REQUIRES_FFMPEG)
+        if not ffprobe_available() and self._media_only_embeds_videos(spec, source, layout):
+            tool_reasons.append(_FFPROBE_REQUIRED)
+        if tool_reasons:
+            plan.report.add("ffmpeg_required", Provenance(file=source.location()), suggestion=" ".join(tool_reasons))
 
         self._check_media_only_record_attrs(spec, source, plan.report)
         self._check_media_only_uri_refusals(spec, source, layout, folder_frames, plan.report)
@@ -351,6 +366,19 @@ class PixanoJsonlImporter(DatasetImporter):
                     relative = str(media_file.relative_to(split.root))
                     if resolver.refuses(relative):
                         self._report_uri_refusal(relative, Provenance(file=str(media_file)), report)
+
+    def _media_only_embeds_videos(self, spec: ImportSpec, source: SourceRef, layout: Any) -> bool:
+        """Whether a media-only import embeds a video file as a `Video` row, which ffprobe probes (IO-130)."""
+        view_kinds = self._media_only_view_kinds(spec, source)
+        if view_kinds is None:
+            return False
+        resolver = MediaResolver(spec.media)
+        return any(
+            layout.view_kinds.get(view) == "video" and view_kinds.get(view) == "video" and resolver.embeds(file.name)
+            for split in layout.splits
+            for group in split.records
+            for view, file in group.files.items()
+        )
 
     @staticmethod
     def _report_uri_refusal(value: str, provenance: Provenance, report: PreflightReport) -> None:
@@ -546,6 +574,19 @@ class PixanoJsonlImporter(DatasetImporter):
                         file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
                     )
                     self._report_uri_refusal(value, provenance, report)
+
+    @staticmethod
+    def _check_line_video_probes(context: _LineContext, line: ParsedLine, report: PreflightReport) -> None:
+        """A local video a line embeds, which ingest probes with ffprobe, here missing (IO-130)."""
+        for view_name, payload in line.views.items():
+            if context.view_kinds[view_name] == "video" and context.resolver.embeds(payload.uri):
+                report.add(
+                    "ffmpeg_required",
+                    Provenance(
+                        file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
+                    ),
+                    suggestion=_FFPROBE_REQUIRED,
+                )
 
     def _check_uri_refusal(self, context: _LineContext, value: str, report: PreflightReport) -> None:
         """A media file of a split without metadata, which media mode `uri` may refuse (IO-23, IO-129)."""

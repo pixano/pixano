@@ -107,6 +107,21 @@ class TestMediaResolver:
             refused = True
         assert resolver.refuses(value) is refused
 
+    @pytest.mark.parametrize(
+        "policy",
+        [MediaPolicy(mode="uri"), MediaPolicy(mode="uri", uri_prefix="https://cdn.example.com/"), MediaPolicy()],
+    )
+    @pytest.mark.parametrize("value", ["images/0001.jpg", "https://x.org/a.jpg", "s3://b/k.jpg"])
+    def test_embeds_says_when_resolve_reads_the_bytes(self, policy: MediaPolicy, value: str, tmp_path: Path):
+        """Analyze asks which videos ingest probes (IO-130): `embeds` and `resolve` agree on every value."""
+        resolver = MediaResolver(policy, base_dir=tmp_path)
+        (tmp_path / "images").mkdir()
+        (tmp_path / "images" / "0001.jpg").write_bytes(b"x")
+        if resolver.refuses(value):
+            assert not resolver.embeds(value)
+            return
+        assert resolver.embeds(value) is bool(resolver.resolve(value).raw_bytes)
+
 
 class TestCreateVideoUsesProbe:
     @needs_ffprobe

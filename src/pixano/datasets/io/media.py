@@ -176,6 +176,13 @@ class MediaResolver:
         """
         return self.policy.mode == "uri" and not self.policy.uri_prefix and not value.startswith(_REMOTE_SCHEMES)
 
+    def embeds(self, value: str) -> bool:
+        """Whether `resolve` reads a media value into the bytes of its row: a local path in media mode `embed`.
+
+        Analyze asks it of a video, which an embedded one is probed with ffprobe at ingest (IO-130).
+        """
+        return self.policy.mode == "embed" and not value.startswith(_REMOTE_SCHEMES)
+
     def resolve(self, value: str, provenance: Provenance | None = None) -> ResolvedMedia:
         """Resolve one media value per the active mode (spec §6)."""
         is_remote = value.startswith(_REMOTE_SCHEMES)

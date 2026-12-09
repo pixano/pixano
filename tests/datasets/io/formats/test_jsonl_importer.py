@@ -447,3 +447,122 @@ class TestRefusedAtAnalyze:
         plan = analyze(source, spec)
 
         assert ("local_path_in_uri_mode" in plan.report.findings) is refused
+
+
+class TestFfprobeRequiredAtAnalyze:
+    """IO-130: a local video an import embeds is probed with ffprobe at ingest, so analyze checks the tool."""
+
+    @staticmethod
+    def _without_ffprobe(monkeypatch: pytest.MonkeyPatch) -> None:
+        import pixano.datasets.io.formats.pixano_jsonl.importer as importer_module
+
+        monkeypatch.setattr(importer_module, "ffprobe_available", lambda: False)
+
+    @staticmethod
+    def _spec(name: str, **changes: object) -> ImportSpec:
+        return ImportSpec.model_validate({**SPECS[name], "ids": {"namespace": name}, **changes})
+
+    @staticmethod
+    def _media_only_videos(tmp_path: Path) -> Path:
+        source = tmp_path / "raw_videos"
+        source.mkdir()
+        shutil.copy(VIDEO_MP4_ASSET_URL, source / "clip.mp4")
+        return source
+
+    def test_a_line_that_embeds_a_local_video(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        self._without_ffprobe(monkeypatch)
+        source = materialize_corpus("video_track", tmp_path)
+
+        plan = analyze(source, self._spec("video_track"))
+
+        finding = plan.report.findings["ffmpeg_required"]
+        assert finding.severity == "error" and finding.count == 1
+        assert finding.samples[0].json_pointer == "/views/camera"
+        assert "ffprobe" in finding.suggestion
+
+    def test_an_import_that_would_probe_without_ffprobe_writes_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        self._without_ffprobe(monkeypatch)
+        source = materialize_corpus("video_track", tmp_path / "src")
+
+        with pytest.raises(SpecValidationError, match="error"):
+            import_dataset(source, tmp_path / "data", self._spec("video_track"))
+
+        assert not (tmp_path / "data" / "library" / "video_track").exists()
+
+    @pytest.mark.parametrize(
+        "name, media",
+        [
+            ("video_track", {"mode": "uri", "uri_prefix": "https://cdn.example.com/videos"}),
+            ("lerobot_window", {"mode": "embed"}),
+        ],
+    )
+    def test_a_video_that_is_not_embedded_needs_no_ffprobe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, media: dict
+    ):
+        self._without_ffprobe(monkeypatch)
+        source = materialize_corpus(name, tmp_path)
+
+        plan = analyze(source, self._spec(name, media=media))
+
+        assert "ffmpeg_required" not in plan.report.findings
+
+    def test_a_line_video_with_ffprobe_is_no_finding(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import pixano.datasets.io.formats.pixano_jsonl.importer as importer_module
+
+        monkeypatch.setattr(importer_module, "ffprobe_available", lambda: True)
+        source = materialize_corpus("video_track", tmp_path)
+
+        plan = analyze(source, self._spec("video_track"))
+
+        assert "ffmpeg_required" not in plan.report.findings
+
+    def test_a_media_only_source_that_embeds_a_video(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        self._without_ffprobe(monkeypatch)
+        source = self._media_only_videos(tmp_path)
+        spec = ImportSpec.model_validate({"dataset": {"name": "vids"}, "options": {"frames": "reference"}})
+
+        plan = analyze(source, spec)
+
+        finding = plan.report.findings["ffmpeg_required"]
+        assert finding.severity == "error" and "ffprobe" in finding.suggestion
+
+    def test_a_media_only_source_that_extracts_and_embeds_names_both_reasons(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A finding keeps one suggestion: switching to `frames: reference` alone would not fix the embedded view."""
+        import pixano.datasets.io.formats.pixano_jsonl.importer as importer_module
+
+        self._without_ffprobe(monkeypatch)
+        monkeypatch.setattr(importer_module, "ffmpeg_available", lambda: False)
+        source = tmp_path / "raw_videos"
+        for view in ("front", "back"):
+            (source / view).mkdir(parents=True)
+            shutil.copy(VIDEO_MP4_ASSET_URL, source / view / "clip.mp4")
+        spec = ImportSpec.model_validate(
+            {"dataset": {"name": "vids"}, "schema": {"views": {"front": "sequence_frames", "back": "video"}}}
+        )
+
+        plan = analyze(source, spec)
+
+        suggestion = plan.report.findings["ffmpeg_required"].suggestion
+        assert '"frames": "reference"' in suggestion
+        assert "reference the videos by URI" in suggestion
+
+    def test_a_media_only_source_that_references_its_videos_needs_no_ffprobe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        self._without_ffprobe(monkeypatch)
+        source = self._media_only_videos(tmp_path)
+        spec = ImportSpec.model_validate(
+            {
+                "dataset": {"name": "vids"},
+                "options": {"frames": "reference"},
+                "media": {"mode": "uri", "uri_prefix": "https://cdn.example.com/videos"},
+            }
+        )
+
+        plan = analyze(source, spec)
+
+        assert "ffmpeg_required" not in plan.report.findings
