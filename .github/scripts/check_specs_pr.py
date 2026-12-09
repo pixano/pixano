@@ -4,29 +4,55 @@
 # License: CECILL-C
 # =====================================
 
-"""Check that a pull request which changes specs/ changes nothing else and carries the spec label.
+"""Check that a pull request which changes a specification changes nothing else and carries the spec label.
 
 The specifications in specs/ are the source of truth on how Pixano is built. A change to them is
 agreed on its own, so it travels in its own pull request: never next to the code it allows.
+
+A user story is the one exception (SPEC-8, SPEC-9). The status of a story follows its tests and its
+code, so a story file changes in their pull requests, as the story rules say (specs/stories/README.md).
+Every other path under specs/ is protected, a new one included: only a path named exactly like a
+story file leaves the rule.
 
 The Specs workflow runs this in a checkout of the merge commit of the pull request.
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 
 
 SPECS = "specs"
+STORIES = "specs/stories"
 LABEL = "spec-change"
+# The name of a story file, as STORY-2 gives it. A name that almost matches is no story file.
+STORY = re.compile(r"specs/stories/US-[1-9][0-9]*-[a-z0-9]+(-[a-z0-9]+)*\.md")
+# The two files of specs/stories/ that are not stories: the story rules and their template.
+STORY_RULES = ("specs/stories/README.md", "specs/stories/_TEMPLATE.md")
 # How many paths a message names before it says "and N more".
 SHOWN = 10
 
 
-def is_spec(path: str) -> bool:
+def in_specs(path: str) -> bool:
     """Tell whether a path is the top-level specs directory or inside it."""
     return path.split("/", 1)[0] == SPECS
+
+
+def is_story(path: str) -> bool:
+    """Tell whether a path is a story file: specs/stories/US-<n>-<slug>.md, and nothing else."""
+    return STORY.fullmatch(path) is not None
+
+
+def is_spec(path: str) -> bool:
+    """Tell whether a path is protected: under specs/, and not a story file."""
+    return in_specs(path) and not is_story(path)
+
+
+def almost_a_story(path: str) -> bool:
+    """Tell whether a protected path sits where the stories are, without being one of their rules."""
+    return path.startswith(STORIES + "/") and is_spec(path) and path not in STORY_RULES
 
 
 def listing(paths: list[str]) -> str:
@@ -45,9 +71,11 @@ def violations(paths: list[str], labels: list[str]) -> list[str]:
 
     Returns:
         One message per broken rule, each saying what to do. Empty when the pull request complies.
+        When a rule is broken, one more message names the paths that look like stories and are not.
     """
     inside = sorted(path for path in paths if is_spec(path))
-    outside = sorted(path for path in paths if not is_spec(path))
+    stories = sorted(path for path in paths if is_story(path))
+    outside = sorted(path for path in paths if not in_specs(path))
     lookalikes = [path for path in outside if path.split("/", 1)[0].lower() == SPECS]
     messages = []
     if lookalikes:
@@ -57,14 +85,26 @@ def violations(paths: list[str], labels: list[str]) -> list[str]:
         )
     if inside and outside:
         messages.append(
-            f"This pull request changes {SPECS}/ and files outside {SPECS}/. A change to {SPECS}/ is its own pull "
-            f"request: move one of the two groups to a separate pull request. Under {SPECS}/: {listing(inside)}. "
+            f"This pull request changes {SPECS}/ and files outside {SPECS}/. A change to a specification is its own "
+            f"pull request: move one of the two groups to a separate pull request. Under {SPECS}/: {listing(inside)}. "
             f"Outside {SPECS}/: {listing(outside)}."
+        )
+    if inside and stories:
+        messages.append(
+            "This pull request changes specifications and user stories. A pull request that changes a specification "
+            "changes no story file (SPEC-8): move one of the two groups to a separate pull request. Specifications: "
+            f"{listing(inside)}. Stories: {listing(stories)}."
         )
     if inside and LABEL not in labels:
         messages.append(
             f'This pull request changes {SPECS}/ but does not carry the label "{LABEL}". Add the label, or ask a '
             "maintainer to add it: this check then runs again by itself."
+        )
+    near_misses = [path for path in inside if almost_a_story(path)]
+    if messages and near_misses:
+        messages.append(
+            f"These paths are in {STORIES}/ but are not named like a story file, US-<n>-<slug>.md (STORY-2), so they "
+            f"count as specifications: {listing(near_misses)}. If one is meant to be a story, rename it."
         )
     return messages
 
@@ -121,7 +161,10 @@ def main() -> int:
     for message in messages:
         print(f"::error title=Specs::{message}")
     if not messages:
-        print(f"{sum(map(is_spec, paths))} of {len(paths)} changed files are under {SPECS}/: nothing to report.")
+        print(
+            f"Of {len(paths)} changed files, {sum(map(is_spec, paths))} are specifications and "
+            f"{sum(map(is_story, paths))} are story files: nothing to report."
+        )
     return 1 if messages else 0
 
 

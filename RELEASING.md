@@ -42,7 +42,7 @@ The model only works if `main` can be released on any day, including by someone 
 | `Docker`         | The application and worker images build, the running container answers `/health`, and the compose files resolve                |
 | `Documentation`  | The Astro site builds, including the generated API reference                                                                   |
 | `License header` | The copyright header is present in `.py`, `.ts`, and `.svelte` files                                                           |
-| `Specs`          | A pull request that changes `specs/` changes nothing else and carries the `spec-change` label                                  |
+| `Specs`          | A pull request that changes a specification changes nothing else and carries the `spec-change` label                           |
 
 Every workflow runs on every pull request, whatever files it changes, and each one ends with a check named after it: `Backend`, `Frontend`, `Docker`, `Documentation`, `License header`, and `Specs`. A pull request merges only when these six have passed, with one approving review, and with every commit signed off (`git commit -s`). A pull request that changes a path listed in `.github/CODEOWNERS` also needs the approval of that path's owner.
 

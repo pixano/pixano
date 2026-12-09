@@ -6,8 +6,10 @@ License: CECILL-C
 
 <script lang="ts">
   import type Konva from "konva";
+  import type { Box } from "konva/lib/shapes/Transformer";
   import { Group, Rect, Transformer } from "svelte-konva";
 
+  import { clampRectToImage, imageBoundBoxFunc } from "./canvasGeometry";
   import { DRAFT_LINE_COLOR, DRAFT_RECT_FILL_COLOR } from "./konvaConstants";
   import LabelTag from "./LabelTag.svelte";
   import type { Reference } from "$lib/types/dataset";
@@ -19,6 +21,9 @@ License: CECILL-C
     newShape: CreateRectangleShape | SaveRectangleShape;
     viewRef: Reference;
     editable?: boolean;
+    /** The image's size, in pixels: the draft stops at its edges while it is moved or resized. */
+    imageWidth?: number;
+    imageHeight?: number;
     onTransformEnd?: (geometry: BoundingBox) => void;
     onDragEnd?: (position: Point2D) => void;
   }
@@ -28,6 +33,8 @@ License: CECILL-C
     newShape,
     viewRef,
     editable = false,
+    imageWidth = 0,
+    imageHeight = 0,
     onTransformEnd,
     onDragEnd,
   }: Props = $props();
@@ -53,6 +60,29 @@ License: CECILL-C
     const finalHeight = rect.height() * rect.scaleY();
     rect.setAttrs({ width: finalWidth, height: finalHeight, scaleX: 1, scaleY: 1 });
     onTransformEnd?.({ x: rect.x(), y: rect.y(), width: finalWidth, height: finalHeight });
+  }
+
+  // A handle taken past an edge of the image stops the draft there while the pointer goes on:
+  // the draft shown is the box saved.
+  const keepBoxOnImage = imageBoundBoxFunc<Box>(
+    () => rectComponent?.node.getParent(),
+    () => ({ width: imageWidth, height: imageHeight }),
+  );
+
+  /** A dragged draft stops whole against the image's edges, as a saved box does. */
+  function handleDragMove(e: Konva.KonvaEventObject<DragEvent>) {
+    const rect = e.target as Konva.Rect;
+    if (!imageWidth || !imageHeight) return;
+    const clamped = clampRectToImage(
+      rect.x(),
+      rect.y(),
+      rect.width() * rect.scaleX(),
+      rect.height() * rect.scaleY(),
+      imageWidth,
+      imageHeight,
+    );
+    rect.x(clamped.x);
+    rect.y(clamped.y);
   }
 
   function handleDragEnd(e: Konva.KonvaEventObject<DragEvent>) {
@@ -82,11 +112,19 @@ License: CECILL-C
       shadowForStrokeEnabled={false}
       listening={editable}
       draggable={editable}
+      ondragmove={handleDragMove}
       ondragend={handleDragEnd}
       ontransformend={handleTransformEnd}
     />
     {#if editable}
-      <Transformer bind:this={trComponent} rotateEnabled={false} keepRatio={false} />
+      <Transformer
+        bind:this={trComponent}
+        rotateEnabled={false}
+        keepRatio={false}
+        flipEnabled={false}
+        ignoreStroke={true}
+        boundBoxFunc={keepBoxOnImage}
+      />
     {/if}
     {#if x && y}
       <LabelTag

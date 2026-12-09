@@ -8,11 +8,12 @@ Pixano is an open-source data engine for multi-modal AI development. It provides
 
 The specifications in [`specs/`](./specs/README.md) are the only source of truth on what Pixano is and how it is built. They bind every developer and every AI agent. [`specs/README.md`](./specs/README.md) holds the rules about specs, and the index that says which spec covers which code path.
 
-- **Order of precedence:** the specs come first, then this file and the `.agents/` files it sends you to, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
+- **Order of precedence:** the specs come first, then the user stories, then this file and the `.agents/` files it sends you to, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
 - **Before planning:** find in the index the specs that cover the code paths the task touches, and read them.
 - **In plans and PR descriptions:** cite the rules that apply, by ID (for example `JOB-12`).
 - **Never edit a spec in a code PR.** A spec changes in its own PR, which changes only `specs/`. If the task cannot be done without breaking a rule, stop and report the conflict to the person who asked. Do not work around the rule, and do not edit the spec to fit the code.
 - **Unclear or missing spec:** when a change needs a design decision that no spec states, ask. Never invent the rule.
+- **User stories:** the stories in [`specs/stories/`](./specs/stories/README.md) say what Pixano must do for the people who use it. The product owner writes them. A story file, `specs/stories/US-<n>-<slug>.md`, is the one file of `specs/` that a code PR may change, and only as the story rules allow. Before you write a story, its acceptance tests or its code, read [`specs/stories/README.md`](./specs/stories/README.md): it says which pull request may change what.
 
 Three specs were written before `specs/` existed and are still in `docs/specs/`: the index names them. Until each one moves, it keeps the weight it has today and is still edited in code PRs. Do not add a new spec under `docs/`.
 

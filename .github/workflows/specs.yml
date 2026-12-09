@@ -6,8 +6,9 @@
 
 name: Specs
 
-# A pull request that changes specs/ changes nothing else and carries the label `spec-change`.
-# The rule is in .github/scripts/check_specs_pr.py.
+# A pull request that changes a specification changes nothing else and carries the label
+# `spec-change`. A story file, specs/stories/US-<n>-<slug>.md, is not a specification: it changes
+# with its tests and its code. The rule is in .github/scripts/check_specs_pr.py.
 on:
   # Nothing to check on a push. The job still runs, so that every commit of these branches
   # carries the six required checks, like a commit that went through a pull request.
