@@ -24,10 +24,12 @@ from pixano.datasets.dataset import Dataset
 from pixano.datasets.utils.errors import make_folder
 
 from ...errors import SpecValidationError
-from ...reader import RecordBundleReader
+from ...reader import RecordBundleReader, has_embedded_media
 
 
 _KEYPOINT_VISIBILITY = {"invisible": 0, "hidden": 1, "visible": 2}
+
+_EMBEDDED_IN_URIS_MODE = "media='uris' cannot export embedded media; use media='files' to dump bytes beside the JSON."
 
 
 class CocoExporter:
@@ -40,6 +42,8 @@ class CocoExporter:
 
     def export(self, dataset: Dataset, destination: Path) -> Path:
         """Export the dataset; returns the destination directory."""
+        if self.media == "uris" and has_embedded_media(dataset):
+            raise SpecValidationError(_EMBEDDED_IN_URIS_MODE)  # before anything is written (IO-135)
         make_folder(destination, never=dataset.path.parent)
         splits: dict[str, dict[str, list[dict]]] = defaultdict(lambda: {"images": [], "annotations": []})
         category_names: dict[str, str] = {}  # name -> supercategory
@@ -134,9 +138,7 @@ class CocoExporter:
         raw_bytes = getattr(image_row, "raw_bytes", b"")
         if raw_bytes:
             if self.media == "uris":
-                raise SpecValidationError(
-                    "media='uris' cannot export embedded media; use media='files' to dump bytes beside the JSON."
-                )
+                raise SpecValidationError(_EMBEDDED_IN_URIS_MODE)
             extension = (getattr(image_row, "format", "") or "bin").lower()
             file_name = f"{image_row.id}.{extension}"
             target = destination / "image" / split / file_name
