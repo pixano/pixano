@@ -721,8 +721,9 @@ class NullableBBox(BBox):
 
 
 class ReviewedEntityState(EntityDynamicState):
-    """Per-frame states of an entity with a field of their own, so that an export declares them even when no
-    state was written (API-94)."""
+    """Per-frame states of an entity with a field of their own. No state is written, so the field keeps the
+    slot declared once an export drops the kinds that hold no row and have no field of their own (API-94,
+    target)."""
 
     reviewed: bool = False
 
@@ -824,7 +825,7 @@ class TestExportedSchemaManifest:
         written = yaml.safe_load((exported / "dataset.yaml").read_text(encoding="utf-8"))
         assert "schema" not in written
         manifest = written["schema_manifest"]
-        # The slots of the source, each of which holds a row or has fields of its own (API-94).
+        # The source declares only these slots, so the export declares exactly them.
         slots = _declared_slots(source)
         assert set(manifest) == slots | {"views"}
         for slot in slots:
