@@ -6,11 +6,17 @@ License: CECILL-C
 
 <script lang="ts">
   import type Konva from "konva";
+  import type { Box } from "konva/lib/shapes/Transformer";
   import { onDestroy } from "svelte";
   import { Group, Rect, Transformer } from "svelte-konva";
 
   import { resolveNeutralPeekPresentation } from "./canvasEventHandlers";
-  import { clampRectToImage, getRectNormalizedCoords } from "./canvasGeometry";
+  import {
+    clampNormalizedCoords,
+    clampRectToImage,
+    getRectNormalizedCoords,
+    imageBoundBoxFunc,
+  } from "./canvasGeometry";
   import LabelTag from "./LabelTag.svelte";
   import type { AnnotationColorFn } from "$lib/coloring/colorResolver";
   import type { BBox } from "$lib/types/dataset";
@@ -108,14 +114,19 @@ License: CECILL-C
 
   function emitCoords(rect: Konva.Rect) {
     if (!imageWidth || !imageHeight) return;
-    const coords = getRectNormalizedCoords(
-      rect.x(),
-      rect.y(),
-      rect.width() * rect.scaleX(),
-      rect.height() * rect.scaleY(),
-      imageWidth,
-      imageHeight,
+    // Every edit of a saved box, of the image workspace and of a video track, leaves here:
+    // the last guard against a box the server would refuse or store past the image.
+    const coords = clampNormalizedCoords(
+      getRectNormalizedCoords(
+        rect.x(),
+        rect.y(),
+        rect.width() * rect.scaleX(),
+        rect.height() * rect.scaleY(),
+        imageWidth,
+        imageHeight,
+      ),
     );
+    if (!coords) return;
     onNewShapeChange?.({
       status: "editing",
       type: ShapeType.bbox,
@@ -156,6 +167,14 @@ License: CECILL-C
     });
   }
 
+  // A handle taken past an edge of the image stops the box there while the pointer goes on:
+  // the box shown is the box saved. Konva bounds the box before it resizes the node, then puts
+  // the handles back on it.
+  const keepBoxOnImage = imageBoundBoxFunc<Box>(
+    () => rectComponent?.node.getParent(),
+    () => ({ width: imageWidth, height: imageHeight }),
+  );
+
   function handleTransformEnd(e: Konva.KonvaEventObject<Event>) {
     setInteracting(false);
     emitCoords(e.target as Konva.Rect);
@@ -188,7 +207,17 @@ License: CECILL-C
     ontransformend={handleTransformEnd}
   />
   {#if editing}
-    <Transformer bind:this={trComponent} rotateEnabled={false} keepRatio={false} />
+    <!-- No flip: Konva records one as a negative scale or a half turn, which the cut at the
+         image's edges would read as a box elsewhere. ignoreStroke: the bounded box is the box's
+         geometry, not its outline, so it stops on the image's edge and not half a stroke short. -->
+    <Transformer
+      bind:this={trComponent}
+      rotateEnabled={false}
+      keepRatio={false}
+      flipEnabled={false}
+      ignoreStroke={true}
+      boundBoxFunc={keepBoxOnImage}
+    />
   {/if}
   <LabelTag
     id={bbox.id}
