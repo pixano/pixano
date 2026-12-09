@@ -114,6 +114,11 @@ def _validated(payload: dict[str, Any]) -> ImportSpec:
 def _validated_spec(source: str, overrides: dict[str, Any]) -> tuple[dict[str, Any], ImportSpec]:
     """The import spec of a request, merged over the source's dataset.yaml, and validated.
 
+    Returns:
+        The spec as the job and the saved plan store it, in JSON form, and the spec itself. A
+        dataset.yaml can hold values JSON does not encode, such as an unquoted YAML timestamp: the
+        JSON form writes them as text, and validates to the same spec, with the same fingerprint.
+
     Raises:
         HTTPException: 422 naming the keys at fault, when the merged spec or the dataset.yaml is not
             valid: it is refused before any job starts (IO-115).
@@ -122,7 +127,8 @@ def _validated_spec(source: str, overrides: dict[str, Any]) -> tuple[dict[str, A
         payload = _spec_payload_for_source(source, overrides)
     except SpecValidationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
-    return payload, _validated(payload)
+    spec = _validated(payload)
+    return spec.model_dump(mode="json", by_alias=True, exclude_unset=True), spec
 
 
 def _runner(settings: Settings) -> tuple[JobStore, JobRunner]:
@@ -405,14 +411,15 @@ def analyze_source(request: AnalyzeRequest, settings: Annotated[Settings, Depend
     store, _ = _runner(settings)
     if "importer" in request.spec or "info_py" in request.spec:
         raise HTTPException(status_code=400, detail="The REST API does not execute user Python (CLI-only options).")
-    _, spec = _validated_spec(request.source, request.spec)
+    spec_payload, spec = _validated_spec(request.source, request.spec)
     try:
         plan = analyze(request.source, spec)
     except PixanoDataError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
     payload = plan.model_dump()
     if request.save_plan:
-        payload["plan_id"] = store.save_plan(plan, source=request.source)
+        # The plan keeps the spec it was analyzed with: an import from its plan_id alone runs it (IO-117).
+        payload["plan_id"] = store.save_plan(plan, source=request.source, spec=spec_payload)
     return payload
 
 
@@ -480,8 +487,12 @@ def _checked_import(
     stored = store.get_plan(request.plan_id) if request.plan_id else None
     if request.plan_id and stored is None:
         raise HTTPException(status_code=409, detail=f"Plan '{request.plan_id}' not found or expired (re-analyze).")
-    source = request.source or (stored or (None, ""))[1]
-    spec_payload, spec = _validated_spec(source, request.spec)
+    source = request.source or (stored.source if stored else "")
+    if stored is not None and stored.spec is not None and not request.spec:
+        # Started from its plan alone: the import runs the spec the plan was analyzed with (IO-117).
+        spec_payload, spec = stored.spec, _validated(stored.spec)
+    else:
+        spec_payload, spec = _validated_spec(source, request.spec)
     if not spec.dataset.name:
         try:
             staged = Path(source).resolve().is_relative_to(_uploads_root(settings).resolve())
@@ -492,7 +503,7 @@ def _checked_import(
                 status_code=422,
                 detail="Imports from a staged upload need dataset.name (the upload folder name is opaque).",
             )
-    return runner, source, spec_payload, plan_has_still_images(stored[0].inferred_schema) if stored else None
+    return runner, source, spec_payload, plan_has_still_images(stored.plan.inferred_schema) if stored else None
 
 
 async def _import_follow_ups(request: ImportRequestIO, settings: Settings, has_images: bool | None) -> list[FollowUp]:
