@@ -25,6 +25,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.engine import ImportEngine
+from pixano.datasets.io.errors import SpecValidationError
 from pixano.datasets.io.formats.lerobot import LeRobotImporter
 from pixano.datasets.io.formats.lerobot.layout import parse_episode_selection, parse_layout
 from tests.assets.sample_data.metadata import VIDEO_MP4_ASSET_URL, VIDEO_MP4_METADATA
@@ -340,6 +341,55 @@ class TestLeRobotImport:
                 _spec("lr_bad", frames="explode"),
                 __import__("pixano.datasets.io.plan", fromlist=["AnalyzeLimits"]).AnalyzeLimits(),
             )
+
+
+def _uri_spec(name: str, media: dict, **options) -> ImportSpec:
+    return ImportSpec.model_validate({**_spec(name, **options).model_dump(by_alias=True), "media": media})
+
+
+class TestLocalPathInUriModeAtAnalyze:
+    """Media mode `uri` refuses the local video files `reference` keeps, at analyze (IO-23, IO-129)."""
+
+    def test_reference_in_media_mode_uri_is_an_error_finding(self, tmp_path: Path):
+        source = make_v21_dataset(tmp_path / "ds")
+
+        plan = LeRobotImporter().analyze(
+            SourceRef.from_string(str(source)),
+            _uri_spec("lr_uri", {"mode": "uri"}, frames="reference"),
+            AnalyzeLimits(),
+        )
+
+        finding = plan.report.findings["local_path_in_uri_mode"]
+        assert finding.severity == "error" and finding.count == 2  # one per episode's video file
+        assert "embed" in finding.suggestion
+        assert not plan.report.is_valid
+
+    @pytest.mark.parametrize(
+        ("media", "frames"),
+        [({"mode": "uri", "uri_prefix": "https://cdn.example.com/robo"}, "reference"), ({"mode": "uri"}, "extract")],
+        ids=["uri_prefix", "extract"],
+    )
+    def test_what_media_mode_uri_takes_is_no_finding(self, tmp_path: Path, media: dict, frames: str):
+        source = make_v21_dataset(tmp_path / "ds")
+
+        plan = LeRobotImporter().analyze(
+            SourceRef.from_string(str(source)), _uri_spec("lr_uri_ok", media, frames=frames), AnalyzeLimits()
+        )
+
+        assert "local_path_in_uri_mode" not in plan.report.findings
+
+    def test_an_import_refused_at_analyze_writes_nothing(self, tmp_path: Path):
+        source = make_v21_dataset(tmp_path / "ds")
+
+        with pytest.raises(SpecValidationError, match="error"):
+            import_dataset(
+                source,
+                tmp_path / "data",
+                _uri_spec("lr_uri_refused", {"mode": "uri"}, frames="reference"),
+                importer=LeRobotImporter(),
+            )
+
+        assert not (tmp_path / "data" / "library" / "lr_uri_refused").exists()
 
 
 class TestHubSource:

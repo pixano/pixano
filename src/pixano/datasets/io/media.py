@@ -35,6 +35,12 @@ from .spec import MediaPolicy
 
 _REMOTE_SCHEMES = ("http://", "https://", "s3://")
 
+# Why media mode `uri` refuses a local path, after the path itself (IO-23).
+LOCAL_PATH_IN_URI_MODE = (
+    "is a local path, which browsers cannot fetch in media mode 'uri'. "
+    "Use media mode 'embed' for local files, or provide uri_prefix / http(s) URIs."
+)
+
 
 @dataclass(frozen=True)
 class VideoProbe:
@@ -162,6 +168,14 @@ class MediaResolver:
         self.policy = policy
         self.base_dir = base_dir
 
+    def refuses(self, value: str) -> bool:
+        """Whether `resolve` refuses a media value: a local path in media mode `uri` without `uri_prefix` (IO-23).
+
+        Analyze asks it of every path a source names for a view, to report the refusal before any
+        write (IO-129).
+        """
+        return self.policy.mode == "uri" and not self.policy.uri_prefix and not value.startswith(_REMOTE_SCHEMES)
+
     def resolve(self, value: str, provenance: Provenance | None = None) -> ResolvedMedia:
         """Resolve one media value per the active mode (spec §6)."""
         is_remote = value.startswith(_REMOTE_SCHEMES)
@@ -179,11 +193,7 @@ class MediaResolver:
             return ResolvedMedia(uri=value)
         if self.policy.uri_prefix:
             return ResolvedMedia(uri=f"{self.policy.uri_prefix.rstrip('/')}/{value.lstrip('/')}")
-        raise MediaResolutionError(
-            f"'{value}' is a local path, which browsers cannot fetch in media mode 'uri'. "
-            "Use media mode 'embed' for local files, or provide uri_prefix / http(s) URIs.",
-            provenance,
-        )
+        raise MediaResolutionError(f"'{value}' {LOCAL_PATH_IN_URI_MODE}", provenance)
 
     def local_path(self, value: str, provenance: Provenance | None = None) -> Path:
         """Resolve a local media path against base_dir (embed-mode file access, probing)."""
