@@ -88,6 +88,25 @@ class TestMediaResolver:
         resolver = MediaResolver(MediaPolicy(mode="uri", uri_prefix="https://cdn.example.com/ds/"))
         assert resolver.resolve("images/0001.jpg").uri == "https://cdn.example.com/ds/images/0001.jpg"
 
+    @pytest.mark.parametrize(
+        "policy",
+        [MediaPolicy(mode="uri"), MediaPolicy(mode="uri", uri_prefix="https://cdn.example.com/"), MediaPolicy()],
+    )
+    @pytest.mark.parametrize("value", ["images/0001.jpg", "/abs/0001.jpg", "https://x.org/a.jpg", "s3://b/k.jpg"])
+    def test_refuses_says_what_resolve_refuses(self, policy: MediaPolicy, value: str, tmp_path: Path):
+        """Analyze reports what ingest refuses (IO-129): `refuses` and `resolve` agree on every value."""
+        resolver = MediaResolver(policy, base_dir=tmp_path)
+        (tmp_path / "images").mkdir()
+        (tmp_path / "images" / "0001.jpg").write_bytes(b"x")
+        if policy.mode == "embed" and value.startswith("/"):
+            return  # embed reads a local file: a missing one is not a refusal of the mode
+        try:
+            resolver.resolve(value)
+            refused = False
+        except MediaResolutionError:
+            refused = True
+        assert resolver.refuses(value) is refused
+
 
 class TestCreateVideoUsesProbe:
     @needs_ffprobe

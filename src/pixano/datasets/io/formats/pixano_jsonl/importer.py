@@ -28,7 +28,14 @@ from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_image, probe_video
+from ...media import (
+    LOCAL_PATH_IN_URI_MODE,
+    MediaResolver,
+    ffmpeg_available,
+    ffprobe_available,
+    probe_image,
+    probe_video,
+)
 from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
@@ -198,6 +205,8 @@ class PixanoJsonlImporter(DatasetImporter):
             if not metadata_file.is_file():
                 media_files = self._media_only_files(context, plan.report, split_dir)
                 split_count = len(media_files) if media_files is not None else 0
+                for media_file in media_files or []:
+                    self._check_uri_refusal(context, str(media_file.relative_to(split_dir)), plan.report)
             else:
                 for line in parse_file(
                     metadata_file, split_dir.name, context.view_kinds, plan.report, max_lines=limits.max_lines
@@ -205,6 +214,7 @@ class PixanoJsonlImporter(DatasetImporter):
                     split_count += 1
                     self._check_attrs(context, line, plan.report)
                     undeclared |= self._check_declared(context, line, plan.report)
+                    self._check_line_uri_refusals(context, line, plan.report)
                     if media_probes < limits.max_media_probes:
                         media_probes += self._check_media(context, line, plan.report)
                     if len(plan.previews) < limits.max_previews:
@@ -253,6 +263,7 @@ class PixanoJsonlImporter(DatasetImporter):
             )
 
         self._check_media_only_record_attrs(spec, source, plan.report)
+        self._check_media_only_uri_refusals(spec, source, layout, folder_frames, plan.report)
         self._probe_media_only_files(layout, limits, plan.report)
         max_frames = self._max_frames_per_video(spec)
         estimate = 0
@@ -312,6 +323,42 @@ class PixanoJsonlImporter(DatasetImporter):
                 suggestion="Media-only imports create records without attribute values; give "
                 f"{', '.join(repr(name) for name in required)} a default or drop 'required'.",
             )
+
+    def _media_only_view_kinds(self, spec: ImportSpec, source: SourceRef) -> dict[str, str] | None:
+        """The kind of each view a media-only import writes; None when its schema does not resolve."""
+        try:
+            return view_kinds_of(self.resolve_info(spec, source))
+        except (SpecValidationError, ValidationError):
+            return None  # a broken spec surfaces through its own finding/error path
+
+    def _check_media_only_uri_refusals(
+        self, spec: ImportSpec, source: SourceRef, layout: Any, folder_frames: bool, report: PreflightReport
+    ) -> None:
+        """Media mode `uri` refuses every local file a media-only import would write as a view (IO-23, IO-129).
+
+        A text file is read into its view in either mode (IO-28), and a video whose frames are
+        extracted is decoded, not refused (IO-23).
+        """
+        resolver = MediaResolver(spec.media)
+        view_kinds = self._media_only_view_kinds(spec, source)
+        if view_kinds is None:
+            return
+        for split in layout.splits:
+            for group in split.records:
+                for view, media_file in sorted(group.files.items()):
+                    file_kind = layout.view_kinds.get(view)
+                    extracted = (
+                        file_kind == "video" and view_kinds.get(view) == "sequence_frames" and not folder_frames
+                    )
+                    if file_kind == "text" or extracted:
+                        continue
+                    relative = str(media_file.relative_to(split.root))
+                    if resolver.refuses(relative):
+                        self._report_uri_refusal(relative, Provenance(file=str(media_file)), report)
+
+    @staticmethod
+    def _report_uri_refusal(value: str, provenance: Provenance, report: PreflightReport) -> None:
+        report.add("local_path_in_uri_mode", provenance, suggestion=f"'{value}' {LOCAL_PATH_IN_URI_MODE}")
 
     @staticmethod
     def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> None:
@@ -498,6 +545,32 @@ class PixanoJsonlImporter(DatasetImporter):
         # The whole list: the schema has none, and one written there replaces that of the workspace.
         complete = ", ".join(sorted(declared | undeclared))
         return f"The schema does not declare {missing}: list {complete} in its annotations."
+
+    def _check_line_uri_refusals(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> None:
+        """Every local path of a line's views that media mode `uri` refuses (IO-23, IO-129).
+
+        A text file is read into its view in either mode (IO-28).
+        """
+        for view_name, payload in line.views.items():
+            kind = context.view_kinds[view_name]
+            if kind in ("image", "video", "point_cloud"):
+                values = [payload.uri]
+            elif kind == "sequence_frames":
+                values = [payload.frame_pattern] if payload.frame_pattern is not None else []
+                values += [frame.uri for frame in payload.frames or []]
+            else:
+                continue
+            for value in values:
+                if value and context.resolver.refuses(value):
+                    provenance = Provenance(
+                        file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
+                    )
+                    self._report_uri_refusal(value, provenance, report)
+
+    def _check_uri_refusal(self, context: _LineContext, value: str, report: PreflightReport) -> None:
+        """A media file of a split without metadata, which media mode `uri` may refuse (IO-23, IO-129)."""
+        if context.resolver.refuses(value):
+            self._report_uri_refusal(value, Provenance(file=str(context.split_dir / value)), report)
 
     def _check_media(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> int:
         probed = 0
