@@ -65,6 +65,7 @@ test = [
   "pytest_asyncio",
   "pytest-cov",
   "pytest-mock",
+  "pytest-bdd>=9.0.1",
 ]
 
 [project.urls]
