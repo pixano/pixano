@@ -4,10 +4,13 @@
 # License: CECILL-C
 # =====================================
 
+import json
 import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,7 +32,9 @@ from pixano.datasets.io.jobs import (
     boot_recover,
     queue_follow_ups,
     queue_import_follow_ups,
+    request_job_cancel,
 )
+from pixano.datasets.locking import dataset_mutation_lock
 from tests.datasets.io._toy_importer import ToyImporter
 
 
@@ -39,6 +44,27 @@ EMBEDDINGS = FollowUp(kind="embeddings", params={"model": "clip"})
 DEAD_PID = 999_999_999
 # How long a test waits for a thread to take or give back a lock before it fails.
 THREAD_TIMEOUT_SECONDS = 30
+
+
+@contextmanager
+def _held_in_another_thread(path: Path) -> Iterator[None]:
+    """Hold the write lock of `path` in another thread, as another writer would, while the block runs."""
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with dataset_mutation_lock(path):
+            holding.set()
+            release.wait(timeout=THREAD_TIMEOUT_SECONDS)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert holding.wait(timeout=THREAD_TIMEOUT_SECONDS)
+    try:
+        yield
+    finally:
+        release.set()
+        holder.join()
+
 
 # The jobs table as the stores made before follow-ups existed have it.
 STORE_BEFORE_FOLLOW_UPS = """
@@ -143,6 +169,153 @@ class TestJobStore:
         assert store.request_cancel(interrupted.id).status == "cancelled"
         with pytest.raises(JobStateError, match="only interrupted/errored"):
             JobRunner(store, store.db_path.parent.parent).submit_resume(interrupted.id)
+
+    def test_cancelling_an_interrupted_import_deletes_its_staging_and_upload_session(self, tmp_path: Path):
+        """IO-134: at the cancel, not at the next start of the app."""
+        store = JobStore.for_data_dir(tmp_path)
+        session = tmp_path / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = tmp_path / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+        other_staging = tmp_path / ".pixano" / "staging" / "jobds-another"
+        other_staging.mkdir()
+
+        assert request_job_cancel(store, tmp_path, job.id).status == "cancelled"
+
+        assert not staging.exists()
+        assert not session.exists()
+        assert other_staging.exists(), "the staging of another job is not this cancel's"
+
+    def test_the_store_alone_cancels_an_interrupted_import_and_deletes_no_file(self, tmp_path: Path):
+        """The store changes states: the files go through `request_job_cancel`, given the data directory."""
+        store = JobStore.for_data_dir(tmp_path)
+        session = tmp_path / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = tmp_path / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+
+        assert store.request_cancel(job.id).status == "cancelled"
+
+        assert staging.exists()
+        assert session.exists()
+
+    def test_cancelling_an_interrupted_import_leaves_a_source_that_is_no_upload_session(self, tmp_path: Path):
+        store = JobStore.for_data_dir(tmp_path)
+        source = _image_source(tmp_path)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(source)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+
+        request_job_cancel(store, tmp_path, job.id)
+
+        assert sorted(path.name for path in (source / "train").iterdir()) == ["a.jpg", "b.jpg"]
+
+    def test_cancelling_an_interrupted_import_keeps_a_staging_a_swap_journal_needs(self, tmp_path: Path):
+        """A crash between the two renames of an overwrite: the journal finishes the swap from it."""
+        store = JobStore.for_data_dir(tmp_path)
+        job = store.create_job("import", dataset="jobds", spec=IMAGE_SPEC)
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        state = tmp_path / ".pixano"
+        staging = state / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+        (state / "journal").mkdir()
+        (state / "journal" / f"{job.id}.json").write_text(
+            json.dumps(
+                {
+                    "target": str(tmp_path / "library" / "jobds"),
+                    "staging": str(staging),
+                    "trash": str(state / "trash" / f"jobds-{job.id}"),
+                }
+            )
+        )
+
+        request_job_cancel(store, tmp_path, job.id)
+
+        assert staging.exists()
+
+    def test_cancelling_an_interrupted_import_leaves_a_staging_still_written_to_the_next_start(self, tmp_path: Path):
+        """A process read dead may still write it: its write lock says so, and it still reads its upload."""
+        store = JobStore.for_data_dir(tmp_path)
+        session = tmp_path / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = tmp_path / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+
+        with _held_in_another_thread(staging):
+            assert request_job_cancel(store, tmp_path, job.id).status == "cancelled"
+
+            assert staging.exists()
+            assert session.exists(), "the process that still runs it deletes it when it sees the cancel"
+
+    def test_cancelling_an_interrupted_import_leaves_its_staging_while_another_writer_holds_its_dataset(
+        self, tmp_path: Path
+    ):
+        """The staging is deleted under the lock of its dataset (IO-58): a save of that dataset defers it."""
+        store = JobStore.for_data_dir(tmp_path)
+        session = tmp_path / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = tmp_path / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+
+        with _held_in_another_thread(tmp_path / "library" / "jobds"):
+            assert request_job_cancel(store, tmp_path, job.id).status == "cancelled"
+
+            assert staging.exists()
+            assert not session.exists(), "no process runs the import: nothing reads its upload"
+
+    def test_a_cancel_whose_locks_cannot_be_opened_still_cancels_and_leaves_the_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """As for another user than the one whose server made the lock files."""
+        store = JobStore.for_data_dir(tmp_path)
+        session = tmp_path / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = tmp_path / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+
+        def unopenable(path: Path):
+            raise PermissionError(f"cannot open the lock of {path}")
+
+        monkeypatch.setattr("pixano.datasets.io.jobs.dataset_mutation_lock", unopenable)
+
+        assert request_job_cancel(store, tmp_path, job.id).status == "cancelled"
+        assert staging.exists()
+        assert session.exists()
+
+    def test_a_cancel_whose_dataset_lock_cannot_be_opened_keeps_the_staging_and_deletes_the_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """As for a busy dataset: the lock of the staging, taken, shows that no process runs the import."""
+        store = JobStore.for_data_dir(tmp_path)
+        session = tmp_path / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = tmp_path / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+        dataset = (tmp_path / "library" / "jobds").resolve()
+
+        @contextmanager
+        def dataset_lock_unopenable(path: Path) -> Iterator[None]:
+            if Path(path).resolve() == dataset:
+                raise PermissionError(f"cannot open the lock of {path}")
+            with dataset_mutation_lock(path):
+                yield
+
+        monkeypatch.setattr("pixano.datasets.io.jobs.dataset_mutation_lock", dataset_lock_unopenable)
+
+        assert request_job_cancel(store, tmp_path, job.id).status == "cancelled"
+        assert staging.exists()
+        assert not session.exists()
 
     def test_dead_cancelled_worker_becomes_cancelled_on_boot(self, store: JobStore):
         job = store.create_job("import")

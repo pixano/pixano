@@ -221,6 +221,23 @@ class TestJobsCommand:
         result = runner.invoke(app, ["data", "jobs", str(data_dir), "cancel", job.id])
         assert result.exit_code == 1 and "already" in result.output
 
+    def test_cancelling_an_interrupted_import_deletes_its_staging_and_upload_session(self, tmp_path: Path):
+        """IO-134: `pixano data jobs cancel` deletes them at the cancel, in the data directory it is given."""
+        data_dir = tmp_path / "data"
+        store = JobStore.for_data_dir(data_dir)
+        session = data_dir / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="jobds", spec={"__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = data_dir / ".pixano" / "staging" / f"jobds-{job.id}"
+        staging.mkdir(parents=True)
+
+        result = runner.invoke(app, ["data", "jobs", str(data_dir), "cancel", job.id])
+
+        assert result.exit_code == 0 and "cancelled" in result.output
+        assert not staging.exists()
+        assert not session.exists()
+
 
 class TestEmbeddingsAfterTheImport:
     """The embeddings job an import queues once done: asked for, or by default where it can run."""

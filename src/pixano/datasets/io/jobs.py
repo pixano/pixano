@@ -403,6 +403,14 @@ class JobStore:
 
     def request_cancel(self, job_id: str) -> JobRecord:
         """Flag a pending/running job for cooperative cancellation."""
+        return self._request_cancel(job_id)[1]
+
+    def _request_cancel(self, job_id: str) -> tuple[JobRecord, JobRecord]:
+        """Flag a pending/running job for cooperative cancellation, and return it as found and as left.
+
+        The job as found is what `request_job_cancel` reads to know whether the cancel ended an
+        interrupted import, whose files it then deletes: the store changes states, it deletes no file.
+        """
         job = self.get_job(job_id)
         if job is None:
             raise JobStateError(f"Unknown job '{job_id}'.")
@@ -414,7 +422,7 @@ class JobStore:
             self.update_job(job_id, error={"cancel_requested": True})
         refreshed = self.get_job(job_id)
         assert refreshed is not None
-        return refreshed
+        return job, refreshed
 
     def cancel_requested(self, job_id: str) -> bool:
         """True when a cooperative cancel was requested for the job."""
@@ -664,13 +672,7 @@ class JobRunner:
         """Remove a staged client upload once its import can never resume again."""
         from .engine import state_dir
 
-        uploads_root = state_dir(self.data_dir) / "uploads"
-        try:
-            session_dir = Path(source).resolve()
-            if session_dir.parent == uploads_root.resolve():
-                shutil.rmtree(session_dir, ignore_errors=True)
-        except OSError:  # pragma: no cover - defensive
-            pass
+        _discard_upload_session(state_dir(self.data_dir), source)
 
     def submit_export(
         self,
@@ -767,6 +769,94 @@ class JobRunner:
         """Wait for in-flight jobs (tests and CLI teardown)."""
         for thread in self._threads:
             thread.join(timeout)
+
+
+def request_job_cancel(store: JobStore, data_dir: Path, job_id: str) -> JobRecord:
+    """Cancel a job of a data directory, and delete the files of an import it cancels while interrupted.
+
+    The REST route and `pixano data jobs cancel` both cancel through here. A running job is only
+    flagged (`JobStore.request_cancel`): its run deletes its files when it sees the cancel (IO-58,
+    IO-103). A pending job is set cancelled at once, and when its turn comes its runner deletes only
+    the upload session an import reads: the staging of a pending resume stays until the next start.
+    An interrupted import has no run left to do it, so its staging and its upload
+    session are deleted here, at the cancel (IO-134), except what a process read dead may still use or
+    another write holds: `_discard_cancelled_import` says which, and when what it keeps goes.
+
+    Args:
+        store: The job store of the data directory.
+        data_dir: The data directory, whose state directory holds the stagings and the upload sessions.
+        job_id: The job to cancel.
+
+    Returns:
+        The job, as the cancel left it.
+
+    Raises:
+        JobStateError: The job is unknown, or has already ended.
+    """
+    found, cancelled = store._request_cancel(job_id)
+    if found.status == "interrupted" and found.kind == "import":
+        _discard_cancelled_import(Path(data_dir), found)
+    return cancelled
+
+
+def _discard_upload_session(state: Path, source: str) -> None:
+    """Remove the upload session an import reads, when its source is one; any other source is left alone.
+
+    Args:
+        state: The state directory of the data directory, which holds the upload sessions.
+        source: The import's source.
+    """
+    uploads_root = state / "uploads"
+    try:
+        session_dir = Path(source).resolve()
+        if session_dir.parent == uploads_root.resolve():
+            shutil.rmtree(session_dir, ignore_errors=True)
+    except OSError:  # pragma: no cover - defensive
+        pass
+
+
+def _discard_cancelled_import(data_dir: Path, job: JobRecord) -> None:
+    """Delete the staging and the upload session of an import cancelled while interrupted (IO-134).
+
+    Its staging is deleted as the startup of the app would: under the write locks of the staging and
+    of its dataset, and only while no swap journal needs it (IO-58). Its dataset is the name of the
+    staging before the job's id. A staging whose dataset another writer holds, or whose dataset's lock
+    cannot be opened, is left to the next startup that can take that lock; its upload session still
+    goes, since the lock of the staging, taken, shows that no process runs the import.
+
+    A build holds the lock of its staging for its whole run. When that lock is held, or cannot be
+    opened, the import may still run in a process read dead (IO-69): its staging and its upload
+    session are both kept, since that process deletes its session itself when it sees the cancel at
+    its next flush (IO-103). Failing that, the next startup deletes the staging, and a startup at least
+    a day after the upload deletes the session, as for any upload session no resumable job reads.
+    An `add` import builds no staging, and a build that has not yet taken its staging's lock shows
+    none held: there is no held lock to find, and their upload session is deleted.
+
+    Args:
+        data_dir: The data directory of the import.
+        job: The import, as it was when the cancel found it interrupted.
+    """
+    from .engine import state_dir
+
+    state = state_dir(data_dir)
+    staging_root = state / "staging"
+    staging_suffix = f"-{job.id}"
+    import_may_still_run = False
+    if staging_root.is_dir():
+        for staged in staging_root.glob(f"*{staging_suffix}"):
+            target = data_dir / "library" / staged.name.removesuffix(staging_suffix)
+            try:
+                with dataset_mutation_lock(staged):
+                    try:
+                        with dataset_mutation_lock(target):
+                            if not _referenced_by_swap_journal(state, staged):
+                                shutil.rmtree(staged, ignore_errors=True)
+                    except (DatasetBusyError, OSError):
+                        continue
+            except (DatasetBusyError, OSError):
+                import_may_still_run = True
+    if not import_may_still_run and (source := str(job.spec.get("__source", ""))):
+        _discard_upload_session(state, source)
 
 
 def _referenced_by_swap_journal(state: Path, artifact: Path) -> bool:
