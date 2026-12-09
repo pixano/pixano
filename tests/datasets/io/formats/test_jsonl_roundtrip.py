@@ -747,14 +747,16 @@ def _source_outside_the_shorthand(
     states: type[EntityDynamicState] | None,
     entity_attrs: dict,
     box_attrs: dict,
+    views: tuple[str, ...] = ("image",),
 ) -> Path:
     """A JSONL source of one record, whose dataset.yaml declares with `schema_manifest` a schema the
-    shorthand cannot write: an entity, its per-frame states when `states` is given, and its box."""
+    shorthand cannot write: an entity, its per-frame states when `states` is given, its box on the
+    first of `views`, and those image views in the order given."""
     manifest = {
         "record": _serialize_table_schema(Record),
         "entity": _serialize_table_schema(entity),
         "bbox": _serialize_table_schema(bbox),
-        "views": {"image": _serialize_table_schema(Image)},
+        "views": {name: _serialize_table_schema(Image) for name in views},
     }
     if states is not None:
         manifest["entity_dynamic_state"] = _serialize_table_schema(states)
@@ -768,7 +770,7 @@ def _source_outside_the_shorthand(
     box = {
         "kind": "bbox",
         "id": "box",
-        "view": "image",
+        "view": views[0],
         "coords": [0.1, 0.1, 0.2, 0.2],
         "format": "xywh",
         "is_normalized": True,
@@ -777,7 +779,7 @@ def _source_outside_the_shorthand(
         box["attrs"] = box_attrs
     line = {
         "id": "rec",
-        "views": {"image": {"uri": SERVED_IMAGE_URI, "width": 8, "height": 8}},
+        "views": {name: {"uri": SERVED_IMAGE_URI, "width": 8, "height": 8} for name in views},
         "entities": [{"id": "ent", "attrs": entity_attrs, "annotations": [box]}],
     }
     (path / "train").mkdir(parents=True)
@@ -852,6 +854,21 @@ class TestExportedSchemaManifest:
         (reimported_box,) = second.get_data("bboxes")
         assert _attrs_of(reimported_entity, entity_attrs) == entity_attrs
         assert _attrs_of(reimported_box, box_attrs) == box_attrs
+
+    def test_the_manifest_keeps_the_views_in_the_order_info_json_stores_them(self, tmp_path: Path):
+        views = ("rgb", "depth")
+        source = _source_outside_the_shorthand(
+            tmp_path / "src", VectorEntity, BBox, None, {"embedding": [0.5, 0.25]}, {}, views
+        )
+        first = _import_with_spec_of(source, tmp_path / "data1")
+        assert tuple(first.info.views) == views
+
+        exported = export_dataset(first, tmp_path / "exported", media="uris")
+
+        manifest = yaml.safe_load((exported / "dataset.yaml").read_text(encoding="utf-8"))["schema_manifest"]
+        assert tuple(manifest["views"]) == views
+        second = _import_with_spec_of(exported, tmp_path / "data2")
+        assert tuple(second.info.views) == views
 
     def test_a_schema_the_shorthand_writes_still_exports_as_the_shorthand(self, tmp_path: Path):
         source = _source_outside_the_shorthand(tmp_path / "src", Entity, BBox, ReviewedEntityState, {}, {})

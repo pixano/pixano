@@ -25,8 +25,8 @@ from lancedb.pydantic import LanceModel
 
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.dataset_schema import serialize_dataset_info_schema
-from pixano.schemas import Entity, EntityDynamicState, Record
+from pixano.datasets.dataset_schema import _serialize_table_schema
+from pixano.schemas import STATISTICS_SLOTS, Entity, EntityDynamicState, Record, supported_dataset_info_slots
 from pixano.schemas.annotations.entity_annotation import EntityAnnotation
 from pixano.schemas.annotations.per_frame_annotation import PerFrameAnnotation
 
@@ -71,11 +71,17 @@ def _schema_manifest(info: DatasetInfo) -> dict[str, Any]:
 
     It holds every slot the shorthand would declare, as `info.json` stores it: the record, the
     entity, the per-frame states of an entity when the dataset has them, the annotation slots and
-    the views. The statistics are left out: an import takes none (IO-10). The slots are those the
-    dataset's schema shows everywhere else (`serialize_dataset_info_schema`), less its workspace,
-    which `dataset.yaml` writes under `dataset`.
+    the views, in the order `info.json` stores them. The statistics are left out: an import takes
+    none (IO-10). Each slot is serialized as `info.json` serializes it (`_serialize_table_schema`).
     """
-    return {slot: schema for slot, schema in serialize_dataset_info_schema(info).items() if slot != "workspace"}
+    manifest: dict[str, Any] = {}
+    for slot in supported_dataset_info_slots():
+        schema_cls = getattr(info, slot)
+        if slot in STATISTICS_SLOTS or schema_cls is None:
+            continue
+        manifest[slot] = _serialize_table_schema(schema_cls)
+    manifest["views"] = {name: _serialize_table_schema(view_cls) for name, view_cls in info.views.items()}
+    return manifest
 
 
 def _json_default(obj: Any) -> Any:
