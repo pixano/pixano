@@ -18,7 +18,7 @@ The app has three screens:
 What this spec does not cover:
 
 - The routes the app calls, what they answer, and the review rules the server applies to what the app sends. That is [`rest-api.md`](./rest-api.md) (`API`).
-- The import engine, the plan of an import, and when an import queues its follow-ups. That is the import and export spec (`IO`), not moved yet: until then, `docs/specs/data-import-export.md`.
+- The import engine, the plan of an import, and when an import queues its follow-ups. That is [`import-export.md`](./import-export.md) (`IO`).
 - The job kinds, their parameters and the markers their parameter schemas carry. That is [`jobs.md`](./jobs.md) (`JOB`).
 - What the rows of a dataset hold, and the values `review_status` takes. That is [`data-model.md`](./data-model.md) (`DATA`).
 
