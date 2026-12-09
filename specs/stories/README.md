@@ -204,4 +204,4 @@ How to fill it:
 ## Decision log
 
 - 2026-12-02: first version: the stories, their statuses, the kinds of pull request that change them, their acceptance tests, and the checks that enforce them (`STORY-1` to `STORY-21`) ([#884](https://github.com/pixano/pixano/pull/884)).
-- 2026-12-09: a story may describe what Pixano already does. A verification PR writes its tests, shows that they can fail, and sets the story `verified` when they pass (STORY-22, STORY-4, STORY-6, STORY-7, STORY-9, STORY-10). STORY-21 is no longer a target: CODEOWNERS follows it since [#903](https://github.com/pixano/pixano/pull/903) ([#PR](https://github.com/pixano/pixano/pull/PR)).
+- 2026-12-09: a story may describe what Pixano already does. A verification PR writes its tests, shows that they can fail, and sets the story `verified` when they pass (STORY-22, STORY-4, STORY-6, STORY-7, STORY-9, STORY-10). STORY-21 is no longer a target: CODEOWNERS follows it since [#903](https://github.com/pixano/pixano/pull/903) ([#904](https://github.com/pixano/pixano/pull/904)).
