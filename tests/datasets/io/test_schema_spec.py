@@ -7,6 +7,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from pixano.datasets import DatasetInfo
 from pixano.datasets.dataset_schema import _deserialize_table_schema, _serialize_table_schema
@@ -109,6 +110,44 @@ class TestSchemaSpecCompile:
         assert keeps.message is not None
         drops = SchemaSpec.model_validate({"annotations": ["bbox"]}).compile(WorkspaceType.IMAGE_VQA)
         assert drops.message is None
+
+
+class TestKeysInsideTheSchema:
+    """IO-133: a mapping inside `schema` takes `kind` and `attrs`, and refuses any other key."""
+
+    @pytest.mark.parametrize(
+        "schema, where",
+        [
+            ({"views": {"cam": {"kind": "image", "atrs": {"exposure": "float"}}}}, r"views\n.*\['atrs'\] in 'cam'"),
+            ({"record": {"atrs": {"license": "str"}}}, r"record\n.*\['atrs'\]"),
+            ({"entity": {"attrs": {"category": "str"}, "default": "car"}}, r"entity\n.*\['default'\]"),
+            ({"entity_dynamic_state": {"atrs": {"occluded": "bool"}}}, r"entity_dynamic_state\n.*\['atrs'\]"),
+            ({"annotations": {"bbox": {"atrs": {"score": "float"}}}}, r"annotations\n.*\['atrs'\] in 'bbox'"),
+        ],
+    )
+    def test_a_misspelled_key_is_refused_where_it_is(self, schema: dict, where: str):
+        with pytest.raises(ValidationError, match=where):
+            SchemaSpec.model_validate(schema)
+
+    def test_the_import_spec_refuses_it_too(self):
+        with pytest.raises(ValidationError, match=r"unknown key\(s\) \['atrs'\] in 'cam'"):
+            ImportSpec.model_validate({"schema": {"views": {"cam": {"kind": "image", "atrs": {}}}}})
+
+    def test_kind_and_attrs_are_taken(self):
+        schema = SchemaSpec.model_validate(
+            {
+                "views": {"cam": {"kind": "image", "attrs": {"exposure": "float"}}, "depth": "image"},
+                "record": {"attrs": {"license": "str"}},
+                "entity": {"attrs": {"category": "str"}},
+                "entity_dynamic_state": {"attrs": {"occluded": "bool"}},
+                "annotations": {"bbox": {"attrs": {"score": "float"}}, "mask": None},
+            }
+        )
+
+        info = schema.compile(WorkspaceType.VIDEO)
+
+        assert "exposure" in info.views["cam"].model_fields
+        assert "score" in info.bbox.model_fields
 
 
 class TestFromDatasetInfoInverse:

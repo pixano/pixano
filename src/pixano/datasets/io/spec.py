@@ -158,6 +158,27 @@ def _attrs_from_schema(schema_cls: type) -> dict[str, Any]:
     return attrs
 
 
+# The keys a mapping inside `schema` takes: a view, an annotation slot, `record`, `entity` and
+# `entity_dynamic_state` (IO-133).
+_SCHEMA_MAPPING_KEYS = frozenset({"kind", "attrs"})
+
+
+def _refuse_unknown_schema_keys(mapping: Any, name: str = "") -> None:
+    """Refuse a key of a mapping inside `schema` other than `kind` and `attrs` (IO-133).
+
+    ``name`` is the view or the annotation slot the mapping declares, empty for `record`, `entity`
+    and `entity_dynamic_state`, which the location of the error already names. A value that is no
+    mapping, such as a view written as its kind alone, holds no key to check.
+    """
+    if not isinstance(mapping, dict):
+        return
+    unknown = sorted(str(key) for key in mapping if key not in _SCHEMA_MAPPING_KEYS)
+    if unknown:
+        allowed = ", ".join(sorted(_SCHEMA_MAPPING_KEYS))
+        where = f" in '{name}'" if name else ""
+        raise ValueError(f"unknown key(s) {unknown}{where} (allowed: {allowed}).")
+
+
 class SchemaSpec(BaseModel):
     """Hand-authorable schema shorthand (spec §4), compiled onto the manifest dialect."""
 
@@ -168,6 +189,27 @@ class SchemaSpec(BaseModel):
     entity: dict[str, Any] = Field(default_factory=dict)
     entity_dynamic_state: dict[str, Any] | None = None
     annotations: list[str] | dict[str, Any] = Field(default_factory=list)
+
+    @field_validator("record", "entity", "entity_dynamic_state")
+    @classmethod
+    def _slot_keys(cls, mapping: dict[str, Any] | None) -> dict[str, Any] | None:
+        _refuse_unknown_schema_keys(mapping)
+        return mapping
+
+    @field_validator("views")
+    @classmethod
+    def _view_keys(cls, views: dict[str, Any]) -> dict[str, Any]:
+        for logical_name, view_spec in views.items():
+            _refuse_unknown_schema_keys(view_spec, logical_name)
+        return views
+
+    @field_validator("annotations")
+    @classmethod
+    def _annotation_slot_keys(cls, annotations: list[str] | dict[str, Any]) -> list[str] | dict[str, Any]:
+        if isinstance(annotations, dict):
+            for slot, slot_spec in annotations.items():
+                _refuse_unknown_schema_keys(slot_spec, slot)
+        return annotations
 
     def compile(self, workspace: WorkspaceType = WorkspaceType.UNDEFINED) -> DatasetInfo:
         """Compile the shorthand into a `DatasetInfo` (preset-seeded, spec-overridden)."""
