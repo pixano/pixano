@@ -41,8 +41,13 @@ export function clampClientPointToRect(point: ClientPoint, rect: ClientRect): Cl
 export interface PointerGestureHandlers {
   /** The pointer moved, to this position. */
   onMove: (position: Point2D) => void;
-  /** The gesture ended — released, or cancelled by the browser — at this position. */
+  /** The pointer was released, at this position. */
   onEnd: (position: Point2D) => void;
+  /**
+   * The browser took the pointer away (a touch turned into a scroll, a pen out of range): the
+   * gesture is dropped, not ended — no position, since the person did not finish it.
+   */
+  onCancel: () => void;
 }
 
 /**
@@ -52,7 +57,9 @@ export interface PointerGestureHandlers {
  * @param target Where the events are heard: the window, an `EventTarget` in tests.
  * @param toPosition Turns an event into a position, or null to ignore it.
  * @param handlers What to do on each move and at the end.
- * @param start Where the gesture began: its end when it is cancelled before any move.
+ * @param start Where the gesture began: its end when released before any move.
+ * @param pointerId The pointer that began the gesture: the only one followed, so that a second
+ *   finger, or a pen beside the mouse, neither moves nor ends it.
  * @returns A function that stops following, without ending the gesture.
  */
 export function trackPointerGesture(
@@ -60,10 +67,13 @@ export function trackPointerGesture(
   toPosition: (event: Event) => Point2D | null,
   handlers: PointerGestureHandlers,
   start: Point2D,
+  pointerId: number,
 ): () => void {
   let last = start;
+  const ours = (event: Event) => (event as PointerEvent).pointerId === pointerId;
 
   const move = (event: Event) => {
+    if (!ours(event)) return;
     const position = toPosition(event);
     if (!position) return;
     last = position;
@@ -71,10 +81,16 @@ export function trackPointerGesture(
   };
 
   const end = (event: Event) => {
-    // A cancelled pointer has no meaningful position: the gesture ends where it was last seen.
-    const position = event.type === "pointerup" ? (toPosition(event) ?? last) : last;
+    if (!ours(event)) return;
+    const position = toPosition(event) ?? last;
     stop();
     handlers.onEnd(position);
+  };
+
+  const cancel = (event: Event) => {
+    if (!ours(event)) return;
+    stop();
+    handlers.onCancel();
   };
 
   // Capture given as an object, not as `true`: Node 23's EventTarget, which the tests run on,
@@ -83,11 +99,11 @@ export function trackPointerGesture(
   const stop = () => {
     target.removeEventListener("pointermove", move, options);
     target.removeEventListener("pointerup", end, options);
-    target.removeEventListener("pointercancel", end, options);
+    target.removeEventListener("pointercancel", cancel, options);
   };
 
   target.addEventListener("pointermove", move, options);
   target.addEventListener("pointerup", end, options);
-  target.addEventListener("pointercancel", end, options);
+  target.addEventListener("pointercancel", cancel, options);
   return stop;
 }

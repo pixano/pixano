@@ -233,3 +233,61 @@ describe("imageBoundBoxFunc", () => {
     ).toBe(box);
   });
 });
+
+describe("boundBoxToImage, for a proportional resize", () => {
+  const image = { x: 0, y: 0, width: 100, height: 100 };
+
+  it("keeps a square square when its corner reaches the right edge", () => {
+    // The review's case: a 20 × 20 square at (70, 10), pulled by its bottom-right corner to 60 × 60.
+    const old = { x: 70, y: 10, width: 20, height: 20 };
+    expect(boundBoxToImage({ x: 70, y: 10, width: 60, height: 60 }, image, 1, old)).toEqual({
+      x: 70,
+      y: 10,
+      width: 30,
+      height: 30,
+    });
+  });
+
+  it("turns about the bottom-right corner when the top-left one is pulled out", () => {
+    const old = { x: 20, y: 20, width: 40, height: 40 };
+    expect(boundBoxToImage({ x: -20, y: -20, width: 80, height: 80 }, image, 1, old)).toEqual({
+      x: 0,
+      y: 0,
+      width: 60,
+      height: 60,
+    });
+  });
+
+  it("keeps the centre of a centred resize, and its ratio", () => {
+    const old = { x: 40, y: 45, width: 20, height: 10 };
+    const fitted = boundBoxToImage({ x: -10, y: 20, width: 120, height: 60 }, image, 1, old);
+    expect(fitted.x).toBeCloseTo(0);
+    expect(fitted.y).toBeCloseTo(25);
+    expect(fitted.width).toBeCloseTo(100);
+    expect(fitted.height).toBeCloseTo(50);
+  });
+
+  it("cuts each side apart when the resize does not keep the ratio", () => {
+    const old = { x: 70, y: 10, width: 20, height: 20 };
+    // A middle handle: one side only.
+    expect(boundBoxToImage({ x: 70, y: 10, width: 60, height: 20 }, image, 1, old)).toEqual({
+      x: 70,
+      y: 10,
+      width: 30,
+      height: 20,
+    });
+    // A corner without Shift: both sides, another ratio.
+    expect(boundBoxToImage({ x: 70, y: 10, width: 60, height: 40 }, image, 1, old)).toEqual({
+      x: 70,
+      y: 10,
+      width: 30,
+      height: 40,
+    });
+  });
+
+  it("leaves a proportional resize that stays on the image as it is", () => {
+    const old = { x: 10, y: 10, width: 20, height: 20 };
+    const box = { x: 10, y: 10, width: 40, height: 40 };
+    expect(boundBoxToImage(box, image, 1, old)).toEqual(box);
+  });
+});

@@ -140,6 +140,18 @@ export class InteractiveSegmenterToolFSM implements ToolFSM {
       };
     }
 
+    // A box prompt the browser took away is dropped: the earlier points and box stay, and nothing
+    // is predicted from the partial box.
+    if (state.phase === "drawing" && event.type === "pointerCancel") {
+      return {
+        newState:
+          this.points.length > 0 || this.box !== null
+            ? { phase: "collectingPoints", points: this.points }
+            : { phase: "idle" },
+        sideEffects: [this.previewEffect()],
+      };
+    }
+
     if (state.phase === "drawing" && event.type === "pointerUp") {
       const width = event.position.x - state.origin.x;
       const height = event.position.y - state.origin.y;

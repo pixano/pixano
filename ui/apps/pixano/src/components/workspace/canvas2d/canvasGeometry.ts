@@ -193,6 +193,11 @@ export function clampPointToImage(
  * Konva Transformer hands its `boundBoxFunc`, where a width or height may be negative while a
  * handle crosses the opposite edge. A box taken wholly past an edge keeps `minSize` against it.
  *
+ * A proportional resize (Shift, or Alt and Shift, on a corner handle) keeps its proportions: when
+ * `oldBox` is given and `box` has its ratio, the box shrinks by one factor about the point that
+ * stays still, rather than being cut on each side apart.
+ *
+ * @param oldBox The box before this step of the gesture, as Konva gives it to `boundBoxFunc`.
  * @returns The box on the image, with any other field it carries (a Transformer's rotation)
  *   kept; the box unchanged when its numbers are not finite.
  */
@@ -200,7 +205,10 @@ export function boundBoxToImage<T extends BoundingBox>(
   box: T,
   image: BoundingBox,
   minSize: number,
+  oldBox?: BoundingBox,
 ): T {
+  const scaled = oldBox ? fitProportionally(box, oldBox, image, minSize) : null;
+  if (scaled) return scaled;
   const cut = cutRectToImage(
     { x: box.x - image.x, y: box.y - image.y, width: box.width, height: box.height },
     image.width,
@@ -209,6 +217,80 @@ export function boundBoxToImage<T extends BoundingBox>(
   );
   if (!cut) return box;
   return { ...box, x: cut.x + image.x, y: cut.y + image.y, width: cut.width, height: cut.height };
+}
+
+/** Tolerance on a ratio, and on the position of the point a resize keeps still. */
+const RATIO_TOLERANCE = 1e-4;
+const FIXED_POINT_TOLERANCE = 1e-3;
+
+/**
+ * Where a box's point lies as fractions of its size: a corner, or the centre for a resize centred
+ * with Alt. The one whose position does not move between two steps is what a resize turns about.
+ */
+const STILL_POINT_CANDIDATES: ReadonlyArray<readonly [number, number]> = [
+  [0, 0],
+  [1, 0],
+  [0, 1],
+  [1, 1],
+  [0.5, 0.5],
+];
+
+function insideImage(box: BoundingBox, image: BoundingBox): boolean {
+  const e = FIXED_POINT_TOLERANCE;
+  return (
+    box.x >= image.x - e &&
+    box.y >= image.y - e &&
+    box.x + box.width <= image.x + image.width + e &&
+    box.y + box.height <= image.y + image.height + e
+  );
+}
+
+/**
+ * A proportional resize past the image's edges, shrunk by one factor about the point it keeps
+ * still, so that it keeps its ratio and stops on the edge it reaches first.
+ *
+ * @returns The fitted box; null when the resize is not proportional, when no point stays still,
+ *   or when the fitted box would be smaller than `minSize`: the caller then cuts each side apart.
+ */
+function fitProportionally<T extends BoundingBox>(
+  box: T,
+  oldBox: BoundingBox,
+  image: BoundingBox,
+  minSize: number,
+): T | null {
+  const { width, height } = box;
+  if (!(width > 0 && height > 0 && oldBox.width > 0 && oldBox.height > 0)) return null;
+  if (insideImage(box, image)) return null;
+  // Konva keeps the ratio only on a corner handle, with Shift (or keepRatio): both sides change.
+  if (width === oldBox.width || height === oldBox.height) return null;
+  const ratio = width * oldBox.height;
+  if (Math.abs(ratio - height * oldBox.width) > RATIO_TOLERANCE * ratio) return null;
+
+  const still = STILL_POINT_CANDIDATES.find(
+    ([u, v]) =>
+      Math.abs(box.x + u * width - (oldBox.x + u * oldBox.width)) <= FIXED_POINT_TOLERANCE &&
+      Math.abs(box.y + v * height - (oldBox.y + v * oldBox.height)) <= FIXED_POINT_TOLERANCE,
+  );
+  if (!still) return null;
+  const [u, v] = still;
+  const fx = box.x + u * width;
+  const fy = box.y + v * height;
+
+  // The largest factor, at most 1, that keeps each side of the box on the image.
+  let factor = 1;
+  if (u > 0) factor = Math.min(factor, (fx - image.x) / (u * width));
+  if (u < 1) factor = Math.min(factor, (image.x + image.width - fx) / ((1 - u) * width));
+  if (v > 0) factor = Math.min(factor, (fy - image.y) / (v * height));
+  if (v < 1) factor = Math.min(factor, (image.y + image.height - fy) / ((1 - v) * height));
+  if (!(factor * Math.min(width, height) >= minSize)) return null;
+
+  return {
+    ...box,
+    x: fx - u * width * factor,
+    y: fy - v * height * factor,
+    width: width * factor,
+    height: height * factor,
+  };
 }
 
 /** What `imageBoundBoxFunc` needs of a Konva node: the absolute transform of its parent. */
@@ -228,7 +310,7 @@ export function imageBoundBoxFunc<T extends BoundingBox>(
   parent: () => AbsolutelyPlaced | null | undefined,
   imageSize: () => { width: number; height: number },
 ): (oldBox: T, newBox: T) => T {
-  return (_oldBox, newBox) => {
+  return (oldBox, newBox) => {
     const node = parent();
     const { width, height } = imageSize();
     if (!node || !width || !height) return newBox;
@@ -242,7 +324,7 @@ export function imageBoundBoxFunc<T extends BoundingBox>(
       height: bottomRight.y - topLeft.y,
     };
     // At least one image pixel, in absolute units.
-    return boundBoxToImage(newBox, image, image.width / width);
+    return boundBoxToImage(newBox, image, image.width / width, oldBox);
   };
 }
 

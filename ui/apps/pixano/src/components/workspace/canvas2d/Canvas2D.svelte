@@ -1223,8 +1223,15 @@ License: CECILL-C
             bridge.dispatchEvent({ type: "pointerUp", position });
             endViewportInteraction();
           },
+          // Taken away by the browser: the box in progress is dropped, with no inference.
+          onCancel: () => {
+            stopPointerGesture = null;
+            bridge.dispatchEvent({ type: "pointerCancel" });
+            endViewportInteraction();
+          },
         },
         start,
+        event.pointerId,
       );
     } else if (selectedTool?.type === ToolType.Polygon) {
       if (event.button !== 0) return;

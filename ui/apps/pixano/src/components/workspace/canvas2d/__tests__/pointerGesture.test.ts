@@ -41,9 +41,12 @@ describe("clampClientPointToRect", () => {
   });
 });
 
+/** The pointer the followed gesture began with. */
+const FIRST = 1;
+
 /** A pointer event of the given type, at a position the test's `toPosition` reads back. */
-function pointer(type: string, x: number, y: number): Event {
-  return Object.assign(new Event(type), { clientX: x, clientY: y });
+function pointer(type: string, x: number, y: number, pointerId = FIRST): Event {
+  return Object.assign(new Event(type), { clientX: x, clientY: y, pointerId });
 }
 
 function positionOf(event: Event): Point2D | null {
@@ -55,8 +58,9 @@ function follow(start: Point2D = { x: 0, y: 0 }) {
   const target = new EventTarget();
   const onMove = vi.fn();
   const onEnd = vi.fn();
-  const stop = trackPointerGesture(target, positionOf, { onMove, onEnd }, start);
-  return { target, onMove, onEnd, stop };
+  const onCancel = vi.fn();
+  const stop = trackPointerGesture(target, positionOf, { onMove, onEnd, onCancel }, start, FIRST);
+  return { target, onMove, onEnd, onCancel, stop };
 }
 
 describe("trackPointerGesture", () => {
@@ -76,16 +80,9 @@ describe("trackPointerGesture", () => {
     expect(onMove).not.toHaveBeenCalled();
   });
 
-  it("ends where the pointer was last seen when the browser cancels it", () => {
-    const { target, onEnd } = follow();
-    target.dispatchEvent(pointer("pointermove", 10, 20));
-    target.dispatchEvent(pointer("pointercancel", Number.NaN, Number.NaN));
-    expect(onEnd.mock.calls).toEqual([[{ x: 10, y: 20 }]]);
-  });
-
-  it("ends at its start when it is cancelled before any move", () => {
+  it("ends at its start when it is released before any move, with no position", () => {
     const { target, onEnd } = follow({ x: 5, y: 6 });
-    target.dispatchEvent(pointer("pointercancel", 0, 0));
+    target.dispatchEvent(pointer("pointerup", Number.NaN, Number.NaN));
     expect(onEnd.mock.calls).toEqual([[{ x: 5, y: 6 }]]);
   });
 
@@ -98,12 +95,46 @@ describe("trackPointerGesture", () => {
     expect(onEnd.mock.calls).toEqual([[{ x: 10, y: 20 }]]);
   });
 
+  it("follows only the pointer that began the gesture", () => {
+    const { target, onMove, onEnd } = follow();
+    target.dispatchEvent(pointer("pointermove", 10, 20, 2));
+    target.dispatchEvent(pointer("pointerup", 90, 90, 2));
+    expect(onMove).not.toHaveBeenCalled();
+    expect(onEnd).not.toHaveBeenCalled();
+
+    target.dispatchEvent(pointer("pointermove", 30, 40));
+    target.dispatchEvent(pointer("pointerup", 50, 60));
+    expect(onMove.mock.calls).toEqual([[{ x: 30, y: 40 }]]);
+    expect(onEnd.mock.calls).toEqual([[{ x: 50, y: 60 }]]);
+  });
+
+  it("drops the gesture when the browser cancels its pointer, without ending it", () => {
+    const { target, onMove, onEnd, onCancel } = follow();
+    target.dispatchEvent(pointer("pointermove", 10, 20));
+    target.dispatchEvent(pointer("pointercancel", 10, 20));
+    target.dispatchEvent(pointer("pointermove", 30, 40));
+    target.dispatchEvent(pointer("pointerup", 30, 40));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onEnd).not.toHaveBeenCalled();
+    expect(onMove).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores the cancellation of another pointer", () => {
+    const { target, onEnd, onCancel } = follow();
+    target.dispatchEvent(pointer("pointercancel", 0, 0, 2));
+    target.dispatchEvent(pointer("pointerup", 50, 60));
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onEnd.mock.calls).toEqual([[{ x: 50, y: 60 }]]);
+  });
+
   it("stops following without ending the gesture", () => {
-    const { target, onMove, onEnd, stop } = follow();
+    const { target, onMove, onEnd, onCancel, stop } = follow();
     stop();
     target.dispatchEvent(pointer("pointermove", 10, 20));
     target.dispatchEvent(pointer("pointerup", 10, 20));
+    target.dispatchEvent(pointer("pointercancel", 10, 20));
     expect(onMove).not.toHaveBeenCalled();
     expect(onEnd).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
   });
 });
