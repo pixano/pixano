@@ -193,8 +193,8 @@ A new spec follows the same steps. A story does not: it changes in code PRs, as 
 
 Two things enforce them:
 
-- The `Specs` check fails a pull request that changes `specs/` together with anything else, or without the `spec-change` label. It does not know story files yet, and treats them like any other file of `specs/` ([STORY-20](./stories/README.md#gates)).
-- [`.github/CODEOWNERS`](../.github/CODEOWNERS) asks for the tech lead's review on every change under `specs/`.
+- The `Specs` check fails a pull request that changes `specs/` together with anything else, or without the `spec-change` label. A story file is the exception: it changes with its tests and its code, without the label ([STORY-20](./stories/README.md#gates)).
+- [`.github/CODEOWNERS`](../.github/CODEOWNERS) asks for the tech lead's review on every change under `specs/`, and for the product owner's on `specs/stories/`.
 
 ## Open questions
 
