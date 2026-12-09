@@ -569,7 +569,9 @@ class JobRunner:
             source = stored_plan[1]
         if not source:
             raise JobStateError(f"Job '{job_id}' recorded no source; restart the import instead.")
-        self.store.update_job(job_id, status="pending", error={})
+        # The resume is this process's from now on, though it may wait for another import to end
+        # before it runs: recorded with it, the process is what tells the resume alive (IO-108).
+        self.store.update_job(job_id, status="pending", error={}, pid=os.getpid())
         thread = threading.Thread(
             target=self._run_import,
             args=(job_id, source, {k: v for k, v in job.spec.items() if k != "__source"}, job.plan_id),

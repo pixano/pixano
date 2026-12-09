@@ -4,6 +4,7 @@
 # License: CECILL-C
 # =====================================
 
+import os
 import sqlite3
 import threading
 import time
@@ -33,6 +34,11 @@ from tests.datasets.io._toy_importer import ToyImporter
 
 
 EMBEDDINGS = FollowUp(kind="embeddings", params={"model": "clip"})
+
+# A process id no process holds, as the one recorded by the run of an import that died.
+DEAD_PID = 999_999_999
+# How long a test waits for a thread to take or give back a lock before it fails.
+THREAD_TIMEOUT_SECONDS = 30
 
 # The jobs table as the stores made before follow-ups existed have it.
 STORE_BEFORE_FOLLOW_UPS = """
@@ -386,6 +392,26 @@ class TestJobRunner:
         runner._run_import(job.id, str(uploaded_source), {"format": "pixano_jsonl"}, "")
         assert store.get_job(job.id).status == "cancelled"
         assert not uploaded_source.exists()
+
+    def test_a_resume_waiting_for_another_import_reads_alive_and_is_accepted_once(self, tmp_path: Path):
+        """IO-108: the resume records the process that holds it, not the dead run's."""
+        store = JobStore.for_data_dir(tmp_path)
+        job = store.create_job(
+            "import", dataset="jobds", spec={**IMAGE_SPEC, "__source": str(tmp_path / "missing_source")}
+        )
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1}, pid=DEAD_PID)
+        runner = JobRunner(store, tmp_path)
+
+        with runner._lock:  # another import runs: the resume waits for it to end
+            runner.submit_resume(job.id)
+
+            assert store.get_job(job.id).pid == os.getpid()
+            # As `pixano data jobs` checks the jobs, with the real check of a process.
+            assert store.mark_interrupted_on_boot() == []
+            assert store.get_job(job.id).status == "pending"
+            with pytest.raises(JobStateError, match="only interrupted/errored"):
+                runner.submit_resume(job.id)
+        runner.join(timeout=THREAD_TIMEOUT_SECONDS)
 
     def test_error_recorded(self, tmp_path: Path):
         (tmp_path / "library").mkdir()
