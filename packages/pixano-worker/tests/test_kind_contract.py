@@ -18,6 +18,7 @@ its schema carries, and each is exercised set.
 
 import json
 import re
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -115,9 +116,8 @@ CONFIRMED = [(name, parameter) for name in REGISTRY.names() for parameter in _co
 
 
 def _matching(rows: dict[str, Any], ids: list[str] | None, where: str | None) -> list[Any]:
-    """The reads the writers make: by identifiers, or by a filter — the prefix of a cleanup, a
-    list of values of one field (a detection's look at the boxes already on a medium), or several
-    such conditions joined by AND (the pending rows a `replace_previous` clears)."""
+    """The reads the kinds make: by identifiers, or by a filter — a list of values of one field (a
+    segmentation's look at the boxes already on a medium), or several conditions joined by AND."""
     if ids is not None:
         return [rows[i] for i in ids if i in rows]
     assert where, "a read with neither identifiers nor a filter in a test double"
@@ -131,12 +131,6 @@ def _condition(clause: str) -> Any:
     if either is not None:
         alternatives = [_condition(alternative) for alternative in either.group(1).split(" OR ")]
         return lambda row: any(alternative(row) for alternative in alternatives)
-    prefix = re.fullmatch(r"id LIKE '([^']*)%'", clause)
-    if prefix is not None:
-        return lambda row: row.id.startswith(prefix.group(1))
-    equal = re.fullmatch(r"(\w+) = '([^']*)'", clause)
-    if equal is not None:
-        return lambda row: getattr(row, equal.group(1)) == equal.group(2)
     compared = re.fullmatch(r"(\w+) (>=|>|<=|<) (-?\d+)", clause)
     if compared is not None:
         name, operator, bound = compared.group(1), compared.group(2), int(compared.group(3))
@@ -149,15 +143,21 @@ def _condition(clause: str) -> Any:
     return lambda row: getattr(row, among.group(1), None) in values
 
 
+def _is_derived(table_name: str) -> bool:
+    """Whether a table holds what is computed from the dataset — a model's vectors, the statistics —,
+    which a job computes again in place: neither annotations nor entities."""
+    return table_name.startswith("embeddings") or table_name.endswith("_statistics")
+
+
 class _Target:
-    """A write target that behaves like LanceDB on the three operations used.
+    """A write target that behaves like LanceDB on the operations used.
 
     One store per table, as in LanceDB: a dropped table takes its rows with it, and the suite
     compares every row of every table. A detected box and the object it names share an identifier.
+    Annotations and entities can only be added: nothing here updates or deletes one.
     It starts with what a person drew (`_seeded_prompts`), which a kind may read but did not write:
-    those rows are no kind's output, so `rows` leaves them out unless a kind replaced them. They are
-    what a kind must least destroy, so `snapshot` keeps them, and `altered_seeds` compares them with
-    what was drawn.
+    those rows are no kind's output, so `rows` leaves them out. They are what a kind must least
+    destroy, so `snapshot` keeps them, and `altered_seeds` compares them with what was drawn.
     """
 
     def __init__(self) -> None:
@@ -204,16 +204,26 @@ class _Target:
             if row_id not in self.tables.get(table, {}) or _content(self.tables[table][row_id]) != drawn
         ]
 
-    def update_data(self, table_name: str, data: list[Any]) -> None:
-        for row in data:
-            self.tables.setdefault(table_name, {})[row.id] = row
+    def annotations(self) -> dict[str, str]:
+        """Every annotation and entity the dataset holds, a person's included, with all they hold."""
+        return {f"{table}/{row_id}": content for table, row_id, content in self.snapshot() if not _is_derived(table)}
+
+    def write_lock(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    def add_missing_data(self, table_name: str, data: list[Any]) -> list[Any]:
+        table = self.tables.setdefault(table_name, {})
+        missing = [row for row in data if row.id not in table]
+        table.update({row.id: row for row in missing})
+        return missing
 
     def delete_data(self, table_name: str, ids: list[str]) -> None:
+        assert _is_derived(table_name), f"a job deletes no row of '{table_name}'"
         for row_id in ids:
             self.tables.get(table_name, {}).pop(row_id, None)
 
-    def get_data(self, table_name: str, ids: list[str] | None = None, *, where: str | None = None) -> list[Any]:
-        return _matching(self.tables.get(table_name, {}), ids, where)
+    def get_data(self, table_name: str, *, where: str) -> list[Any]:
+        return _matching(self.tables.get(table_name, {}), None, where)
 
     def ensure_annotation_table(self, slot: str) -> str:
         family = canonical_family_spec_for_slot(slot)
@@ -284,7 +294,7 @@ class _Target:
         elif checkpoint and not space.checkpoint:
             self.spaces = self.spaces.with_checkpoint(space, checkpoint)
             space = self.spaces.get(space.id) or space
-        self.update_data(space.table, [_Vector(**row) for row in rows])
+        self.tables.setdefault(space.table, {}).update({row["id"]: _Vector(**row) for row in rows})
         return space.as_document()
 
     def empty_model_record_embeddings(
@@ -307,16 +317,9 @@ class _Target:
         self.info.tables["entities"] = self.info.entity
 
 
-#: The fields that change between two runs of the same work without changing what a row holds:
-#: the run that wrote it, in its provenance, and when. Every other field counts, so that a rerun
-#: changing a score or a label shows, with no list of fields to keep up to date.
-_RUN_FIELDS = frozenset({"source_metadata", "created_at", "updated_at"})
-
-
 def _content(row: Any) -> str:
-    """What a row holds: every field it carries but those of `_RUN_FIELDS`."""
-    fields = row.model_dump() if isinstance(row, BaseModel) else vars(row)
-    return repr(sorted((name, value) for name, value in fields.items() if name not in _RUN_FIELDS))
+    """Everything a row holds, its provenance included: a chunk run again changes nothing of it."""
+    return repr(sorted((row.model_dump() if isinstance(row, BaseModel) else vars(row)).items()))
 
 
 def _params(kind: JobKind, **overrides: Any) -> JobParams:
@@ -368,8 +371,8 @@ IMAGE_WIDTH, IMAGE_HEIGHT = 100, 60
 CONTRACT_VIDEOS = 3
 FRAMES_PER_VIDEO = 4
 
-#: Where a person drew a box on each image, in pixels: left, top, right, bottom. Clear of the box
-#: the simulated detection finds, so that the person's box does not hold the detection back.
+#: Where a person drew a box on each image, in pixels: left, top, right, bottom. The simulated models
+#: find the same: what a person drew there holds nothing back.
 PERSONS_BOX_PX = (60, 10, 90, 50)
 
 
@@ -624,7 +627,7 @@ def _offline_inference(monkeypatch: pytest.MonkeyPatch) -> None:
             return SimpleNamespace(data=SimpleNamespace(frames=frames))
 
         def detection(self, request: Any, **_kwargs: Any) -> Any:
-            return SimpleNamespace(data=SimpleNamespace(boxes=[[10, 20, 50, 60]], scores=[0.8], classes=["thing"]))
+            return SimpleNamespace(data=SimpleNamespace(boxes=[PERSONS_BOX_PX], scores=[0.8], classes=["thing"]))
 
         def segmentation(self, request: Any, **_kwargs: Any) -> Any:
             """One mask per box, filling the box, on the image's grid, as SAM answers one per box."""
@@ -762,6 +765,20 @@ class TestPreparation:
 
         assert twice.snapshot() == once.snapshot()
 
+    @pytest.mark.parametrize(("name", "parameter"), CONFIRMED)
+    def test_no_parameter_costs_an_annotation_or_an_entity(self, name: str, parameter: str) -> None:
+        """What such a parameter destroys is computed data. A proposal is a person's to delete, whichever
+        kind wrote it."""
+        kind = _registered(name)
+        target = _Target()
+        for other in REGISTRY.names():
+            _execute(_registered(other), target, "job-1")
+        before = target.annotations()
+
+        _plan_and_prepare(kind, target, "job-2", _confirmed(kind, parameter))
+
+        assert target.annotations() == before
+
 
 class TestFinalization:
     """The `finalize` hook: no row deleted, and never two different states for two calls."""
@@ -833,14 +850,43 @@ class TestExecution:
 
         assert (len(target.rows), target.snapshot()) == first
 
-    def test_a_resubmission_does_not_duplicate(self, kind: JobKind) -> None:
+    def test_a_later_job_adds_its_annotations_beside(self, kind: JobKind) -> None:
+        """Even of the same kind, model and parameters: what the first job wrote stays as it is, and the
+        second's comes beside, for a person to compare."""
         target = _Target()
+        drawn = len(target.annotations())
         _execute(kind, target, "job-1")
-        first = (len(target.rows), target.snapshot())
+        first = target.annotations()
 
         _execute(kind, target, "job-2")
 
-        assert (len(target.rows), target.snapshot()) == first
+        after = target.annotations()
+        assert {row: content for row, content in after.items() if row in first} == first
+        assert len(after) - len(first) == len(first) - drawn
+
+    def test_a_later_job_computes_derived_data_again_in_place(self, kind: JobKind) -> None:
+        """A vector or a statistic is no proposal: two of one thing would both be found, or counted."""
+        target = _Target()
+        _execute(kind, target, "job-1")
+        first = [row for row in target.snapshot() if _is_derived(row[0])]
+
+        _execute(kind, target, "job-2")
+
+        assert [row for row in target.snapshot() if _is_derived(row[0])] == first
+
+    def test_an_entity_deleted_meanwhile_gets_nothing(self, kind: JobKind) -> None:
+        """`process` runs outside the write lock: what a person deleted since is no longer there to name."""
+        target = _Target()
+        params = _params(kind)
+        chunks = _plan_and_prepare(kind, target, "job-1", params)
+        results = [kind.process(_reader(), chunk.payload, params) for chunk in chunks]
+        target.tables["entities"].clear()
+
+        for chunk, result in zip(chunks, results, strict=True):
+            kind.write(_writer(kind, target, "job-1", params), result, chunk.payload, params)
+
+        written = [row for name, row in target.rows.items() if not _is_derived(name.split("/")[0])]
+        assert {getattr(row, "entity_id", "") for row in written} - {""} <= set(target.tables["entities"])
 
     def test_a_job_with_default_parameters_leaves_a_persons_rows_as_they_were(self, kind: JobKind) -> None:
         """A kind may read what a person drew, never delete or rewrite it.
@@ -902,15 +948,6 @@ class TestTheDoubles:
         _plan_and_prepare(kind, target, "job-2", _confirmed(kind, parameter))
 
         assert target.snapshot() != left
-
-    def test_a_row_a_kind_writes_over_a_persons_counts_as_written(self) -> None:
-        """Only the seeded rows themselves are left out, not whatever later takes their place."""
-        target = _Target()
-        drawn = next(iter(target.tables["bboxes"].values()))
-
-        target.update_data("bboxes", [drawn.model_copy(update={"source_type": "model"})])
-
-        assert list(target.rows) == [f"bboxes/{drawn.id}"]
 
 
 class TestRegistry:

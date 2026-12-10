@@ -47,10 +47,9 @@ export function saveErrorMessage(error: unknown): string {
 }
 
 /**
- * Whether the row an update was for no longer exists: deleted since it was read, or replaced by a
- * model's run. The update cannot land anywhere; queued again, it would block every later write.
- * The server names the row it did not find: a 404 that names none, as for a dataset gone, is not
- * one.
+ * Whether the row an update was for no longer exists: deleted since it was read. The update cannot
+ * land anywhere; queued again, it would block every later write. The server names the row it did
+ * not find: a 404 that names none, as for a dataset gone, is not one.
  */
 function updatesARowGone(mutation: ResourceMutation, error: unknown): boolean {
   if (mutation.op !== "update" || !(error instanceof ApiError) || error.status !== NOT_FOUND) {

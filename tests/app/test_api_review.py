@@ -473,9 +473,8 @@ def _legacy_entity_edit(client: TestClient, entity_id: str, **changes) -> dict:
 
 class TestAnEntityEditAccepts:
     """A detection's class lives in its entity. A person who fixes it there saves an edit of what
-    the model's annotations naming that entity say, which accepts them: left pending, the next run
-    would write the model's class back, and the queue and the export by status would read them as
-    never reviewed."""
+    the model's annotations naming that entity say, which accepts them: left pending, the queue and
+    the export by status would read them as never reviewed."""
 
     def test_relabelling_an_object_accepts_every_pending_model_annotation_naming_it(self, labelled_client: TestClient):
         box_before = _get(labelled_client, "bboxes", "box_car")

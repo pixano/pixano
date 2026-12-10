@@ -130,4 +130,4 @@ class FakeKind(JobKind[FakeParams]):
             )
             for offset in range(payload["task_count"])
         ]
-        writer.replace(params.write_to, key=f"chunk-{first}", rows=rows)
+        writer.add(params.write_to, key=f"chunk-{first}", rows=rows)

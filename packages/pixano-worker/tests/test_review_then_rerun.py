@@ -12,9 +12,9 @@ interface sends. The detection runs as the worker's runner composes it, without 
 on the dataset reopened for the job, then each chunk processed and written through the runner's
 own reader and writer. Only the inference server is a stand-in.
 
-Each side's own tests check its half of the contract. These tests check that the halves agree. A
-change on one side that the other does not follow fails here: a status the writer would not count
-as reviewed, or a provenance, a score or an identifier the review would rewrite.
+Each side's own tests check its half of the contract. These tests check that the halves agree: what the
+application stores of a review, a provenance, a score, an identifier or an object, is what a job leaves
+as it is, whether it runs again or another follows it.
 """
 
 import threading
@@ -36,8 +36,6 @@ from pixano.api.resources import BBOX_RESOURCE, ENTITY_RESOURCE
 from pixano.api.service import BaseService
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.io import ImportSpec, export_dataset, import_dataset
-from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.schemas import BBox, Entity, Image, Record, label_field_of
 
 
@@ -45,8 +43,6 @@ DATASET_ID = "review"
 RECORD_ID = "r1"
 VIEW_ID = "v1"
 MODEL = "yolo"
-# Another detection model the inference serves, for a run that replaces the first one's boxes.
-OTHER_MODEL = "detr"
 WIDTH, HEIGHT = 200, 100
 
 IMAGE_FILE = f"{VIEW_ID}.png"
@@ -62,8 +58,6 @@ DETECTIONS: dict[str, tuple[list[int], float, str]] = {
     "rejected": ([110, 10, 140, 40], 0.73, "dog"),
     "pending": ([160, 10, 190, 40], 0.64, "person"),
 }
-# The boxes a person accepted: as they came, or by saving an edit of them.
-REVIEWED = ("accepted", "edited")
 
 # The person drags the box to edit a few pixels to the right.
 EDIT_SHIFT_PX = 5
@@ -84,7 +78,7 @@ SERVER_STAMPS = frozenset({"created_at", "updated_at"})
 
 
 class _Inference:
-    """The inference server, serving two detection models that each find `DETECTIONS` on the image."""
+    """The inference server, serving a detection model that finds `DETECTIONS` on the image."""
 
     def __init__(self, image: str) -> None:
         self.image = image
@@ -99,10 +93,7 @@ class _Inference:
         return None
 
     def list_models(self) -> list[Any]:
-        return [
-            SimpleNamespace(name=name, model_path=f"{name}.pt", capability=DETECTION_CAPABILITY)
-            for name in (MODEL, OTHER_MODEL)
-        ]
+        return [SimpleNamespace(name=MODEL, model_path=f"{MODEL}.pt", capability=DETECTION_CAPABILITY)]
 
     def detection(self, request: Any, **_kwargs: Any) -> Any:
         # The answer is keyed by the image's path as the inference sees it. A path the worker
@@ -167,13 +158,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
     )
 
 
-def _run_detection(
-    deployment: _Deployment,
-    job_id: str,
-    params: dict[str, Any] | None = None,
-    library: Path | None = None,
-    dataset_id: str = DATASET_ID,
-) -> Any:
+def _run_detection(deployment: _Deployment, job_id: str) -> Any:
     """Run one detection job as the runner runs it, without the queue.
 
     Planning is the runner's own (`_plan_and_prepare`): the job split on the dataset reopened,
@@ -181,27 +166,19 @@ def _run_detection(
     processed and written through the runner's own reader and writer, which serve that reopened
     dataset from the cache.
 
-    Args:
-        deployment: The library, media and kind under test.
-        job_id: The job.
-        params: The job's parameters, `MODEL` alone by default.
-        library: Another library than the deployment's, for a dataset imported elsewhere.
-        dataset_id: The dataset the job runs on.
-
     Returns:
         The dataset instance the job wrote through.
     """
-    library, media, kind = library or deployment.library, deployment.media, deployment.kind
-    params = kind.validate_params(params or {"model": MODEL})
-    chunks = runner._plan_and_prepare(kind, library, dataset_id, media, job_id, params, threading.Event())
+    library, media, kind = deployment.library, deployment.media, deployment.kind
+    params = kind.validate_params({"model": MODEL})
+    chunks = runner._plan_and_prepare(kind, library, DATASET_ID, media, job_id, params, threading.Event())
     found = []
     for chunk in chunks:
-        result = kind.process(runner._reader_for(library, dataset_id, media), chunk.payload, params)
+        result = kind.process(runner._reader_for(library, DATASET_ID, media), chunk.payload, params)
         found += [len(medium["boxes"]) for medium in result["media"]]
-        writer = runner._writer_for(library, dataset_id, kind, job_id, params)
+        writer = runner._writer_for(library, DATASET_ID, kind, job_id, params)
         kind.write(writer, result, chunk.payload, params)
-    # Every run sees every object again, the reviewed ones included. What the writer then leaves
-    # alone, it leaves by its own decision.
+    # Every run finds every object again, the reviewed ones included.
     assert found == [len(DETECTIONS)], "the model did not find its boxes on the image"
     return writer.dataset
 
@@ -340,11 +317,10 @@ def reviewed(deployment: _Deployment) -> _Reviewed:
 
 
 class TestReviewThenRerun:
-    """A rerun of the model leaves alone what a person accepted."""
+    """What a person decided stays as it is, whatever runs after."""
 
     def test_the_review_lands_as_the_person_decided(self, reviewed: _Reviewed) -> None:
-        """The premise of the other tests. If the review changed nothing, a rerun of the same
-        detections would rewrite the same rows, and 'unchanged' would prove nothing."""
+        """The premise of the other tests: the review changed the rows, and they stay as it left them."""
         detected, after = reviewed.detected, reviewed.reviewed
 
         assert {role: box.row.review_status for role, box in detected.items()} == dict.fromkeys(DETECTIONS, "pending")
@@ -368,20 +344,33 @@ class TestReviewThenRerun:
         assert stored.get_data("bboxes", ids=[rejected.row.id]) == []
         assert stored.get_data("entities", ids=[rejected.entity.id]) == []
 
-    def test_a_rerun_leaves_the_reviewed_boxes_as_they_were(
+    def test_a_later_job_adds_its_boxes_beside_and_changes_none(
         self, deployment: _Deployment, reviewed: _Reviewed
     ) -> None:
-        """Accepted boxes, edited or not, keep their identifier, status, geometry, provenance,
-        score and entity."""
+        """Every box the first job left, pending ones included, keeps its identifier, status, geometry,
+        provenance, score and entity. The second job's are there to compare them with."""
         rerun_dataset = _run_detection(deployment, "job-2")
 
         assert rerun_dataset is not reviewed.application_dataset, "the rerun wrote through the review's instance"
         assert rerun_dataset is not reviewed.first_job_dataset, "the rerun read an instance opened before the review"
         after = {box.row.id: box for box in _stored_boxes(deployment.library)}
-        for role in REVIEWED:
-            box = reviewed.reviewed[role]
-            assert box.row.id in after, f"the {role} box is gone"
-            assert after[box.row.id].content() == box.content(), role
+        for role, box in reviewed.reviewed.items():
+            assert after.pop(box.row.id).content() == box.content(), role
+        assert sorted((box.label, box.row.review_status) for box in after.values()) == sorted(
+            (name, "pending") for _, _, name in DETECTIONS.values()
+        )
+
+    def test_the_same_job_run_again_changes_and_doubles_none(
+        self, deployment: _Deployment, reviewed: _Reviewed
+    ) -> None:
+        """A chunk whose worker died after it wrote is run again, and so is a job a person retries."""
+        _run_detection(deployment, "job-1")
+
+        after = {box.row.id: box for box in _stored_boxes(deployment.library)}
+        for role, box in reviewed.reviewed.items():
+            assert after.pop(box.row.id).content() == box.content(), role
+        # The box a person rejected left no trace: it is all that could come again.
+        assert set(after) <= {reviewed.detected["rejected"].row.id}
 
 
 class TestAcceptedConsequenceOfARejectBeingADelete:
@@ -389,7 +378,7 @@ class TestAcceptedConsequenceOfARejectBeingADelete:
     keeps the model from proposing it again. Checked here so that changing it is a decision, not an
     accident."""
 
-    def test_a_rerun_proposes_the_rejected_box_again(self, deployment: _Deployment, reviewed: _Reviewed) -> None:
+    def test_a_later_job_proposes_the_rejected_box_again(self, deployment: _Deployment, reviewed: _Reviewed) -> None:
         """The model finds the rejected object again, at the same place and with the same class,
         and proposes it: pending, for the reviewer to reject again."""
         rejected = reviewed.detected["rejected"]
@@ -407,9 +396,9 @@ class TestAcceptedConsequenceOfARejectBeingADelete:
 class TestEditsOutsideTheBox:
     """What a person changes about a detection without touching its box is an edit all the same."""
 
-    def test_a_class_fixed_on_the_object_survives_a_rerun(self, deployment: _Deployment) -> None:
-        """The legacy interface fixes a class by editing the object the box names. The box stayed
-        pending, so the next run wrote the model's class back over the person's."""
+    @pytest.mark.parametrize("job_id", ["job-1", "job-2"], ids=["the same job run again", "a later job"])
+    def test_a_class_fixed_on_the_object_stays(self, deployment: _Deployment, job_id: str) -> None:
+        """The legacy interface fixes a class by editing the object the box names."""
         _run_detection(deployment, "job-1")
         (box,) = [box for box in _stored_boxes(deployment.library) if box.label == DETECTIONS["pending"][2]]
         application = _open_as_the_application(deployment.library)
@@ -418,56 +407,16 @@ class TestEditsOutsideTheBox:
 
         (relabelled,) = [found for found in _stored_boxes(deployment.library) if found.row.id == box.row.id]
         assert (relabelled.label, relabelled.row.review_status) == (REASSIGNED_CLASS, "accepted")
-        _run_detection(deployment, "job-2")
+        _run_detection(deployment, job_id)
         after = {found.row.id: found for found in _stored_boxes(deployment.library)}
         assert after[box.row.id].content() == relabelled.content()
 
-
-class TestAReimportedDetection:
-    """A JSONL export does not carry the review status: a model's box comes back without one."""
-
-    def test_replacing_the_previous_boxes_clears_the_reimported_ones(
-        self, deployment: _Deployment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Nobody reviewed them, as the application reads them. `replace_previous` left them, and
-        the record held the first model's boxes and the second one's at the same places."""
+    def test_an_object_a_person_replaced_is_not_brought_back(self, deployment: _Deployment) -> None:
+        """A person says the model's car is a truck, through the interface's reassignment: the box names
+        a new object, and the model's, which nothing names any more, is deleted with that save. The chunk
+        run again finds its box there, and leaves its object deleted."""
         _run_detection(deployment, "job-1")
-        exported = export_dataset(Dataset(deployment.library / DATASET_ID), tmp_path / "exported", media="uris")
-        spec = ImportSpec.from_yaml(exported / "dataset.yaml")
-        # The image's absolute path, as the worker resolves it, rather than one under a server.
-        spec.media.uri_prefix = "/"
-        imported = import_dataset(exported, tmp_path / "data", spec, importer=PixanoJsonlImporter()).dataset_path
-        reimported = Dataset(imported)
-        assert {(box.source_type, box.review_status) for box in reimported.get_data("bboxes", limit=None)} == {
-            ("model", "")
-        }
-        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
-
-        _run_detection(
-            deployment,
-            "job-2",
-            {"model": OTHER_MODEL, "replace_previous": True},
-            library=imported.parent,
-            dataset_id=reimported.info.id,
-        )
-
-        boxes = Dataset(imported).get_data("bboxes", limit=None)
-        assert len(boxes) == len(DETECTIONS)
-        assert all(OTHER_MODEL in box.source_metadata and box.review_status == "pending" for box in boxes)
-
-
-class TestKnownConsequenceOfSameClassProtection:
-    """Behaviour kept on purpose. It is checked here so that changing it is
-    a decision, not an accident."""
-
-    def test_a_box_given_another_class_gets_a_new_proposal_of_the_models_class(self, deployment: _Deployment) -> None:
-        """A person says the model's car is a truck, through the interface's reassignment. A
-        person's box protects only against detections of its own class, so on the next run the
-        model proposes its car again, pending, at the same place. The truck stays as the person
-        left it, and the reviewer has to reject the car again."""
-        car_class = DETECTIONS["accepted"][2]
-        _run_detection(deployment, "job-1")
-        (car,) = [box for box in _stored_boxes(deployment.library) if box.label == car_class]
+        (car,) = [box for box in _stored_boxes(deployment.library) if box.label == DETECTIONS["accepted"][2]]
         application = _open_as_the_application(deployment.library)
         field = _label_field(application)
         # What the interface queues for a reassignment to a new entity: the entity's create
@@ -475,17 +424,10 @@ class TestKnownConsequenceOfSameClassProtection:
         new_entity = {"id": REASSIGNED_ENTITY_ID, "record_id": RECORD_ID, "parent_id": "", field: REASSIGNED_CLASS}
         BaseService(application, ENTITY_RESOURCE).create(EntityCreate.model_validate(new_entity).model_dump())
         _save_box_edit(application, car.row.id, _web_box_update(car.row, car.row.coords, REASSIGNED_ENTITY_ID))
+        assert Dataset(application.path).get_data("entities", ids=[car.entity.id]) == []
+
+        _run_detection(deployment, "job-1")
+
         (truck,) = [box for box in _stored_boxes(deployment.library) if box.row.id == car.row.id]
         assert (truck.label, truck.row.review_status) == (REASSIGNED_CLASS, "accepted")
-
-        _run_detection(deployment, "job-2")
-
-        at_its_place = [box for box in _stored_boxes(deployment.library) if box.row.coords == car.row.coords]
-        assert [box.content() for box in at_its_place if box.row.id == truck.row.id] == [truck.content()]
-        # Known behaviour: the model's car comes back next to the person's truck, as a new
-        # pending proposal, because a person's box only covers detections of its own class.
-        assert [
-            (box.label, box.row.review_status, box.row.source_type)
-            for box in at_its_place
-            if box.row.id != truck.row.id
-        ] == [(car_class, "pending", "model")]
+        assert Dataset(application.path).get_data("entities", ids=[car.entity.id]) == []

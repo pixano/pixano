@@ -5,7 +5,7 @@
 # =====================================
 
 """A detection, then a segmentation of its boxes, on a dataset that had no masks; a person
-reviews; both run again, and the review stands.
+reviews; both run again, and add their proposals beside what the person decided.
 
 Each side runs its own code. The jobs run as the worker's runner composes them, without the
 queue: planned on the dataset reopened for the job, then prepared, then each chunk processed and
@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
+from conftest import rows_of
 from PIL import Image as PILImage
 from pixano_inference.client import SyncPixanoInferenceClient
 from pixano_inference.schemas import NDArrayFloat
@@ -33,7 +34,7 @@ from pixano_worker.kinds import DetectionKind, JobKind, SegmentationKind
 from pixano_worker.media import MediaResolver
 from pycocotools import mask as mask_api
 
-from pixano.api.models import BBoxUpdate, EntityCreate, EntityUpdate, MaskUpdate
+from pixano.api.models import EntityUpdate, MaskUpdate
 from pixano.api.resources import BBOX_RESOURCE, ENTITY_RESOURCE, MASK_RESOURCE
 from pixano.api.service import BaseService
 from pixano.datasets import Dataset
@@ -77,14 +78,11 @@ INSET_PX = {TINY: 0, SMALL: 1}
 MOVE_PX = 4
 # The class a person gives an object instead of the detector's.
 NEW_CLASS = "truck"
-NEW_ENTITY_ID = "e-truck"
 
 # The annotation interface (ui/apps/web) sends an Accept as the status alone, or riding on the edit,
 # and a Reject as the row's delete with `prune_orphan_entity` (payloadBuilders.ts). It sends an edit
-# as the whole row, with its own provenance (maskPayloadBuilder.ts, `buildMaskUpdate`;
-# bboxPayloadBuilder.ts, `buildBBoxUpdate`).
+# as the whole row, with its own provenance (maskPayloadBuilder.ts, `buildMaskUpdate`).
 WEB_SOURCE = {"source_type": "other", "source_name": "Pixano", "source_metadata": "{}"}
-WEB_CONFIDENCE = 1
 
 # The server stamps these on every write. They say when a row was written, not what it holds.
 SERVER_STAMPS = frozenset({"created_at", "updated_at"})
@@ -262,13 +260,13 @@ def _run(deployment: _Deployment, kind: JobKind, job_id: str, **params: Any) -> 
     return outcomes
 
 
-def _detect(deployment: _Deployment, job_id: str, **params: Any) -> None:
-    (outcome,) = _run(deployment, deployment.detection, job_id, model=DETECTOR, **params)
+def _detect(deployment: _Deployment, job_id: str) -> None:
+    (outcome,) = _run(deployment, deployment.detection, job_id, model=DETECTOR)
     assert outcome.produced == 1, "the detector did not answer for the image"
 
 
-def _segment(deployment: _Deployment, job_id: str, model: str, **params: Any) -> Any:
-    (outcome,) = _run(deployment, deployment.segmentation, job_id, model=model, **params)
+def _segment(deployment: _Deployment, job_id: str, model: str) -> Any:
+    (outcome,) = _run(deployment, deployment.segmentation, job_id, model=model)
     return outcome
 
 
@@ -295,11 +293,6 @@ def _model_of(row: Any) -> str:
     return str(json.loads(row.source_metadata).get("model") or "")
 
 
-def _content(row: Any) -> dict[str, Any]:
-    """Everything a row holds, apart from when it was written."""
-    return row.model_dump(exclude=SERVER_STAMPS)
-
-
 def _objects(deployment: _Deployment) -> dict[str, _Object]:
     """Every object of the dataset with its boxes and masks, read through a newly opened instance."""
     dataset = Dataset(deployment.path)
@@ -319,29 +312,17 @@ def _objects(deployment: _Deployment) -> dict[str, _Object]:
     }
 
 
-def _all_masks(deployment: _Deployment) -> list[dict[str, Any]]:
-    """Everything every mask of the dataset holds, by identifier."""
-    masks = [_content(mask) for found in _objects(deployment).values() for mask in found.masks]
-    return sorted(masks, key=lambda mask: mask["id"])
-
-
 def _corners(box: BBox) -> list[int]:
     """A stored box, normalised top-left and size, as the detector's pixel corners."""
     x, y, w, h = box.coords
     return [round(x * WIDTH), round(y * HEIGHT), round((x + w) * WIDTH), round((y + h) * HEIGHT)]
 
 
-def _at(objects: dict[str, _Object], role: str) -> list[_Object]:
-    """The objects whose box is where the detector finds the object of this role."""
-    corners = DETECTIONS[role][0]
-    return [found for found in objects.values() if any(_corners(box) == corners for box in found.boxes)]
-
-
 def _by_role(objects: dict[str, _Object]) -> dict[str, _Object]:
     """The first detection's objects, each under the name of what the person does with it."""
     found = {}
-    for role in DETECTIONS:
-        there = _at(objects, role)
+    for role, (corners, _, _) in DETECTIONS.items():
+        there = [found for found in objects.values() if any(_corners(box) == corners for box in found.boxes)]
         assert len(there) == 1, f"{len(there)} object(s) where the detector finds the one to be {role}"
         found[role] = there[0]
     return found
@@ -371,41 +352,17 @@ def _reject(dataset: Dataset, resource: Any, row_id: str) -> None:
     BaseService(dataset, resource).delete(row_id, prune_orphan_entity=True)
 
 
-def _web_mask_update(mask: CompressedRLE, counts: str, entity_id: str | None = None) -> dict[str, Any]:
-    """The body `buildMaskUpdate` builds for a mask moved or given another object."""
+def _web_mask_update(mask: CompressedRLE, counts: str) -> dict[str, Any]:
+    """The body `buildMaskUpdate` builds for a mask moved."""
     return {
         "id": mask.id,
         "record_id": mask.record_id,
-        "entity_id": entity_id or mask.entity_id,
+        "entity_id": mask.entity_id,
         "view_id": mask.view_id,
         "size": list(mask.size),
         "counts": counts,
         **WEB_SOURCE,
     }
-
-
-def _web_box_update(box: BBox, entity_id: str) -> dict[str, Any]:
-    """The body `buildBBoxUpdate` builds for a box given another object."""
-    return {
-        "id": box.id,
-        "record_id": box.record_id,
-        "entity_id": entity_id,
-        "view_id": box.view_id,
-        "coords": box.coords,
-        "format": "xywh",
-        "is_normalized": True,
-        "confidence": WEB_CONFIDENCE,
-        **WEB_SOURCE,
-    }
-
-
-def _create_entity(dataset: Dataset, label: str) -> None:
-    """What the new interface queues before reassigning an annotation to a new object
-    (buildPayloads.ts, `buildEntityCreateMutation`)."""
-    assert dataset.info.entity is not None
-    field = label_field_of(dataset.info.entity)
-    body = {"id": NEW_ENTITY_ID, "record_id": RECORD_ID, "parent_id": "", field: label}
-    BaseService(dataset, ENTITY_RESOURCE).create(EntityCreate.model_validate(body).model_dump())
 
 
 def _moved(mask: CompressedRLE) -> str:
@@ -462,19 +419,16 @@ class TestDetectionThenSegmentation:
         assert sorted(sent["boxes"]) == sorted(corners for corners, _, _ in DETECTIONS.values())
         assert (sent["multimaskOutput"], sent["numMultimaskOutputs"], sent["resetPredictor"]) == (False, 1, True)
 
-    def test_a_rerun_doubles_nothing(self, deployment: _Deployment) -> None:
+    def test_jobs_run_again_double_nothing(self, deployment: _Deployment) -> None:
+        """As after a worker that died once it had written, or on a person's retry."""
         _detect(deployment, "detect-1")
         _segment(deployment, "segment-1", TINY)
-        first = _all_masks(deployment)
+        first = rows_of(deployment.path)
 
-        _segment(deployment, "segment-2", TINY)
+        _detect(deployment, "detect-1")
+        _segment(deployment, "segment-1", TINY)
 
-        rerun = _all_masks(deployment)
-        assert [mask["id"] for mask in rerun] == [mask["id"] for mask in first]
-        # The same rows, but for the job that wrote them.
-        assert [{**mask, "source_metadata": None} for mask in rerun] == [
-            {**mask, "source_metadata": None} for mask in first
-        ]
+        assert rows_of(deployment.path) == first
 
     def test_a_second_model_adds_one_mask_per_object(self, deployment: _Deployment) -> None:
         _detect(deployment, "detect-1")
@@ -494,6 +448,11 @@ class _Reviewed:
     detected: dict[str, _Object]
     reviewed: dict[str, _Object]
     moved_counts: str
+
+    @property
+    def entity_ids(self) -> set[str]:
+        """The objects of the first detection."""
+        return {found.entity.id for found in self.detected.values()}
 
 
 @pytest.fixture
@@ -540,26 +499,11 @@ def reviewed(deployment: _Deployment) -> _Reviewed:
     )
 
 
-def _snapshot(found: _Object) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Everything an object, its boxes and its masks hold."""
-    return (
-        _content(found.entity),
-        sorted((_content(box) for box in found.boxes), key=lambda row: row["id"]),
-        sorted((_content(mask) for mask in found.masks), key=lambda row: row["id"]),
-    )
-
-
-# The objects the review leaves holding a person's work: whole, they must come out of every rerun as
-# they went in. A rejected mask is deleted: it holds nothing.
-HELD = ("mask accepted", "mask moved", "class changed")
-
-
 class TestReviewThenRerun:
-    """What a person decided survives every model running again, masks included."""
+    """What a person decided, and what they left to decide, survives every model running again."""
 
     def test_the_review_lands_as_the_person_decided(self, reviewed: _Reviewed) -> None:
-        """The premise of the other tests: if the review changed nothing, a rerun of the same
-        answers would rewrite the same rows, and 'unchanged' would prove nothing."""
+        """The premise of the last test: the review changed the rows, and they stay as it left them."""
         after = reviewed.reviewed
 
         def statuses(role: str) -> tuple[list[str], list[str], list[str]]:
@@ -584,262 +528,36 @@ class TestReviewThenRerun:
     def test_a_class_changed_on_the_object_accepts_its_box_and_every_mask(self, reviewed: _Reviewed) -> None:
         """Accepted side effect of a mask naming its box's object: the person said what
         the object is, and every pending model annotation of it is accepted — the masks too,
-        although nobody looked at their outline. They leave the queue, and a rerun keeps them."""
+        although nobody looked at their outline. They leave the queue."""
         changed = reviewed.reviewed["class changed"]
 
         assert changed.label == NEW_CLASS
         assert [box.review_status for box in changed.boxes] == ["accepted"]
         assert sorted(mask.review_status for mask in changed.masks) == ["accepted", "accepted"]
 
-    def test_rerunning_both_models_leaves_the_review_alone(self, deployment: _Deployment, reviewed: _Reviewed) -> None:
-        """An object a person outlined gets no new mask from either model — and loses the other
-        model's pending one; an object whose mask was rejected is outlined again; an object whose
-        box was rejected loses its pending masks; the object nobody touched keeps one mask per
-        model, pending."""
-        before = {role: _snapshot(reviewed.reviewed[role]) for role in HELD}
-
-        _segment(deployment, "segment-3", TINY)
-        _segment(deployment, "segment-4", SMALL)
-
-        after = {role: _objects(deployment)[found.entity.id] for role, found in reviewed.reviewed.items()}
-        for role in ("mask accepted", "mask moved"):
-            assert [_content(mask) for mask in after[role].masks] == [
-                _content(mask) for mask in reviewed.reviewed[role].masks_by(TINY)
-            ], role
-            assert _snapshot(after[role])[:2] == before[role][:2], role
-        assert _snapshot(after["class changed"]) == before["class changed"]
-        # Accepted consequence of a reject being a delete: the rejected mask left no trace, so the
-        # tiny model outlines the object again, pending.
-        rejected_mask = reviewed.reviewed["mask rejected"]
-        assert _snapshot(after["mask rejected"])[:2] == _snapshot(rejected_mask)[:2]
-        assert sorted((_model_of(mask), mask.review_status) for mask in after["mask rejected"].masks) == [
-            (SMALL, "pending"),
-            (TINY, "pending"),
-        ]
-        # Known defect (backend-processing §18): no box prompts the object whose box was rejected,
-        # so its pending masks go, and the object stays, named by nothing, until a rerun of the
-        # detection model that proposed the box sweeps it.
-        assert (after["box rejected"].boxes, after["box rejected"].masks) == ([], [])
-        assert sorted((_model_of(mask), mask.review_status) for mask in after["untouched"].masks) == [
-            (SMALL, "pending"),
-            (TINY, "pending"),
-        ]
-
-    def test_rerunning_the_detection_too_rewrites_only_what_nobody_reviewed(
+    def test_every_model_run_again_adds_beside_and_changes_nothing(
         self, deployment: _Deployment, reviewed: _Reviewed
     ) -> None:
-        """An object a person outlined keeps its box, and the detector does not
-        propose it again beside it; the objects nobody accepted anything of are rewritten, and
-        their pending masks go with them; the box a person rejected is proposed again. Then a
-        segmentation gives the rewritten objects their masks again."""
+        """A segmentation outlines again every object that still has a box, those a person outlined
+        included; a detection proposes every object again, on objects of its own."""
+        before = rows_of(deployment.path)
+
         _segment(deployment, "segment-3", TINY)
-        _segment(deployment, "segment-4", SMALL)
-        before = {role: _snapshot(_objects(deployment)[reviewed.reviewed[role].entity.id]) for role in HELD}
-
         _detect(deployment, "detect-2")
 
+        assert before < rows_of(deployment.path)
         objects = _objects(deployment)
-        for role in HELD:
-            assert _snapshot(objects[reviewed.reviewed[role].entity.id]) == before[role], role
-        # One object, one box, where the person outlined it.
-        for role in ("mask accepted", "mask moved"):
-            assert [found.entity.id for found in _at(objects, role)] == [reviewed.reviewed[role].entity.id], role
-        # Where nobody accepted anything, the detector's box again, pending, with no mask: the
-        # object whose mask was rejected, and the box a person rejected, which left no trace.
-        for role in ("mask rejected", "box rejected", "untouched"):
-            assert [
-                (found.label, [box.review_status for box in found.boxes], found.masks) for found in _at(objects, role)
-            ] == [(DETECTIONS[role][2], ["pending"], [])], role
-        # The detection swept the object the rejected box had left named by nothing.
-        assert all(found.boxes or found.masks for found in objects.values())
-        # Every mask left is one a person accepted: the pending ones went with the objects the
-        # detection rewrote.
-        assert {mask.review_status for found in objects.values() for mask in found.masks} == {"accepted"}
-        # Known consequence of protecting by class (pinned for boxes in
-        # test_review_then_rerun.py): the detector's class for the object a person renamed comes
-        # back, pending, beside it.
-        renamed = reviewed.reviewed["class changed"].entity.id
-        assert sorted((found.label, found.boxes[0].review_status) for found in _at(objects, "class changed")) == [
-            (DETECTIONS["class changed"][2], "pending"),
-            (NEW_CLASS, "accepted"),
-        ]
-        assert renamed in {found.entity.id for found in _at(objects, "class changed")}
-
-        _segment(deployment, "segment-5", TINY)
-
-        objects = _objects(deployment)
-        pending = sorted(
-            (found.label, _model_of(mask))
-            for found in objects.values()
-            for mask in found.masks
-            if mask.review_status == "pending"
+        first = {role: objects[found.entity.id] for role, found in reviewed.reviewed.items()}
+        # No box prompts the object whose box was rejected: it keeps the masks it had.
+        assert {role: sorted(_model_of(mask) for mask in found.masks) for role, found in first.items()} == {
+            "mask accepted": [SMALL, TINY, TINY],
+            "mask moved": [SMALL, TINY, TINY],
+            "mask rejected": [SMALL, TINY],
+            "class changed": [SMALL, TINY, TINY],
+            "box rejected": [SMALL, TINY],
+            "untouched": [SMALL, TINY, TINY],
+        }
+        proposed_again = [found for entity_id, found in objects.items() if entity_id not in reviewed.entity_ids]
+        assert sorted((found.label, found.boxes[0].review_status, found.masks) for found in proposed_again) == sorted(
+            (name, "pending", []) for _, _, name in DETECTIONS.values()
         )
-        assert pending == sorted(
-            (DETECTIONS[role][2], TINY) for role in ("mask rejected", "class changed", "box rejected", "untouched")
-        )
-        for role in HELD:
-            assert _snapshot(objects[reviewed.reviewed[role].entity.id]) == before[role], role
-
-
-class TestReplacingThePrevious:
-    def test_replacing_the_previous_boxes_takes_their_pending_masks_and_spares_a_persons(
-        self, deployment: _Deployment
-    ) -> None:
-        """A detection's `replace_previous` deletes its pending boxes and their objects: the pending
-        masks on them go first, so none is left naming an object that is gone. An object a person
-        outlined is spared, box, mask and all."""
-        _detect(deployment, "detect-1")
-        _segment(deployment, "segment-1", TINY)
-        accepted = _by_role(_objects(deployment))["mask accepted"]
-        _save(
-            _open_as_the_application(deployment),
-            MASK_RESOURCE,
-            MaskUpdate,
-            accepted.masks[0].id,
-            {"review_status": "accepted"},
-        )
-        kept = _snapshot(_objects(deployment)[accepted.entity.id])
-
-        _detect(deployment, "detect-2", replace_previous=True)
-
-        objects = _objects(deployment)
-        assert _snapshot(objects[accepted.entity.id]) == kept
-        assert len(objects) == len(DETECTIONS)
-        masks = [mask for found in objects.values() for mask in found.masks]
-        assert [mask.review_status for mask in masks] == ["accepted"]
-
-    def test_replacing_the_previous_masks_leaves_the_boxes_and_objects(self, deployment: _Deployment) -> None:
-        """A segmentation's `replace_previous` clears both models' pending masks before writing its
-        own; the detection's boxes and objects are not its to touch."""
-        _detect(deployment, "detect-1")
-        _segment(deployment, "segment-1", TINY)
-        _segment(deployment, "segment-2", SMALL)
-        boxes_and_objects = {entity_id: _snapshot(found)[:2] for entity_id, found in _objects(deployment).items()}
-
-        _segment(deployment, "segment-3", TINY, replace_previous=True)
-
-        objects = _objects(deployment)
-        assert {entity_id: _snapshot(found)[:2] for entity_id, found in objects.items()} == boxes_and_objects
-        assert sorted(_model_of(mask) for found in objects.values() for mask in found.masks) == [TINY] * len(
-            DETECTIONS
-        )
-
-
-class TestTheMasksOfAnObjectAPersonHolds:
-    """A model's pending masks go with their object only when a detection rewrites the object at
-    a rank no review froze, or sweeps it. On an object a person holds — its box accepted, or one of
-    its masks — they stay, whichever model wrote them. Nothing else pins it: in the review scenario
-    above, the segmentation reruns have removed those masks before the detection runs again."""
-
-    @staticmethod
-    def _segmented_by_both_models(deployment: _Deployment) -> dict[str, _Object]:
-        _detect(deployment, "detect-1")
-        _segment(deployment, "segment-1", TINY)
-        _segment(deployment, "segment-2", SMALL)
-        return _by_role(_objects(deployment))
-
-    @staticmethod
-    def _rewrote_the_untouched_object(deployment: _Deployment, untouched: _Object) -> bool:
-        """The premise: the rerun did take the pending masks of an object it rewrote."""
-        return _objects(deployment)[untouched.entity.id].masks == []
-
-    @pytest.mark.parametrize("replace_previous", [False, True])
-    def test_both_models_masks_stay_on_an_object_whose_box_a_person_accepted(
-        self, deployment: _Deployment, replace_previous: bool
-    ) -> None:
-        objects = self._segmented_by_both_models(deployment)
-        car = objects["mask accepted"]
-        _save(
-            _open_as_the_application(deployment),
-            BBOX_RESOURCE,
-            BBoxUpdate,
-            car.boxes[0].id,
-            {"review_status": "accepted"},
-        )
-        held = _objects(deployment)[car.entity.id]
-        assert [box.review_status for box in held.boxes] == ["accepted"]
-        assert sorted((_model_of(mask), mask.review_status) for mask in held.masks) == [
-            (SMALL, "pending"),
-            (TINY, "pending"),
-        ]
-
-        _detect(deployment, "detect-2", replace_previous=replace_previous)
-
-        assert _snapshot(_objects(deployment)[car.entity.id]) == _snapshot(held)
-        assert self._rewrote_the_untouched_object(deployment, objects["untouched"])
-
-    @pytest.mark.parametrize("replace_previous", [False, True])
-    def test_the_other_models_mask_stays_on_an_object_whose_mask_a_person_accepted(
-        self, deployment: _Deployment, replace_previous: bool
-    ) -> None:
-        objects = self._segmented_by_both_models(deployment)
-        car = objects["mask accepted"]
-        (tiny,) = car.masks_by(TINY)
-        _save(_open_as_the_application(deployment), MASK_RESOURCE, MaskUpdate, tiny.id, {"review_status": "accepted"})
-        held = _objects(deployment)[car.entity.id]
-        assert [mask.review_status for mask in held.masks_by(SMALL)] == ["pending"]
-
-        _detect(deployment, "detect-2", replace_previous=replace_previous)
-
-        assert _snapshot(_objects(deployment)[car.entity.id]) == _snapshot(held)
-        assert self._rewrote_the_untouched_object(deployment, objects["untouched"])
-
-
-class TestKnownConsequenceOfAReassignment:
-    """The new interface changes an object's class one annotation at a time: it creates the new
-    object, then points the annotation at it. With a box and a mask on one object, each gesture
-    leaves the other annotation on the old object. Behaviour kept on purpose, and checked here, so
-    that changing it is a decision, not an accident."""
-
-    def test_a_mask_given_another_object_gets_a_proposal_of_the_old_one_beside_it(
-        self, deployment: _Deployment
-    ) -> None:
-        """The box still names the detector's car; a person's mask protects only masks of its own
-        class, so the next segmentation outlines the car again, pending, at the same place."""
-        _detect(deployment, "detect-1")
-        _segment(deployment, "segment-1", TINY)
-        car = _by_role(_objects(deployment))["mask accepted"]
-        application = _open_as_the_application(deployment)
-        _create_entity(application, NEW_CLASS)
-        mask = car.masks[0]
-        _save(
-            application,
-            MASK_RESOURCE,
-            MaskUpdate,
-            mask.id,
-            _web_mask_update(mask, mask.counts.decode(), NEW_ENTITY_ID),
-        )
-
-        _segment(deployment, "segment-2", TINY)
-
-        objects = _objects(deployment)
-        # The person's mask, on the truck: accepted, kept.
-        assert [mask.review_status for mask in objects[NEW_ENTITY_ID].masks] == ["accepted"]
-        # The car's box, still pending, prompts again: a second mask at the same place.
-        assert [(mask.review_status, _bounds(mask)) for mask in objects[car.entity.id].masks] == [
-            ("pending", DETECTIONS["mask accepted"][0])
-        ]
-
-    def test_a_box_given_another_object_leaves_the_old_object_named_by_nothing(self, deployment: _Deployment) -> None:
-        """The mask still names the car, so the reassignment does not prune it. The next
-        segmentation outlines the box's new object instead, and the car is left at its frozen
-        rank, named by nothing; the detector proposes a car there again."""
-        _detect(deployment, "detect-1")
-        _segment(deployment, "segment-1", TINY)
-        car = _by_role(_objects(deployment))["mask accepted"]
-        application = _open_as_the_application(deployment)
-        _create_entity(application, NEW_CLASS)
-        _save(application, BBOX_RESOURCE, BBoxUpdate, car.boxes[0].id, _web_box_update(car.boxes[0], NEW_ENTITY_ID))
-        assert _objects(deployment)[car.entity.id].masks, "the reassignment pruned the object its mask names"
-
-        _segment(deployment, "segment-2", TINY)
-        _detect(deployment, "detect-2")
-
-        objects = _objects(deployment)
-        orphan = objects[car.entity.id]
-        assert (orphan.boxes, orphan.masks) == ([], [])
-        assert [mask.review_status for mask in objects[NEW_ENTITY_ID].masks] == ["pending"]
-        assert sorted((found.label, found.boxes[0].review_status) for found in _at(objects, "mask accepted")) == [
-            (DETECTIONS["mask accepted"][2], "pending"),
-            (NEW_CLASS, "accepted"),
-        ]
