@@ -33,72 +33,30 @@ When your change needs a design decision that no specification states, ask befor
 
 ## Running Pixano locally
 
-If you are looking to contribute to Pixano and develop new features, you will need to clone the Pixano repository and run it locally.
+To develop Pixano, run it from a clone of this repository. You need [uv](https://docs.astral.sh/uv/), Node.js 23 (the version CI uses) and pnpm 10.4.1 (the `packageManager` of `ui/package.json`).
 
-### Requirements
+- [README.md](./README.md#development-from-source) installs the dependencies, builds the interface and starts the server.
+- [AGENTS.md](./AGENTS.md#build-test-and-development-commands) has the other development commands: the frontend dev servers, the whole stack with Docker Compose, and the worker.
 
-#### Backend
+`pixano server run` serves the interface as it was last built. To see a frontend change as you make it, run the dev server of the app you work on, next to the server.
 
-You need [uv](https://docs.astral.sh/uv/) and a supported Python version. Install uv if you haven't already:
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-Then, inside the root `pixano/` directory, run this command to install all the Python dependencies:
+`pixano server run` does not reload the Python code. To restart the API on each change to it, run the app factory with uvicorn in place of `pixano server run`:
 
 ```bash
-uv sync
+DATA_DIR=./my_data uv run uvicorn pixano.api.main:create_app --factory --reload --port 7492
 ```
 
-This installs the project in editable mode so that your local changes are taken into account each time you run your environment.
-
-#### Frontend
-
-##### Dependencies
-
-You will need `node ~= 23.8` and `pnpm ~= 10.4.1`. Then, run this to install all the pnpm dependencies:
-
-```bash
-cd ui/
-pnpm i
-```
-
-##### Running the server and apps
-
-First, you will need to launch the backend server using this command:
-
-```bash
-LIBRARY_DIR=your_datasets_directory/ MEDIA_DIR=your_media_directiory/  uvicorn pixano.app:create_app --factory --reload
-```
-
-Then, in another terminal, you can launch the frontend apps using:
-
-```bash
-cd ui/
-pnpm --parallel run dev
-```
-
-This command should provide you with a `http://localhost` link you can open in your browser to access the Pixano app.
-
-Both the backend server and the frontend apps should refresh automatically when you make changes to the code.
+It serves the API only, with no page at `/`: open the app through the dev server of the legacy app, which sends its API calls to port 7492.
 
 ## Testing the code
 
-### Backend
+Add or update tests with the code you change:
 
-We test our backend code with Python's built-in `pytest` framework.
+- Backend tests are `test_*.py` files under `tests/`, run with pytest.
+- The worker, in `packages/pixano-worker/`, has its own test suite.
+- Frontend tests are Vitest files, `*.test.ts`, in `__tests__` folders next to the code.
 
-All our unit testing files are in the `tests/` folder, with a `test_` prefix.
-
-### Frontend
-
-Our frontend code is tested using Storybook, which you can launch with the following command:
-
-```bash
-cd ui/
-pnpm -r run storybook
-```
+Some tests need a live PostgreSQL, and the tests marked `e2e` need a live inference server. [AGENTS.md](./AGENTS.md#build-test-and-development-commands) gives the command for each suite, and how to set up a test database.
 
 ## Formatting and linting the code
 

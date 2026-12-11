@@ -25,9 +25,6 @@ coverage/
 CLAUDE.md
 .claude/
 
-# Docs
-site
-
 # Notebooks
 **/*.ipynb
 

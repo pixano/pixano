@@ -54,6 +54,7 @@ A job added to a workflow must also be added to the `needs` list of that workflo
 - New behavior comes with its tests in the same pull request.
 - A change that is not ready for users goes behind a feature flag.
 - When `main` is red, it is fixed or the offending commit is reverted the same day. Nothing else merges until it is green.
+- Published releases load files from `main`. PyPI shows each release's README as it was published, and its logo comes from `raw.githubusercontent.com/pixano/pixano/main/...`: `docs/assets/pixano_wide.png` for the releases from 0.3.1 to 0.8.0, `docs-astro/public/assets/pixano_wide.png` for the later ones. Moving or deleting either file breaks the logo on those PyPI pages, and a published description cannot be changed.
 
 ### Feature flags
 

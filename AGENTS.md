@@ -161,7 +161,7 @@ For release builds, just build the Python wheel:
 uv build
 ```
 
-`hatch_build.py` runs `pnpm install --frozen-lockfile` and then builds **both** frontends (legacy then web) as part of the wheel build, so there is no separate UI step. It is skipped for editable installs — build the app you need by hand there (`pnpm -C ui/apps/web run build`).
+`hatch_build.py` runs `pnpm install --frozen-lockfile` and then builds **both** frontends (legacy then web) as part of the wheel build, so there is no separate UI step. It is skipped for editable installs — build by hand there the app the server serves (`pnpm -C ui/apps/pixano run build`), and the new UI too (`pnpm -C ui/apps/web run build`) only if you turn on `ACTIVATE_UI_V1_0`.
 
 ## Coding Style & Naming Conventions
 

@@ -115,6 +115,74 @@ has another number (`id -u`), add `--user "$(id -u):$(id -g)"` to `docker run`. 
 
 Stop the container with `docker stop pixano` and start it again with `docker start pixano`.
 
+## Install from source
+
+Install from a copy of the repository to run the latest code, or to change it. You need
+[git](https://git-scm.com/), [uv](https://docs.astral.sh/uv/), [Node.js](https://nodejs.org/) 23
+and [pnpm](https://pnpm.io/) 10.4.1, the versions the project's CI uses.
+
+```bash
+git clone https://github.com/pixano/pixano.git
+cd pixano
+uv sync
+```
+
+`uv sync` installs Pixano and its dependencies in a virtual environment, `.venv`, in the
+repository. The install is editable: a change to the Python code applies the next time you
+start the server.
+
+An editable install does not build the interface. Build it yourself, once, and again after
+each change to its code in `ui/apps/pixano`:
+
+```bash
+pnpm -C ui install
+pnpm -C ui/apps/pixano run build
+```
+
+Without this step, the server starts but its home page answers `Internal Server Error`.
+
+Then run every `pixano` command through `uv run`:
+
+```bash
+uv run pixano init ./my_data
+uv run pixano server run ./my_data
+```
+
+To work on the code, read
+[CONTRIBUTING.md](https://github.com/pixano/pixano/blob/main/CONTRIBUTING.md) next.
+
+## Choose the address and port
+
+Started with `pixano server run`, as after an install with pip or from source, the server
+listens by default on address `127.0.0.1` and port `7492`. Only your own machine can open it.
+Two options of `pixano server run` change that:
+
+```bash
+pixano server run ./my_data --host 0.0.0.0 --port 8000
+```
+
+- `--host` is the address the server listens on. `0.0.0.0` lets the other machines of your
+  network reach it. Pixano has no login: anyone who can reach that address can read and change
+  your datasets.
+- `--port` is the port the server listens on. Open the app on that port, here
+  **http://127.0.0.1:8000**.
+
+The Docker image starts the server with `--host 0.0.0.0`, and the `-p 7492:7492` of the
+command above publishes its port on every address of your machine: the other machines of your
+network can reach it, and the warning above applies. To keep it to your own machine, publish the
+port with `-p 127.0.0.1:7492:7492` instead.
+
+## Explore the REST API
+
+The server documents its own REST API. While it runs, open:
+
+- **http://127.0.0.1:7492/docs** for an interactive page, where you can try each route;
+- **http://127.0.0.1:7492/redoc** for a reference to read.
+
+Both pages are generated from the code of the server you run, so they always match its version.
+Both load their scripts from `cdn.jsdelivr.net`, so they need access to the internet. Without it,
+the description they show is still at **http://127.0.0.1:7492/openapi.json**.
+
 <PrevNext
   prev={{ title: "Overview", href: "/getting_started/" }}
   next={{ title: "Quickstart", href: "/getting_started/quickstart/" }}
