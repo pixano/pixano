@@ -1,8 +1,11 @@
 # Writing a job kind
 
-**Status:** Frozen contract. Changing it means changing every kind, so change it deliberately.
-The contract is now [Writing a job kind](../../specs/architecture/jobs.md#writing-a-job-kind), in
-`specs/architecture/jobs.md`, which wins where this guide differs.
+**Status:** Superseded by [Writing a job kind](../../specs/architecture/jobs.md#writing-a-job-kind),
+in `specs/architecture/jobs.md`. This guide binds nobody any more
+([`specs/README.md`](../../specs/README.md#during-the-move)): it stays as notes. Until a spec PR
+updates that section, its step 5 and its list of what the writer offers still name
+`writer.replace`, `writer.drop_pending` and `writer.entities_with_a_persons_work`, which the worker
+no longer has. A kind writes with `writer.add` (§1, §2).
 **Audience:** anyone adding a processing to the backend — pre-annotation, statistics, indexing.
 
 A job kind is a plugin. It brings its parameters, knows how to split its work, how to process
