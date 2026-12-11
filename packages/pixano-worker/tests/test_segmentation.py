@@ -958,6 +958,75 @@ class TestTheBoxesLeftToSegment:
         assert (outcome.produced, [request.boxes for request in scene.inference.calls]) == (1, [[list(CAR_PX)]])
         assert [mask.entity_id for mask in _masks(scene)] == [truck]
 
+    @pytest.mark.parametrize("held", [False, True], ids=["between two images", "by a save that holds the dataset"])
+    def test_a_box_given_another_object_once_its_mask_is_written_gets_its_mask_from_a_later_job(
+        self,
+        scene: _Scene,
+        monkeypatch: pytest.MonkeyPatch,
+        writing: Callable[..., AbstractContextManager[threading.Event]],
+        held: bool,
+    ) -> None:
+        """The first image's mask is written, then a person gives its box a new object and deletes the old one,
+        before the second image's. The mask names nothing any more: the box is not listed (JOB-85). When the save
+        holds the dataset as the second image is written, the listing goes by what `add` had found, and lists the
+        box: the write, replayed once the save is over, finds the object deleted and takes the box off the list."""
+        monkeypatch.setattr(runner, "CHUNK_DATASET_BUSY_RETRY_S", 0.0)
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        _box(scene.as_a_person(), "b2", "v2", CAR_PX)
+        params = _params(scene)
+        (chunk,) = scene.plan(params)
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
+        writer = scene.writer(params)
+        add, saving, keys = JobWriter.add, ExitStack(), []
+
+        def a_person_saves_before_the_second_image(
+            writer: JobWriter, table: str, key: str, *args: Any, **kwargs: Any
+        ) -> list[str]:
+            keys.append(key)
+            if keys == ["v1", "v2"]:
+                person = scene.as_a_person()
+                _box(person, "b1", "v1", CAR_PX, "truck", entity_id="truck")
+                person.delete_data("entities", ["e-b1"])
+                if held:
+                    saving.enter_context(writing(scene.path))
+            elif len(keys) == 3:
+                saving.close()
+            return add(writer, table, key, *args, **kwargs)
+
+        with saving, monkeypatch.context() as patched:
+            patched.setattr(JobWriter, "add", a_person_saves_before_the_second_image)
+            runner._write_past_saves(lambda: scene.kind.write(writer, result, chunk.payload, params))
+        scene.history.record(writer)
+        assert keys == (["v1", "v2", "v1", "v2"] if held else ["v1", "v2"])
+        scene.inference.calls.clear()
+
+        (outcome,) = _run(scene, "job-2")
+
+        assert (outcome.produced, [request.boxes for request in scene.inference.calls]) == (1, [[list(CAR_PX)]])
+        assert sorted(mask.entity_id for mask in _masks(scene)) == ["e-b1", "e-b2", "truck"]
+
+    def test_a_box_whose_mask_came_back_empty_is_listed_whatever_became_of_its_object(self, scene: _Scene) -> None:
+        """It has no row to name its object: the model answered it. Given a new object, the old one deleted, before
+        the write, the box is not asked about again."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        empty = _rectangle([0, 0, 0, 0], WIDTH, HEIGHT)
+        scene.inference.answer = lambda _request, masks: [[empty] for _ in masks]
+        params = _params(scene)
+        (chunk,) = scene.plan(params)
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
+        person = scene.as_a_person()
+        _box(person, "b1", "v1", CAR_PX, "truck", entity_id="truck")
+        person.delete_data("entities", ["e-b1"])
+        writer = scene.writer(params)
+        scene.kind.write(writer, result, chunk.payload, params)
+        scene.history.record(writer)
+        scene.inference.answer = None
+        scene.inference.calls.clear()
+
+        (outcome,) = _run(scene, "job-2")
+
+        assert (outcome.skipped, scene.inference.calls, _masks(scene)) == (2, [], [])
+
     def test_an_image_refused_beside_those_an_earlier_job_processed_asks_whether_the_server_is_at_fault(
         self, scene: _Scene
     ) -> None:
@@ -1011,8 +1080,9 @@ class TestTheBoxesLeftToSegment:
         writing: Callable[..., AbstractContextManager[threading.Event]],
     ) -> None:
         """The masks of the second image cannot be written, and a person starts a save as they fail. The listing in
-        the `finally` of `write` takes no lock, which the save would refuse: the failure stays the chunk's, instead of
-        a busy dataset that hands the chunk back to fail again, and the first image's boxes are listed."""
+        the `finally` of `write`, refused the dataset's lock by the save, goes by what `add` found: the failure stays
+        the chunk's, instead of a busy dataset that hands the chunk back to fail again, and the first image's boxes
+        are listed."""
         monkeypatch.setattr(runner, "CHUNK_DATASET_BUSY_WAIT_S", 0.0)
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
         _box(scene.as_a_person(), "b2", "v2", CAR_PX)

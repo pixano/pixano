@@ -289,12 +289,16 @@ PostgreSQL. A kind never reaches it: it goes through its reader and its writer (
   after the rows: listed before them, a request would be skipped by every later job, though the
   dataset might hold no answer to it. Processed means produced or skipped, never quarantined: a
   quarantined key got no answer, and runs again. `entities` gives the object a request's rows name,
-  when it was there before the job: a segmentation's mask names its box's. A request whose rows
-  `add` left out, their object deleted meanwhile, is not listed (JOB-85). Listing reads nothing and
-  takes no lock. The writer keeps the list, and the engine records it when it finishes the chunk,
-  fails it or hands it back as transient. Detection and segmentation list in a `finally`, image by
-  image, so that a job submitted again does not ask again what they wrote before a later image
-  failed. Tracking lists only once every object of its video is written.
+  when it was there before the job. Only such a request is left out, when its object was deleted
+  meanwhile, before its rows were written or after (JOB-85): the listing reads whether the object
+  still exists under the dataset's lock, and goes by what `add` found under it when a person's save
+  holds the lock. A segmentation gives the object of each box whose mask it writes: a box whose
+  object was deleted during the job is asked about again, once it names another. Tracking gives
+  none: its request names the object it follows, and a later job could add nothing on that object
+  once it is deleted. The writer keeps the list, and the engine records it when it finishes the
+  chunk, fails it or hands it back as transient. Detection and segmentation list in a `finally`,
+  image by image, so that a job submitted again does not ask again what they wrote before a later
+  image failed. Tracking lists only once every object of its video is written.
 
 A kind that computes derived data, vectors or statistics, computes it again in every job: it
 neither asks nor lists.

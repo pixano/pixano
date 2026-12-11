@@ -1329,9 +1329,9 @@ class TestAJobSubmittedAgain:
         writing: Callable[..., AbstractContextManager[threading.Event]],
     ) -> None:
         """As for a detection, though a mask names the object of its box, which must still exist for its box to be
-        listed (JOB-85): `add` checked it under the dataset's lock, and the listing takes no lock, which the save
-        would refuse. The chunk is handed back with the first image's box recorded, and a job submitted before the
-        chunk runs again asks about the second image's box alone."""
+        listed (JOB-85): `add` checked it under the dataset's lock, and the listing, which the save refuses that lock
+        too, goes by what `add` found. The chunk is handed back with the first image's box recorded, and a job
+        submitted before the chunk runs again asks about the second image's box alone."""
         monkeypatch.setattr(runner, "CHUNK_DATASET_BUSY_WAIT_S", 0.0)
         add = JobWriter.add
         saving, saved = ExitStack(), threading.Event()

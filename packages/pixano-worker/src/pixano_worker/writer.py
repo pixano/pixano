@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 
+from pixano.datasets.utils.errors import DatasetBusyError
 from pixano.schemas import (
     DEFAULT_LABEL_FIELD,
     NOT_REVIEWED_STATUSES,
@@ -405,8 +406,10 @@ class JobWriter:
         # What the job's kind listed as processed, and the dataset it was listed in (`listed`).
         self._listed: dict[str, tuple[str, str]] = {}
         self._listed_in: DatasetKey | None = None
-        # The entities `add` found deleted since the job read them, and left the rows naming them out (JOB-85):
-        # the requests those rows answer are not listed (`record_processed`).
+        # The entity the rows answering a request name, as the kind gave it when it listed (`record_processed`).
+        self._named: dict[str, str] = {}
+        # The entities found deleted since the job read them, by `add`, which left out the rows naming them, or by a
+        # listing (JOB-85): the requests whose rows name one are not listed (`record_processed`).
         self._deleted_entities: set[str] = set()
 
     @property
@@ -540,29 +543,49 @@ class JobWriter:
         chunk, fails it or hands it back (`listed`, JOB-165). A request listed again — a write replayed after a
         person's save — is listed once.
 
-        A request whose rows name an entity the dataset no longer holds is left out: `add` left those rows out,
-        so the dataset holds no answer to it, and a later job asks it again (JOB-85). `add` found that entity
-        gone, under the dataset's own write lock, and the writer kept it: listing reads nothing and takes no lock.
-        In the `finally` of a kind's `write`, after a person's save refused the rows of a key, that lock, which
-        never waits, would refuse the listing too: the chunk would be handed back with none of the keys it wrote
-        before listed, or a failure of the write turned into a busy dataset.
+        A request whose rows name an entity deleted since the job read it is left out, and an earlier listing of it
+        is withdrawn: the dataset holds no answer to it, and a later job asks it again (JOB-85). Only a request
+        given in `entities` can be left out. Listing reads whether those entities still exist, as `add` reads it,
+        under the dataset's own write lock. In the `finally` of a kind's `write`, a person's save may hold that
+        lock, which never waits, after it refused the rows of a later key. The listing then goes by the entities
+        `add` found deleted under the lock: refused, it would hand the chunk back with none of the keys written
+        before listed, or turn a failure of the write into a busy dataset. The write, replayed once the save is
+        over, lists and reads again. A deletion by a save that holds the lock as the write ends counts as one made
+        after the chunk.
 
         Args:
             requests: For each request processed, by its digest (`JobKind.request_id`), the record it is about
                 and the key it was asked about. A key quarantined is not one: it got no answer, so it runs again.
             entities: The entity the rows answering a request name, for the requests whose rows name one that
-                was there before the job: a box's object, which a segmentation's mask names.
+                was there before the job: the object of a box whose mask a segmentation wrote.
         """
         if not requests:
             return
-        named = entities or {}
+        self._named.update(entities or {})
+        listed = {**self._listed, **requests}
+        self._find_deleted({self._named[request_id] for request_id in listed if request_id in self._named})
         # Taken here, in the kind's thread: the engine reads the list on its loop, which opens no dataset.
         self._listed_in = DatasetKey.of(self.dataset)
-        self._listed.update(
-            (request_id, (record_id, key))
-            for request_id, (record_id, key) in requests.items()
-            if named.get(request_id) not in self._deleted_entities
-        )
+        self._listed = {
+            request_id: where
+            for request_id, where in listed.items()
+            if self._named.get(request_id) not in self._deleted_entities
+        }
+
+    def _find_deleted(self, entity_ids: set[str]) -> None:
+        """Keep those of these entities the dataset no longer holds, read under its own write lock.
+
+        Unless another process holds that lock, which never waits — a person's save: the entities `add` found
+        deleted under it stand (`record_processed`).
+        """
+        unknown = entity_ids - self._deleted_entities
+        if not unknown:
+            return
+        try:
+            with self.dataset.write_lock():
+                self._deleted_entities |= unknown - self._held(ENTITY_TABLE, unknown)
+        except DatasetBusyError:
+            return
 
     @property
     def listed(self) -> Processed | None:

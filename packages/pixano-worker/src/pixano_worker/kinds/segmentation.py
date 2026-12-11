@@ -282,13 +282,15 @@ class SegmentationKind(JobKind[SegmentationParams]):
             "quarantined": quarantined,
             # Each box answered, by what was asked about it: its record, and the image it was asked about.
             "processed": {request_id: (view.record_id, view.id) for view in settled for request_id in left[view.id]},
-            # The object each box's mask names. One deleted meanwhile gets no mask (`JobWriter.add`), and its box is
-            # not listed: given another object, it is asked about again.
+            # The object each mask names, by the request of its box. A box whose object was deleted meanwhile, before
+            # its mask was written or after, is not listed (`JobWriter.record_processed`): given another object, it is
+            # asked about again. A box whose mask came back empty has no row, and is listed whatever became of its
+            # object: the model answered it.
             "entities": {
                 request_id: box.entity_id
-                for view in settled
-                for request_id, box in left[view.id].items()
-                if box is not None
+                for medium in media
+                for request_id, box in left[medium["view_id"]].items()
+                if box is not None and box.id in medium["masks"]
             },
             "phases_s": {"read": read_s, "inference": inference_s},
         }
@@ -320,8 +322,9 @@ class SegmentationKind(JobKind[SegmentationParams]):
                 written += len(writer.add(table, medium["view_id"], rows, ranks=list(medium["masks"])))
                 done += 1
         finally:
-            # Also when a later image fails the write: submitted again, the job asks nothing it wrote twice. Listing
-            # takes no lock, which a person's save would refuse: what was written is listed, and the failure stands.
+            # Also when a later image fails the write: submitted again, the job asks nothing it wrote twice. A person's
+            # save that refused the write does not refuse the listing: what was written is listed, and the failure
+            # stands.
             pending = {request_id for medium in result["media"][done:] for request_id in medium["requests"]}
             listed = {key: record for key, record in result["processed"].items() if key not in pending}
             writer.record_processed(listed, result["entities"])
