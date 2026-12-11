@@ -652,7 +652,8 @@ class TestTheRunsOfTheJobs:
     async def test_a_job_refused_at_planning_records_its_parameters_as_submitted(
         self, db: psycopg.Connection, adb: psycopg.AsyncConnection, kind: str, params: dict
     ) -> None:
-        registry = default_registry(demo_kinds=True)
+        registry = Registry()
+        registry.register(FakeKind())
         registry.register(self._PlansNothing())
         registry.declare(db, "worker-test")
         job = _submit(db, params, kind)
