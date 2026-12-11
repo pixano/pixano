@@ -11,7 +11,9 @@ list of what the writer offers name `writer.replace`, `writer.drop_pending` and
 calls `reader.has_table` from `plan` instead (§1). Its paragraph on geometry names how much
 two boxes or two masks overlap, for the filters that JOB-112 and JOB-113 remove. A kind
 writes with `writer.add` (§1, §2), which also makes the check that list gives `writer.read`:
-whether the entities a kind's rows name still exist.
+whether the entities a kind's rows name still exist. That section's steps 3 and 5 also say how a
+kind that writes annotations or entities skips what an earlier job processed, which §1, "What an
+earlier job processed", sums up.
 **Audience:** anyone adding a processing to the backend — pre-annotation, statistics, indexing.
 
 A job kind is a plugin. It brings its parameters, knows how to split its work, how to process
@@ -264,6 +266,38 @@ call, not around each writer call. That is what will let a dataset's writes be s
 workers one day without touching any kind — a writer role that runs each `write` under one lock
 per dataset (backend-processing §20). The runner waits five minutes at most for that lock
 (`CHUNK_WRITE_LOCK_WAIT_S`); past them, the chunk is handed back as after a transient failure.
+
+### What an earlier job processed
+
+A kind that writes annotations or entities does not ask its model again what an earlier job
+already asked it (JOB-161): the same model, asked the same thing about the same key, would only
+propose again what a person is already comparing. With another model, other parameters or another
+prompt, it runs. The engine keeps what each job processed in the history of the runs, in
+PostgreSQL. A kind never reaches it: it goes through its reader and its writer (JOB-165).
+
+- **`self.request_id(params, key, prompt)`** (`JobKind.request_id`) — the identifier of what the
+  kind asks its model about a key, the same in every job that asks it: a digest of the kind, the
+  parameters its provenance records (`provenance_params`, above), the model's name among them,
+  the key and the prompt. Detection gives no prompt: it asks about an image. Segmentation asks
+  about each box at its place, and tracking about an object from the annotation on its keyframe.
+- **`reader.processed(request_ids)`** — those of these requests an earlier job processed on the
+  dataset. Call it in `process`, before reading a medium, and count those as skipped. What the
+  same job recorded does not count: a chunk run again does its work again (JOB-82). The readers
+  given to `plan` and to `finalize` have no history (`NO_HISTORY`), and asking them raises.
+- **`writer.record_processed(requests, entities)`** — lists what the chunk processed: for each
+  request, by its identifier, the record it is about and its key. Call it at the end of `write`,
+  after the rows: listed before them, a request would be skipped by every later job, though the
+  dataset might hold no answer to it. Processed means produced or skipped, never quarantined: a
+  quarantined key got no answer, and runs again. `entities` gives the object a request's rows name,
+  when it was there before the job: a segmentation's mask names its box's. A request whose rows
+  `add` left out, their object deleted meanwhile, is not listed (JOB-85). Listing reads nothing and
+  takes no lock. The writer keeps the list, and the engine records it when it finishes the chunk,
+  fails it or hands it back as transient. Detection and segmentation list in a `finally`, image by
+  image, so that a job submitted again does not ask again what they wrote before a later image
+  failed. Tracking lists only once every object of its video is written.
+
+A kind that computes derived data, vectors or statistics, computes it again in every job: it
+neither asks nor lists.
 
 ### What the writer offers a kind that writes annotations or entities
 
