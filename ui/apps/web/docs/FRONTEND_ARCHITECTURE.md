@@ -129,9 +129,12 @@ Three ideas hold it together:
     of scores follows the labels it scores when a person changes them); the one
     decision (`review_status`) is `accepted`, and any other value but an echo or
     `pending` is answered 400; a person's row takes no status. Rejecting a
-    model's row is its delete. A person's edit of an entity — its class, say —
-    accepts the model's pending annotations that name it, whatever their kind.
-    One rule set, every kind — see `docs/specs/backend-processing.md` §19.
+    model's row is its delete. Today a person's edit of an entity — its class,
+    say — also accepts the model's pending annotations that name it, whatever
+    their kind. One rule set, every kind — see API-38 to API-44 of the REST API
+    spec (`API`) in the pixano repository's `specs/`. Whether an entity's edit
+    should accept the annotations that name it is not one of those rules: it is
+    one of that spec's open questions.
   - a `PUT` whose body names another row (an `id` other than the path's) is
     answered 400 before anything else, for every resource.
 - **`api/routers/review.py`** — `GET /datasets/{id}/review/next`: the next record
@@ -286,7 +289,7 @@ set rather than being display-only: hiding a widget compacts its neighbours and
 the grid stores the result, so an ungated toggle would write the very arrangement
 the lock exists to protect.
 
-See `docs/OPEN_QUESTIONS.md` for the limitations accepted in this first version.
+See [`OPEN_QUESTIONS.md`](./OPEN_QUESTIONS.md) for the limitations accepted in this first version.
 
 ### `WorkspaceSession` (`workspace/workspaceSession.svelte.ts`)
 The record-scoped truth, replaced on every load:
@@ -476,7 +479,7 @@ thrown away — a draft deleted after its create's answer was lost, a
 reassignment lost, then changed. `reset()` forgets them all, so a Discard also
 leaves in the dataset an entity whose create had left and that nothing names
 once the queue is emptied: keeping its delete queued would show one unsaved
-item right after Discard. `docs/OPEN_QUESTIONS.md` records the ways this limit
+item right after Discard. [`OPEN_QUESTIONS.md`](./OPEN_QUESTIONS.md) records the ways this limit
 could be lifted.
 
 A failed request goes back to the head of the queue, and `upsertUpdate`
@@ -1054,17 +1057,18 @@ save's error; the Review tab words its line from `outcome.saveFailed`.
 
 A model's annotation arrives `pending`, and `accepted` is where a person's review
 leaves it; a person's annotation carries no status (`ReviewStatus`,
-`src/pixano/schemas/annotations/entity_annotation.py`;
-`docs/specs/backend-processing.md` §19). A reviewer accepts it — as it is, or by
-saving an edit of it — or rejects it, which deletes it. Review happens **inside
-the workspace, record by record**: a Review tab in the right panel lists the open
-record's annotations and takes the decisions, and "Save & next" opens the next
-record holding annotations of a chosen status. The server owns the rules; the
-interface reads the status on every annotation it loads, shows it on the canvas
-and in the tab, and mirrors the rules only to offer the buttons that will work.
-Nothing in it is kind-specific: a kind is reviewable as soon as its seed loader
-builds through the shared envelope, and no kind name appears in the modules
-below.
+`src/pixano/schemas/annotations/entity_annotation.py`; DATA-14 of the data model
+spec (`DATA`), and API-38 to API-44, with API-45 to API-47 for the queue, of the
+REST API spec (`API`), both in the pixano repository's `specs/`). A reviewer
+accepts it — as it is, or by saving an edit of it — or rejects it, which deletes
+it. Review happens **inside the workspace, record by record**: a Review tab in
+the right panel lists the open record's annotations and takes the decisions, and
+"Save & next" opens the next record holding annotations of a chosen status. The
+server owns the rules; the interface reads the status on every annotation it
+loads, shows it on the canvas and in the tab, and mirrors the rules only to offer
+the buttons that will work. Nothing in it is kind-specific: a kind is reviewable
+as soon as its seed loader builds through the shared envelope, and no kind name
+appears in the modules below.
 
 **What is reviewable.** `isReviewable(a)`: persisted, `review.sourceType ===
 "model"`, and a known status. A model's row stored with no status — re-imported
