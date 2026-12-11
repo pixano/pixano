@@ -581,8 +581,9 @@ def _reader_for(
         fresh: Reopen the dataset bypassing the cache. Planning asks for it: it is a job's
             first look at its dataset, and a dataset recreated under the worker — reimported,
             its embeddings table dropped — was otherwise seen as it was at the previous
-            opening, until the worker restarted. The chunks, for their part, read what the
-            cache holds, opened again once another process changed the dataset.
+            opening, until the worker restarted. The chunks, for their part, read through the
+            dataset the cache holds, opened again once another process changed its description,
+            and whose tables it reads again once another process wrote rows (`Catalogue.current`).
         progress: The running chunk's progress, for a long chunk to report and to stop on a
             cancellation; none when planning.
     """
