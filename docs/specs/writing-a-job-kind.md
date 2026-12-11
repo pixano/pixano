@@ -247,8 +247,8 @@ part, asks for confirmation on any truthy value.
 ### `outcome(result, payload, task_count) -> Outcome`
 
 Optional. Says what each task of the chunk became: **produced**, **skipped** — the calculation
-does not apply, such as a record without an image for a kind that plans by record, which is
-not a failure —
+does not apply, such as a record without an image for a kind that plans by record, or an earlier
+job processed it ("What an earlier job processed", below), which is not a failure —
 or **quarantined**, one `QuarantinedItem` per failed item. The default is "every task
 produced", which is right for a kind that neither skips nor loses anything.
 
@@ -397,8 +397,9 @@ work — the job, the key, the rank (`derive_row_id`) — and adds only the rows
 the table does not hold yet. A replayed chunk gives its rows the identifiers they had, so it
 adds nothing twice, and never writes over a row a person reviewed between two attempts. Another
 job's rows, even of the same kind and model, take identifiers of their own, and are added
-beside. The write only inserts: no row is updated or deleted, whoever made it, and nothing the
-dataset holds keeps a result out (JOB-83 to JOB-85).
+beside, unless that job asks what an earlier one asked, and skips it (§1, "What an earlier job
+processed"). The write only inserts: no row is updated or deleted, whoever made it, and nothing
+the dataset holds keeps a result out (JOB-83 to JOB-85).
 
 Rows can come with the objects they name — a detected box and its entity, which shares the
 box's identifier (`add(..., entities=...)`). The entities are written first, since the rows
@@ -411,8 +412,8 @@ seen.
 
 **Choose the key carefully.** It should be the smallest thing the output is about — an image
 for detection and segmentation, a video and an entity for tracking. The identifiers of its rows
-derive from it: with one key per item, what an item gets does not depend on how the selection
-was split.
+derive from it, and whether a later job runs is decided on it (JOB-161): with one key per item,
+what an item gets does not depend on how the selection was split.
 
 **Choose the ranks carefully.** A rank tells a row from the others of its key, and must be the
 same when the chunk runs again, or a replay adds a row twice. By default it is a row's place
@@ -468,9 +469,10 @@ means for a kind:
   entity gets this without asking — and so does a kind that writes its rows on another kind's
   objects, whose pending rows a person's fix of the object accepts, though nobody looked at them
   (backend-processing §19).
-- **Nothing keeps a result out.** A later job that finds an object again writes it again,
-  pending, beside the row already there, whoever made that row: a kind compares no result with
-  the annotations and entities of the dataset, and leaves none out because of them (JOB-85). A
+- **Nothing keeps a result out.** A later job that runs — it asks what no earlier job asked
+  (§1, "What an earlier job processed") — and finds an object again writes it again, pending,
+  beside the row already there, whoever made that row: a kind compares no result with the
+  annotations and entities of the dataset, and leaves none out because of them (JOB-85). A
   person compares the proposals, and keeps the ones they want.
 - **A kind can annotate another kind's objects.** The segmentation kind writes each mask on
   the object of the box that prompted it, and no object of its own (`add` without `entities`);
