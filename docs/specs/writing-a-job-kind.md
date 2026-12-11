@@ -67,9 +67,9 @@ lists in `params_not_in_provenance` (a request timeout, a retry count) — and a
 items, such as the label kind's `record_ids`, which would copy every identifier into every row.
 
 A kind whose `source_type` is `model` also gets `review_status = "pending"` in its
-provenance: its rows arrive to be reviewed. A human's annotation, or a demonstration kind's,
-carries no status. A later run touches no row, pending or accepted: it adds its own beside
-them (§2).
+provenance: its rows arrive to be reviewed. A human's annotation, or the output of a kind that
+runs no model, carries no status. A later run touches no row, pending or accepted: it adds its
+own beside them (§2).
 
 ### `prepare(writer, params)` — optional
 
@@ -361,10 +361,9 @@ writes share one hold of the dataset's own write lock, so a deletion another pro
 seen.
 
 **Choose the key carefully.** It should be the smallest thing the output is about — an image
-for detection and segmentation, a video and an entity for tracking, a record for the `label`
-kind. The `label` kind uses one key per record, so the label a record gets does not depend on
-how the selection was split; the `fake` kind uses one key per chunk, which is simpler and
-adequate because nothing ever re-runs a fraction of it.
+for detection and segmentation, a video and an entity for tracking. The identifiers of its rows
+derive from it: with one key per item, what an item gets does not depend on how the selection
+was split.
 
 **Choose the ranks carefully.** A rank tells a row from the others of its key, and must be the
 same when the chunk runs again, or a replay adds a row twice. By default it is a row's place
