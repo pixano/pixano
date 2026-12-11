@@ -259,12 +259,12 @@ workers one day without touching any kind — a writer role that runs each `writ
 per dataset (backend-processing §20). The runner waits five minutes at most for that lock
 (`CHUNK_WRITE_LOCK_WAIT_S`); past them, the chunk is handed back as after a transient failure.
 
-### What the reader and the writer offer
+### What the writer offers a kind that writes annotations or entities
 
-A kind reaches the dataset through these two only. What a kind needs from the dataset and
-another may need too goes there, named and documented here, for every kind — never in a kind's
-private helpers, which another kind must not import. For a kind that writes annotations or
-entities, the writer offers:
+A kind reaches the dataset through the reader and the writer only. What a kind needs from the
+dataset and another may need too goes there, named and documented here, for every kind — never
+in a kind's private helpers, which another kind must not import. For a kind that writes
+annotations or entities, the writer offers:
 
 - **`writer.add(table, key, rows, entities, ranks)`** — the one way to write annotations and
   entities (§2). Each row's identifier is `derive_row_id(job_id, key, rank)`, and only the rows
@@ -288,6 +288,11 @@ entities, the writer offers:
 A kind reaches the dataset through these two only. What a kind needs from the dataset and
 another may need too goes there, named and documented here, for every kind — never in a kind's
 private helpers, which another kind must not import.
+
+This section names a few of their methods. The reader's and the writer's lists in
+[Writing a job kind](../../specs/architecture/jobs.md#writing-a-job-kind) name more, such as
+`reader.ids`, `reader.count`, `reader.rows`, `reader.media_tables`, `reader.resolve_media`,
+`reader.open_media` and `writer.write_media_embeddings`.
 
 - **`reader.read(table, where)`** — the rows of a table matching a filter, for `process`, which
   runs outside the write lock and has no writer: the boxes already on a chunk's images, say.
