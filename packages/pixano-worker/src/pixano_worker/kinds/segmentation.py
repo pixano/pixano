@@ -320,7 +320,8 @@ class SegmentationKind(JobKind[SegmentationParams]):
                 written += len(writer.add(table, medium["view_id"], rows, ranks=list(medium["masks"])))
                 done += 1
         finally:
-            # Also when a later image fails the write: submitted again, the job asks nothing it wrote twice.
+            # Also when a later image fails the write: submitted again, the job asks nothing it wrote twice. Listing
+            # takes no lock, which a person's save would refuse: what was written is listed, and the failure stands.
             pending = {request_id for medium in result["media"][done:] for request_id in medium["requests"]}
             listed = {key: record for key, record in result["processed"].items() if key not in pending}
             writer.record_processed(listed, result["entities"])

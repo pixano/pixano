@@ -405,6 +405,9 @@ class JobWriter:
         # What the job's kind listed as processed, and the dataset it was listed in (`listed`).
         self._listed: dict[str, tuple[str, str]] = {}
         self._listed_in: DatasetKey | None = None
+        # The entities `add` found deleted since the job read them, and left the rows naming them out (JOB-85):
+        # the requests those rows answer are not listed (`record_processed`).
+        self._deleted_entities: set[str] = set()
 
     @property
     def dataset(self) -> DatasetWriteTarget:
@@ -468,7 +471,8 @@ class JobWriter:
 
         One row is left out: one that would name an entity deleted since the job read it. The entities
         are read and the rows written under one hold of the dataset's own write lock, so that a deletion
-        another process saved is seen.
+        another process saved is seen. The writer keeps the entities it found deleted: the requests whose
+        rows name one are not listed as processed (`record_processed`).
 
         Args:
             table_name: The target table.
@@ -512,12 +516,13 @@ class JobWriter:
         return [row.id for row in added]
 
     def _naming_no_deleted_entity(self, rows: Sequence[Any]) -> list[Any]:
-        """These rows, without those that name an entity the dataset no longer holds."""
+        """These rows, but those that name an entity the dataset no longer holds: the writer keeps that entity."""
         # Not every row names one: a classification may be of its record alone.
         named = {row.entity_id for row in rows if getattr(row, "entity_id", "")}
         gone = named - self._held(ENTITY_TABLE, named)
         if gone:
             logger.info("job %s: nothing written on %d object(s) deleted meanwhile", self.job_id, len(gone))
+            self._deleted_entities |= gone
         return [row for row in rows if getattr(row, "entity_id", "") not in gone]
 
     def _held(self, table_name: str, ids: set[str]) -> set[str]:
@@ -536,10 +541,11 @@ class JobWriter:
         person's save — is listed once.
 
         A request whose rows name an entity the dataset no longer holds is left out: `add` left those rows out,
-        so the dataset holds no answer to it, and a later job asks it again (JOB-85). That is all listing reads,
-        as `add` reads it: under the dataset's own write lock, which a listing that names no entity does not
-        take — in the `finally` of a kind's `write`, a lock that never waits would refuse the chunk for a
-        person's save.
+        so the dataset holds no answer to it, and a later job asks it again (JOB-85). `add` found that entity
+        gone, under the dataset's own write lock, and the writer kept it: listing reads nothing and takes no lock.
+        In the `finally` of a kind's `write`, after a person's save refused the rows of a key, that lock, which
+        never waits, would refuse the listing too: the chunk would be handed back with none of the keys it wrote
+        before listed, or a failure of the write turned into a busy dataset.
 
         Args:
             requests: For each request processed, by its digest (`JobKind.request_id`), the record it is about
@@ -549,17 +555,13 @@ class JobWriter:
         """
         if not requests:
             return
-        named = {request_id: entity_id for request_id, entity_id in (entities or {}).items() if request_id in requests}
-        gone: set[str] = set()
-        if named:
-            with self.dataset.write_lock():
-                gone = set(named.values()) - self._held(ENTITY_TABLE, set(named.values()))
+        named = entities or {}
         # Taken here, in the kind's thread: the engine reads the list on its loop, which opens no dataset.
         self._listed_in = DatasetKey.of(self.dataset)
         self._listed.update(
             (request_id, (record_id, key))
             for request_id, (record_id, key) in requests.items()
-            if named.get(request_id) not in gone
+            if named.get(request_id) not in self._deleted_entities
         )
 
     @property

@@ -19,12 +19,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import psycopg
 import psycopg_pool
 import pytest
 from pixano_worker import history, queue, runner
 from pixano_worker.history import HISTORY_SCHEMA, DatasetKey
 from pixano_worker.kinds import Chunk, FakeKind, Outcome, Registry, TransientError, default_registry
+from pixano_worker.kinds.boxes import drawn
+from pixano_worker.kinds.segmentation import SEGMENTATION_CAPABILITY
 from pixano_worker.media import MediaResolver
 from pixano_worker.progress import JOB_CANCELLED, NOT_AWAITED, TAKEN_OVER, ChunkCancelled, ChunkProgress
 from pixano_worker.reader import NO_HISTORY
@@ -32,6 +35,7 @@ from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME, ensure_schema
 from pixano_worker.threads import TimeLimitExceeded, WorkerThreads
 from pixano_worker.writer import JobWriter, ModelIdentity
 from psycopg_pool import AsyncConnectionPool
+from pycocotools import mask as mask_api
 
 from pixano.api import jobs as app_jobs
 from pixano.datasets import Dataset, DatasetInfo
@@ -44,7 +48,7 @@ from pixano.datasets.utils.errors import (
     LibraryMissingError,
 )
 from pixano.db import Catalogue
-from pixano.schemas import Classification, Image, Record
+from pixano.schemas import BBox, Classification, Entity, Image, Record
 
 
 FAST = {"task_count": 200, "chunk_size": 20, "seconds_per_task": 0.0}
@@ -1079,6 +1083,76 @@ def _request(registry: Registry, view_id: str) -> str:
     return kind.request_id(kind.validate_params({"model": "yolo"}), view_id)
 
 
+class _Segmenter:
+    """An inference that outlines each box it is asked about with a mask filling it, and keeps the images it is asked
+    about.
+
+    Attributes:
+        images: Each image it was asked about, as the inference designates it, in order.
+    """
+
+    def __init__(self) -> None:
+        self.images: list[str] = []
+
+    def client(self, *_args: object, **_kwargs: object) -> "_Segmenter":
+        return self
+
+    def __enter__(self) -> "_Segmenter":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def list_models(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(name="sam", model_path="sam2.1-hiera-tiny", capability=SEGMENTATION_CAPABILITY)]
+
+    def segmentation(self, request: Any, **_kwargs: object) -> SimpleNamespace:
+        self.images.append(request.image)
+        masks = []
+        for left, top, right, bottom in request.boxes:
+            pixels = np.zeros((100, 100), dtype=np.uint8, order="F")
+            pixels[top:bottom, left:right] = 1
+            encoded = mask_api.encode(pixels)
+            masks.append([SimpleNamespace(size=list(encoded["size"]), counts=encoded["counts"])])
+        return SimpleNamespace(data=SimpleNamespace(masks=masks))
+
+
+@pytest.fixture
+def segmenter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Segmenter:
+    """Behind a dataset `ds` in the library of `tmp_path` of two images of 100 by 100 pixels, `v1` and `v2`, each on
+    a record of its own and holding a person's box, `b1` and `b2`, on an object of its own."""
+    monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+    info = DatasetInfo(id="ds", name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
+    dataset = create_dataset(tmp_path / "library" / "ds", info)
+    for n, name in ((1, "a"), (2, "b")):
+        image = Image(
+            id=f"v{n}", record_id=f"r{n}", logical_name="image", uri=f"/medias/{name}.png", width=100, height=100
+        )
+        dataset.add_records({"records": Record(id=f"r{n}"), "images": image})
+        dataset.add_data("entities", [Entity(id=f"e{n}", record_id=f"r{n}")])
+        box = BBox(
+            id=f"b{n}",
+            record_id=f"r{n}",
+            view_id=f"v{n}",
+            entity_id=f"e{n}",
+            coords=[0.1, 0.1, 0.4, 0.4],
+            format="xywh",
+            is_normalized=True,
+        )
+        dataset.add_data("bboxes", [box])
+    segmenter = _Segmenter()
+    monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", segmenter.client)
+    return segmenter
+
+
+def _box_request(registry: Registry, library: Path, box_id: str) -> str:
+    """What a segmentation job with the model `sam` asks about a box of `ds`, where it is (`JobKind.request_id`)."""
+    kind = registry.get("segmentation")
+    assert kind is not None
+    (box,) = open_dataset(library / "ds").get_data("bboxes", ids=[box_id])
+    return kind.request_id(kind.validate_params({"model": "sam"}), box.view_id, [box.id, *drawn(box)])
+
+
 def _processed(db: psycopg.Connection) -> list[tuple[str, ...]]:
     """What the history recorded as processed: each request, its job, its record and its key."""
     return db.execute(
@@ -1243,6 +1317,49 @@ class TestAJobSubmittedAgain:
         assert two_images.images[3:] == ["/medias/a.png"]
         assert await runner.job_outcome(adb, first) == {"produced": 1, "skipped": 1, "quarantined": 0}
         assert len(open_dataset(tmp_path / "library" / "ds").get_data("bboxes")) == 2
+
+    async def test_the_masks_a_segmentation_handed_back_wrote_are_recorded(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        segmenter: _Segmenter,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        writing: Callable[..., AbstractContextManager[threading.Event]],
+    ) -> None:
+        """As for a detection, though a mask names the object of its box, which must still exist for its box to be
+        listed (JOB-85): `add` checked it under the dataset's lock, and the listing takes no lock, which the save
+        would refuse. The chunk is handed back with the first image's box recorded, and a job submitted before the
+        chunk runs again asks about the second image's box alone."""
+        monkeypatch.setattr(runner, "CHUNK_DATASET_BUSY_WAIT_S", 0.0)
+        add = JobWriter.add
+        saving, saved = ExitStack(), threading.Event()
+
+        def a_save_starts_before_the_second_image(
+            writer: JobWriter, table: str, key: str, *args: Any, **kwargs: Any
+        ) -> list[str]:
+            if key == "v2" and not saved.is_set():
+                saved.set()
+                saving.enter_context(writing(tmp_path / "library" / "ds"))
+            return add(writer, table, key, *args, **kwargs)
+
+        first = _submit(declared, {"model": "sam"}, "segmentation")
+        with saving, monkeypatch.context() as patched:
+            patched.setattr(JobWriter, "add", a_save_starts_before_the_second_image)
+            await _run_jobs(adb, registry, tmp_path / "library")
+        assert saved.is_set()
+        chunk = declared.execute(f"SELECT state FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s", (first,))
+        assert chunk.fetchone() == ("pending",)
+        assert _processed(declared) == [(_box_request(registry, tmp_path / "library", "b1"), first, "r1", "v1")]
+
+        second = _submit(declared, {"model": "sam"}, "segmentation")
+        await _run_jobs(adb, registry, tmp_path / "library")
+
+        assert segmenter.images == ["/medias/a.png", "/medias/b.png", "/medias/b.png"]
+        assert await runner.job_outcome(adb, second) == {"produced": 1, "skipped": 1, "quarantined": 0}
+        masks = open_dataset(tmp_path / "library" / "ds").get_data("masks")
+        assert sorted(mask.entity_id for mask in masks) == ["e1", "e2"]
 
     async def test_what_a_write_that_timed_out_by_itself_wrote_is_recorded(
         self,

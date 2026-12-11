@@ -697,12 +697,31 @@ class TestWhatWasProcessed:
 
         assert writer.listed is None
 
+    @staticmethod
+    def _masks(writer: JobWriter, *entity_ids: str) -> list[Any]:
+        """A segmentation's masks on the first record's image, one on each of these objects."""
+        schema = writer.table_schema("masks")
+        return [
+            schema(
+                id="",
+                record_id="r1",
+                view_id="v1",
+                entity_id=entity_id,
+                size=MASK_SIZE,
+                counts=MASK_COUNTS,
+                **writer.provenance(),
+            )
+            for entity_id in entity_ids
+        ]
+
     def test_a_request_whose_rows_name_an_object_deleted_meanwhile_is_left_out(self, scene) -> None:
-        """`add` left those rows out: the dataset holds no answer to the request (JOB-85)."""
+        """`add` left those rows out: the dataset holds no answer to the request (JOB-85). `add` found the object
+        gone, under the dataset's lock, and the listing reads nothing again."""
         scene.add_data("entities", [scene.info.entity(id="kept", record_id="r1")])
         scene.add_data("entities", [scene.info.entity(id="deleted", record_id="r1")])
         open_dataset(scene.path).delete_data("entities", ["deleted"])
         writer = self._writer(scene, "segmentation")
+        writer.add("masks", "v1", self._masks(writer, "kept", "deleted"), ranks=["a", "b"])
 
         writer.record_processed(
             {"a": ("r1", "v1"), "b": ("r1", "v1"), "c": ("r1", "v1")}, {"a": "kept", "b": "deleted"}
@@ -710,6 +729,23 @@ class TestWhatWasProcessed:
 
         assert writer.listed is not None
         assert list(writer.listed.requests) == ["a", "c"]
+
+    def test_a_listing_that_names_objects_reads_nothing_and_takes_no_lock(
+        self, scene, writing, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A segmentation's, whose masks name the objects of their boxes. When a person's save refuses the masks of a
+        chunk's next image, the listing in the `finally` of its `write` still lists the masks written before: taking
+        the dataset's lock, it would be refused too, and the chunk handed back with none of them listed."""
+        scene.add_data("entities", [scene.info.entity(id="kept", record_id="r1")])
+        writer = self._writer(scene, "segmentation")
+        writer.add("masks", "v1", self._masks(writer, "kept"), ranks=["a"])
+        monkeypatch.setattr(writer, "read", lambda *_args: pytest.fail("the listing read the dataset"))
+
+        with writing(scene.path):
+            writer.record_processed({"a": ("r1", "v1")}, {"a": "kept"})
+
+        assert writer.listed is not None
+        assert list(writer.listed.requests) == ["a"]
 
     def test_a_listing_that_names_no_object_reads_nothing_and_takes_no_lock(self, scene, writing) -> None:
         """In the `finally` of a kind's `write`, the dataset's lock, which never waits, would refuse the chunk for a

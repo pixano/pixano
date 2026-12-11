@@ -15,6 +15,7 @@ bodies the real server returned for the tests of what it answers.
 import json
 import threading
 from collections import OrderedDict
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +41,7 @@ from pixano_worker.kinds.segmentation import (
 )
 from pixano_worker.media import MediaResolver
 from pixano_worker.reader import JobReader
+from pixano_worker.writer import JobWriter
 from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
@@ -1001,6 +1003,43 @@ class TestTheBoxesLeftToSegment:
         assert [mask.view_id for mask in _masks(scene)] == written
         records = {_record_of(view_id) for view_id in written}
         assert listed == {key for key, (record_id, _) in result["processed"].items() if record_id in records}
+
+    def test_a_write_that_fails_as_a_person_starts_a_save_still_fails_the_chunk(
+        self,
+        scene: _Scene,
+        monkeypatch: pytest.MonkeyPatch,
+        writing: Callable[..., AbstractContextManager[threading.Event]],
+    ) -> None:
+        """The masks of the second image cannot be written, and a person starts a save as they fail. The listing in
+        the `finally` of `write` takes no lock, which the save would refuse: the failure stays the chunk's, instead of
+        a busy dataset that hands the chunk back to fail again, and the first image's boxes are listed."""
+        monkeypatch.setattr(runner, "CHUNK_DATASET_BUSY_WAIT_S", 0.0)
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        _box(scene.as_a_person(), "b2", "v2", CAR_PX)
+        params = _params(scene)
+        (chunk,) = scene.plan(params)
+        result = scene.kind.process(scene.reader(), chunk.payload, params)
+        scene.as_a_person().delete_data("records", ["r2"])
+        writer = scene.writer(params)
+        add, saving = JobWriter.add, ExitStack()
+
+        def a_save_starts_as_the_second_image_fails(
+            writer: JobWriter, table: str, key: str, *args: Any, **kwargs: Any
+        ) -> list[str]:
+            try:
+                return add(writer, table, key, *args, **kwargs)
+            finally:
+                if key == "v2":
+                    saving.enter_context(writing(scene.path))
+
+        monkeypatch.setattr(JobWriter, "add", a_save_starts_as_the_second_image_fails)
+        with saving, pytest.raises(DatasetIntegrityError):
+            runner._write_past_saves(lambda: scene.kind.write(writer, result, chunk.payload, params))
+        scene.history.record(writer)
+
+        listed = scene.reader(job_id="job-2").processed(result["processed"])
+        assert [mask.view_id for mask in _masks(scene)] == ["v1"]
+        assert listed == {key for key, (record_id, _) in result["processed"].items() if record_id == "r1"}
 
     def test_one_whose_answer_did_not_fit_is_asked_about_again(self, scene: _Scene) -> None:
         """Its image went to quarantine, with every other box it holds."""
