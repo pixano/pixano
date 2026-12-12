@@ -92,15 +92,25 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
+  # The application and the worker start after the inference but do not wait for its health:
+  # browsing, importing and annotating by hand need no model (ARCH-59). The app needs no answer from
+  # the inference to start; its pages offer no model until the inference answers, and its readiness
+  # route names the inference under `degraded`, not `missing`, in /health/ready, staying ready. The
+  # worker installs the job schema, then waits for the inference itself and declares its kinds once
+  # it answers (pixano_worker/__main__.py), as with the inference of another deployment. So an
+  # inference that exits (strict startup refuses too few CPUs) or is not healthy yet (a first start
+  # still downloading weights) no longer keeps the app down, and the worker takes up its jobs when
+  # the inference answers, without another `up`. A container compose cannot start at all, a port
+  # already taken for one, still stops the whole `up`.
   pixano:
     depends_on:
       pixano-inference:
-        condition: service_healthy
+        condition: service_started
 
   pixano-worker:
     depends_on:
       pixano-inference:
-        condition: service_healthy
+        condition: service_started
 
 volumes:
   pixano-inference-weights:
