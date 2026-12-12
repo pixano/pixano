@@ -43,6 +43,25 @@ from pixano.utils.python import to_sql_list
 
 _BLOB_COLUMNS = ("raw_bytes", "blob", "preview")
 
+# The column of a view row that holds its embedded media; an empty value means the row names a URI.
+_EMBEDDED_MEDIA_COLUMN = "raw_bytes"
+
+
+def has_embedded_media(dataset: Dataset) -> bool:
+    """Whether a view row of the dataset holds embedded media bytes.
+
+    An export with `media: uris` asks it before it writes anything (IO-135). Each view table is scanned
+    with a filter on its media column, and the scan stops at the first embedded row it finds.
+    """
+    for table_name in sorted(dataset.info.groups.get(SchemaGroup.VIEW, set())):
+        table = dataset.open_table(table_name)
+        if _EMBEDDED_MEDIA_COLUMN not in table.schema.names:
+            continue
+        first_embedded = table.search(None).where(f"{_EMBEDDED_MEDIA_COLUMN} != X''").select(["id"]).limit(1)
+        if first_embedded.to_list():
+            return True
+    return False
+
 
 @dataclass
 class RecordBundle:

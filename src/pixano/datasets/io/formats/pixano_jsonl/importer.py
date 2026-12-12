@@ -27,7 +27,14 @@ from pixano.schemas import canonical_table_name_for_schema, canonical_table_name
 from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_image, probe_video
+from ...media import (
+    LOCAL_PATH_IN_URI_MODE,
+    MediaResolver,
+    ffmpeg_available,
+    ffprobe_available,
+    probe_image,
+    probe_video,
+)
 from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
@@ -47,6 +54,17 @@ from .spec import HEADER_KEY, EntitySpec, SidecarSpec
 
 
 METADATA_FILENAME = "metadata.jsonl"
+
+# Why an import that extracts the frames of a video needs ffmpeg and ffprobe (IO-29).
+_FRAME_EXTRACTION_REQUIRES_FFMPEG = (
+    'Frame extraction needs ffmpeg+ffprobe on PATH; install ffmpeg or use options {"frames": "reference"}.'
+)
+
+# Why an import that embeds a local video needs ffprobe (IO-130).
+_FFPROBE_REQUIRED = (
+    "Embedded videos are probed with ffprobe for their size and their end; install ffmpeg (which ships "
+    "ffprobe) on PATH, or reference the videos by URI."
+)
 
 
 def _splits_of(source_dir: Path) -> list[Path]:
@@ -187,6 +205,7 @@ class PixanoJsonlImporter(DatasetImporter):
         total_records = 0
         media_probes = 0
         truncated = False
+        can_probe_video = ffprobe_available()
 
         for split_dir in _splits_of(source.path):
             context = _LineContext(info, spec, split_dir, namespace)
@@ -196,12 +215,18 @@ class PixanoJsonlImporter(DatasetImporter):
             if not metadata_file.is_file():
                 media_files = self._media_only_files(context, plan.report, split_dir)
                 split_count = len(media_files) if media_files is not None else 0
+                for media_file in media_files or []:
+                    self._check_uri_refusal(context, str(media_file.relative_to(split_dir)), plan.report)
             else:
                 for line in parse_file(
                     metadata_file, split_dir.name, context.view_kinds, plan.report, max_lines=limits.max_lines
                 ):
                     split_count += 1
                     self._check_attrs(context, line, plan.report)
+                    self._check_kinds(context, line, plan.report)
+                    self._check_line_uri_refusals(context, line, plan.report)
+                    if not can_probe_video:
+                        self._check_line_video_probes(context, line, plan.report)
                     if media_probes < limits.max_media_probes:
                         media_probes += self._check_media(context, line, plan.report)
                     if len(plan.previews) < limits.max_previews:
@@ -239,15 +264,17 @@ class PixanoJsonlImporter(DatasetImporter):
             layout = discover_layout(source.path, None, plan.report, folder_frames=folder_frames)
             extracts_frames = "video" in layout.view_kinds.values() and mode == "extract"
 
+        # One finding names every reason the tools are needed: a finding keeps its first suggestion only.
+        tool_reasons = []
         if extracts_frames and not (ffmpeg_available() and ffprobe_available()):
-            plan.report.add(
-                "ffmpeg_required",
-                Provenance(file=source.location()),
-                suggestion="Frame extraction needs ffmpeg+ffprobe on PATH; install ffmpeg or use "
-                'options {"frames": "reference"}.',
-            )
+            tool_reasons.append(_FRAME_EXTRACTION_REQUIRES_FFMPEG)
+        if not ffprobe_available() and self._media_only_embeds_videos(spec, source, layout):
+            tool_reasons.append(_FFPROBE_REQUIRED)
+        if tool_reasons:
+            plan.report.add("ffmpeg_required", Provenance(file=source.location()), suggestion=" ".join(tool_reasons))
 
         self._check_media_only_record_attrs(spec, source, plan.report)
+        self._check_media_only_uri_refusals(spec, source, layout, folder_frames, plan.report)
         self._probe_media_only_files(layout, limits, plan.report)
         max_frames = self._max_frames_per_video(spec)
         estimate = 0
@@ -307,6 +334,55 @@ class PixanoJsonlImporter(DatasetImporter):
                 suggestion="Media-only imports create records without attribute values; give "
                 f"{', '.join(repr(name) for name in required)} a default or drop 'required'.",
             )
+
+    def _media_only_view_kinds(self, spec: ImportSpec, source: SourceRef) -> dict[str, str] | None:
+        """The kind of each view a media-only import writes; None when its schema does not resolve."""
+        try:
+            return view_kinds_of(self.resolve_info(spec, source))
+        except (SpecValidationError, ValidationError):
+            return None  # a broken spec surfaces through its own finding/error path
+
+    def _check_media_only_uri_refusals(
+        self, spec: ImportSpec, source: SourceRef, layout: Any, folder_frames: bool, report: PreflightReport
+    ) -> None:
+        """Media mode `uri` refuses every local file a media-only import would write as a view (IO-23, IO-129).
+
+        A text file is read into its view in either mode (IO-28), and a video whose frames are
+        extracted is decoded, not refused (IO-23).
+        """
+        resolver = MediaResolver(spec.media)
+        view_kinds = self._media_only_view_kinds(spec, source)
+        if view_kinds is None:
+            return
+        for split in layout.splits:
+            for group in split.records:
+                for view, media_file in sorted(group.files.items()):
+                    file_kind = layout.view_kinds.get(view)
+                    extracted = (
+                        file_kind == "video" and view_kinds.get(view) == "sequence_frames" and not folder_frames
+                    )
+                    if file_kind == "text" or extracted:
+                        continue
+                    relative = str(media_file.relative_to(split.root))
+                    if resolver.refuses(relative):
+                        self._report_uri_refusal(relative, Provenance(file=str(media_file)), report)
+
+    def _media_only_embeds_videos(self, spec: ImportSpec, source: SourceRef, layout: Any) -> bool:
+        """Whether a media-only import embeds a video file as a `Video` row, which ffprobe probes (IO-130)."""
+        view_kinds = self._media_only_view_kinds(spec, source)
+        if view_kinds is None:
+            return False
+        resolver = MediaResolver(spec.media)
+        return any(
+            layout.view_kinds.get(view) == "video" and view_kinds.get(view) == "video" and resolver.embeds(file.name)
+            for split in layout.splits
+            for group in split.records
+            for view, file in group.files.items()
+        )
+
+    @staticmethod
+    def _report_uri_refusal(value: str, provenance: Provenance, report: PreflightReport) -> None:
+        report.add("local_path_in_uri_mode", provenance, suggestion=f"'{value}' {LOCAL_PATH_IN_URI_MODE}")
 
     @staticmethod
     def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> None:
@@ -433,7 +509,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 slot = self._ANNOTATION_SLOT_OF_KIND.get(annotation.kind)
                 schema = context.slot_schema(slot) if slot else None
                 if schema is None:
-                    continue  # a missing slot has its own error at build time
+                    continue  # a missing slot has its own finding (_check_kinds)
                 for attr_name in annotation.attrs:
                     if attr_name not in schema.model_fields:
                         report.add(
@@ -441,6 +517,81 @@ class PixanoJsonlImporter(DatasetImporter):
                             line.provenance,
                             suggestion=f"{annotation.kind} attr '{attr_name}' is not declared in the schema.",
                         )
+
+    # A conversation of a line is written as rows of the `message` annotation kind.
+    _CONVERSATION_KIND = "message"
+    # The tracklets a line gives an entity are written as rows of the `tracklet` annotation kind.
+    _TRACKLET_KIND = "tracklet"
+
+    def _check_kinds(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> None:
+        """An annotation kind, a sidecar kind, a tracklet or a conversation whose slot the schema does not declare.
+
+        Ingest refuses each of them, except the tracklets a line gives, which it drops (IO-129).
+        """
+        kinds: list[tuple[str, str]] = []  # (kind, JSON pointer to it in the line)
+        for entity_ordinal, entity in enumerate(line.model.entities):
+            for annotation_ordinal, annotation in enumerate(entity.annotations):
+                kinds.append((annotation.kind, f"/entities/{entity_ordinal}/annotations/{annotation_ordinal}"))
+            for tracklet_ordinal, _ in enumerate(entity.tracklets):
+                kinds.append((self._TRACKLET_KIND, f"/entities/{entity_ordinal}/tracklets/{tracklet_ordinal}"))
+        for sidecar_ordinal, sidecar in enumerate(line.model.annotation_files):
+            kinds.append((sidecar.kind, f"/annotation_files/{sidecar_ordinal}"))
+        for conversation_ordinal, _ in enumerate(line.model.conversations):
+            kinds.append((self._CONVERSATION_KIND, f"/conversations/{conversation_ordinal}"))
+        slot_of_kind = {
+            **self._ANNOTATION_SLOT_OF_KIND,
+            self._CONVERSATION_KIND: self._CONVERSATION_KIND,
+            self._TRACKLET_KIND: self._TRACKLET_KIND,
+        }
+        for kind, pointer in kinds:
+            slot = slot_of_kind.get(kind)
+            if slot is None or context.slot_schema(slot) is not None:
+                continue
+            report.add(
+                "undeclared_kind",
+                Provenance(file=str(line.provenance.file), line=line.line_number, json_pointer=pointer),
+                suggestion=f"Annotation kind '{kind}' needs the slot '{slot}', which the schema does not declare; "
+                "add it to schema.annotations.",
+            )
+
+    def _check_line_uri_refusals(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> None:
+        """Every local path of a line's views that media mode `uri` refuses (IO-23, IO-129).
+
+        A text file is read into its view in either mode (IO-28).
+        """
+        for view_name, payload in line.views.items():
+            kind = context.view_kinds[view_name]
+            if kind in ("image", "video", "point_cloud"):
+                values = [payload.uri]
+            elif kind == "sequence_frames":
+                values = [payload.frame_pattern] if payload.frame_pattern is not None else []
+                values += [frame.uri for frame in payload.frames or []]
+            else:
+                continue
+            for value in values:
+                if value and context.resolver.refuses(value):
+                    provenance = Provenance(
+                        file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
+                    )
+                    self._report_uri_refusal(value, provenance, report)
+
+    @staticmethod
+    def _check_line_video_probes(context: _LineContext, line: ParsedLine, report: PreflightReport) -> None:
+        """A local video a line embeds, which ingest probes with ffprobe, here missing (IO-130)."""
+        for view_name, payload in line.views.items():
+            if context.view_kinds[view_name] == "video" and context.resolver.embeds(payload.uri):
+                report.add(
+                    "ffmpeg_required",
+                    Provenance(
+                        file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
+                    ),
+                    suggestion=_FFPROBE_REQUIRED,
+                )
+
+    def _check_uri_refusal(self, context: _LineContext, value: str, report: PreflightReport) -> None:
+        """A media file of a split without metadata, which media mode `uri` may refuse (IO-23, IO-129)."""
+        if context.resolver.refuses(value):
+            self._report_uri_refusal(value, Provenance(file=str(context.split_dir / value)), report)
 
     def _check_media(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> int:
         probed = 0

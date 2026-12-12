@@ -86,6 +86,23 @@ class TestImportCommand:
         assert "undeclared_view" in result.output
         assert not any((data_dir / "library").iterdir())
 
+    @pytest.mark.parametrize("from_spec_file", [False, True])
+    def test_an_invalid_import_spec_names_the_key_at_fault(self, tmp_path: Path, from_spec_file: bool):
+        """IO-115: a misspelled key is an error message, not a Python traceback."""
+        data_dir, source = _prepare_source(tmp_path)
+        invalid = tmp_path / "invalid.yaml" if from_spec_file else source / "dataset.yaml"
+        invalid.write_text(
+            yaml.safe_dump({"pixano": 2, "schema": {"views": {"image": {"kind": "image", "atrs": {}}}}})
+        )
+        spec_flags = ["--spec", str(invalid)] if from_spec_file else []
+
+        result = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--dry-run", *spec_flags])
+
+        assert result.exit_code == 1
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert "Error: Invalid import spec: schema.views" in result.output
+        assert "['atrs'] in 'image'" in result.output
+
     def test_create_refuses_existing(self, tmp_path: Path):
         data_dir, source = _prepare_source(tmp_path)
         assert runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes"]).exit_code == 0

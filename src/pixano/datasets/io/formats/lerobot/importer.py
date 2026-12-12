@@ -40,8 +40,8 @@ from pixano.schemas.table_names import supported_slot_schema
 from ...errors import MetadataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_video
-from ...plan import AnalyzeLimits, ImportPlan, Provenance, SamplePreview
+from ...media import LOCAL_PATH_IN_URI_MODE, MediaResolver, ffmpeg_available, ffprobe_available, probe_video
+from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 from .hub import materialize_files, materialize_meta
@@ -294,6 +294,8 @@ class LeRobotImporter(DatasetImporter):
                 suggestion="Frame extraction needs ffmpeg+ffprobe on PATH; install ffmpeg or use "
                 'options {"frames": "reference"}.',
             )
+        if mode == "reference":
+            self._check_uri_refusals(root, episodes, MediaResolver(spec.media), plan.report)
 
         # Probe one shard per camera: codec finding + size estimate.
         total_frames = 0
@@ -358,6 +360,23 @@ class LeRobotImporter(DatasetImporter):
     @staticmethod
     def _max_frames(spec: ImportSpec) -> int:
         return int(spec.options.get("max_frames_per_episode", 0) or 0)
+
+    @staticmethod
+    def _check_uri_refusals(
+        root: Path, episodes: list[Episode], resolver: MediaResolver, report: PreflightReport
+    ) -> None:
+        """Every video file `reference` keeps as a view, which media mode `uri` may refuse (IO-23, IO-129).
+
+        In `extract`, the frames of the video are decoded instead, which IO-23 does not bind.
+        """
+        for episode in episodes:
+            for _, camera in sorted(episode.cameras.items()):
+                if resolver.refuses(camera.video_path):
+                    report.add(
+                        "local_path_in_uri_mode",
+                        Provenance(file=str(root / camera.video_path)),
+                        suggestion=f"'{camera.video_path}' {LOCAL_PATH_IN_URI_MODE}",
+                    )
 
     # ------------------------------------------------------------------
     # Ingest

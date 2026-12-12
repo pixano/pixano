@@ -10,7 +10,7 @@ Export output *is* valid import input by construction — ids are explicit, so
 import → export → import is id-equal (the CI round-trip contract). Media
 policy ``files`` dumps embedded bytes to relative paths beside the JSONL
 (incrementally, never accumulated); ``uris`` writes stored URIs verbatim and
-fails with guidance on embedded-only datasets.
+refuses, with guidance and before it writes anything, a dataset with embedded media.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from pixano.schemas.annotations.entity_annotation import EntityAnnotation
 from pixano.schemas.annotations.per_frame_annotation import PerFrameAnnotation
 
 from ...errors import SpecValidationError
-from ...reader import RecordBundle, RecordBundleReader
+from ...reader import RecordBundle, RecordBundleReader, has_embedded_media
 from ...spec import SchemaSpec
 from .spec import HEADER_KEY
 
@@ -63,6 +63,8 @@ _PFA_BASE_FIELDS = set(PerFrameAnnotation.model_fields)
 # Per-frame annotation kinds carry extra temporal fields that must be excluded.
 _PFA_KINDS = {"bbox", "mask", "keypoints", "multi_path"}
 
+_EMBEDDED_IN_URIS_MODE = "media='uris' cannot export embedded media; use media='files' to dump bytes beside the JSONL."
+
 
 def _json_default(obj: Any) -> Any:
     """JSON serializer fallback for non-serializable types (datetime, etc.)."""
@@ -88,6 +90,8 @@ class PixanoJsonlExporter:
 
     def export(self, dataset: Dataset, destination: Path) -> Path:
         """Export the dataset; returns the destination directory."""
+        if self.media == "uris" and has_embedded_media(dataset):
+            raise SpecValidationError(_EMBEDDED_IN_URIS_MODE)  # before anything is written (IO-135)
         destination.mkdir(parents=True, exist_ok=True)
         self._write_spec_yaml(dataset, destination)
 
@@ -213,9 +217,7 @@ class PixanoJsonlExporter:
         uri = getattr(row, "uri", "")
         if raw_bytes:
             if self.media == "uris":
-                raise SpecValidationError(
-                    "media='uris' cannot export embedded media; use media='files' to dump bytes beside the JSONL."
-                )
+                raise SpecValidationError(_EMBEDDED_IN_URIS_MODE)
             extension = (getattr(row, "format", "") or "bin").lower()
             relative = Path("media") / logical_name / f"{row.id}.{extension}"
             target = split_dir / relative

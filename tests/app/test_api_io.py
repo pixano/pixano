@@ -551,6 +551,87 @@ class TestIoRoutes:
             time.sleep(0.05)
         assert not source.exists()
 
+    def test_an_import_from_its_plan_alone_runs_the_spec_of_the_analysis(self, client_and_dirs):
+        """IO-117: the saved plan kept the spec it was analyzed with."""
+        client, data_dir, source = client_and_dirs
+        spec = {"dataset": {"name": "renamed_ds"}}
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": spec}).json()
+
+        started = client.post("/io/imports", json={"plan_id": analyzed["plan_id"]})
+
+        assert started.status_code == 202
+        final = _wait_done(client, started.json()["job_id"])
+        assert final["status"] == "done", final["error"]
+        assert (data_dir / "library" / "renamed_ds").is_dir()
+        assert not (data_dir / "library" / "io_ds").exists()
+
+    def test_an_upload_imported_from_its_plan_alone_keeps_its_dataset_name(self, client_and_dirs):
+        """IO-117: from an upload session, the plan's spec gives the import its dataset.name."""
+        import io
+
+        client, data_dir, _ = client_and_dirs
+        session = client.post("/io/uploads").json()
+        jpeg = io.BytesIO()
+        PIL.Image.new("RGB", (16, 16), (10, 120, 200)).save(jpeg, format="JPEG")
+        client.put(f"/io/uploads/{session['upload_id']}/files/a.jpg", content=jpeg.getvalue())
+        spec = {"format": "pixano_jsonl", "dataset": {"name": "uploaded_alone", "workspace": "image"}}
+        analyzed = client.post("/io/analyze", json={"source": session["source"], "spec": spec}).json()
+
+        started = client.post("/io/imports", json={"plan_id": analyzed["plan_id"]})
+
+        assert started.status_code == 202, started.json()
+        final = _wait_done(client, started.json()["job_id"])
+        assert final["status"] == "done", final["error"]
+        assert (data_dir / "library" / "uploaded_alone").is_dir()
+
+    def test_analyze_saves_a_plan_whose_dataset_yaml_holds_a_timestamp(self, client_and_dirs):
+        """IO-117: an unquoted YAML timestamp, the natural default of a datetime attr, is saved as text."""
+        client, data_dir, source = client_and_dirs
+        (source / "dataset.yaml").write_text(
+            "pixano: 2\n"
+            "format: pixano_jsonl\n"
+            "dataset: {name: io_ds, workspace: image}\n"
+            "schema: {record: {attrs: {captured: {type: datetime, default: 2020-01-01T00:00:00}}}}\n"
+        )
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {}})
+
+        assert analyzed.status_code == 200, analyzed.text
+        stored = JobStore.for_data_dir(data_dir).get_plan(analyzed.json()["plan_id"])
+        assert stored.spec["schema"]["record"]["attrs"]["captured"]["default"] == "2020-01-01T00:00:00"
+
+    @pytest.mark.parametrize("from_plan_alone", [True, False], ids=["from its plan alone", "with its source"])
+    def test_a_dataset_yaml_value_json_does_not_encode_imports(self, client_and_dirs, from_plan_alone: bool):
+        """IO-117: an unquoted YAML date, the default of a str attr, reaches the job as text."""
+        client, data_dir, source = client_and_dirs
+        (source / "dataset.yaml").write_text(
+            "pixano: 2\n"
+            "format: pixano_jsonl\n"
+            "dataset: {name: io_ds, workspace: image}\n"
+            "schema: {record: {attrs: {season: {type: str, default: 2020-01-01}}}}\n"
+        )
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {}})
+        assert analyzed.status_code == 200, analyzed.text
+
+        request = {"plan_id": analyzed.json()["plan_id"]} if from_plan_alone else {"source": str(source)}
+        started = client.post("/io/imports", json=request)
+
+        assert started.status_code == 202, started.text
+        final = _wait_done(client, started.json()["job_id"])
+        assert final["status"] == "done", final["error"]
+        assert (data_dir / "library" / "io_ds").is_dir()
+
+    def test_a_spec_sent_with_the_plan_is_still_checked_against_it(self, client_and_dirs):
+        """A spec sent with the plan_id is the import's spec, as before: one that differs is refused."""
+        client, _, source = client_and_dirs
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {}}).json()
+
+        started = client.post("/io/imports", json={"plan_id": analyzed["plan_id"], "spec": {"mode": "overwrite"}})
+
+        final = _wait_done(client, started.json()["job_id"])
+        assert final["status"] == "error"
+        assert "settings changed" in final["error"]["message"]
+
     def test_upload_import_without_dataset_name_is_rejected(self, client_and_dirs):
         """A staged upload's folder name is an opaque id — never a dataset name."""
         import io
@@ -599,6 +680,65 @@ class TestIoRoutes:
         client, _, source = client_and_dirs
         response = client.post("/io/analyze", json={"source": str(source), "spec": {"importer": "evil.py:Cls"}})
         assert response.status_code == 400
+
+    @pytest.mark.parametrize(
+        "spec, key",
+        [
+            ({"medai": {"mode": "uri"}}, "medai"),
+            ({"media": {"mode": "copy"}}, "media.mode"),
+            ({"dataset": "photos"}, "dataset"),
+            ({"schema": {"views": {"image": {"kind": "image", "atrs": {}}}}}, "schema.views"),
+            ({"schema": {"views": {"image": {"kind": "imgae"}}}}, "unknown kind 'imgae'"),
+            ({"schema": {"views": {"image": {"kind": ["image"]}}}}, "unknown kind ['image']"),
+            ({"schema": {"annotations": ["bboxx"]}}, "unknown slot(s) ['bboxx']"),
+            ({"format": "pixano_jsnl"}, "Unknown data format 'pixano_jsnl'"),
+            ({"schema": {"record": {"attrs": {"x": "flaot"}}}}, "Attr 'x': type 'flaot' is not declarable"),
+            ({"schema": {"views": {"image": {"kind": "image", "attrs": [1]}}}}, "attrs in 'image' must be a mapping"),
+            ({"schema": {"entity": {"attrs": "category"}}}, "schema.entity: attrs must be a mapping"),
+        ],
+    )
+    def test_an_invalid_import_spec_is_refused_before_any_job(self, client_and_dirs, spec: dict, key: str):
+        """IO-115: refused by analyze and by the import with the keys at fault, and no job starts."""
+        client, _, source = client_and_dirs
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": spec})
+        started = client.post("/io/imports", json={"source": str(source), "spec": spec})
+
+        assert (analyzed.status_code, started.status_code) == (422, 422)
+        assert key in analyzed.json()["detail"]
+        assert key in started.json()["detail"]
+        assert client.get("/io/jobs").json() == []
+
+    @pytest.mark.parametrize(
+        "content, reason",
+        [
+            (b"pixano: [unclosed", "Invalid YAML"),
+            (b"- a list\n- not a mapping\n", "YAML mapping"),
+            (b"pixano: 2\nmedia_root: /somewhere\n", "media_root"),
+            (b"pixano: 3\n", "pixano"),
+            (b"\xff\xfe pixano: 2\n", "not UTF-8"),
+        ],
+    )
+    def test_an_invalid_dataset_yaml_is_refused_before_any_job(self, client_and_dirs, content: bytes, reason: str):
+        """IO-115: a source's dataset.yaml that is not valid is refused by analyze and by the import."""
+        client, _, source = client_and_dirs
+        (source / "dataset.yaml").write_bytes(content)
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {}})
+        started = client.post("/io/imports", json={"source": str(source), "spec": {}})
+
+        assert (analyzed.status_code, started.status_code) == (422, 422)
+        assert reason in analyzed.json()["detail"]
+        assert reason in started.json()["detail"]
+        assert client.get("/io/jobs").json() == []
+
+    def test_analyze_names_the_misspelled_key(self, client_and_dirs):
+        client, _, source = client_and_dirs
+
+        analyzed = client.post("/io/analyze", json={"source": str(source), "spec": {"medai": {}}})
+
+        assert analyzed.status_code == 422
+        assert "medai" in analyzed.json()["detail"]
 
     def test_import_with_unknown_plan_conflicts(self, client_and_dirs):
         client, _, source = client_and_dirs
