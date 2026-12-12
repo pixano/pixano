@@ -430,8 +430,8 @@ class JobWriter:
             "source_metadata": json.dumps(metadata, sort_keys=True),
         }
         if self.source_type == MODEL_SOURCE:
-            # A model's output arrives to be reviewed; a human's has nothing to review, and a
-            # demonstration kind's is neither.
+            # A model's output arrives to be reviewed; a human's has nothing to review, and
+            # neither has the output of a kind that runs no model.
             provenance["review_status"] = PENDING_REVIEW
         return provenance
 

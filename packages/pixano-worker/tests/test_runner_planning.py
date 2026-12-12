@@ -29,9 +29,9 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from fake_kind import FakeKind, FakeParams
 from pixano_worker import queue, runner
-from pixano_worker.kinds import FakeKind, Registry
-from pixano_worker.kinds.fake import FakeParams
+from pixano_worker.kinds import Registry
 from pixano_worker.reader import JobReader
 from pixano_worker.schema import SCHEMA_NAME
 from pixano_worker.threads import WorkerThreads

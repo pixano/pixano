@@ -20,15 +20,13 @@ from .base import (
 )
 from .detection import DetectionKind, DetectionParams
 from .embeddings import EmbeddingsKind, EmbeddingsParams
-from .fake import FakeKind, FakeParams
-from .label import LabelKind, LabelParams
 from .registry import Registry
 from .segmentation import SegmentationKind, SegmentationParams
 from .statistics import StatisticsKind, StatisticsParams
 from .tracking import TrackingKind, TrackingParams
 
 
-def default_registry(inference_url: str = "", api_key: str = "", demo_kinds: bool = False) -> Registry:
+def default_registry(inference_url: str = "", api_key: str = "") -> Registry:
     """The registry shipped with this worker.
 
     The inference URL is handed to the kinds that need it rather than read from the
@@ -37,14 +35,8 @@ def default_registry(inference_url: str = "", api_key: str = "", demo_kinds: boo
     Args:
         inference_url: The address of the inference server.
         api_key: Its API key, empty if it does not ask for one.
-        demo_kinds: Also register `fake` and `label`. They exist to exercise the engine and to
-            show it off; they let anyone write anywhere in a dataset, and so have no place in a
-            shared deployment.
     """
     registry = Registry()
-    if demo_kinds:
-        registry.register(FakeKind())
-        registry.register(LabelKind())
     registry.register(EmbeddingsKind(inference_url, api_key))
     registry.register(DetectionKind(inference_url, api_key))
     registry.register(SegmentationKind(inference_url, api_key))
@@ -60,14 +52,10 @@ __all__ = [
     "Chunk",
     "DetectionKind",
     "DetectionParams",
-    "FakeKind",
     "EmbeddingsKind",
     "EmbeddingsParams",
-    "FakeParams",
     "JobKind",
     "JobParams",
-    "LabelKind",
-    "LabelParams",
     "Outcome",
     "QuarantinedItem",
     "Registry",

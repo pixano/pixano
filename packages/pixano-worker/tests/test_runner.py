@@ -17,8 +17,9 @@ from pathlib import Path
 import psycopg
 import psycopg_pool
 import pytest
+from fake_kind import FakeKind
 from pixano_worker import queue, runner
-from pixano_worker.kinds import Chunk, FakeKind, Outcome, Registry, TransientError, default_registry
+from pixano_worker.kinds import Chunk, Outcome, Registry, TransientError, default_registry
 from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME
 from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import ModelIdentity
@@ -35,8 +36,10 @@ STOP_MARGIN_S = 5.0
 
 @pytest.fixture
 def registry() -> Registry:
-    """The registry shipped with the worker."""
-    return default_registry(demo_kinds=True)
+    """The registry shipped with the worker, and the test double that runs without a model."""
+    registry = default_registry()
+    registry.register(FakeKind())
+    return registry
 
 
 @pytest.fixture

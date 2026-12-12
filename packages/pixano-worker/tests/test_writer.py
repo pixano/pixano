@@ -354,9 +354,9 @@ class TestProvenance:
         }
 
     def test_only_a_model_output_is_to_be_reviewed(self, dataset: _FakeDataset) -> None:
-        """A demonstration kind's rows, like a human's, carry no review status."""
+        """The rows of a kind that runs no model, like a human's, carry no review status."""
         assert JobWriter(lambda: dataset, "detection", "j", "model").provenance()["review_status"] == "pending"
-        assert "review_status" not in JobWriter(lambda: dataset, "label", "j", "other").provenance()
+        assert "review_status" not in JobWriter(lambda: dataset, "fake", "j", "other").provenance()
 
     def test_says_nothing_about_a_model_it_does_not_know(self, dataset: _FakeDataset) -> None:
         """A kind without a model, or a server that gives no version: the keys are absent, not null."""
@@ -391,7 +391,7 @@ class TestAgainstRealLance:
 
     @staticmethod
     def _run(toy, job_id: str, task_count: int) -> None:
-        from pixano_worker.kinds import FakeKind, FakeParams
+        from fake_kind import FakeKind, FakeParams
 
         kind = FakeKind()
         params = FakeParams(task_count=task_count, chunk_size=20, seconds_per_task=0.0, write_to="classifications")
@@ -1392,7 +1392,7 @@ class TestCompaction:
         # A fresh count: a writer without a dataset identifier counts under its address, which an
         # earlier test's writer, freed, may have used for the same table.
         monkeypatch.setattr(writer_module, "_writes_since_compaction", defaultdict(int))
-        writer = JobWriter(lambda: dataset, "label", "job-1", "other")
+        writer = JobWriter(lambda: dataset, "fake", "job-1", "other")
 
         for n in range(7):
             writer.replace("classifications", key=f"task-{n}", rows=[_FakeRow(f"r{n}")])
@@ -1406,7 +1406,7 @@ class TestCompaction:
 
         monkeypatch.setattr(writer_module, "COMPACT_EVERY_WRITES", 1)
         dataset.open_table = lambda name: (_ for _ in ()).throw(RuntimeError("lance unavailable"))  # type: ignore[assignment]
-        writer = JobWriter(lambda: dataset, "label", "job-1", "other")
+        writer = JobWriter(lambda: dataset, "fake", "job-1", "other")
 
         written = writer.replace("classifications", key="task-0", rows=[_FakeRow("r0")])
 
@@ -1428,7 +1428,7 @@ class TestCompaction:
             tmp_path / "toy", DatasetInfo(id="toy", name="Toy", record=Record, classification=Classification)
         )
         toy.add_data("records", [Record(id=f"task-{n}") for n in range(40)])
-        writer = JobWriter(lambda: toy, "label", "job-1", "other")
+        writer = JobWriter(lambda: toy, "fake", "job-1", "other")
 
         for n in range(40):
             row = Classification(id="", record_id=f"task-{n}", labels=["x"], confidences=[1.0], **writer.provenance())

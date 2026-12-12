@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from fake_kind import FakeKind
 from pixano_worker.kinds import CONFIRM_MARKER, JobParams, default_registry
 from pixano_worker.kinds.base import Chunk, JobKind
 from pixano_worker.media import MediaResolver
@@ -49,10 +50,12 @@ SOURCE_TYPES = {"model", "human", "ground_truth", "other"}
 
 #: What it takes to exercise each kind: valid parameters, and a table to write into.
 CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
+    # The engine's test double (`fake_kind.py`), which the runner's tests rely on: it is not
+    # shipped, but it must behave as a kind that passes the contract would.
     "fake": {"task_count": 40, "chunk_size": 10, "seconds_per_task": 0.0, "write_to": "toy"},
-    # The contract's dataset is empty, so planning produces no chunk and nothing is called on
-    # the inference — which is the point: the contract exercises the shape, not the model. The
-    # real path is checked end to end on the stack, in the demo (docs/demo-etape1.md).
+    # The inference is simulated (`_offline_inference`): the contract exercises the shape, not
+    # the model. No test in the repository runs a kind against a real inference server; that
+    # path is checked by hand on a running stack.
     "embeddings": {"model": "clip", "chunk_size": 8},
     "detection": {"model": "yolo", "chunk_size": 8},
     # Segments the box a person drew on each image (`_seeded_prompts`).
@@ -60,12 +63,6 @@ CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
     # Follows the object a person drew on the first frame of each video, three frames a call, and
     # proposes both its masks and the boxes around them: every table the kind can write into.
     "tracking": {"model": "sam-video", "window": 3, "output": "both"},
-    "label": {
-        "record_ids": [f"rec-{n}" for n in range(25)],
-        "label": "to-review",
-        "chunk_size": 10,
-        "write_to": "toy",
-    },
     # Per record and per object, and an area, which reads the images' sizes.
     "statistics": {
         "statistics": [
@@ -91,10 +88,11 @@ CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
 #: The kinds that know how to write nothing, and how to ask them to.
 QUIET_EXAMPLES: dict[str, dict[str, Any]] = {
     "fake": {**CONTRACT_EXAMPLES["fake"], "write_to": None},
-    "label": {**CONTRACT_EXAMPLES["label"], "write_to": None},
 }
 
-REGISTRY = default_registry(demo_kinds=True)
+#: The registry the worker ships, and the test double, which only the tests register.
+REGISTRY = default_registry()
+REGISTRY.register(FakeKind())
 
 
 def _registered(name: str) -> JobKind:
@@ -919,38 +917,41 @@ class TestRegistry:
         assert set(REGISTRY.names()) <= set(CONTRACT_EXAMPLES)
 
     def test_two_kinds_cannot_share_a_name(self) -> None:
-        from pixano_worker.kinds import FakeKind, Registry
+        from pixano_worker.kinds import Registry, StatisticsKind
 
         registry = Registry()
-        registry.register(FakeKind())
+        registry.register(StatisticsKind())
 
         with pytest.raises(ValueError, match="already registered"):
-            registry.register(FakeKind())
+            registry.register(StatisticsKind())
 
 
 class TestProvenanceParameters:
     """What the provenance records of a job's parameters."""
 
     def test_a_selection_is_not_copied_into_every_row(self) -> None:
-        """Ten thousand ids made 260 kB of metadata on each labelled row."""
-        from pixano_worker.kinds import LabelKind
+        """A selection of ten thousand ids made 260 kB of metadata on each row the job wrote."""
+        from pixano_worker.kinds import TrackingKind
 
-        kind = LabelKind()
-        params = kind.validate_params({"record_ids": [f"r{n}" for n in range(10_000)], "label": "cat"})
+        kind = TrackingKind()
+        selection = [{"record_id": f"r{n}", "entity_id": f"e{n}"} for n in range(10_000)]
+        params = kind.validate_params({**CONTRACT_EXAMPLES["tracking"], "objects": selection})
 
-        assert "record_ids" not in kind.provenance_params(params)
+        assert "objects" not in kind.provenance_params(params)
 
     def test_a_parameter_json_cannot_hold_is_recorded_as_json(self) -> None:
         """A path, an enum or a date must not fail the chunk at write time."""
         from datetime import date
         from pathlib import Path
 
-        from pixano_worker.kinds import FakeKind, JobParams
+        from pixano_worker.kinds import JobParams, StatisticsKind
 
         class _Params(JobParams):
             where: Path
             since: date
 
-        recorded = FakeKind.provenance_params(FakeKind(), _Params(where=Path("/a"), since=date(2026, 1, 2)))
+        recorded = StatisticsKind.provenance_params(
+            StatisticsKind(), _Params(where=Path("/a"), since=date(2026, 1, 2))
+        )
 
         assert json.dumps(recorded) == '{"where": "/a", "since": "2026-01-02"}'

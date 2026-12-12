@@ -47,12 +47,6 @@ DEFAULT_CONCURRENCY = 4
 # at planning — several inference calls one after the other — gets that many times it.
 DEFAULT_CHUNK_TIMEOUT_S = 1800.0
 
-# The demonstration job kinds — `fake`, which computes nothing, and `label`, which sets an
-# arbitrary label — have no business in a shared deployment: their `write_to` parameter lets
-# them write into any table of a dataset. Absent by default; the local compose enables them for
-# the demo and the tests.
-DEMO_KINDS_FLAG = "PIXANO_WORKER_DEMO_KINDS"
-
 
 def heartbeat_path() -> str:
     """Location of the heartbeat file, shared by the worker and its probe."""
@@ -71,11 +65,6 @@ def _required(name: str, hint: str) -> str:
 
 
 NumberT = TypeVar("NumberT", int, float)
-
-
-def _flag(name: str) -> bool:
-    """An environment flag: true for `1`, `true`, `yes`, `on`, false otherwise."""
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _positive(name: str, default: NumberT, cast: Callable[[str], NumberT]) -> NumberT:
@@ -124,9 +113,6 @@ class WorkerConfig:
         concurrency: Number of chunks executed at a time.
         chunk_timeout_s: Maximum duration of a chunk of weight one, beyond which it is handed back
             to the queue; a chunk weighing more gets that many times it.
-        demo_kinds: Also register the demonstration kinds, `fake` and `label`
-            (`PIXANO_WORKER_DEMO_KINDS`). Off by default: they write wherever they are told, and
-            have no place in a shared deployment.
     """
 
     database_url: str
@@ -138,7 +124,6 @@ class WorkerConfig:
     heartbeat_path: str
     concurrency: int = DEFAULT_CONCURRENCY
     chunk_timeout_s: float = DEFAULT_CHUNK_TIMEOUT_S
-    demo_kinds: bool = False
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -153,7 +138,6 @@ class WorkerConfig:
             heartbeat_path=heartbeat_path(),
             concurrency=_positive("PIXANO_WORKER_CONCURRENCY", DEFAULT_CONCURRENCY, int),
             chunk_timeout_s=_positive("PIXANO_WORKER_CHUNK_TIMEOUT_S", DEFAULT_CHUNK_TIMEOUT_S, float),
-            demo_kinds=_flag(DEMO_KINDS_FLAG),
         )
 
     def describe(self) -> str:
@@ -166,7 +150,6 @@ class WorkerConfig:
             f"  media (worker)    : {self.media_root}",
             f"  media (inference) : {self.inference_media_root}",
             f"  concurrency       : {self.concurrency} chunk(s) at a time",
-            f"  demo kinds        : {'enabled' if self.demo_kinds else 'disabled'}",
             f"  chunk time limit  : {self.chunk_timeout_s:g} s",
         ]
         return "\n".join(lines)

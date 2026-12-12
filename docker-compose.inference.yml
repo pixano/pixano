@@ -14,8 +14,9 @@
 #
 # The variant built is the CPU variant (torch CPU) with the CLIP embeddings, YOLO detection
 # and SAM 2.1 segmentation plugins: it serves real embeddings, real boxes and real masks
-# without a GPU, fast enough for a demonstration. For real capacity, switch the build args to
-# GPU (see below) and mount your own model list in place of docker/inference/models.cpu.py.
+# without a GPU, fast enough to try the stack on one machine. For real capacity, switch the
+# build args to GPU (see below) and mount your own model list in place of
+# docker/inference/models.cpu.py.
 #
 # The image is the one pixano-inference's own Dockerfile produces, from an UNMODIFIED
 # checkout of it (PIXANO_INFERENCE_REPO) at v0.7.1, the release Pixano's client requires. Its
@@ -49,7 +50,7 @@ services:
         # context. The plugin leaves Ultralytics unpinned; the version pinned here is the one
         # this image was verified with, so that a rebuild serves the same detector.
         # Ultralytics is AGPL-3.0: serving it over a network carries source-disclosure
-        # obligations (AGPL section 13). It is here to make a demonstration run on a laptop;
+        # obligations (AGPL section 13). It is here to make the local stack run on a laptop;
         # a deployment picks its own detector, and nothing in Pixano names this one.
         EXTRA_PACKAGES: "./examples/yolo ultralytics==8.4.160"
     ports:
