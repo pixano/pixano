@@ -43,6 +43,8 @@ The backend uses FastAPI for the server, LanceDB as the dataset engine, Python f
 
 ## Build, Test, and Development Commands
 
+Before you run, test or reload a component while developing, read [`.agents/dev-workflow.md`](./.agents/dev-workflow.md): what to keep in containers, and how to reload each component without rebuilding an image.
+
 Pixano is shipped as a pip-installable package that bundles the frontend build artifacts. Installed users can initialize a fresh data directory and run the app through the Pixano CLI:
 
 ```sh
