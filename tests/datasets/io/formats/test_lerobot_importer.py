@@ -20,6 +20,8 @@ from pixano.datasets.io import (
     ImportSpec,
     MetadataError,
     SourceRef,
+    SpecValidationError,
+    analyze,
     ffmpeg_available,
     ffprobe_available,
     import_dataset,
@@ -329,6 +331,28 @@ class TestLeRobotImport:
         assert plan.report.is_valid
         if ffprobe_available():
             assert (plan.totals.media_bytes or 0) > 0  # extract-size estimate present
+
+    @pytest.mark.parametrize("frames", ["extract", "reference"])
+    def test_cameras_with_one_view_name_are_an_analyze_error(self, tmp_path: Path, frames: str):
+        """IO-131: two camera keys ending with the same segment would write one view."""
+        source = make_v21_dataset(tmp_path / "ds")
+        info_path = source / "meta" / "info.json"
+        info = json.loads(info_path.read_text())
+        info["features"]["observation.depth.top"] = {"dtype": "video"}
+        info_path.write_text(json.dumps(info))
+        for index in range(2):
+            target = source / "videos" / "chunk-000" / "observation.depth.top" / f"episode_{index:06d}.mp4"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(VIDEO_MP4_ASSET_URL, target)
+
+        plan = analyze(source, _spec("lr_twin", frames=frames))
+
+        assert not plan.report.is_valid
+        finding = plan.report.findings["duplicate_view_name"]
+        assert finding.severity == "error"
+        assert "observation.depth.top" in finding.suggestion and "observation.images.top" in finding.suggestion
+        with pytest.raises(SpecValidationError, match="error"):
+            import_dataset(source, tmp_path / "data", _spec("lr_twin", frames=frames), plan=plan)
 
     def test_invalid_frames_mode_rejected(self, tmp_path: Path):
         from pixano.datasets.io.errors import MetadataError

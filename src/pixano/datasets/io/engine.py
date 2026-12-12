@@ -367,7 +367,18 @@ class ImportEngine:
                 if self.checkpoint is not None:
                     self.checkpoint(cursor, dict(table_counts))
                 self._check_cancelled()
-            self._finalize(dataset, spec, plan, importer, job_id, table_counts, census, sinks, add_mode=False)
+            self._finalize(
+                dataset,
+                spec,
+                plan,
+                importer,
+                importer.effective_namespace(spec, source),
+                job_id,
+                table_counts,
+                census,
+                sinks,
+                add_mode=False,
+            )
         except _CancelledImport:
             ledger.close()
             shutil.rmtree(staging_dir, ignore_errors=True)  # cancel = deliberate: drop staging
@@ -501,7 +512,18 @@ class ImportEngine:
                 if self.checkpoint is not None:
                     self.checkpoint(cursor, dict(table_counts))
                 self._check_cancelled()
-            self._finalize(dataset, spec, plan, importer, job_id, table_counts, census, sinks, add_mode=True)
+            self._finalize(
+                dataset,
+                spec,
+                plan,
+                importer,
+                importer.effective_namespace(spec, source),
+                job_id,
+                table_counts,
+                census,
+                sinks,
+                add_mode=True,
+            )
         finally:
             ledger.close()
 
@@ -689,6 +711,7 @@ class ImportEngine:
         spec: ImportSpec,
         plan: ImportPlan,
         importer: DatasetImporter,
+        id_namespace: str,
         job_id: str,
         table_counts: dict[str, int],
         census: "_MediaCensus",
@@ -717,7 +740,7 @@ class ImportEngine:
                     "importer_version": importer.importer_version,
                     "spec_fingerprint": spec.fingerprint(),
                     "plan_fingerprint": plan.plan_fingerprint,
-                    "id_namespace": spec.ids.namespace or "",
+                    "id_namespace": id_namespace,
                     "table_counts": table_counts,
                 },
                 indent=2,

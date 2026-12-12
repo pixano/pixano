@@ -5,6 +5,7 @@
 # =====================================
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -116,6 +117,20 @@ def test_legacy_or_unverifiable_checkpoint_refuses_resume(tmp_path: Path, legacy
     assert _files(staging) == before
 
 
+def test_resume_of_an_import_started_before_the_mask_sidecar_ids_changed_is_refused(tmp_path: Path):
+    """IO-62 with IO-125: a JSONL import started under importer 1.0.0 derived other sidecar ids."""
+    source, data_dir = tmp_path / "source", tmp_path / "data"
+    _write_records(source, ["one", "two"])
+    cursor = _interrupt(source, data_dir, _spec())
+    guard = state_dir(data_dir) / "sources" / "sourcejob.json"
+    payload = json.loads(guard.read_text())
+    payload["importer_version"] = "1.0.0"
+    guard.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(PlanMismatchError, match="importer changed"):
+        import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
+
+
 def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path):
     source = tmp_path / "source"
     _write_records(source, ["one"])
@@ -126,6 +141,51 @@ def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path)
     with pytest.raises(PlanMismatchError, match="source changed after analysis"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
     assert not (tmp_path / "data").exists()
+
+
+def test_source_changed_while_analyzed_rejects_the_plan(tmp_path: Path):
+    """IO-128: the fingerprint is taken before the analysis reads the source."""
+    source = tmp_path / "source"
+    _write_records(source, ["one"])
+
+    class ChangedWhileAnalyzed(PixanoJsonlImporter):
+        def analyze(self, source_ref, spec, limits):
+            plan = super().analyze(source_ref, spec, limits)
+            _write_records(source, ["one", "unreviewed"])
+            return plan
+
+    plan = analyze(source, _spec(), importer=ChangedWhileAnalyzed())
+    assert plan.report.is_valid and plan.totals.records == 1
+
+    with pytest.raises(PlanMismatchError, match="source changed after analysis"):
+        import_dataset(source, tmp_path / "data", _spec(), plan=plan)
+    assert not (tmp_path / "data").exists()
+
+
+def test_invalid_source_reports_findings_although_it_cannot_be_fingerprinted(tmp_path: Path, caplog):
+    """An error of the fingerprint taken before the analysis leaves the findings of an invalid source."""
+
+    class Unfingerprintable(PixanoJsonlImporter):
+        def source_fingerprint(self, source_ref, spec):
+            raise SpecValidationError("cannot fingerprint")
+
+    with caplog.at_level(logging.DEBUG, logger="pixano.datasets.io.api"):
+        plan = analyze(tmp_path / "missing", _spec(), importer=Unfingerprintable())
+    assert not plan.report.is_valid
+    assert plan.source_fingerprint == ""
+    assert "cannot fingerprint" in caplog.text  # dropped from the plan, but traced
+
+
+def test_valid_source_that_cannot_be_fingerprinted_still_raises(tmp_path: Path):
+    source = tmp_path / "source"
+    _write_records(source, ["one"])
+
+    class Unfingerprintable(PixanoJsonlImporter):
+        def source_fingerprint(self, source_ref, spec):
+            raise SpecValidationError("cannot fingerprint")
+
+    with pytest.raises(SpecValidationError, match="cannot fingerprint"):
+        analyze(source, _spec(), importer=Unfingerprintable())
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -166,22 +226,36 @@ def test_output_inside_source_is_refused_before_self_invalidating_the_inventory(
     assert not output.exists()
 
 
-@pytest.mark.parametrize("changed_revision", [False, True])
-def test_hub_resume_uses_verified_snapshot_revision(tmp_path: Path, monkeypatch, changed_revision: bool):
+_COMMIT_A, _COMMIT_B = "a" * 40, "b" * 40
+
+
+class _InterruptedLeRobot(LeRobotImporter):
+    def iter_batches(self, source, spec, plan, cursor=None):
+        for ordinal, bundle in enumerate(super().iter_batches(source, spec, plan, cursor)):
+            if ordinal == 1:
+                raise RuntimeError("interrupted after first episode")
+            yield bundle
+
+
+@pytest.fixture
+def fake_hub(tmp_path: Path, monkeypatch) -> dict:
+    """A Hub repository at commit A, which a push moves to commit B by setting ``current``."""
     import pixano.datasets.io.formats.lerobot.importer as importer_module
 
-    commit_a, commit_b = "a" * 40, "b" * 40
-    roots = {commit: make_v21_dataset(tmp_path / "snapshots" / commit) for commit in (commit_a, commit_b)}
-    current = [commit_a]
-    downloaded = []
-    monkeypatch.setattr(importer_module, "materialize_meta", lambda repo, revision=None: roots[revision or current[0]])
-    monkeypatch.setattr(importer_module, "ffprobe_available", lambda: False)
+    roots = {commit: make_v21_dataset(tmp_path / "snapshots" / commit) for commit in (_COMMIT_A, _COMMIT_B)}
+    hub: dict = {"current": _COMMIT_A, "meta": [], "downloaded": []}
+
+    def materialize_meta(repo, revision=None):
+        hub["meta"].append(revision)
+        return roots[revision or hub["current"]]
 
     def materialize_files(repo, paths, revision=None):
-        downloaded.append(revision)
+        hub["downloaded"].append(revision)
         return roots[revision]
 
+    monkeypatch.setattr(importer_module, "materialize_meta", materialize_meta)
     monkeypatch.setattr(importer_module, "materialize_files", materialize_files)
+    monkeypatch.setattr(importer_module, "ffprobe_available", lambda: False)
     monkeypatch.setattr(
         LeRobotImporter,
         "_video_row",
@@ -198,28 +272,91 @@ def test_hub_resume_uses_verified_snapshot_revision(tmp_path: Path, monkeypatch,
             duration=1.0,
         ),
     )
+    return hub
 
-    class InterruptedLeRobot(LeRobotImporter):
-        def iter_batches(self, source, spec, plan, cursor=None):
-            for ordinal, bundle in enumerate(super().iter_batches(source, spec, plan, cursor)):
-                if ordinal == 1:
-                    raise RuntimeError("interrupted after first episode")
-                yield bundle
 
-    spec = ImportSpec.model_validate(
+def _hub_spec() -> ImportSpec:
+    return ImportSpec.model_validate(
         {"format": "lerobot", "dataset": {"name": "ds"}, "options": {"frames": "reference"}}
     )
+
+
+@pytest.mark.parametrize("changed_revision", [False, True])
+def test_hub_resume_uses_verified_snapshot_revision(tmp_path: Path, fake_hub: dict, changed_revision: bool):
+    spec = _hub_spec()
     data_dir = tmp_path / "data"
-    cursor = _interrupt("hub://acme/robot", data_dir, spec, InterruptedLeRobot())
-    assert downloaded == [commit_a]
+    cursor = _interrupt("hub://acme/robot", data_dir, spec, _InterruptedLeRobot())
+    assert fake_hub["downloaded"] == [_COMMIT_A]
     if changed_revision:
-        current[0] = commit_b
+        # A resume with no plan analyzes the repository again, at its latest commit.
+        fake_hub["current"] = _COMMIT_B
         before = _files(state_dir(data_dir) / "staging" / "ds-sourcejob")
         with pytest.raises(PlanMismatchError, match="changed.*restart"):
             import_dataset("hub://acme/robot", data_dir, spec, job_id="sourcejob", resume_cursor=cursor)
         assert _files(state_dir(data_dir) / "staging" / "ds-sourcejob") == before
-        assert downloaded == [commit_a]  # rejected before downloading media or opening the staging dataset
+        # Rejected before downloading media or opening the staging dataset.
+        assert fake_hub["downloaded"] == [_COMMIT_A]
     else:
         result = import_dataset("hub://acme/robot", data_dir, spec, job_id="sourcejob", resume_cursor=cursor)
         assert Dataset(result.dataset_path).open_table("records").count_rows() == 2
-        assert downloaded == [commit_a, commit_a]
+        assert fake_hub["downloaded"] == [_COMMIT_A, _COMMIT_A]
+
+
+def test_hub_import_downloads_the_commit_its_analysis_read(tmp_path: Path, fake_hub: dict):
+    """IO-132: a push after the analysis neither changes what the import reads nor stops it."""
+    spec = _hub_spec()
+    plan = analyze("hub://acme/robot", spec)
+    assert plan.source_revision == _COMMIT_A
+    fake_hub["current"] = _COMMIT_B
+
+    result = import_dataset("hub://acme/robot", tmp_path / "data", spec, plan=plan)
+
+    assert Dataset(result.dataset_path).open_table("records").count_rows() == 2
+    assert fake_hub["downloaded"] == [_COMMIT_A]
+    assert set(fake_hub["meta"][1:]) == {_COMMIT_A}  # the import never read the latest commit
+
+
+def test_hub_resume_of_a_plan_downloads_the_commit_its_analysis_read(tmp_path: Path, fake_hub: dict):
+    """IO-132: a push after the analysis does not stop the resume of an import run from its plan."""
+    spec = _hub_spec()
+    data_dir = tmp_path / "data"
+    plan = analyze("hub://acme/robot", spec)
+    cursors: list[dict] = []
+    with pytest.raises(RuntimeError, match="interrupted"):
+        import_dataset(
+            "hub://acme/robot",
+            data_dir,
+            spec,
+            plan=plan,
+            importer=_InterruptedLeRobot(),
+            job_id="sourcejob",
+            engine=ImportEngine(data_dir, flush_rows=1, checkpoint=lambda cursor, counts: cursors.append(cursor)),
+        )
+    fake_hub["current"] = _COMMIT_B
+
+    result = import_dataset(
+        "hub://acme/robot", data_dir, spec, plan=plan, job_id="sourcejob", resume_cursor=cursors[-1]
+    )
+
+    assert Dataset(result.dataset_path).open_table("records").count_rows() == 2
+    assert fake_hub["downloaded"] == [_COMMIT_A, _COMMIT_A]
+
+
+def test_hub_repository_that_cannot_be_fetched_is_asked_once_by_analyze(tmp_path: Path, monkeypatch):
+    """The fingerprint taken before the analysis (IO-128) does not fetch a failing repository twice."""
+    import pixano.datasets.io.formats.lerobot.importer as importer_module
+    from pixano.datasets.io.errors import MetadataError
+
+    calls: list[str | None] = []
+
+    def materialize_meta(repo, revision=None):
+        calls.append(revision)
+        raise MetadataError(f"Could not fetch '{repo}' from the Hugging Face Hub: offline")
+
+    monkeypatch.setattr(importer_module, "materialize_meta", materialize_meta)
+
+    plan = analyze("hub://acme/missing", _hub_spec())
+
+    assert "invalid_source" in plan.report.findings
+    assert plan.source_fingerprint == ""
+    assert calls == [None]
