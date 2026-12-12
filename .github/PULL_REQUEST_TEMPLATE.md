@@ -18,4 +18,4 @@ Fixes #
 
 **Does this PR change a spec? If so, link the agreed spec PR:**
 
-<!--- A spec changes in its own PR, merged first. This PR must not change specs/, unless it is that spec PR. A story file (specs/stories/US-<n>-<slug>.md) is the exception: it changes as specs/stories/README.md says. -->
+<!--- A spec changes in its own PR, merged first. This PR must not change specs/, unless it is that spec PR. A story file (specs/stories/US-<n>-<slug>.feature) is the exception: it changes as specs/stories/README.md says. -->

@@ -21,7 +21,7 @@ check_specs_pr = importlib.util.module_from_spec(_module_spec)
 _module_spec.loader.exec_module(check_specs_pr)
 
 LABELLED = ["spec-change"]
-STORY = "US-1-import-a-dataset.md"
+STORY = "US-1-import-a-dataset.feature"
 
 
 @pytest.mark.parametrize(
@@ -48,23 +48,25 @@ STORY = "US-1-import-a-dataset.md"
         # A directory that only looks like specs/ escapes its code owner.
         (["Specs/a.md"], LABELLED, ["lower case"]),
         # A story file is not a specification: it changes without the label, next to tests and code.
-        (["specs/stories/US-1-import-a-dataset.md"], [], []),
-        (["specs/stories/US-1-import-a-dataset.md"], LABELLED, []),
-        (["specs/stories/US-12-a.md", "tests/acceptance/us_12/test_a.py", "src/pixano/api/a.py"], [], []),
+        (["specs/stories/US-1-import-a-dataset.feature"], [], []),
+        (["specs/stories/US-1-import-a-dataset.feature"], LABELLED, []),
+        (["specs/stories/US-12-a.feature", "tests/acceptance/us_12/test_a.py", "src/pixano/api/a.py"], [], []),
         # A specification never changes next to a story, with or without the label.
-        (["specs/stories/US-1-a.md", "specs/stories/README.md"], LABELLED, ["no story file"]),
-        (["specs/stories/US-1-a.md", "specs/architecture/jobs.md"], [], ["no story file", "does not carry"]),
-        (["specs/a.md", "README.md", "specs/stories/US-1-a.md"], LABELLED, ["files outside", "no story file"]),
+        (["specs/stories/US-1-a.feature", "specs/stories/README.md"], LABELLED, ["no story file"]),
+        (["specs/stories/US-1-a.feature", "specs/architecture/jobs.md"], [], ["no story file", "does not carry"]),
+        (["specs/a.md", "README.md", "specs/stories/US-1-a.feature"], LABELLED, ["files outside", "no story file"]),
         # The story rules and their template are specifications.
-        (["specs/stories/README.md", "specs/stories/_TEMPLATE.md"], LABELLED, []),
+        (["specs/stories/README.md", "specs/stories/_TEMPLATE.feature"], LABELLED, []),
         (["specs/stories/README.md"], [], ["does not carry"]),
-        (["specs/stories/_TEMPLATE.md", "src/a.py"], LABELLED, ["files outside"]),
+        (["specs/stories/_TEMPLATE.feature", "src/a.py"], LABELLED, ["files outside"]),
         # A name that is almost a story name is a specification. When that breaks a rule, the last message says so.
-        (["specs/stories/US-01-a.md"], LABELLED, []),
-        (["specs/stories/US-01-a.md"], [], ["does not carry", "not named like a story file"]),
+        (["specs/stories/US-01-a.feature"], LABELLED, []),
+        (["specs/stories/US-01-a.feature"], [], ["does not carry", "not named like a story file"]),
         (["specs/stories/US-1-a.txt", "src/a.py"], LABELLED, ["files outside", "not named like a story file"]),
+        # A story written in Markdown, the format that stories had before Gherkin.
+        (["specs/stories/US-1-a.md", "src/a.py"], LABELLED, ["files outside", "not named like a story file"]),
         (
-            ["specs/stories/US-1-A.md", "specs/stories/US-2-b.md"],
+            ["specs/stories/US-1-A.feature", "specs/stories/US-2-b.feature"],
             LABELLED,
             ["no story file", "not named like a story"],
         ),
@@ -79,9 +81,9 @@ def test_violations(paths, labels, fragments):
 @pytest.mark.parametrize(
     "path",
     [
-        "specs/stories/US-1-a.md",
-        "specs/stories/US-10-import-a-dataset.md",
-        "specs/stories/US-7-export-to-coco-2.md",
+        "specs/stories/US-1-a.feature",
+        "specs/stories/US-10-import-a-dataset.feature",
+        "specs/stories/US-7-export-to-coco-2.feature",
     ],
 )
 def test_a_story_file_is_not_protected(path):
@@ -93,35 +95,37 @@ def test_a_story_file_is_not_protected(path):
     "path",
     [
         # The number: none, a leading zero, zero, a digit that is not ASCII.
-        "specs/stories/US-a.md",
-        "specs/stories/US-01-a.md",
-        "specs/stories/US-0-a.md",
-        "specs/stories/US-\u0661-a.md",
+        "specs/stories/US-a.feature",
+        "specs/stories/US-01-a.feature",
+        "specs/stories/US-0-a.feature",
+        "specs/stories/US-\u0661-a.feature",
         # The slug: none, upper case, an underscore, a hyphen that joins nothing, a letter that is not ASCII.
-        "specs/stories/US-1.md",
-        "specs/stories/US-1-.md",
-        "specs/stories/US-1-A.md",
-        "specs/stories/US-1-a_b.md",
-        "specs/stories/US-1-a--b.md",
-        "specs/stories/US-1--a.md",
-        "specs/stories/US-1-a-.md",
-        "specs/stories/US-1-\u00e9.md",
+        "specs/stories/US-1.feature",
+        "specs/stories/US-1-.feature",
+        "specs/stories/US-1-A.feature",
+        "specs/stories/US-1-a_b.feature",
+        "specs/stories/US-1-a--b.feature",
+        "specs/stories/US-1--a.feature",
+        "specs/stories/US-1-a-.feature",
+        "specs/stories/US-1-\u00e9.feature",
         # The prefix, the extension, and what follows the name.
         "specs/stories/us-1-a.md",
-        "specs/stories/US-1-a.MD",
-        "specs/stories/US-1-a.md.txt",
-        "specs/stories/US-1-a.md\n",
-        "specs/stories/US-1-a.md/b.md",
+        "specs/stories/US-1-a.FEATURE",
+        "specs/stories/US-1-a.md",
+        "specs/stories/US-1-a.feature.md",
+        "specs/stories/US-1-a.feature.txt",
+        "specs/stories/US-1-a.feature\n",
+        "specs/stories/US-1-a.feature/b.md",
         # The folder: deeper, elsewhere in specs/, in another case, not written plainly.
-        "specs/stories/drafts/US-1-a.md",
-        "specs/US-1-a.md",
-        "specs/architecture/US-1-a.md",
-        "specs/Stories/US-1-a.md",
-        "specs/stories/../stories/US-1-a.md",
-        "specs//stories/US-1-a.md",
+        "specs/stories/drafts/US-1-a.feature",
+        "specs/US-1-a.feature",
+        "specs/architecture/US-1-a.feature",
+        "specs/Stories/US-1-a.feature",
+        "specs/stories/../stories/US-1-a.feature",
+        "specs//stories/US-1-a.feature",
         # What the folder holds besides stories, and the folder itself.
         "specs/stories/README.md",
-        "specs/stories/_TEMPLATE.md",
+        "specs/stories/_TEMPLATE.feature",
         "specs/stories",
     ],
 )
@@ -131,7 +135,7 @@ def test_a_name_that_is_almost_a_story_name_stays_protected(path):
 
 
 def test_a_story_outside_specs_is_neither_a_story_nor_a_specification():
-    path = "docs/specs/stories/US-1-a.md"
+    path = "docs/specs/stories/US-1-a.feature"
     assert not check_specs_pr.is_story(path)
     assert not check_specs_pr.is_spec(path)
 
@@ -177,7 +181,9 @@ def repository(tmp_path, monkeypatch):
     repository = tmp_path / "repository"
     (repository / "specs" / "stories").mkdir(parents=True)
     (repository / "specs" / "jobs.md").write_text("# Jobs\n\nA job runs in the worker.\n" * 10)
-    (repository / "specs" / "stories" / STORY).write_text("---\nid: US-1\nstatus: ready\n---\n\n# US-1\n" * 10)
+    (repository / "specs" / "stories" / STORY).write_text(
+        "# status: ready\n# card: PM-1\n@US-1\nFeature: Import a dataset\n" + "\n  # A line.\n" * 10
+    )
     (repository / "src.py").write_text("print('pixano')\n")
     _git(repository, "init", "--initial-branch=main")
     _commit(repository, "base")
@@ -229,7 +235,7 @@ def _edit_the_spec_and_the_story(repository: Path) -> None:
 
 
 def _rename_the_story_and_edit_the_code(repository: Path) -> None:
-    _git(repository, "mv", f"specs/stories/{STORY}", "specs/stories/US-1-Import.md")
+    _git(repository, "mv", f"specs/stories/{STORY}", "specs/stories/US-1-Import.feature")
     _edit_the_code(repository)
 
 
@@ -316,7 +322,7 @@ def test_a_story_renamed_to_a_name_that_is_not_one_is_a_spec_again(repository, p
     out = capsys.readouterr().out
     assert "files outside" in out
     assert "not named like a story file" in out
-    assert '"specs/stories/US-1-Import.md"' in out
+    assert '"specs/stories/US-1-Import.feature"' in out
 
 
 def test_a_commit_that_is_not_a_merge_fails(repository, pull_request_event, capsys):
