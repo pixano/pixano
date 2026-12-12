@@ -28,9 +28,9 @@ SPECS = "specs"
 STORIES = "specs/stories"
 LABEL = "spec-change"
 # The name of a story file, as STORY-2 gives it. A name that almost matches is no story file.
-STORY = re.compile(r"specs/stories/US-[1-9][0-9]*-[a-z0-9]+(-[a-z0-9]+)*\.md")
+STORY = re.compile(r"specs/stories/US-[1-9][0-9]*-[a-z0-9]+(-[a-z0-9]+)*\.feature")
 # The two files of specs/stories/ that are not stories: the story rules and their template.
-STORY_RULES = ("specs/stories/README.md", "specs/stories/_TEMPLATE.md")
+STORY_RULES = ("specs/stories/README.md", "specs/stories/_TEMPLATE.feature")
 # How many paths a message names before it says "and N more".
 SHOWN = 10
 
@@ -41,7 +41,7 @@ def in_specs(path: str) -> bool:
 
 
 def is_story(path: str) -> bool:
-    """Tell whether a path is a story file: specs/stories/US-<n>-<slug>.md, and nothing else."""
+    """Tell whether a path is a story file: specs/stories/US-<n>-<slug>.feature, and nothing else."""
     return STORY.fullmatch(path) is not None
 
 
@@ -103,8 +103,8 @@ def violations(paths: list[str], labels: list[str]) -> list[str]:
     near_misses = [path for path in inside if almost_a_story(path)]
     if messages and near_misses:
         messages.append(
-            f"These paths are in {STORIES}/ but are not named like a story file, US-<n>-<slug>.md (STORY-2), so they "
-            f"count as specifications: {listing(near_misses)}. If one is meant to be a story, rename it."
+            f"These paths are in {STORIES}/ but are not named like a story file, US-<n>-<slug>.feature (STORY-2), so "
+            f"they count as specifications: {listing(near_misses)}. If one is meant to be a story, rename it."
         )
     return messages
 
