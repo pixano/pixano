@@ -8,7 +8,7 @@ Pixano is an open-source data engine for multi-modal AI development. It provides
 
 The specifications in [`specs/`](./specs/README.md) are the only source of truth on what Pixano is and how it is built. They bind every developer and every AI agent. [`specs/README.md`](./specs/README.md) holds the rules about specs, and the index that says which spec covers which code path.
 
-- **Order of precedence:** the specs come first, then the user stories, then this file, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
+- **Order of precedence:** the specs come first, then the user stories, then this file and the `.agents/` files it sends you to, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
 - **Before planning:** find in the index the specs that cover the code paths the task touches, and read them.
 - **In plans and PR descriptions:** cite the rules that apply, by ID (for example `JOB-12`).
 - **Never edit a spec in a code PR.** A spec changes in its own PR, which changes only `specs/`. If the task cannot be done without breaking a rule, stop and report the conflict to the person who asked. Do not work around the rule, and do not edit the spec to fit the code.
@@ -167,9 +167,9 @@ uv build
 
 Python uses Ruff for linting and formatting, with a 119-character line limit, double quotes, and Google-style docstrings. Use `snake_case` for Python modules and functions, and `PascalCase` for classes.
 
-Frontend code uses TypeScript, Svelte 5, ESLint, and Prettier. Name Svelte components `PascalCase.svelte`, helpers `camelCase.ts`, and Vitest files `*.test.ts` under `src/**/__tests__/`. Preserve the repository copyright header in `.py`, `.ts`, and `.svelte` files.
+Preserve the repository copyright header in `.py`, `.ts`, and `.svelte` files.
 
-UI text is written as literal strings. Neither app has an i18n layer and none is planned — there is no translation module, no message catalogue and no key indirection. Write the string where it is displayed.
+Before you write TypeScript or Svelte code, read [`.agents/typescript.md`](./.agents/typescript.md).
 
 ## Testing Guidelines
 
@@ -209,33 +209,7 @@ git push origin <your-branch>
 
 ### Creating Pull Requests
 
-- Follow the instructions at the top of [the PR template](./.github/PULL_REQUEST_TEMPLATE.md) carefully.
-- Fill the "Specs" section of the template: the IDs of the rules the change follows, and the spec PR it relies on, if any.
-- End the title with the issue ID, as in `(PM-<n>)`, and close the issue from the body as [`.agents/issue-tracking.md`](./.agents/issue-tracking.md) says.
-- Inside `gh pr ... --body "$(cat <<'EOF' ... EOF)"`, write backticks plain. The quoted `'EOF'` delimiter already suppresses command substitution, so escaping as `` \` `` is unnecessary and the backslashes get persisted in the PR body, rendering literally instead of as code spans.
-
-  ```bash
-  gh pr create --body "$(cat <<'EOF'
-  Updated \`pyproject.toml\` to bump the version. # BAD
-  Updated `pyproject.toml` to bump the version.   # GOOD
-  EOF
-  )"
-  ```
-
-### Checking CI Status
-
-Use GitHub CLI to check for failing CI:
-
-```bash
-# Check workflow runs for current branch
-gh run list --branch $(git branch --show-current)
-
-# View details of a specific run
-gh run view <run-id>
-
-# Watch a run in progress
-gh run watch
-```
+Before you open a pull request, read [`.agents/pull-requests.md`](./.agents/pull-requests.md): how to fill it, and how to check its CI.
 
 ## Pre-commit Hooks
 
