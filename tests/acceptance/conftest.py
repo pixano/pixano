@@ -4,10 +4,10 @@
 # License: CECILL-C
 # =====================================
 
-"""The fixtures of the acceptance tests, and the hooks that run them as their story says.
+"""The fixtures of the acceptance tests, their step library, and the hooks that run them as their story says.
 
-An acceptance test reaches Pixano only the way a client does (STORY-14): it asks for these
-fixtures, and imports nothing from Pixano. The rules are in specs/stories/README.md.
+A step definition reaches Pixano only the way a client does (STORY-14): it asks for these fixtures,
+and imports nothing from Pixano. The rules are in specs/stories/README.md.
 """
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -23,13 +23,23 @@ from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from tests.acceptance.helpers import checked, import_dataset, run_pixano, write_image_source
 from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory)
+    pytest_bdd_apply_tag,
+    pytest_bdd_before_scenario,
+    pytest_bdd_step_error,
     pytest_collection_modifyitems,
     pytest_configure,
+    pytest_ignore_collect,
     pytest_runtest_makereport,
     pytest_runtest_setup,
     pytest_sessionfinish,
     pytest_terminal_summary,
 )
+
+
+# The step library. pytest-bdd finds the step definitions of a module once it is imported here, as in
+# `from tests.acceptance.steps.<subject> import *  # noqa: E402, F403`. This line comes before them: a
+# check that fails in a step then says what it compared, as in a test module.
+pytest.register_assert_rewrite("tests.acceptance.steps")
 
 
 @pytest.fixture

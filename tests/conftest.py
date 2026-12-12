@@ -35,7 +35,6 @@ def _no_deployment_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 pytest_plugins = [
-    "pytester",
     "tests.fixtures.datasets.dataset_info",
     "tests.fixtures.datasets.dataset_item",
     "tests.fixtures.datasets.dataset",
