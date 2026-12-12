@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-09
+**Last agreed change:** 2026-12-12
 **Covers:** `specs/stories/`, `tests/acceptance/`, `scripts/verify_story.py`
 
 ## Purpose and concepts
@@ -114,7 +114,7 @@ _Why:_ a criterion whose scenario does not run, or whose step no code reads, is 
 
 _Why:_ `main` stays green while the tests wait for their code, and a test that fails for a wrong reason, such as an import error or a typo, is caught before the code is written. A test that quietly stops running validates nothing.
 
-_Today:_ `tests/acceptance/` does not exist, and no test reads the status of a story. No CI job runs browser tests.
+_Today:_ `tests/acceptance/plugin.py` runs the acceptance tests as this rule says, in the `Backend` check, with three gaps. The quarantine list is not read, so no scenario can be quarantined. A row of a scenario outline that is deselected does not fail the run while another row of it runs. The tests run on every pull request, but on a push only when a path listed in `.github/workflows/backend.yml` changes: a push that changes only `specs/` or `ui/` does not run them. No CI job runs browser tests.
 
 **STORY-13.** A scenario MUST be quarantined only if it belongs to a `verified` story and sometimes fails when nothing changed. Its entry in the quarantine list MUST name that one scenario and one issue. A quarantined scenario is skipped, and the run reports its criterion as not met.
 
@@ -172,7 +172,7 @@ _Why:_ an area lets the code take the shape it needs, where a list of files woul
 
 _Why:_ a gate holds when no agent can skip it. A rule that no check enforces is followed only by whoever remembers it.
 
-_Today:_ the check tells a story file from a specification (`.github/scripts/check_specs_pr.py`): a story file changes without the `spec-change` label, next to tests and code, and a name that is almost a story name stays protected. It knows the Markdown name of a story file, `.md`, and not yet its Gherkin name, `.feature`: until it does, a story file is protected like a spec. It does not read what a pull request does to a story: `scripts/verify_story.py` does not exist yet, and only the product owner's review guards the other story rules. Nothing is checked on a push to `main`.
+_Today:_ the check tells a story file from a specification by its name (`.github/scripts/check_specs_pr.py`): a story file changes without the `spec-change` label, next to tests and code, and a name that is almost a story name stays protected. It does not read what a pull request does to a story: `scripts/verify_story.py` does not exist yet, and only the product owner's review guards the other story rules. It checks nothing on a push to `main`. The run of the acceptance tests (STORY-12) already refuses a part of what this rule lists: two stories with one number, a story without a known status, a wrong tag on a feature or a scenario, a live criterion of a `tests_locked` or `verified` story whose scenario is not bound, and a sentence of these scenarios that no step definition reads, or that several read.
 
 **STORY-21.** CODEOWNERS MUST ask for the product owner's review on `specs/stories/` and `tests/acceptance/`, the step library included, and for the tech lead's review on `scripts/verify_story.py`.
 
@@ -221,3 +221,4 @@ How to fill it:
 - 2026-12-02: first version: the stories, their statuses, the kinds of pull request that change them, their acceptance tests, and the checks that enforce them (`STORY-1` to `STORY-21`) ([#884](https://github.com/pixano/pixano/pull/884)).
 - 2026-12-09: a story may describe what Pixano already does. A verification PR writes its tests, shows that they can fail, and sets the story `verified` when they pass (STORY-22, STORY-4, STORY-6, STORY-7, STORY-9, STORY-10). STORY-21 is no longer a target: CODEOWNERS follows it since [#903](https://github.com/pixano/pixano/pull/903) ([#904](https://github.com/pixano/pixano/pull/904)).
 - 2026-12-09: stories are written in Gherkin, and their scenarios run as their acceptance tests. A criterion is a scenario tagged with its ID, in the product owner's words, and one library of step definitions runs every story (STORY-23 to STORY-25; STORY-2, STORY-3, STORY-8, STORY-11, STORY-13, STORY-14, STORY-16, STORY-17, STORY-19 to STORY-22). Browser tests have no folder of their own: their steps drive the browser with Playwright for Python ([#912](https://github.com/pixano/pixano/pull/912)).
+- 2026-12-12: the `_Today:_` lines of STORY-12 and STORY-20 say what the plugin of the acceptance tests and the `Specs` check do now. No rule changes ([#917](https://github.com/pixano/pixano/pull/917)).
