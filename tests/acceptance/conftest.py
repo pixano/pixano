@@ -1,0 +1,86 @@
+# =====================================
+# Copyright: CEA-LIST/DIASI/SIALV/LVA
+# Author : pixano@cea.fr
+# License: CECILL-C
+# =====================================
+
+"""The fixtures of the acceptance tests, and the hooks that run them as their story says.
+
+An acceptance test reaches Pixano only the way a client does (STORY-14): it asks for these
+fixtures, and imports nothing from Pixano. The rules are in specs/stories/README.md.
+"""
+
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from pathlib import Path
+from subprocess import CompletedProcess
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from pixano.api.main import create_app
+from pixano.api.settings import Settings, get_settings
+from tests.acceptance.helpers import checked, import_dataset, run_pixano, write_image_source
+from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory)
+    pytest_collection_modifyitems,
+    pytest_configure,
+    pytest_runtest_makereport,
+    pytest_runtest_setup,
+    pytest_sessionfinish,
+    pytest_terminal_summary,
+)
+
+
+@pytest.fixture
+def pixano(tmp_path: Path) -> Callable[..., CompletedProcess[str]]:
+    """Run the `pixano` command line, as a user would.
+
+    `pixano("data", "formats")` runs `pixano data formats` in a temporary directory, and returns its
+    `returncode`, its `stdout` and its `stderr`. The keyword `stdin` gives what the user types.
+    """
+
+    def run(*arguments: str, stdin: str | None = None) -> CompletedProcess[str]:
+        return run_pixano(*arguments, cwd=tmp_path, stdin=stdin)
+
+    return run
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path) -> Path:
+    """A new Pixano data directory, made with `pixano init`. Its library holds no dataset."""
+    directory = tmp_path / "data"
+    checked(run_pixano("init", str(directory), cwd=tmp_path), "pixano init")
+    return directory
+
+
+@pytest.fixture
+def api(data_dir: Path) -> Iterator[httpx.Client]:
+    """An HTTP client of the Pixano app that serves `data_dir`, with no inference and no database.
+
+    The app is the one that `pixano server run` serves, started and stopped around the test. An error
+    in the app is answered 500, as a client sees it: it does not raise in the test.
+    """
+    settings = Settings(data_dir=data_dir)
+    app = create_app(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client
+
+
+@pytest.fixture
+def image_dataset(tmp_path: Path, data_dir: Path) -> Callable[..., str]:
+    """Import an image dataset into `data_dir` with `pixano data import`, and return its id.
+
+    `image_dataset("pets", [{"id": "cat-1"}, {"id": "dog-1", "entities": [...]}])` writes one image
+    per record and imports them. A record is a line of the Pixano JSONL format without its `views`
+    (see `write_image_source` in helpers.py). The keyword `schema` replaces the default schema:
+    entities with a `category`, and boxes in fractions of the image.
+    """
+    sources = tmp_path / "sources"
+
+    def make(name: str, records: Iterable[Mapping[str, Any]], *, schema: Mapping[str, Any] | None = None) -> str:
+        source = write_image_source(sources / name, name, records, schema=schema)
+        return import_dataset(data_dir, source, cwd=tmp_path)
+
+    return make
