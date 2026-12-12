@@ -16,7 +16,7 @@ import {
   videoViewNames,
 } from "$lib/stores/videoStores.svelte";
 import { Tracklet, type Annotation, type LoadedImage } from "$lib/types/dataset";
-import { applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
+import { applyEditSourceFields, applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
 import { saveTo } from "$lib/utils/saveItemUtils";
 
 const NETWORK_BATCH_SIZE = 128;
@@ -762,7 +762,7 @@ export const splitTrackInTwo = (track2split: Tracklet, prev: number, next: numbe
     ann.data.tracklet_id = track2split.id;
   });
 
-  applyPixanoSourceFields(track2split);
+  applyEditSourceFields(track2split);
   saveTo("update", track2split);
   applyPixanoSourceFields(rightTrack);
   saveTo("add", rightTrack);
