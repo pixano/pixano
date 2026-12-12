@@ -89,8 +89,14 @@ docker compose up
 docker compose -f docker-compose.yml -f docker-compose.inference.yml up
 ```
 
-The compose is a convenience, not a requirement: [docs/running-by-hand.md](./docs/running-by-hand.md)
-runs the same four components as plain processes.
+The compose is a convenience, not a requirement: each of its services is one program, which can
+be started by hand with the variables its compose service gets, host paths and addresses in place
+of the containers' ones (the header of `.env.example` says what changes). PostgreSQL needs a role
+allowed to create a schema. The application takes the inference's address as an option,
+`uv run pixano server run /path/to/data --pixano-inference-url http://127.0.0.1:7463`. The worker
+starts with `uv run --directory packages/pixano-worker pixano-worker`, and a worker started by hand
+also takes `PIXANO_WORKER_ID` (see `.env.example`). The docstring of `docker/inference/models.cpu.py`
+installs and starts the inference.
 
 A scripted walkthrough of the stack — a job submitted from the interface, cancelled, its worker
 killed and resumed, and failures that do not end the job — lives in

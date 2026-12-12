@@ -78,7 +78,7 @@ A job added to a workflow must also be added to the `needs` list of that workflo
 
 - Each pull request that changes what users see adds a fragment to `changelog.d/`, not a line to `CHANGELOG.md`: one Markdown file holding its entry, named `PM-<n>.<type>.md` after its issue (`PIX-<n>.<type>.md` for an issue still in Linear), where `<type>` is `added`, `changed`, `deprecated`, `removed` or `fixed`. A change without an issue uses `+<short-name>.<type>.md`. Two pull requests never edit the same file, so their changelog entries never conflict. The name only does that: the changelog is for users, and shows the entry without its issue. `changelog.d/README.md` has an example.
 - At release, `uvx towncrier build --version X.Y.Z --yes` gathers the fragments into a `## X.Y.Z (YYYY-MM-DD)` section at the top of `CHANGELOG.md`, sorted under "Added", "Changed", "Deprecated", "Removed" and "Fixed", and deletes them. Add `--draft` to see the section without writing anything.
-- For a minor version, `docs/releases/X.Y.Z.md` holds a short summary for users: highlights, compatibility changes, known limitations. It becomes the body of the GitHub release. `docs/releases/0.8.0.md` is the example.
+- For a minor version, `releases/X.Y.Z.md`, at the root of the repository, holds a short summary for users: highlights, compatibility changes, known limitations. It becomes the body of the GitHub release. `releases/0.8.0.md` is the example.
 - For a patch version, the changelog section is the release body.
 
 ## When to release
@@ -118,7 +118,7 @@ echo "X.Y.0" > VERSION
 In the same branch:
 
 - gather the changelog: `uvx towncrier build --version X.Y.0 --yes`;
-- add `docs/releases/X.Y.0.md`.
+- add `releases/X.Y.0.md`.
 
 Commit with `git commit -s -m "chore: release X.Y.0"` and open the pull request into `main`. The `Version` workflow pushes a commit to the branch that aligns the backend and frontend versions. Merge once the checks pass.
 
@@ -127,7 +127,7 @@ Commit with `git commit -s -m "chore: release X.Y.0"` and open the pull request 
 Create the GitHub release on the merged release commit, not on whatever `main` points to by then:
 
 ```sh
-gh release create vX.Y.0 --target <sha of the release commit> --title "vX.Y.0" --notes-file docs/releases/X.Y.0.md
+gh release create vX.Y.0 --target <sha of the release commit> --title "vX.Y.0" --notes-file releases/X.Y.0.md
 ```
 
 This creates the tag and starts the `Publish` workflow, which:
