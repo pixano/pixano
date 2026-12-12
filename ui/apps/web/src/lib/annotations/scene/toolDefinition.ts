@@ -11,7 +11,7 @@ import type { AnnotationKind } from "../annotationCollection.svelte.js";
 
 /**
  * Metadata shared by every tool, 2D or 3D — the tool-level type the two scene
- * families have in common (docs/ARCHITECTURE_TOOLING.md, decision D3).
+ * families have in common (ui/apps/web/docs/ARCHITECTURE_TOOLING.md, decision D3).
  */
 export interface ToolDefinition {
   /** Unique id, e.g. "select", "draw-bbox". */

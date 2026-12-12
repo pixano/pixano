@@ -8,7 +8,7 @@ Pixano is an open-source data engine for multi-modal AI development. It provides
 
 The specifications in [`specs/`](./specs/README.md) are the only source of truth on what Pixano is and how it is built. They bind every developer and every AI agent. [`specs/README.md`](./specs/README.md) holds the rules about specs, and the index that says which spec covers which code path.
 
-- **Order of precedence:** the specs come first, then the user stories, then this file, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
+- **Order of precedence:** the specs come first, then the user stories, then this file and the `.agents/` files it sends you to, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
 - **Before planning:** find in the index the specs that cover the code paths the task touches, and read them.
 - **In plans and PR descriptions:** cite the rules that apply, by ID (for example `JOB-12`).
 - **Never edit a spec in a code PR.** A spec changes in its own PR, which changes only `specs/`. If the task cannot be done without breaking a rule, stop and report the conflict to the person who asked. Do not work around the rule, and do not edit the spec to fit the code.
@@ -21,7 +21,7 @@ Three specs were written before `specs/` existed and are still in `docs/specs/`:
 
 Pixano is a web application organized as a monorepo with a backend server and a UI frontend. The backend is a Python application following standard `uv` package conventions under `src/pixano/`. The `ui/` directory is a pnpm + Turbo workspace holding two frontend applications, both bundled into the wheel by `hatch_build.py`:
 
-- `ui/apps/web` (package `@pixano/web`) — the **new workspace UI**, built on a plugin annotation architecture. It is being split into its own codebase (decided 2026-10-16), so it no longer drives frontend work in this repository; `docs/FRONTEND_ARCHITECTURE.md`, `docs/ARCHITECTURE_TOOLING.md`, `docs/CODING_STANDARDS.md` and `docs/ADDING_AN_ANNOTATION_KIND.md` all describe this app and only this app.
+- `ui/apps/web` (package `@pixano/web`) — the **new workspace UI**, built on a plugin annotation architecture. It is being split into its own codebase (decided 2026-10-16), so it no longer drives frontend work in this repository; its docs live with it, in `ui/apps/web/docs/` (`FRONTEND_ARCHITECTURE.md`, `ARCHITECTURE_TOOLING.md`, `CODING_STANDARDS.md`, `ADDING_AN_ANNOTATION_KIND.md`, `OPEN_QUESTIONS.md`), and describe this app only.
 - `ui/apps/pixano` — the **legacy app** (`hatch_build.py` calls it the "legacy frontend") and the UI the server serves. Bug fixes **and new features** land here, for every workspace; nothing is held back waiting for the new UI.
 
 There is no `ui/packages/` directory; the two apps share no code (`restTypes.ts` / `apiClient.ts` are hand-copied between them). The legacy jobs panel is a hand copy too, of the new UI's `lib/components/jobs/`, `lib/api/jobs.ts` and `lib/stores/jobs.svelte.ts`: a change to one copy is made to the other, where it applies. Only the legacy copy asks, outside the panel, which kinds the jobs can run (`probeJobKinds`, the store's `probe()` and `offersEmbeddingsJob`), for its explorer: the new UI computes no embeddings itself. The documentation website is built with Astro and lives in `docs-astro/`.
@@ -42,6 +42,8 @@ Backend modules are organized as follows:
 The backend uses FastAPI for the server, LanceDB as the dataset engine, Python for implementation, and `uv` for dependency management and builds. The frontend uses SvelteKit, Svelte 5, TypeScript, and `pnpm`. UI libraries differ per app: `ui/apps/web` uses Tailwind CSS, bits-ui, Konva, Three.js with Threlte, Tiptap and lucide-svelte; the legacy `ui/apps/pixano` uses Tailwind CSS, bits-ui, Konva with svelte-konva, D3/Chart.js, ONNX Runtime Web, Tiptap and phosphor-svelte.
 
 ## Build, Test, and Development Commands
+
+Before you run, test or reload a component while developing, read [`.agents/dev-workflow.md`](./.agents/dev-workflow.md): what to keep in containers, and how to reload each component without rebuilding an image.
 
 Pixano is shipped as a pip-installable package that bundles the frontend build artifacts. Installed users can initialize a fresh data directory and run the app through the Pixano CLI:
 
@@ -161,15 +163,15 @@ For release builds, just build the Python wheel:
 uv build
 ```
 
-`hatch_build.py` runs `pnpm install --frozen-lockfile` and then builds **both** frontends (legacy then web) as part of the wheel build, so there is no separate UI step. It is skipped for editable installs — build the app you need by hand there (`pnpm -C ui/apps/web run build`).
+`hatch_build.py` runs `pnpm install --frozen-lockfile` and then builds **both** frontends (legacy then web) as part of the wheel build, so there is no separate UI step. It is skipped for editable installs — build by hand there the app the server serves (`pnpm -C ui/apps/pixano run build`), and the new UI too (`pnpm -C ui/apps/web run build`) only if you turn on `ACTIVATE_UI_V1_0`.
 
 ## Coding Style & Naming Conventions
 
 Python uses Ruff for linting and formatting, with a 119-character line limit, double quotes, and Google-style docstrings. Use `snake_case` for Python modules and functions, and `PascalCase` for classes.
 
-Frontend code uses TypeScript, Svelte 5, ESLint, and Prettier. Name Svelte components `PascalCase.svelte`, helpers `camelCase.ts`, and Vitest files `*.test.ts` under `src/**/__tests__/`. Preserve the repository copyright header in `.py`, `.ts`, and `.svelte` files.
+Preserve the repository copyright header in `.py`, `.ts`, and `.svelte` files.
 
-UI text is written as literal strings. Neither app has an i18n layer and none is planned — there is no translation module, no message catalogue and no key indirection. Write the string where it is displayed.
+Before you write TypeScript or Svelte code, read [`.agents/typescript.md`](./.agents/typescript.md).
 
 ## Testing Guidelines
 
@@ -209,33 +211,7 @@ git push origin <your-branch>
 
 ### Creating Pull Requests
 
-- Follow the instructions at the top of [the PR template](./.github/PULL_REQUEST_TEMPLATE.md) carefully.
-- Fill the "Specs" section of the template: the IDs of the rules the change follows, and the spec PR it relies on, if any.
-- End the title with the issue ID, as in `(PM-<n>)`, and close the issue from the body as [`.agents/issue-tracking.md`](./.agents/issue-tracking.md) says.
-- Inside `gh pr ... --body "$(cat <<'EOF' ... EOF)"`, write backticks plain. The quoted `'EOF'` delimiter already suppresses command substitution, so escaping as `` \` `` is unnecessary and the backslashes get persisted in the PR body, rendering literally instead of as code spans.
-
-  ```bash
-  gh pr create --body "$(cat <<'EOF'
-  Updated \`pyproject.toml\` to bump the version. # BAD
-  Updated `pyproject.toml` to bump the version.   # GOOD
-  EOF
-  )"
-  ```
-
-### Checking CI Status
-
-Use GitHub CLI to check for failing CI:
-
-```bash
-# Check workflow runs for current branch
-gh run list --branch $(git branch --show-current)
-
-# View details of a specific run
-gh run view <run-id>
-
-# Watch a run in progress
-gh run watch
-```
+Before you open a pull request, read [`.agents/pull-requests.md`](./.agents/pull-requests.md): how to fill it, and how to check its CI.
 
 ## Pre-commit Hooks
 

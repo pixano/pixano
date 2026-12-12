@@ -65,6 +65,7 @@ test = [
   "pytest_asyncio",
   "pytest-cov",
   "pytest-mock",
+  "pytest-bdd>=9.0.1",
 ]
 
 [project.urls]
@@ -168,7 +169,6 @@ select = ["C", "E", "F", "I", "W", "D"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["D", "C408", "C901", "F401"]
-"docs/*" = ["D", "F401"]
 
 [tool.ruff.lint.isort]
 lines-after-imports = 2

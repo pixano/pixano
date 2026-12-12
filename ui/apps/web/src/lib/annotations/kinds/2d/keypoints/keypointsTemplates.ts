@@ -16,8 +16,7 @@ License: CECILL-C
  * also carried default vertex positions; they are dropped here because points
  * are placed by clicking, so a default layout has no user.
  *
- * This is the client-side half of a gap in the data model, not a design choice
- * — see docs/OPEN_QUESTIONS.md if a backend template table is ever added.
+ * This is the client-side half of a gap in the data model, not a design choice.
  */
 
 export interface KeypointTemplatePoint {

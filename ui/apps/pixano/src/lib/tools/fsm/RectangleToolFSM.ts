@@ -58,6 +58,14 @@ export class RectangleToolFSM implements ToolFSM {
         break;
 
       case "drawing":
+        // A gesture the browser took away is dropped: no draft, and no inference for a smart box.
+        if (event.type === "pointerCancel") {
+          return {
+            newState: { phase: "idle" },
+            sideEffects: [{ type: "updatePreview", preview: null }],
+          };
+        }
+
         if (event.type === "pointerMove") {
           return {
             newState: { phase: "drawing", origin: state.origin, current: event.position },

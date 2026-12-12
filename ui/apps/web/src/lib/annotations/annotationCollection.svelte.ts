@@ -19,7 +19,7 @@ import type { CoordsNorm, Rotation3x3 } from "./types.js";
 /**
  * Every annotation kind the workspace can hold. Adding a kind means adding a
  * literal here plus a module under `lib/annotations/kinds/` — see
- * docs/ARCHITECTURE_TOOLING.md "Adding a new annotation kind".
+ * ui/apps/web/docs/ARCHITECTURE_TOOLING.md "Adding a new annotation kind".
  */
 export type AnnotationKind =
   "bbox" | "bbox3d" | "mask" | "keypoints" | "multi_path" | "classification";
@@ -34,7 +34,7 @@ export const RECORD_SCOPED_KINDS: ReadonlySet<AnnotationKind> = new Set(["bbox3d
 /**
  * The one local representation shared by every annotation kind. Pure data:
  * rendering, input handling and payload building live in per-kind modules,
- * never as methods here (see docs/ARCHITECTURE_TOOLING.md, decision D4).
+ * never as methods here (see ui/apps/web/docs/ARCHITECTURE_TOOLING.md, decision D4).
  */
 export interface LocalAnnotation<G = unknown> {
   id: string;

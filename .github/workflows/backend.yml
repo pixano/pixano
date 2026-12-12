@@ -74,7 +74,7 @@ jobs:
         uses: creyD/prettier_action@v4.3
         with:
           dry: True
-          prettier_options: --check ./src/pixano/**/*.md
+          prettier_options: --check --no-error-on-unmatched-pattern ./src/pixano/**/*.md
           # Prettier 3.0 not yet available in VSCode extension
           prettier_version: 2.8.8
   pytest:
