@@ -219,24 +219,7 @@ class LeRobotImporter(DatasetImporter):
             from pixano.utils import to_snake_case
 
             vector_fields = {to_snake_case(key.replace(".", "_")): dim for key, dim in layout.feature_dims.items()}
-            slots = {
-                slot: getattr(info, slot)
-                for slot in (
-                    "record",
-                    "entity",
-                    "entity_dynamic_state",
-                    "bbox",
-                    "mask",
-                    "multi_path",
-                    "keypoint",
-                    "classification",
-                    "relation",
-                    "tracklet",
-                    "message",
-                    "text_span",
-                )
-                if getattr(info, slot, None) is not None
-            }
+            slots = {slot: getattr(info, slot) for slot in supported_dataset_info_slots() if slot != "timeseries"}
             info = DatasetInfo(
                 name=info.name,
                 description=info.description,

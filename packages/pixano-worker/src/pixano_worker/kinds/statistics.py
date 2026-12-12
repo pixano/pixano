@@ -15,7 +15,8 @@ values of one column per statistic.
 A replay writes the same values over the same rows: a row's identifier is its record's, or its
 object's. Only the job's columns are written, so that the other statistics of a row keep theirs.
 Once every chunk is done, the dataset records what the job computed, which the explorer names its
-columns after.
+columns after. A statistic it records can always be computed again (JOB-134): once what it measures
+is gone, its values go back to 0 for a count rather than staying those of its last computation.
 """
 
 from collections import defaultdict
@@ -24,7 +25,7 @@ from typing import Any
 
 from pydantic import ConfigDict, Field, field_validator
 
-from pixano.datasets.statistic_choices import statistic_applies
+from pixano.datasets.statistic_choices import computed_statistics, measurable_tables, statistic_computable
 from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.statistics.compute import RecordContent, compute_values, drawn_on
 from pixano.statistics.definitions import (
@@ -96,18 +97,27 @@ class StatisticsKind(JobKind[StatisticsParams]):
     def plan(self, reader: JobReader, params: StatisticsParams) -> Iterable[Chunk]:
         """Split the records into chunks, once every statistic is known to be computable as composed.
 
+        A statistic the dataset recorded as computed under the same name and choices, as `info.json` says
+        when planning opens it, is computed again whatever its tables hold now (`statistic_computable`):
+        once what it measures is gone, its values become those of nothing kept — 0 for a count or a sum, no
+        value for a mean, a minimum or a maximum —, and the rows of the objects gone go.
+
         Raises:
             ValueError: A statistic's measure is computed otherwise since it was composed, its values
                 would land in the column of the previous computation; or it measures a mask's area or
-                its share of its image, not measured yet; or it measures what the dataset does not
-                hold, or filters on an attribute its objects lack — named in the message.
+                its share of its image, not measured yet; or, unless the dataset computed it before
+                under the same name and choices, it measures what the dataset does not hold, or
+                filters on an attribute its objects lack — named in the message.
         """
         _refuse_outdated(params.statistics)
         _refuse_mask_areas(params.statistics)
+        elements = {statistic.choices.element for statistic in params.statistics}
+        if _needs_objects(params):
+            elements.add(ENTITY_ELEMENT)
+        tables = measurable_tables(reader.dataset, elements)
+        computed = computed_statistics(reader.dataset)
         inapplicable = [
-            statistic.label
-            for statistic in params.statistics
-            if not statistic_applies(statistic.choices, reader.dataset)
+            statistic.label for statistic in params.statistics if not statistic_computable(statistic, tables, computed)
         ]
         if inapplicable:
             raise ValueError(

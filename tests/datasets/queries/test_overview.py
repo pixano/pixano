@@ -18,6 +18,7 @@ from pixano.datasets.statistic_choices import default_statistics
 from pixano.schemas import BBox, Image, Record
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticLevel
+from tests.fixtures.datasets.older import drop_tables
 from tests.fixtures.overview import (
     COMPUTED_AT,
     OBJECTS_PER_RECORD,
@@ -425,7 +426,7 @@ class TestEmptyDatasets:
         assert all(card.population == 0 and not card.bars and not card.values for card in overview.cards)
 
     def test_a_dataset_without_images_nor_objects_has_its_records_cards_alone(self, tmp_path: Path) -> None:
-        dataset = _dataset_of(tmp_path, Record, [Record(id="r1", split="train")])
+        dataset = drop_tables(_dataset_of(tmp_path, Record, [Record(id="r1", split="train")]), "entity")
 
         overview = dataset_overview(dataset, EVERY_RECORD)
 

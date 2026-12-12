@@ -40,6 +40,7 @@ from pixano.features import (
     TextSpan,
     Tracklet,
 )
+from tests.fixtures.datasets.older import drop_tables
 
 
 DATASET_ID = "review"
@@ -206,10 +207,11 @@ class TestNextRecordToReview:
         )
         path = Path(tempfile.mkdtemp()) / DATASET_ID
         dataset = _create(path, info, [_box("box_r1_pending", "r1", "pending", MODEL)], [])
-        tables_before = set(dataset.info.tables)
+        client = _client(dataset)
+        tables_before = set(drop_tables(dataset, "mask").info.tables)
         assert "masks" not in tables_before
 
-        assert _next(_client(dataset)) == {"record_id": "r1", "remaining": 1}
+        assert _next(client) == {"record_id": "r1", "remaining": 1}
 
         assert set(Dataset(path).info.tables) == tables_before
         assert not (path / Dataset._DB_PATH / "masks.lance").exists()

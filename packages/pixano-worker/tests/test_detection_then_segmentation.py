@@ -18,6 +18,7 @@ sends its requests and parses the answers, shaped as the real server shapes them
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -190,9 +191,9 @@ class _Deployment:
 
 
 @pytest.fixture
-def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
+def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Deployment:
     """A library holding one dataset: one record, one image on disk, tables for boxes and objects
-    — and none for masks, as a dataset imported with boxes only."""
+    — and none for masks, as an older dataset imported with boxes only."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
@@ -219,6 +220,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
         ],
         raise_or_warn="none",
     )
+    drop_tables(created.path, "mask")
 
     inference = _Inference(f"{INFERENCE_MEDIA_ROOT}/{IMAGE_FILE}")
     transport = httpx.MockTransport(inference.handle)

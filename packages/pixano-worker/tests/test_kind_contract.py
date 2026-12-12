@@ -466,6 +466,7 @@ class _Source:
 
     # The real schemas: the reader finds a dataset's media by looking at them. Its objects and boxes
     # are those a person drew (`_seeded_prompts`), which segmentation outlines and statistics count.
+    # It recorded no statistic as computed, which the statistics' planning reads.
     info = SimpleNamespace(
         tables={
             "records": Record,
@@ -473,7 +474,8 @@ class _Source:
             "sequence_frames": SequenceFrame,
             "bboxes": BBox,
             "entities": Entity,
-        }
+        },
+        statistics=[],
     )
 
     def __init__(self) -> None:
@@ -484,6 +486,9 @@ class _Source:
         if table_name == "sequence_frames":
             return len(self._frames) if where is None else len(_matching(self._frames, None, where))
         return CONTRACT_RECORDS
+
+    def open_latest_table(self, name: str) -> Any:
+        return SimpleNamespace(count_rows=lambda: self.count_rows_where(name))
 
     def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
         return None

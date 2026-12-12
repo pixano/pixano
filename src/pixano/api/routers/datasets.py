@@ -96,7 +96,8 @@ def get_dataset_stats(
         settings: App settings.
 
     Returns:
-        Dict of group_name -> {table_name: count}.
+        Dict of group_name -> {table_name: count}, without the tables that hold no row (API-13). A table
+        that cannot be counted counts 0.
     """
     dataset = get_dataset_dep(id, settings)
     result: dict[str, dict[str, int]] = {}
@@ -107,10 +108,14 @@ def get_dataset_stats(
         group_counts: dict[str, int] = {}
         for table_name in tables:
             try:
-                group_counts[table_name] = dataset.open_table(table_name).count_rows()
+                # Not a handle the dataset keeps: it would hide what another process writes from every later read.
+                count = dataset.open_latest_table(table_name).count_rows()
             except Exception as e:
                 logger.warning("Failed to count rows for table '%s' in dataset '%s': %s", table_name, id, e)
                 group_counts[table_name] = 0
+            else:
+                if count:
+                    group_counts[table_name] = count
         if group_counts:
             result[group.value] = group_counts
     return result

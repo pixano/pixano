@@ -23,6 +23,7 @@ from pixano.datasets.io.spec import SchemaSpec
 from pixano.schemas import BBox, Entity, EntityStatistics, Image, Record, RecordStatistics
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
+from tests.fixtures.datasets.older import drop_tables
 
 
 RECORD_TABLE = "record_statistics"
@@ -74,8 +75,8 @@ def _computed(element: str = "bbox", job_id: str = "job-1") -> ComputedStatistic
 
 
 class TestEnsureStatisticColumns:
-    def test_creates_the_table_of_the_level_and_declares_it(self, tmp_path: Path) -> None:
-        dataset = _dataset(tmp_path)
+    def test_gives_an_older_dataset_the_table_of_the_level_and_declares_it(self, tmp_path: Path) -> None:
+        dataset = drop_tables(_dataset(tmp_path), RECORD_TABLE)
 
         assert dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"}) == RECORD_TABLE
 
@@ -318,7 +319,8 @@ class TestStatisticsStayWithTheDataset:
 
         spec = SchemaSpec.from_dataset_info(Dataset(dataset.path).info)
 
-        assert spec.annotations == ["bbox"]
+        assert "bbox" in spec.annotations
+        assert {RECORD_TABLE, ENTITY_TABLE}.isdisjoint(spec.annotations)
 
     def test_an_export_reads_no_statistics_row(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
@@ -405,6 +407,19 @@ class TestWriteStatisticValues:
             dataset.write_statistic_values(
                 StatisticLevel.RECORD, [{"record_id": "r1", "bbox_area_mean_px": 1}], {"bbox_area_mean_px": "int"}
             )
+
+    def test_into_a_table_indexed_and_optimized_while_it_was_empty(self, tmp_path: Path) -> None:
+        """How an import leaves it: the columns and the rows come after, computed then computed again."""
+        dataset = _dataset(tmp_path)
+        dataset.create_scalar_indexes(tables=[RECORD_TABLE])
+        dataset.open_table(RECORD_TABLE).optimize()
+
+        dataset.ensure_statistic_columns(StatisticLevel.RECORD, BOTH_COUNTS)
+        _write(dataset, {"r1": {"bbox_count": 1, "mask_count": 1}, "r2": {"bbox_count": 1, "mask_count": 1}})
+        _write(dataset, {"r1": {"bbox_count": 2, "mask_count": 2}})
+        _write(dataset, {"r2": {"mask_count": 3}}, {"mask_count": "int"})
+
+        assert _counts(dataset) == [("r1", 2, 2), ("r2", 1, 3)]
 
     def test_lance_is_given_every_column_of_the_table_in_its_order(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

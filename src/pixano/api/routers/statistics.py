@@ -15,7 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from pixano.api.routers._deps import get_dataset_dep
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
-from pixano.datasets.statistic_choices import DatasetStatisticChoices, choices_for, statistic_applies
+from pixano.datasets.statistic_choices import (
+    DatasetStatisticChoices,
+    choices_for,
+    computed_statistics,
+    offered_tables,
+    statistic_computable,
+)
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import (
     MAX_DESCRIPTION_LENGTH,
@@ -150,19 +156,22 @@ def get_statistic_choices(dataset: Dataset = Depends(get_dataset_dep)) -> Datase
     "/definitions",
     response_model=list[StatisticDefinition],
     operation_id="list_dataset_statistic_definitions",
-    summary="List the library's statistics that apply to a dataset",
+    summary="List the library's statistics a dataset can compute",
     description=(
-        "The statistics of the library this dataset holds what to compute for, among those still "
-        "computed as they were composed."
+        "The statistics of the library this dataset holds what to compute for, or that it computed "
+        "already, among those still computed as they were composed. A statistic the dataset computed "
+        "can always be computed again, even once what it measures is gone: a count then goes back to 0."
     ),
 )
 def list_dataset_statistic_definitions(
     registry: Annotated[StatisticRegistry, Depends(get_statistic_registry)],
     dataset: Dataset = Depends(get_dataset_dep),
 ) -> list[StatisticDefinition]:
-    """Return the library's statistics that apply to the dataset."""
+    """Return the library's statistics that apply to the dataset, or that it recorded as computed (API-66)."""
+    tables = offered_tables(dataset)
+    computed = computed_statistics(dataset)
     return [
         definition
         for definition in registry.definitions()
-        if definition.is_current and statistic_applies(definition.choices, dataset)
+        if definition.is_current and statistic_computable(definition, tables, computed)
     ]

@@ -15,6 +15,7 @@ frame, so that a mask says which frame it was drawn on.
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -195,9 +196,7 @@ def _frame(media_root: Path, record_id: str, index: int, view: str = VIDEO) -> S
     )
 
 
-def _scene(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_masks: bool = True, with_boxes: bool = True
-) -> _Scene:
+def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     media_root = tmp_path / "media"
     media_root.mkdir()
@@ -209,10 +208,8 @@ def _scene(
             name="Traffic",
             record=Record,
             entity=Entity,
-            **({"bbox": BBox} if with_boxes else {}),
-            **({"mask": CompressedRLE} if with_masks else {}),
-            # A dataset that holds tracklets already: the job adds no table, and reads through the
-            # worker's dataset as it opened it.
+            bbox=BBox,
+            mask=CompressedRLE,
             tracklet=Tracklet,
             views={VIDEO: SequenceFrame, BACK: SequenceFrame},
         ),
@@ -234,15 +231,19 @@ def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
 
 
 @pytest.fixture
-def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
-    """A video annotated with boxes alone: its dataset has no table of masks."""
-    return _scene(tmp_path, monkeypatch, with_masks=False)
+def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+    """A video annotated with boxes alone, in an older dataset: it has no table of masks."""
+    scene = _scene(tmp_path, monkeypatch)
+    drop_tables(scene.library / DATASET_ID, "mask")
+    return scene
 
 
 @pytest.fixture
-def masks_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
-    """A video annotated with masks alone: its dataset has no table of boxes."""
-    return _scene(tmp_path, monkeypatch, with_boxes=False)
+def masks_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+    """A video annotated with masks alone, in an older dataset: it has no table of boxes."""
+    scene = _scene(tmp_path, monkeypatch)
+    drop_tables(scene.library / DATASET_ID, "bbox")
+    return scene
 
 
 def _annotate(

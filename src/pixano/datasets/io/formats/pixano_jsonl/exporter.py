@@ -24,9 +24,12 @@ import yaml
 from lancedb.pydantic import LanceModel
 
 from pixano.datasets.dataset import Dataset
+from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.dataset_schema import _serialize_table_schema
 from pixano.schemas import Entity, EntityDynamicState, Record
 from pixano.schemas.annotations.entity_annotation import EntityAnnotation
 from pixano.schemas.annotations.per_frame_annotation import PerFrameAnnotation
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
 from ...errors import SpecValidationError
 from ...reader import RecordBundle, RecordBundleReader
@@ -71,6 +74,22 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
+def _declared(info: DatasetInfo, filled: set[str]) -> DatasetInfo:
+    """What an export declares, `filled` being the tables it read rows from: the kinds it holds (API-94).
+
+    An import gives the other kinds an empty table too (IO-106), and derives no tracklet the dataset never had
+    (IO-40). A kind with fields of its own always keeps them.
+    """
+    unused = [
+        family.slot_name
+        for family in FAMILIES_OF_EVERY_DATASET
+        if (schema := getattr(info, family.slot_name)) is not None
+        and family.table_name not in filled
+        and not _serialize_table_schema(schema)["fields"]
+    ]
+    return info.model_copy(update=dict.fromkeys(unused))
+
+
 class PixanoJsonlExporter:
     """Streams a dataset back to the JSONL v2 folder layout."""
 
@@ -89,11 +108,12 @@ class PixanoJsonlExporter:
     def export(self, dataset: Dataset, destination: Path) -> Path:
         """Export the dataset; returns the destination directory."""
         destination.mkdir(parents=True, exist_ok=True)
-        self._write_spec_yaml(dataset, destination)
 
         handles: dict[str, Any] = {}
+        filled: set[str] = set()
         try:
             for bundle in self.reader.iter_bundles(dataset):
+                filled.update(bundle.components)
                 split = bundle.record.split
                 if split not in handles:
                     split_dir = destination / split
@@ -105,13 +125,14 @@ class PixanoJsonlExporter:
         finally:
             for handle in handles.values():
                 handle.close()
+        self._write_spec_yaml(dataset, destination, filled)
         return destination
 
     # ------------------------------------------------------------------
     # dataset.yaml
     # ------------------------------------------------------------------
 
-    def _write_spec_yaml(self, dataset: Dataset, destination: Path) -> None:
+    def _write_spec_yaml(self, dataset: Dataset, destination: Path, filled: set[str]) -> None:
         spec_payload: dict[str, Any] = {
             "pixano": 2,
             "dataset": {"name": dataset.info.name, "workspace": dataset.info.workspace.value},
@@ -131,11 +152,9 @@ class PixanoJsonlExporter:
         if export_options:
             spec_payload["options"] = export_options
         try:
-            schema = SchemaSpec.from_dataset_info(dataset.info)
+            schema = SchemaSpec.from_dataset_info(_declared(dataset.info, filled))
             spec_payload["schema"] = schema.model_dump(exclude_defaults=True, exclude_none=True)
         except SpecValidationError:
-            from pixano.datasets.dataset_schema import _serialize_table_schema
-
             manifest: dict[str, Any] = {"views": {}}
             for slot_name, schema_cls in dataset.info.tables.items():
                 if slot_name == "records":

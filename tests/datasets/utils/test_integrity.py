@@ -4,12 +4,14 @@
 # License: CECILL-C
 # =====================================
 
+from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils.integrity import (
     IntegrityCheck,
     check_dataset_integrity,
     check_table_integrity,
     get_integry_checks_from_schemas,
 )
+from pixano.schemas import Record
 
 
 def test_get_integrity_checks_from_schemas(dataset_multi_view_tracking_and_image):
@@ -67,3 +69,7 @@ def test_check_dataset_integrity_reports_invalid_rows(dataset_multi_view_trackin
 
     errors = check_dataset_integrity(dataset_multi_view_tracking_and_image_copy)
     assert (IntegrityCheck.FK_ID, "bboxes", "entity_id", "corrupt_bbox", "missing_entity") in errors
+
+
+def test_check_dataset_integrity_of_empty_tables(tmp_path):
+    assert check_dataset_integrity(Dataset.create(tmp_path / "ds", DatasetInfo(name="ds", record=Record))) == []

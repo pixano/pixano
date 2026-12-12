@@ -122,8 +122,11 @@ def import_dataset(
     if plan is None:
         plan = analyze(source, spec, importer=resolved)
     if not plan.report.is_valid:
+        first = plan.report.errors[0]
         raise SpecValidationError(
-            f"Analysis found {plan.report.error_count} error(s); fix the source or inspect the plan report."
+            f"Analysis found {plan.report.error_count} error(s); fix the source or inspect the plan report. "
+            f"First, {first.code}: {first.suggestion}",
+            next(iter(first.samples), None),
         )
 
     if info is None:

@@ -4,8 +4,8 @@
 # License: CECILL-C
 # =====================================
 
-"""What several suites share: a live PostgreSQL for the tests that need one, and someone else
-writing a dataset while the worker plans or writes."""
+"""What several suites share: a live PostgreSQL for the tests that need one, someone else writing a
+dataset while the worker plans or writes, and a dataset an older Pixano made."""
 
 import os
 import threading
@@ -19,6 +19,7 @@ from pixano_worker import runner
 from pixano_worker.schema import SCHEMA_NAME, ensure_schema
 
 from pixano.datasets import Dataset
+from pixano.schemas import canonical_table_name_for_slot
 
 
 # A dedicated variable, and deliberately so: a developer running the worker has
@@ -124,3 +125,21 @@ def _writing(path: Path, dataset_id: str | None = None) -> Iterator[threading.Ev
 def writing() -> Callable[..., AbstractContextManager[threading.Event]]:
     """Someone else writing a dataset for the length of a block (`_writing`)."""
     return _writing
+
+
+def _drop_tables(path: Path, *slots: str) -> None:
+    """Take the tables of these slots from the dataset at `path`, and their declaration.
+
+    An older Pixano made datasets without the tables their schema did not declare, and a job gives
+    such a dataset those it writes into.
+    """
+    dataset = Dataset(path)
+    for slot in slots:
+        dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
+    dataset._patch_info_json(dict.fromkeys(slots))
+
+
+@pytest.fixture
+def drop_tables() -> Callable[..., None]:
+    """Make a dataset one an older Pixano made, without the tables of some slots (`_drop_tables`)."""
+    return _drop_tables

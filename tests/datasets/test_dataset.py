@@ -9,6 +9,7 @@ from pathlib import Path
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.schemas import PDF, Entity, Image, Record, SequenceFrame, Text
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
 
 class CustomEntity(Entity):
@@ -61,10 +62,9 @@ def test_create_initializes_base_tables_and_files(tmp_path: Path):
     assert (dataset_path / Dataset._INFO_FILE).is_file()
     assert (dataset_path / Dataset._FEATURES_VALUES_FILE).is_file()
     assert (dataset_path / Dataset._DB_PATH).is_dir()
-    assert set(dataset.open_tables().keys()) == {"records", "images", "entities"}
-    assert dataset.open_table("records").count_rows() == 0
-    assert dataset.open_table("images").count_rows() == 0
-    assert dataset.open_table("entities").count_rows() == 0
+    tables = dataset.open_tables()
+    assert tables.keys() == {"records", "images", *(family.table_name for family in FAMILIES_OF_EVERY_DATASET)}
+    assert [table.count_rows() for table in tables.values()] == [0] * len(tables)
     assert dataset.num_rows == 0
 
 

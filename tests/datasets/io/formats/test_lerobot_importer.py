@@ -593,7 +593,11 @@ class TestLeRobotCustomSchema:
                     "record": {"attrs": {"reviewed": "bool"}},
                     "entity": {"attrs": {"category": {"type": "str", "required": True}}},
                     "entity_dynamic_state": {"attrs": {"occluded": "bool"}},
-                    "annotations": {"bbox": {"attrs": {"quality": "float"}}, "tracklet": {}},
+                    "annotations": {
+                        "bbox": {"attrs": {"quality": "float"}},
+                        "bbox3d": {"attrs": {"speed": "float"}},
+                        "tracklet": {},
+                    },
                 },
             }
         )
@@ -608,6 +612,7 @@ class TestLeRobotCustomSchema:
         assert info.entity.model_fields["category"].is_required()
         assert info.entity_dynamic_state().occluded is False
         assert info.bbox.model_fields["quality"].default == 0.0
+        assert info.bbox3d.model_fields["speed"].default == 0.0
         assert info.tracklet is not None and info.mask is None
         if frames == "extract":
             assert set(info.timeseries.model_fields) >= {"action", "observation_state"}
