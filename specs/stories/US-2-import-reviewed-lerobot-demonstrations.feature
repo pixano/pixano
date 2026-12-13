@@ -28,6 +28,7 @@ Feature: Import the reviewed demonstrations into a new dataset
   @AC-1
   Scenario: I can follow the import from confirmation to completion
     When I confirm the reviewed plan with the same import settings
+    And I follow the import job to its final status
     Then Pixano accepts the import
     And I receive a job I can follow
     And the final status of that job is "done"
@@ -54,4 +55,4 @@ Feature: Import the reviewed demonstrations into a new dataset
     When I confirm the reviewed plan with the same import settings
     And I follow the import job to its final status
     And I open the camera previews for the demonstrations in "kitchen_manipulation"
-    Then each of the two demonstrations shows a frame from the "front" camera and one from the "wrist" camera
+    Then each of the two demonstrations shows a frame of its own "front" footage and one of its own "wrist" footage
