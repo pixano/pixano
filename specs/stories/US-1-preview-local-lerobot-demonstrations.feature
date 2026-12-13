@@ -5,20 +5,18 @@
 # replaces: []
 @US-1
 Feature: Preview local LeRobot demonstrations before importing
-  As a robotics researcher, I want to check the episodes and cameras in a folder
+  As a robotics researcher, I want to check the episodes and cameras through the Pixano API
   so that I can tell whether I picked the right recording session before I import it.
 
-  This story covers the HTTP API. The folder comes from an upload session.
-  I use POST /io/analyze with the uploaded source, save_plan set to true and
-  the following settings in spec. I set dataset.name to my chosen name,
-  format to "auto", mode to "create" and media.mode to "embed".
+  Each episode's task list contains only the task shown for that episode.
+  Length is the number of frames per camera.
 
   Out of scope: starting the import, adding to an existing dataset and the Library interface.
 
   Background:
     Given my Pixano library is empty
-    And my local LeRobot v3 folder contains these demonstrations filmed by the "front" and "wrist" cameras
-      | episode_index | task             | length |
+    And my local LeRobot v3 folder contains these demonstrations, filmed by the cameras "observation.images.front" and "observation.images.wrist"
+      | episode index | task             | length |
       | 0             | Pick up the cup  | 30     |
       | 1             | Put down the cup | 45     |
     And I have uploaded the folder to Pixano
@@ -37,13 +35,13 @@ Feature: Preview local LeRobot demonstrations before importing
     Then the camera views in the plan are exactly "front" and "wrist"
 
   @AC-3
-  Scenario: I can recognize a demonstration by its task and length
+  Scenario: I can recognize both demonstrations by their tasks and lengths
     When I ask Pixano to analyze the folder and save the plan
-    Then the plan previews at least one of the recorded episodes
-    And each preview gives the task and length recorded for that episode index
+    Then the plan shows one preview for each of the two episodes
+    And each preview shows the task list and length recorded for that episode index
 
   @AC-4
   Scenario: Reviewing a plan leaves my library empty
     Given I have reviewed the saved plan for this upload
-    When I list my datasets with GET /datasets
+    When I list my datasets
     Then the list of datasets is empty
