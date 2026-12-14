@@ -135,8 +135,15 @@ def _synthesize(base: type, attrs: dict[str, Any]) -> type:
 
 
 def _attrs_from_schema(schema_cls: type) -> dict[str, Any]:
-    """Inverse of `_synthesize`: recover the shorthand attrs of a subclass."""
-    from pixano.datasets.dataset_schema import _MANIFEST_TYPES, _serialize_table_schema
+    """Inverse of `_synthesize`: recover the shorthand attrs of a subclass.
+
+    Raises `SpecValidationError` when the shorthand cannot write a field as `info.json` stores it
+    (its type, whether it is a list, whether it may be null, whether it is required, its default),
+    so that the exporter writes a `schema_manifest` instead (IO-138).
+    """
+    from pydantic.fields import FieldInfo
+
+    from pixano.datasets.dataset_schema import _MANIFEST_TYPES, _serialize_field, _serialize_table_schema
 
     manifest = _serialize_table_schema(schema_cls)
     attrs: dict[str, Any] = {}
@@ -154,6 +161,12 @@ def _attrs_from_schema(schema_cls: type) -> dict[str, Any]:
             attr["required"] = True
         elif "default" in payload:
             attr["default"] = payload["default"]
+        written = _serialize_field(field_name, FieldInfo.from_annotated_attribute(*_attr_field(field_name, attr)))
+        if written != payload:
+            raise SpecValidationError(
+                f"Field '{field_name}' of {schema_cls.__name__} cannot be declared by the schema shorthand as "
+                "info.json stores it; export it via ImportSpec.schema_manifest instead."
+            )
         attrs[field_name] = attr
     return attrs
 

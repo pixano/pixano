@@ -140,6 +140,27 @@ class TestFromDatasetInfoInverse:
         assert _infos_field_identical(original, recompiled)
 
 
+class _NullableEntity(Entity):
+    note: str | None = None
+
+
+class _NullableBBox(BBox):
+    reviewer: str | None = None
+
+
+class TestFromDatasetInfoRefusesWhatTheShorthandCannotWrite:
+    """The shorthand has no key for a field that may be null: the exporter falls back (IO-138)."""
+
+    @pytest.mark.parametrize(
+        ("slot", "schema_cls"), [("entity", _NullableEntity), ("bbox", _NullableBBox)], ids=["entity", "annotation"]
+    )
+    def test_a_nullable_field_is_refused(self, slot: str, schema_cls: type):
+        info = workspace_preset(WorkspaceType.IMAGE).model_copy(update={slot: schema_cls})
+
+        with pytest.raises(SpecValidationError, match="as info.json stores it"):
+            SchemaSpec.from_dataset_info(info)
+
+
 class TestSchemaManifestPassthrough:
     def test_exotic_info_round_trips_verbatim(self):
         # A schema outside the authoring dialect (subclass with a custom name) passes
