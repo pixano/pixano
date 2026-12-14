@@ -9,5 +9,5 @@ dataset's embeddings with the inference server. In the new UI
 unless `PIXANO_DATABASE_URL` is set. `pixano-worker` has no published package
 or image yet: jobs need the repository's compose stack (`docker compose up`;
 `docker-compose.inference.yml` adds an inference on CPU serving
-MobileCLIP2-S2), or a worker installed from a checkout
-(`docs/running-by-hand.md`).
+MobileCLIP2-S2), or a worker started by hand from a checkout, as the
+repository's `AGENTS.md` says.
