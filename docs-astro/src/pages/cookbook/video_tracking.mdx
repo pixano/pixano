@@ -96,7 +96,7 @@ Compared to the image dataset schema, several things are new:
 
 - **`kind: sequence_frames` instead of `image`** — A sequence-frame view stores one row per frame with `frame_index` (integer position in the sequence) and `timestamp` (time in seconds). This is how Pixano knows the temporal ordering of frames within a video.
 
-- **`tracklet`** — Creates a tracklet table. Each tracklet has `start_timestep`, `end_timestep`, `start_timestamp`, and `end_timestamp` fields that define when the tracked entity is visible. Per-frame masks link back to the tracklet.
+- **`tracklet`** — The track of an object. Each tracklet has `start_timestep`, `end_timestep`, `start_timestamp`, and `end_timestamp` fields that define when the tracked entity is visible. Per-frame masks link back to the tracklet.
 
 - **`mask`** — Segmentation masks in compressed run-length encoding. Each mask is a per-frame annotation linked to a tracklet and entity.
 

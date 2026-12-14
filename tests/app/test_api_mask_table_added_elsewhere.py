@@ -6,7 +6,7 @@
 
 """The API facing a masks table another process gave the dataset.
 
-A job that writes masks adds the `masks` table to a dataset built without one, while the API has
+A job that writes masks adds the `masks` table to an older dataset that lacks it, while the API has
 the dataset open. The API must serve the job's masks from that table, not create a second one of
 its own — which would rewrite `info.json` — when a person opens a record. And when the API created
 the table first, because a record was opened before the job wrote, the worker must find it.
@@ -25,6 +25,7 @@ from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.features import BBox, CompressedRLE, Entity, Image, Record
+from tests.fixtures.datasets.older import drop_tables
 
 
 DATASET_ID = "mask_table_added_elsewhere"
@@ -40,7 +41,7 @@ API_CREATION_LOG = "Auto-creating"
 
 @pytest.fixture
 def dataset() -> Dataset:
-    """Boxes on one image and no mask slot: a dataset imported with boxes only."""
+    """Boxes on one image."""
     target = Path(tempfile.mkdtemp()) / DATASET_ID
     created = Dataset.create(
         target,
@@ -76,6 +77,7 @@ def dataset() -> Dataset:
 
 @pytest.fixture
 def client(dataset: Dataset) -> TestClient:
+    """The API, serving the dataset without the masks table an older Pixano did not give it."""
     models_dir = Path(tempfile.mkdtemp()) / "models"
     models_dir.mkdir()
     settings = Settings(library_dir=str(dataset.path.parent), models_dir=str(models_dir))
@@ -86,6 +88,7 @@ def client(dataset: Dataset) -> TestClient:
 
     app = create_app(settings)
     app.dependency_overrides[get_settings] = settings_override
+    drop_tables(dataset, MASK_SLOT)
     return TestClient(app)
 
 

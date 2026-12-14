@@ -73,9 +73,9 @@ Let's look at each piece:
 
 - **`entity.attrs`** — Two domain-specific fields on entities. `category` stores the object class (e.g. `"car"`, `"person"`). `is_difficult` mirrors VOC's flag for objects that are hard to recognize.
 
-- **`annotations: [bbox, …]`** — Creates a bounding box table. This is where the rectangular coordinates for each entity will be stored. VOC annotations use normalized coordinates in `[x, y, w, h]` format, which Pixano handles natively.
+- **`annotations: [bbox, …]`** — Imports the bounding boxes: the rectangular coordinates of each entity. VOC annotations use normalized coordinates in `[x, y, w, h]` format, which Pixano handles natively.
 
-- **`… mask]`** — Creates a segmentation mask table using compressed run-length encoding. The original VOC dataset only has bounding boxes — we add masks here to show that **Pixano supports multiple annotation types per entity**. This also enables AI-assisted segmentation tools like SAM in the annotation workspace.
+- **`… mask]`** — Imports segmentation masks, stored with compressed run-length encoding. The original VOC dataset only has bounding boxes — we add masks here to show that **Pixano supports multiple annotation types per entity**.
 
 - **`workspace: image`** — Provides the single-image view named `"image"` and tells the UI to use the single-image viewer with annotation tools.
 
@@ -189,7 +189,7 @@ Let's connect the dots:
 
 - **Pascal VOC** is an object detection benchmark where each image contains objects localized with bounding boxes and classified into 20 categories.
 - In Pixano, this maps to **records** (images), **entities** (objects with `category` and `is_difficult`), and **annotations** (bounding boxes and optionally masks).
-- The `dataset.yaml` schema defines which tables Pixano creates — adding `mask` alongside `bbox` enables multi-type annotation and AI segmentation tools.
+- The `dataset.yaml` schema defines which annotations Pixano imports, and their fields — the dataset also has a table for every other kind, ready for what you or a model add.
 - **Provenance fields** on annotations let you combine human labels, model predictions, and AI-assisted masks in a single dataset.
 
 ## Next steps

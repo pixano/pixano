@@ -18,7 +18,11 @@ from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import DatasetBusyError
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features import Record
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from tests.fixtures.datasets.builders.builder import DatasetBuilderImageBboxesKeypoint, DatasetBuilderVQA
+
+
+TABLES_OF_EVERY_DATASET = {family.table_name for family in FAMILIES_OF_EVERY_DATASET}
 
 
 class TestDatasetBuilder:
@@ -127,9 +131,10 @@ class TestDatasetBuilder:
         assert dataset.info.name == dataset_builder_image_bboxes_keypoint.info.name
         assert dataset.info.description == dataset_builder_image_bboxes_keypoint.info.description
         assert dataset.info.workspace == dataset_builder_image_bboxes_keypoint.info.workspace
-        assert set(dataset.info.tables.keys()) == set(dataset_builder_image_bboxes_keypoint.info.tables.keys())
+        assert dataset_builder_image_bboxes_keypoint.info.tables.keys() == {"images", "records", "entities", "bboxes"}
+        assert dataset.info.tables.keys() == {"images", "records", *TABLES_OF_EVERY_DATASET}
         assert dataset.num_rows == 5
-        assert set(dataset.open_tables().keys()) == {"images", "records", "entities", "bboxes"}
+        assert dataset.open_tables().keys() == dataset.info.tables.keys()
 
         if mode == "create":
             with pytest.raises((OSError, ValueError), match="already exists"):
@@ -178,9 +183,10 @@ class TestDatasetBuilder:
         assert dataset.info.name == dataset_builder_vqa.info.name
         assert dataset.info.description == dataset_builder_vqa.info.description
         assert dataset.info.workspace == dataset_builder_vqa.info.workspace
-        assert set(dataset.info.tables.keys()) == set(dataset_builder_vqa.info.tables.keys())
+        assert dataset_builder_vqa.info.tables.keys() == {"images", "records", "messages"}
+        assert dataset.info.tables.keys() == {"images", "records", *TABLES_OF_EVERY_DATASET}
         assert dataset.num_rows == 4
-        assert set(dataset.open_tables().keys()) == {"images", "records", "messages"}
+        assert dataset.open_tables().keys() == dataset.info.tables.keys()
 
         if mode == "create":
             with pytest.raises((OSError, ValueError), match="already exists"):

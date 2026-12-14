@@ -82,9 +82,7 @@ the new one, where the demo takes place.
 
 While it runs, click the **Explorer** icon and scroll through the records of **Demo shapes**: their
 thumbnails load and the interface stays responsive. The job runs in `pixano-worker`, never in the
-process serving the pages. Scroll, but do not open a record: opening one can write the dataset —
-the application adds the annotation tables it lacks — and a chunk writing at that moment fails.
-Click **Jobs** again to come back to the bar.
+process serving the pages. Click **Jobs** again to come back to the bar.
 
 ## 2. Cancel it halfway — 1 min
 

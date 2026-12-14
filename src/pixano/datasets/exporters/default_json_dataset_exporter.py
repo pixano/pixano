@@ -40,7 +40,9 @@ class DefaultJSONDatasetExporter(DatasetExporter):
             elif group == SchemaGroup.RECORD:
                 export_data[group_to_str(group, plural=True)] = []
             else:
-                export_data[group_to_str(group, plural=True)] = {name: [] for name in table_names}
+                # A table that holds no row counts as absent (API-94).
+                held = [name for name in table_names if self.dataset.count_rows_where(name)]
+                export_data[group_to_str(group, plural=True)] = {name: [] for name in held}
         return export_data
 
     def export_record(
