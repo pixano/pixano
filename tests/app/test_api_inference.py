@@ -14,16 +14,26 @@ from functools import lru_cache
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
+from pixano_inference.client import PixanoInferenceClient
 
 from pixano.api.main import create_app
-from pixano.api.routers.inference import MAX_TRACKING_FRAMES, ConnectInferenceServerRequest
+from pixano.api.routers.inference import (
+    MAX_TRACKING_FRAMES,
+    TRACKING_JOB_REGISTRY,
+    ConnectInferenceServerRequest,
+    TrackingJobRecord,
+)
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.inference.exceptions import InferenceRequestError
 from pixano.inference.provider import InferenceProvider
+from pixano.inference.providers.gemini import GeminiProvider
+from pixano.inference.providers.openai import OpenAIProvider
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
 from pixano.inference.types import (
     CompressedRLEData,
@@ -1093,3 +1103,297 @@ class TestDetection:
             "classes": ["cat"],
         }
         provider.detection.assert_called_once()
+
+
+# --- Providers that fail: a real adapter on a stubbed transport ------------------------------
+
+
+def _external_provider(provider_class, handler):
+    """An external provider whose HTTP calls go to ``handler`` instead of the network."""
+    provider = provider_class(api_key=SECRET_KEY, url="http://external.test")
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return provider
+
+
+def _pixano_inference_provider(handler) -> PixanoInferenceProvider:
+    """A pixano-inference provider whose client calls go to ``handler`` instead of the network."""
+    provider = PixanoInferenceProvider("http://inference.test")
+    provider._client = PixanoInferenceClient("http://inference.test", transport=httpx.MockTransport(handler))
+    return provider
+
+
+def _client_for(provider, registered_as: str | None = None) -> TestClient:
+    """A client whose one provider, the default, is registered as ``registered_as``, by default its type."""
+    name = registered_as or provider.name
+    client, _ = _make_client(inference_providers={name: provider}, default_inference_provider=name)
+    return client
+
+
+def _refuse_connection(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("Connection refused", request=request)
+
+
+def _drop_connection(request: httpx.Request) -> httpx.Response:
+    raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+
+
+def _discovery_then_drop(request: httpx.Request) -> httpx.Response:
+    """A pixano-inference server that lists no model, then drops the connection on the inference call."""
+    if request.method == "GET" and request.url.path == "/v1/models":
+        return httpx.Response(200, json=[])
+    if request.method == "GET" and request.url.path == "/v1/info":
+        return httpx.Response(200, json={"version": "0.7.1"})
+    raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+
+
+_VLM_BODY = {"model": "a-vlm", "prompt": "Describe the image."}
+_DETECTION_BODY = {"model": "a-detector", "image": "http://example.com/image.jpg", "classes": ["cat"]}
+
+
+class TestProviderGaveNoAnswer:
+    """INF-27: a provider that gave no answer is a bad gateway, answered as JSON."""
+
+    @pytest.mark.parametrize("provider_class", [OpenAIProvider, GeminiProvider])
+    @pytest.mark.parametrize("handler", [_refuse_connection, _drop_connection])
+    def test_an_external_provider_without_an_answer_is_a_bad_gateway(self, provider_class, handler):
+        provider = _external_provider(provider_class, handler)
+        registered_as = f"{provider.name}@external.test:80"
+
+        response = _client_for(provider, registered_as).post("/inference/vlm", json=_VLM_BODY)
+
+        assert response.status_code == 502
+        assert response.json() == {"detail": f"The inference provider '{registered_as}' gave no answer."}
+
+    def test_server_info_of_an_external_provider_without_an_answer_is_a_bad_gateway(self):
+        provider = _external_provider(OpenAIProvider, _drop_connection)
+
+        response = _client_for(provider, "openai@external.test:80").get("/inference/models/server-info")
+
+        assert response.status_code == 502
+        assert response.json() == {"detail": "The inference provider 'openai@external.test:80' gave no answer."}
+
+    def test_the_detail_names_the_provider_the_request_reached(self):
+        """Of two providers of one type, the detail names the one that gave no answer, as a request names it."""
+        client, _ = _make_client(
+            inference_providers={
+                "openai@a.test:80": _external_provider(OpenAIProvider, _drop_connection),
+                "openai@b.test:80": _external_provider(OpenAIProvider, _drop_connection),
+            },
+            default_inference_provider="openai@a.test:80",
+        )
+
+        response = client.post("/inference/vlm", json={**_VLM_BODY, "provider_name": "openai@b.test:80"})
+
+        assert response.status_code == 502
+        assert response.json() == {"detail": "The inference provider 'openai@b.test:80' gave no answer."}
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("POST", "/inference/detection", _DETECTION_BODY),
+            ("POST", "/inference/vlm", _VLM_BODY),
+            ("GET", "/inference/models/server-info", None),
+        ],
+    )
+    def test_a_transport_error_the_pixano_inference_client_lets_through_is_a_bad_gateway(self, method, path, body):
+        provider = _pixano_inference_provider(_drop_connection)
+
+        response = _client_for(provider).request(method, path, json=body)
+
+        assert response.status_code == 502
+        assert response.json() == {"detail": "The inference provider 'pixano-inference' gave no answer."}
+
+    def test_a_tracking_job_status_without_an_answer_is_a_bad_gateway(self):
+        provider = _pixano_inference_provider(_drop_connection)
+        TRACKING_JOB_REGISTRY["local-job-no-answer"] = TrackingJobRecord(
+            provider_name=provider.name, provider_job_id="provider-job", resolved_frame_indexes=[0]
+        )
+        try:
+            response = _client_for(provider).get("/inference/video_mask_generation/jobs/local-job-no-answer")
+        finally:
+            del TRACKING_JOB_REGISTRY["local-job-no-answer"]
+
+        assert response.status_code == 502
+        assert response.json() == {"detail": "The inference provider 'pixano-inference' gave no answer."}
+
+    @pytest.mark.parametrize("path", ["/inference/video_mask_generation", "/inference/video_mask_generation/jobs"])
+    def test_a_tracking_run_or_submission_without_an_answer_is_a_bad_gateway(self, path):
+        """INF-27: the tracking run and the submission of a tracking job are guarded as the other routes are."""
+        provider = _pixano_inference_provider(_discovery_then_drop)
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            path,
+            json={
+                "model": "sam2-video",
+                "dataset_id": dataset_id,
+                "record_id": record_id,
+                "view_name": "camera",
+                "start_frame_index": 0,
+                "frame_count": 1,
+                "objects_ids": [7],
+                "prompt_frame_indexes": [0],
+                "boxes": [[1, 2, 3, 4]],
+            },
+        )
+
+        assert response.status_code == 502
+        assert response.json() == {"detail": "The inference provider 'pixano-inference' gave no answer."}
+
+
+def _answer_with(body: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    return handler
+
+
+class TestProviderAnswerPixanoCannotRead:
+    """INF-35: an answer that no schema of the client checks, and that Pixano cannot read, is a bad gateway."""
+
+    @pytest.mark.parametrize(
+        ("provider_class", "body"),
+        [(OpenAIProvider, b'{"choices": []}'), (GeminiProvider, b"<html>maintenance</html>")],
+    )
+    def test_an_external_vlm_answer_that_lacks_what_the_adapter_reads_is_a_bad_gateway(self, provider_class, body):
+        provider = _external_provider(provider_class, _answer_with(body))
+
+        response = _client_for(provider).post("/inference/vlm", json=_VLM_BODY)
+
+        assert response.status_code == 502
+        assert "cannot read" in response.json()["detail"]
+
+    def test_server_info_whose_info_answer_is_not_a_json_object_is_a_bad_gateway(self):
+        provider = _pixano_inference_provider(_answer_with(b"<html>maintenance</html>"))
+
+        response = _client_for(provider).get("/inference/models/server-info")
+
+        assert response.status_code == 502
+        assert response.json() == {
+            "detail": "The pixano-inference server's answer to GET /v1/info is not a JSON object."
+        }
+
+
+class TestTaskTheProviderDoesNotServe:
+    """INF-29: a request for a task that its provider does not serve is answered 400."""
+
+    @pytest.mark.parametrize(
+        ("path", "body", "task"),
+        [
+            ("/inference/detection", _DETECTION_BODY, "detection"),
+            ("/inference/embedding", {"model": "a-vlm", "text": "a cat"}, "embedding"),
+        ],
+    )
+    def test_an_external_provider_refuses_a_task_other_than_vlm(self, path, body, task):
+        provider = _external_provider(OpenAIProvider, _refuse_connection)
+
+        response = _client_for(provider).post(path, json=body)
+
+        assert response.status_code == 400
+        assert response.json() == {"detail": f"Provider 'openai' does not support {task}"}
+
+    def test_a_mask_route_refuses_a_model_its_provider_does_not_list(self):
+        # The task check lets through a model that no list of the provider names; the provider refuses it.
+        provider = _external_provider(OpenAIProvider, _answer_with(b'{"data": []}'))
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, _, image_id, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            "/inference/image_mask_generation",
+            json={"model": "sam2", "dataset_id": dataset_id, "view_id": image_id, "points": [[[4, 4]]]},
+        )
+
+        assert response.status_code == 400
+        assert response.json() == {"detail": "Provider 'openai' does not support image mask generation"}
+
+
+def _discovery_only(request: httpx.Request) -> httpx.Response:
+    """A pixano-inference server that lists no model, and must receive no inference call."""
+    if request.method == "GET" and request.url.path == "/v1/models":
+        return httpx.Response(200, json=[])
+    if request.method == "GET" and request.url.path == "/v1/info":
+        return httpx.Response(200, json={"version": "0.7.1"})
+    raise AssertionError(f"{request.method} {request.url.path} must not be sent")
+
+
+class TestBodyThatCannotBecomeAWireRequest:
+    """INF-30: a body the wire schema refuses, or that Pixano cannot convert to it, is answered 422."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param({"model": "clip", "image": "data:image/png;base64,AAAA", "text": "a cat"}, id="both"),
+            pytest.param({"model": "clip"}, id="neither"),
+        ],
+    )
+    def test_an_embedding_without_exactly_one_input_is_refused(self, body):
+        provider = _pixano_inference_provider(_discovery_only)
+
+        response = _client_for(provider).post("/inference/embedding", json=body)
+
+        assert response.status_code == 422
+        assert "exactly one of 'image' or 'text'" in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        ("prompts", "message"),
+        [
+            pytest.param({"boxes": [[1, 2, 3]]}, "Each box should have 4 coordinates", id="box-of-3"),
+            pytest.param({"points": [[[1, 2, 3]]], "labels": [[1]]}, "Each point should have 2", id="point-of-3"),
+            pytest.param(
+                {"mask_input": {"values": [1.0, 2.0], "shape": [3]}}, "cannot reshape", id="values-not-filling-shape"
+            ),
+        ],
+    )
+    def test_a_mask_request_that_cannot_become_a_wire_request_is_refused(self, prompts, message):
+        provider = _pixano_inference_provider(_discovery_only)
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, _, image_id, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            "/inference/image_mask_generation",
+            json={"model": "sam2", "dataset_id": dataset_id, "view_id": image_id, **prompts},
+        )
+
+        assert response.status_code == 422
+        assert message in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        ("prompts", "message"),
+        [
+            pytest.param({"boxes": [[1, 2, 3]]}, "boxes[0]: a box has 4 coordinates", id="flat-box-of-3"),
+            pytest.param({"points": [[[1]]]}, "points[0][0]: a point has 2 coordinates", id="flat-point-of-1"),
+            pytest.param({"points": [[[1, 2], [3, 4]]], "labels": [[1]]}, "labels[0]: point 1", id="label-missing"),
+        ],
+    )
+    @pytest.mark.parametrize("path", ["/inference/video_mask_generation", "/inference/video_mask_generation/jobs"])
+    def test_a_flat_tracking_prompt_that_cannot_be_converted_is_refused(self, path, prompts, message):
+        provider = _pixano_inference_provider(_discovery_only)
+        client, settings = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+
+        response = client.post(
+            path,
+            json={
+                "model": "sam2-video",
+                "dataset_id": dataset_id,
+                "record_id": record_id,
+                "view_name": "camera",
+                "start_frame_index": 0,
+                "frame_count": 1,
+                "objects_ids": [7],
+                "prompt_frame_indexes": [0],
+                **prompts,
+            },
+        )
+
+        assert response.status_code == 422
+        assert message in response.json()["detail"]
