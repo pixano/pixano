@@ -59,12 +59,12 @@ or `None` for a kind that runs no model; it runs in the job's thread, so asking 
 allowed, but a provenance that cannot be completed must not fail the chunk. The parameters
 recorded are all of them but the engine's: `chunk_size` by default, plus whatever the kind
 lists in `params_not_in_provenance` (a request timeout, a retry count) — and a selection of
-items, such as the label kind's `record_ids`, which would copy every identifier into every row.
+items, such as the tracking kind's `objects`, which would copy every identifier into every row.
 
 A kind whose `source_type` is `model` also gets `review_status = "pending"` in its
-provenance: its rows arrive to be reviewed. A human's annotation, or a demonstration kind's,
-carries no status. And `replace` honours the review: rows a person accepted keep their rank
-and are never touched by a rerun, which replaces the pending rows only.
+provenance: its rows arrive to be reviewed. A human's annotation, or the output of a kind that
+runs no model, carries no status. And `replace` honours the review: rows a person accepted keep
+their rank and are never touched by a rerun, which replaces the pending rows only.
 
 ### `prepare(writer, params)` — optional
 
@@ -185,8 +185,8 @@ worker died — starts over from zero, and its job's bar steps back. The same `C
 stops a chunk the worker no longer waits for — past its time limit, its lease gone to another
 worker, the worker stopping —: its thread, which nothing can interrupt, ends at its next step. A
 short chunk ignores both, and its progress jumps to its tasks when it finishes. The reader given
-to `plan` has no chunk: its progress counts nothing and is never cancelled. The demonstration kind
-`fake` (`kinds/fake.py`) does both, a task at a time.
+to `plan` has no chunk: its progress counts nothing and is never cancelled. The tracking kind
+(`kinds/tracking.py`) does both, a window of frames at a time.
 
 **A write refused for a person's save is tried again.** The dataset's lock refuses a write
 while another process writes the dataset; the runner tries a chunk's `write` again every second
@@ -357,9 +357,9 @@ parameter, does the same. Without entities — a kind writing on objects it does
 nothing else is touched.
 
 **Choose the key carefully.** It should be the smallest thing the output is about — usually a
-record id. The `label` kind uses one key per record, so re-labelling one record does not depend
-on the chunking that first processed it; the `fake` kind uses one key per chunk, which is
-simpler and adequate because nothing ever re-runs a fraction of it.
+record id. The detection and segmentation kinds use one key per view, so re-running one image
+does not depend on the chunking that first processed it. One key per chunk would be simpler,
+and adequate only for work of which nothing ever re-runs a fraction.
 
 ---
 
@@ -376,8 +376,8 @@ remember to:
 
 `source_type` is the schemas' vocabulary, not ours: writing `job` is refused at write time, and
 rightly so. What matters to a reviewer is whether an annotation came from a model, not which
-cog wrote it. **A kind that runs no model must not claim `model`** — the fake and label kinds
-both declare `other`.
+cog wrote it. **A kind that runs no model must not claim `model`** — the statistics kind
+declares `other`.
 
 ---
 
@@ -457,24 +457,21 @@ means for a kind:
 
 ```python
 # kinds/__init__.py
-def default_registry(inference_url: str = "", api_key: str = "", demo_kinds: bool = False) -> Registry:
+def default_registry(inference_url: str = "", api_key: str = "") -> Registry:
     registry = Registry()
-    if demo_kinds:                   # fake and label: for the engine's tests and the demo only
-        registry.register(FakeKind())
-        registry.register(LabelKind())
     registry.register(EmbeddingsKind(inference_url, api_key))
     registry.register(DetectionKind(inference_url, api_key))
     registry.register(SegmentationKind(inference_url, api_key))
+    registry.register(StatisticsKind())
+    registry.register(TrackingKind(inference_url, api_key))
     registry.register(MyKind(inference_url, api_key))  # ← the only engine file a new kind touches
     return registry
 ```
 
-A kind that calls the inference takes its address and key from the registry, as the three
-above do, rather than reading the environment: a kind should not know about the deployment. A
-kind that calls nothing, as `fake` and `label`, takes no argument. A real kind goes outside the
-`demo_kinds` block. That block exists because the demonstration
-kinds write wherever they are told and have no place in a shared deployment; the local compose
-enables them with `PIXANO_WORKER_DEMO_KINDS`.
+A kind that calls the inference takes its address and key from the registry, as the embeddings,
+detection, segmentation and tracking kinds do, rather than reading the environment: a kind
+should not know about the deployment. A kind that calls nothing, as the statistics kind, takes
+no argument.
 
 A kind that needs what the reader or the writer cannot do yet adds it there, for every kind,
 and documents it in §1: a change of this contract, made deliberately, never a helper another

@@ -101,7 +101,7 @@ describe("stateLabelOf", () => {
   });
 
   it("says cancelling while the chunks in flight finish", () => {
-    // Seen rehearsing the demo: the job read "running" for seconds after Cancel was clicked.
+    // Seen on the running stack: the job read "running" for seconds after Cancel was clicked.
     expect(stateLabelOf(job({ state: "running", cancel_requested: true }))).toBe("cancelling");
   });
 

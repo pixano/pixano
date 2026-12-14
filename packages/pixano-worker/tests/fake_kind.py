@@ -4,24 +4,22 @@
 # License: CECILL-C
 # =====================================
 
-"""A job kind that does nothing, slowly.
+"""A job kind that does nothing, slowly: the engine's test double.
 
-It exists to exercise the engine without depending on a model: claiming, lease, resumption,
-cancellation and progress can all be demonstrated with it. It is also the first implementation
-of the three contracts, hence the one that put them to the test before they were frozen
-(docs/specs/writing-a-job-kind.md).
+It lets the engine's tests run without a model: claiming, lease, resumption, cancellation and
+progress are all exercised with it. It lives with the tests, not in the worker: a worker
+registers only the kinds of its default registry, and this one computes nothing.
 """
 
 import time
 from typing import Any, Iterable
 
+from pixano_worker.kinds.base import Chunk, JobKind, JobParams, Outcome, QuarantinedItem, TransientError
+from pixano_worker.reader import JobReader
+from pixano_worker.writer import JobWriter
 from pydantic import Field
 
 from pixano.schemas.annotations.classification import Classification
-
-from ..reader import JobReader
-from ..writer import JobWriter
-from .base import Chunk, JobKind, JobParams, Outcome, QuarantinedItem, TransientError
 
 
 class FakeParams(JobParams):
@@ -114,8 +112,7 @@ class FakeKind(JobKind[FakeParams]):
         """Write a meaningless classification into a toy table.
 
         The table's name says what it is. This kind exists to exercise the engine, and what it
-        produces means nothing: nothing must be able to pass for a real annotation, nor linger
-        in a dataset without anyone knowing where it came from.
+        produces means nothing.
         """
         if not params.write_to:
             return
