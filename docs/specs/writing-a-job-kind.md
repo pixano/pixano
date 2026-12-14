@@ -4,10 +4,12 @@
 in `specs/architecture/jobs.md`. This guide binds nobody any more
 ([`specs/README.md`](../../specs/README.md#during-the-move)): it stays as notes. Until a spec PR
 updates that section, it still names what the worker no longer has, since a job only adds and
-keeps every result (JOB-83 to JOB-85). Its step 1 gives detection and segmentation
-`replace_previous`. Its step 5 and its list of what the writer offers name `writer.replace`,
-`writer.drop_pending` and `writer.entities_with_a_persons_work`. Its paragraph on geometry names
-how much two boxes or two masks overlap, for the filters that JOB-112 and JOB-113 remove. A kind
+keeps every result (JOB-83 to JOB-85), and creates no canonical table (JOB-162).
+Its step 1 gives detection and segmentation `replace_previous`. Its step 5 and its
+list of what the writer offers name `writer.replace`, `writer.drop_pending` and
+`writer.entities_with_a_persons_work`. That list also names `writer.ensure_table`: a kind
+calls `reader.has_table` from `plan` instead (§1). Its paragraph on geometry names how much
+two boxes or two masks overlap, for the filters that JOB-112 and JOB-113 remove. A kind
 writes with `writer.add` (§1, §2), which also makes the check that list gives `writer.read`:
 whether the entities a kind's rows name still exist.
 **Audience:** anyone adding a processing to the backend — pre-annotation, statistics, indexing.
