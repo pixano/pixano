@@ -90,9 +90,19 @@ class LeRobotImporter(DatasetImporter):
         if source.path is not None:
             return source.path
         if source.kind == "hf_hub" and source.url:
-            if getattr(self, "_hub_repo", None) != source.url:
-                self._hub_root = materialize_meta(source.url)
-                self._hub_repo = source.url
+            repo = (source.url, source.revision)
+            failure = getattr(self, "_hub_failure", None)
+            if failure is not None and failure[0] == repo:
+                # analyze fingerprints the source before it analyzes it (IO-128): a repository that
+                # cannot be fetched answers both with one request to the Hub, not two.
+                raise failure[1]
+            if getattr(self, "_hub_repo", None) != repo:
+                try:
+                    self._hub_root = materialize_meta(source.url, revision=source.revision)
+                except MetadataError as error:
+                    self._hub_failure = (repo, error)
+                    raise
+                self._hub_repo = repo
                 commit = self._hub_root.name
                 self._hub_revision = (
                     commit
@@ -274,7 +284,11 @@ class LeRobotImporter(DatasetImporter):
         except MetadataError as error:
             plan.report.add("invalid_layout", Provenance(file=str(root)), suggestion=str(error))
             return plan
+        self._report_shared_view_names(layout, root, plan)
         is_hub = source.kind == "hf_hub"
+        if is_hub:
+            # The import downloads the commit read here, whatever is pushed meanwhile (IO-132).
+            plan.source_revision = getattr(self, "_hub_revision", None) or ""
 
         if spec.schema_ is not None and spec.schema_manifest is None:
             try:
@@ -348,6 +362,34 @@ class LeRobotImporter(DatasetImporter):
         plan.splits["train"] = len(episodes)
         plan.totals.records = len(episodes)
         return plan
+
+    @staticmethod
+    def _report_shared_view_names(layout: LeRobotLayout, root: Path, plan: ImportPlan) -> None:
+        """Make an error finding of the cameras whose keys end with the same segment (IO-131).
+
+        Each camera becomes the view named after that segment, so two of them would write one view.
+        """
+        cameras_by_view: dict[str, list[str]] = {}
+        for key in layout.video_keys:
+            cameras_by_view.setdefault(camera_view_name(key), []).append(key)
+        shared = {view_name: keys for view_name, keys in cameras_by_view.items() if len(keys) > 1}
+        if not shared:
+            return
+        suggestion = (
+            "; ".join(
+                f"the cameras {', '.join(keys)} would all become the view '{name}'" for name, keys in shared.items()
+            )
+            + ". Pixano names each camera's view after the last segment of its key, so it cannot import this "
+            "dataset while two camera keys end the same way."
+        )
+        info_file = str(root / "meta" / "info.json")
+        for keys in shared.values():
+            for key in keys:
+                plan.report.add(
+                    "duplicate_view_name",
+                    Provenance(file=info_file, json_pointer=f"/features/{key}"),
+                    suggestion=suggestion,
+                )
 
     @staticmethod
     def _select_episodes(layout: LeRobotLayout, spec: ImportSpec) -> list[Episode]:

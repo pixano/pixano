@@ -4,6 +4,7 @@
 # License: CECILL-C
 # =====================================
 
+import json
 import shutil
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pytest
 
 from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, ffprobe_available
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
-from pixano.datasets.io.ids import namespace_prefix
+from pixano.datasets.io.ids import namespace_prefix, stable_id
 from pixano.datasets.io.testing import DatasetImporterTestCase
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, IMAGE_PNG_ASSET_URL, VIDEO_MP4_ASSET_URL
 
@@ -210,6 +211,29 @@ class TestGoldenCorporaImport:
         assert len(entities) == 2
         spans = sorted(tracklets.values())
         assert spans == [(0, 1), (1, 1)]  # object 1 in both frames, object 2 only in frame 1
+
+    def test_sidecar_entity_never_takes_the_id_of_a_positional_entity(self, tmp_path: Path):
+        """IO-125: a sidecar key that reads like a position derives another id than that position."""
+        source_dir = materialize_corpus("frames_masks", tmp_path / "src")
+        metadata = source_dir / "train" / "metadata.jsonl"
+        line = json.loads(metadata.read_text(encoding="utf-8"))
+        # The line's own entity sits at position 0; the sidecar maps pixel value 1 to the key "0".
+        line["entities"] = [{}]
+        line["annotation_files"][0]["entity_map"] = {"1": "0", "2": "1"}
+        metadata.write_text(json.dumps(line) + "\n", encoding="utf-8")
+        case = DatasetImporterTestCase(
+            importer=PixanoJsonlImporter(),
+            source=source_dir,
+            spec=ImportSpec.model_validate({**SPECS["frames_masks"], "ids": {"namespace": "frames_masks"}}),
+            expected_counts={"records": 1, "entities": 3, "masks": 3, "tracklets": 2},
+        )
+        case.assert_analyze_clean()
+        dataset, _ = case.run_import(tmp_path / "data")
+        case.assert_counts(dataset)
+        record_id = dataset.get_data("records")[0].id
+        positional_id = stable_id(record_id, "ent", 0)
+        assert positional_id in {entity.id for entity in dataset.get_data("entities")}
+        assert positional_id not in {mask.entity_id for mask in dataset.get_data("masks")}
 
     def test_detection(self, tmp_path: Path):
         source_dir = materialize_corpus("voc_like", tmp_path)

@@ -12,6 +12,7 @@ import pytest
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import ImportEngine, ImportSpec, JobStateError, SpecValidationError, import_dataset
 from pixano.datasets.io.engine import replay_journals, state_dir
+from pixano.datasets.io.ids import namespace_prefix
 from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.datasets.workspaces import WorkspaceType
 from tests.datasets.io._toy_importer import ToyImporter
@@ -53,6 +54,21 @@ class TestFreshBuild:
 
         # No staging/ledger leftovers.
         assert not any((state_dir(tmp_path) / "staging").glob("*")), "staging must be empty after promotion"
+
+    @pytest.mark.parametrize(("namespace", "expected"), [("toy", "toy"), ("", "unused-source")])
+    @pytest.mark.parametrize("mode", ["create", "add"])
+    def test_provenance_records_the_namespace_the_ids_used(
+        self, tmp_path: Path, namespace: str, expected: str, mode: str
+    ):
+        """IO-127: the file of an import names the namespace its ids were built from, a derived one too."""
+        if mode == "add":
+            _import(tmp_path, ToyImporter(num_records=2), _spec(namespace="base"))
+        result = _import(tmp_path, ToyImporter(num_records=2), _spec(mode=mode, namespace=namespace))
+
+        provenance = json.loads((result.dataset_path / "imports" / f"{result.job_id}.json").read_text())
+        assert provenance["id_namespace"] == expected
+        imported = [row.id for row in Dataset(result.dataset_path).get_data("records", limit=10)]
+        assert sum(record_id.startswith(f"{namespace_prefix(expected)}-") for record_id in imported) == 2
 
     def test_create_refuses_existing(self, tmp_path: Path):
         _import(tmp_path, ToyImporter(num_records=2), _spec())

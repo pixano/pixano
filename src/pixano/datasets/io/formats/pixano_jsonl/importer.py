@@ -73,7 +73,9 @@ class PixanoJsonlImporter(DatasetImporter):
     """Importer for the canonical JSONL v2 folder layout (spec §5/§7.1)."""
 
     format_name = "pixano_jsonl"
-    importer_version = "1.0.0"
+    # 1.1.0: a mask sidecar's entities derive their ids with "mask" (IO-125), so a resume of an import
+    # started under 1.0.0 is refused (IO-62) instead of mixing the two derivations in one dataset.
+    importer_version = "1.1.0"
     supports_resume = True
     deterministic_ids = True
 
@@ -1246,7 +1248,9 @@ class PixanoJsonlImporter(DatasetImporter):
                 if not binary_mask.any():
                     continue
                 if entity_key not in entities:
-                    entity_id = stable_id(record_id, "ent", entity_key)
+                    # "mask" keeps a key that reads like a position off the id of the line's entity
+                    # at that position (IO-125), as "track" does for the track sidecar below.
+                    entity_id = stable_id(record_id, "ent", "mask", entity_key)
                     entities[entity_key] = entity_cls(id=entity_id, record_id=record_id)
                     add("entities", entities[entity_key])
                     appearances[entity_key] = []
