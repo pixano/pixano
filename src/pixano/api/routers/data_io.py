@@ -49,7 +49,7 @@ from pixano.api.jobs.follow_ups import (
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.io import FORMATS, ExportSpec, ImportSpec, PixanoDataError, analyze
 from pixano.datasets.io.errors import JobStateError, SpecValidationError
-from pixano.datasets.io.jobs import FollowUp, JobRecord, JobRunner, JobStore
+from pixano.datasets.io.jobs import FollowUp, JobRecord, JobRunner, JobStore, request_job_cancel
 from pixano.datasets.io.media import VIDEO_EXTENSIONS
 from pixano.inference.types import InferenceTask
 from pixano.schemas import ReviewStatus
@@ -555,10 +555,20 @@ def get_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -
 
 @router.post("/jobs/{job_id}/cancel", operation_id="cancel_io_job")
 def cancel_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
-    """Request cooperative cancellation (observed at the next flush boundary)."""
+    """Request cooperative cancellation (observed at the next flush boundary).
+
+    An interrupted import is cancelled at once, and its staging and upload session are deleted with it
+    (IO-134), unless the lock of its staging is held or cannot be opened, a sign that a process may still be
+    running the build (both are kept); or another write holds its dataset, its dataset's lock cannot be
+    opened, or a swap journal needs its staging (its staging is kept). An `add` import has no staging lock to
+    try, and a build that has not yet taken its staging's lock shows none held: both lose their upload
+    session, even while a process may still be running them. A kept staging is deleted later, by that
+    process or at the next start of the app that can take its locks; a kept upload session by that
+    process, or at a start of the app at least a day after the upload.
+    """
     store, _ = _runner(settings)
     try:
-        return _job_response(store.request_cancel(job_id))
+        return _job_response(request_job_cancel(store, _data_dir(settings), job_id))
     except JobStateError as error:
         raise HTTPException(status_code=409, detail=str(error)) from None
 

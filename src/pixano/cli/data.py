@@ -490,7 +490,7 @@ def jobs_command(
     job_id: str = typer.Argument("", help="Job id (for show/cancel)."),
 ) -> None:
     """Inspect the shared import/export job store (the same one the GUI polls)."""
-    from pixano.datasets.io.jobs import JobStore
+    from pixano.datasets.io.jobs import JobStore, request_job_cancel
 
     store = JobStore.for_data_dir(data_dir)
     # CLI-side boot recovery: jobs whose process died flip to interrupted here
@@ -520,7 +520,7 @@ def jobs_command(
         return
     if action == "cancel":
         try:
-            job = store.request_cancel(job_id)
+            job = request_job_cancel(store, data_dir, job_id)
         except PixanoDataError as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
