@@ -25,7 +25,13 @@ function mergeMutation(
     return incoming.op === "delete" ? undefined : { ...incoming, op: "create" };
   }
   if (existing.op === "delete") {
-    return incoming.op === "delete" ? existing : { ...incoming, op: "update" };
+    if (incoming.op !== "delete") return { ...incoming, op: "update" };
+    // A delete whatever names the row outweighs one that spares it while a row names it.
+    return existing.onlyIfUnnamed && !incoming.onlyIfUnnamed ? incoming : existing;
+  }
+  if (incoming.op === "delete" && incoming.onlyIfUnnamed) {
+    // The server may keep the entity: the edit staged before is saved first, not dropped.
+    return { ...incoming, editBefore: existing.body };
   }
   return incoming.op === "create" ? { ...incoming, op: "update" } : incoming;
 }

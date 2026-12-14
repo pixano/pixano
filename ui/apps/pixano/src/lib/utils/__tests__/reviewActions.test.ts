@@ -129,6 +129,12 @@ function storeUpdate(resource: string, id: string, body: Row): Row {
   return updated;
 }
 
+/** Whether a stored row names this entity: an annotation of any table, or a child entity. */
+const isNamed = (entityId: string): boolean =>
+  Object.values(datasetRows).some((rows) =>
+    rows.some((row) => row.entity_id === entityId || row.parent_id === entityId),
+  );
+
 function serveDataset(): void {
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
     const path = url.split("?")[0].slice(`/datasets/${DATASET_ID}/`.length);
@@ -152,6 +158,12 @@ function serveDataset(): void {
       return Promise.resolve(jsonResponse(storeUpdate(resource, id, body)));
     }
     if (method === "DELETE") {
+      if (new URL(url, "http://pixano").searchParams.get("only_if_unnamed") === "true") {
+        // An entity is deleted only when no stored row names it (`delete_if_unnamed`).
+        if (isNamed(id)) return Promise.resolve(jsonResponse({ deleted: false }));
+        datasetRows[resource] = (datasetRows[resource] ?? []).filter((row) => row.id !== id);
+        return Promise.resolve(jsonResponse({ deleted: true }));
+      }
       datasetRows[resource] = (datasetRows[resource] ?? []).filter((row) => row.id !== id);
       return Promise.resolve(new Response(null, { status: 204 }));
     }
@@ -200,6 +212,13 @@ const shownEntity = (id: string): Entity => {
 const queued = (): string[] =>
   saveData.value
     .map((mutation) => `${mutation.op} ${mutation.target.resource}/${mutation.target.id}`)
+    .sort();
+
+/** The entities a save deletes only when no stored row names them. */
+const queuedIfUnnamed = (): string[] =>
+  saveData.value
+    .filter((mutation) => mutation.op === "delete" && mutation.onlyIfUnnamed === true)
+    .map((mutation) => `${mutation.target.resource}/${mutation.target.id}`)
     .sort();
 
 const queuedBody = (id: string): Row | undefined =>
@@ -367,6 +386,72 @@ describe("a Reject", () => {
     expect(annotations.value).toEqual([]);
     expect(entities.value).toEqual([]);
     expect(queued()).toEqual(["delete bboxes/box", "delete entities/dog"]);
+    expect(queuedIfUnnamed()).toEqual(["entities/dog"]);
+
+    await save();
+    expect(datasetRows.bboxes).toEqual([]);
+    expect(datasetRows.entities).toEqual([]);
+  });
+
+  it("keeps the object a stored row names that the workspace did not load", async () => {
+    // A mask of the dog is stored in a table this workspace does not read.
+    const mask = { id: "mask", record_id: RECORD_ID, view_id: IMAGE_ID, entity_id: "dog" };
+    datasetRows = {
+      entities: [entityRow("dog")],
+      bboxes: [boxRow("box", "dog", MODEL, "pending")],
+      masks: [mask],
+    };
+    await openRecord();
+
+    rejectAnnotations([shown("box")]);
+    await save();
+
+    expect(datasetRows.bboxes).toEqual([]);
+    expect(datasetRows.entities.map((row) => row.id)).toEqual(["dog"]);
+    expect(datasetRows.masks).toEqual([mask]);
+    // A known limit, not a choice: the app does not read the server's answer, so the object it
+    // kept has left the screen until the record reopens. UI-32 says nothing of the screen.
+    expect(entities.value).toEqual([]);
+  });
+
+  it("saves an edit of the object staged before, which the server keeps", async () => {
+    // The server keeps the dog, which a mask the workspace did not load names (UI-35).
+    const mask = { id: "mask", record_id: RECORD_ID, view_id: IMAGE_ID, entity_id: "dog" };
+    datasetRows = {
+      entities: [entityRow("dog")],
+      bboxes: [boxRow("box", "dog", MODEL, "pending")],
+      masks: [mask],
+    };
+    await openRecord();
+    const dog = shownEntity("dog");
+    dog.data = { ...dog.data, category: "wolf" };
+    saveTo("update", dog);
+
+    rejectAnnotations([shown("box")]);
+    await save();
+
+    expect(datasetRows.bboxes).toEqual([]);
+    expect(datasetRows.entities).toEqual([
+      expect.objectContaining({ id: "dog", category: "wolf" }),
+    ]);
+  });
+
+  it("keeps an object a sub-object names, with the sub-object and its annotations", async () => {
+    datasetRows = {
+      entities: [entityRow("dog"), { ...entityRow("dog-head", "head"), parent_id: "dog" }],
+      bboxes: [boxRow("box", "dog", MODEL, "pending"), boxRow("head-box", "dog-head", PERSON)],
+    };
+    await openRecord();
+
+    rejectAnnotations([shown("box")]);
+
+    expect(queued()).toEqual(["delete bboxes/box"]);
+    expect(entities.value.map((entity) => entity.id)).toEqual(["dog", "dog-head"]);
+    expect(annotations.value.map((annotation) => annotation.id)).toEqual(["head-box"]);
+
+    await save();
+    expect(datasetRows.entities.map((row) => row.id)).toEqual(["dog", "dog-head"]);
+    expect(datasetRows.bboxes.map((row) => row.id)).toEqual(["head-box"]);
   });
 
   it("of all an object's boxes deletes each, and the object with the last", async () => {
@@ -385,6 +470,7 @@ describe("a Reject", () => {
       "delete bboxes/second",
       "delete entities/dog",
     ]);
+    expect(queuedIfUnnamed()).toEqual(["entities/dog"]);
   });
 
   it("keeps the object's other annotations", async () => {
