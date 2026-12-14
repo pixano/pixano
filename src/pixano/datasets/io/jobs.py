@@ -31,7 +31,7 @@ import time
 import traceback
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 import shortuuid
 
@@ -71,29 +71,35 @@ CREATE TABLE IF NOT EXISTS plans (
     plan_json TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT '',
     source_fingerprint TEXT NOT NULL DEFAULT '',
-    expires_at REAL NOT NULL DEFAULT 0
+    expires_at REAL NOT NULL DEFAULT 0,
+    spec_json TEXT NOT NULL DEFAULT ''
 );
 """
 
-# The columns of `jobs` added after its first release, and their definitions. `CREATE TABLE IF
-# NOT EXISTS` leaves an existing store's table as it was, so a store made by an earlier version
-# gets them when it is opened; its rows take the default.
-_ADDED_COLUMNS = {"follow_ups_json": "TEXT NOT NULL DEFAULT '[]'"}
+# The columns added to each table after its first release, and their definitions. `CREATE TABLE
+# IF NOT EXISTS` leaves an existing store's tables as they were, so a store made by an earlier
+# version gets them when it is opened; its rows take the default. A plan saved before `spec_json`
+# existed keeps no import spec.
+_ADDED_COLUMNS = {
+    "jobs": {"follow_ups_json": "TEXT NOT NULL DEFAULT '[]'"},
+    "plans": {"spec_json": "TEXT NOT NULL DEFAULT ''"},
+}
 
 
 def _add_missing_columns(db: sqlite3.Connection) -> None:
-    """Bring a store made by an earlier version up to the current table."""
-    present = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
-    for name, definition in _ADDED_COLUMNS.items():
-        if name in present:
-            continue
-        try:
-            db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
-        except sqlite3.OperationalError as error:
-            # The API and the CLI share the store: the other one, opening it at the same time,
-            # added the column first.
-            if "duplicate column" not in str(error):
-                raise
+    """Bring a store made by an earlier version up to the current tables."""
+    for table, columns in _ADDED_COLUMNS.items():
+        present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name in present:
+                continue
+            try:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            except sqlite3.OperationalError as error:
+                # The API and the CLI share the store: the other one, opening it at the same time,
+                # added the column first.
+                if "duplicate column" not in str(error):
+                    raise
 
 
 @dataclass(frozen=True)
@@ -299,6 +305,21 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+class StoredPlan(NamedTuple):
+    """A saved analyze plan.
+
+    Attributes:
+        plan: The plan.
+        source: The source it analyzed.
+        spec: The import spec it was analyzed with; None for a plan saved without one, or before
+            the store kept it.
+    """
+
+    plan: ImportPlan
+    source: str
+    spec: dict[str, Any] | None
+
+
 class JobStore:
     """SQLite-backed job and plan persistence, shared by the API and the CLI."""
 
@@ -441,22 +462,41 @@ class JobStore:
     # Plans
     # ------------------------------------------------------------------
 
-    def save_plan(self, plan: ImportPlan, source: str, ttl_s: float = 24 * 3600) -> str:
-        """Persist an analyze plan; returns its plan_id."""
+    def save_plan(
+        self, plan: ImportPlan, source: str, ttl_s: float = 24 * 3600, *, spec: dict[str, Any] | None = None
+    ) -> str:
+        """Persist an analyze plan; returns its plan_id.
+
+        Args:
+            plan: The plan.
+            source: The source it analyzed.
+            ttl_s: How long the plan is kept, in seconds.
+            spec: The import spec it was analyzed with, which an import started from the plan alone
+                runs (IO-117).
+        """
         plan_id = shortuuid.uuid()
         with self._connect() as db:
             db.execute(
-                "INSERT INTO plans (id, plan_json, source, source_fingerprint, expires_at) VALUES (?, ?, ?, ?, ?)",
-                (plan_id, plan.model_dump_json(), source, plan.source_fingerprint, time.time() + ttl_s),
+                "INSERT INTO plans (id, plan_json, source, source_fingerprint, expires_at, spec_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    plan_id,
+                    plan.model_dump_json(),
+                    source,
+                    plan.source_fingerprint,
+                    time.time() + ttl_s,
+                    json.dumps(spec) if spec is not None else "",
+                ),
             )
         return plan_id
 
-    def get_plan(self, plan_id: str) -> tuple[ImportPlan, str] | None:
-        """Fetch a plan and its source location; None when missing or expired."""
+    def get_plan(self, plan_id: str) -> StoredPlan | None:
+        """Fetch a plan, its source location and its import spec; None when missing or expired."""
         row = self._connect().execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
         if row is None or (row["expires_at"] and row["expires_at"] < time.time()):
             return None
-        return ImportPlan.model_validate_json(row["plan_json"]), row["source"]
+        spec = json.loads(row["spec_json"]) if row["spec_json"] else None
+        return StoredPlan(ImportPlan.model_validate_json(row["plan_json"]), row["source"], spec)
 
 
 class JobSink(ProgressSink):
@@ -566,7 +606,7 @@ class JobRunner:
         source = str(job.spec.get("__source", "")) or ""
         stored_plan = self.store.get_plan(job.plan_id) if job.plan_id else None
         if not source and stored_plan is not None:
-            source = stored_plan[1]
+            source = stored_plan.source
         if not source:
             raise JobStateError(f"Job '{job_id}' recorded no source; restart the import instead.")
         self.store.update_job(job_id, status="pending", error={})
@@ -607,8 +647,8 @@ class JobRunner:
                     stored = self.store.get_plan(plan_id)
                     if stored is None:
                         raise JobStateError(f"Plan '{plan_id}' not found or expired.")
-                    plan, plan_source = stored
-                    source = source or plan_source
+                    plan = stored.plan
+                    source = source or stored.source
                 engine = ImportEngine(
                     self.data_dir,
                     checkpoint=lambda cursor, counts: self.store.update_job(job_id, cursor=dict(cursor)),

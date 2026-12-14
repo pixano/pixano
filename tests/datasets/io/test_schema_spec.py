@@ -7,6 +7,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError, create_model
 
 from pixano.datasets import DatasetInfo
 from pixano.datasets.dataset_schema import _deserialize_table_schema, _serialize_table_schema
@@ -63,14 +64,28 @@ class TestSchemaSpecCompile:
         assert _infos_field_identical(info, loaded)
 
     def test_unknown_view_kind_and_slot(self):
-        with pytest.raises(SpecValidationError, match="unknown kind 'hologram'"):
-            SchemaSpec.model_validate({"views": {"x": {"kind": "hologram"}}}).compile(WorkspaceType.IMAGE)
-        with pytest.raises(SpecValidationError, match="Unknown annotation slot 'hologram_box'"):
-            SchemaSpec.model_validate({"annotations": ["hologram_box"]}).compile(WorkspaceType.IMAGE)
+        """IO-115: refused when the spec is validated, before the schema is compiled or any job starts."""
+        with pytest.raises(ValidationError, match=r"views\n.*unknown kind 'hologram' in 'x'"):
+            SchemaSpec.model_validate({"views": {"x": {"kind": "hologram"}}})
+        with pytest.raises(ValidationError, match=r"views\n.*unknown kind 'hologram' in 'x'"):
+            SchemaSpec.model_validate({"views": {"x": "hologram"}})
+        with pytest.raises(ValidationError, match=r"views\n.*unknown kind \['image'\] in 'x'"):
+            SchemaSpec.model_validate({"views": {"x": {"kind": ["image"]}}})
+        with pytest.raises(ValidationError, match=r"annotations\n.*unknown slot\(s\) \['hologram_box'\]"):
+            SchemaSpec.model_validate({"annotations": ["hologram_box"]})
+        with pytest.raises(ValidationError, match=r"annotations\n.*unknown slot\(s\) \['hologram_box'\]"):
+            SchemaSpec.model_validate({"annotations": {"hologram_box": {}}})
+
+    def test_a_view_without_a_kind_is_left_to_the_format(self):
+        """LeRobot gives a camera its kind: a view that declares attrs alone is a valid spec."""
+        schema = SchemaSpec.model_validate({"views": {"top": {"attrs": {"quality": "float"}}}})
+
+        with pytest.raises(SpecValidationError, match="unknown kind None"):
+            schema.compile(WorkspaceType.IMAGE)
 
     def test_dict_typed_attr_is_out_of_dialect(self):
-        with pytest.raises(SpecValidationError, match="custom Python importer"):
-            SchemaSpec.model_validate({"entity": {"attrs": {"meta": {"type": "dict"}}}}).compile(WorkspaceType.IMAGE)
+        with pytest.raises(ValidationError, match="custom Python importer"):
+            SchemaSpec.model_validate({"entity": {"attrs": {"meta": {"type": "dict"}}}})
 
     def test_conflicting_attrs_on_shared_kind(self):
         schema = SchemaSpec.model_validate(
@@ -92,10 +107,10 @@ class TestSchemaSpecCompile:
         assert "category" in info.entity.model_fields
 
     def test_collection_default_must_be_list(self):
-        with pytest.raises(SpecValidationError, match="collection default must be a list"):
+        with pytest.raises(ValidationError, match="collection default must be a list"):
             SchemaSpec.model_validate(
                 {"entity": {"attrs": {"tags": {"type": "str", "collection": True, "default": "foo"}}}}
-            ).compile(WorkspaceType.IMAGE)
+            )
 
     def test_collection_list_default_compiles(self):
         info = SchemaSpec.model_validate(
@@ -109,6 +124,75 @@ class TestSchemaSpecCompile:
         assert keeps.message is not None
         drops = SchemaSpec.model_validate({"annotations": ["bbox"]}).compile(WorkspaceType.IMAGE_VQA)
         assert drops.message is None
+
+
+class TestKeysInsideTheSchema:
+    """IO-133: a mapping inside `schema` takes `kind` and `attrs`, and refuses any other key."""
+
+    @pytest.mark.parametrize(
+        "schema, where",
+        [
+            ({"views": {"cam": {"kind": "image", "atrs": {"exposure": "float"}}}}, r"views\n.*\['atrs'\] in 'cam'"),
+            ({"record": {"atrs": {"license": "str"}}}, r"record\n.*\['atrs'\]"),
+            ({"entity": {"attrs": {"category": "str"}, "default": "car"}}, r"entity\n.*\['default'\]"),
+            ({"entity_dynamic_state": {"atrs": {"occluded": "bool"}}}, r"entity_dynamic_state\n.*\['atrs'\]"),
+            ({"annotations": {"bbox": {"atrs": {"score": "float"}}}}, r"annotations\n.*\['atrs'\] in 'bbox'"),
+        ],
+    )
+    def test_a_misspelled_key_is_refused_where_it_is(self, schema: dict, where: str):
+        with pytest.raises(ValidationError, match=where):
+            SchemaSpec.model_validate(schema)
+
+    def test_the_import_spec_refuses_it_too(self):
+        with pytest.raises(ValidationError, match=r"unknown key\(s\) \['atrs'\] in 'cam'"):
+            ImportSpec.model_validate({"schema": {"views": {"cam": {"kind": "image", "atrs": {}}}}})
+
+    def test_kind_and_attrs_are_taken(self):
+        schema = SchemaSpec.model_validate(
+            {
+                "views": {"cam": {"kind": "image", "attrs": {"exposure": "float"}}, "depth": "image"},
+                "record": {"attrs": {"license": "str"}},
+                "entity": {"attrs": {"category": "str"}},
+                "entity_dynamic_state": {"attrs": {"occluded": "bool"}},
+                "annotations": {"bbox": {"attrs": {"score": "float"}}, "mask": None},
+            }
+        )
+
+        info = schema.compile(WorkspaceType.VIDEO)
+
+        assert "exposure" in info.views["cam"].model_fields
+        assert "score" in info.bbox.model_fields
+
+
+class TestAttrsInsideTheSchema:
+    """IO-115: the attrs the schema compiler would refuse are refused when the spec is validated."""
+
+    @pytest.mark.parametrize(
+        "schema, where",
+        [
+            ({"record": {"attrs": {"x": "flaot"}}}, r"record\n.*Attr 'x': type 'flaot' is not declarable"),
+            ({"entity": {"attrs": "category"}}, r"entity\n.*attrs must be a mapping"),
+            ({"entity": {"attrs": ["category"]}}, r"entity\n.*attrs must be a mapping"),
+            ({"entity": {"attrs": {"category": 42}}}, r"entity\n.*Attr 'category': a declaration is a type name"),
+            ({"entity_dynamic_state": {"attrs": {"seen": "boolean"}}}, r"entity_dynamic_state\n.*Attr 'seen'"),
+            ({"views": {"cam": {"kind": "image", "attrs": [1]}}}, r"views\n.*attrs in 'cam' must be a mapping"),
+            ({"views": {"top": {"attrs": {"q": "flaot"}}}}, r"views\n.*Attr 'q' in 'top': type 'flaot'"),
+            ({"annotations": {"bbox": {"attrs": {"s": "flt"}}}}, r"annotations\n.*Attr 's' in 'bbox': type 'flt'"),
+        ],
+    )
+    def test_an_invalid_attr_is_refused_where_it_is(self, schema: dict, where: str):
+        with pytest.raises(ValidationError, match=where):
+            SchemaSpec.model_validate(schema)
+
+    def test_empty_attrs_declare_nothing(self):
+        """As for the schema compiler: `attrs:` left empty in a dataset.yaml is no error."""
+        schema = SchemaSpec.model_validate(
+            {"entity": {"attrs": None}, "views": {"cam": {"kind": "image", "attrs": {}}}}
+        )
+
+        info = schema.compile(WorkspaceType.IMAGE)
+
+        assert set(info.views) == {"cam"}
 
 
 class TestFromDatasetInfoInverse:
@@ -138,6 +222,15 @@ class TestFromDatasetInfoInverse:
 
         recompiled = SchemaSpec.from_dataset_info(original).compile(WorkspaceType.IMAGE)
         assert _infos_field_identical(original, recompiled)
+
+    def test_a_shorthand_an_import_would_refuse_is_outside_the_dialect(self):
+        # A collection whose default is None is a valid Python schema, but a spec declaring it is
+        # refused (IO-115): the exporter needs a SpecValidationError to fall back to schema_manifest.
+        record = create_model("TaggedRecord", __base__=Record, tags=(list[str] | None, None))
+        info = DatasetInfo(workspace=WorkspaceType.IMAGE, record=record, entity=Entity, views={"image": Image})
+
+        with pytest.raises(SpecValidationError, match="record: Attr 'tags': a collection default must be a list"):
+            SchemaSpec.from_dataset_info(info)
 
 
 class TestSchemaManifestPassthrough:
