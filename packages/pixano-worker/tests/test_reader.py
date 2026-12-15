@@ -201,7 +201,7 @@ class TestProcessed:
 
     def test_a_reader_without_a_history_refuses_to_answer(self, reader: JobReader) -> None:
         """Planning's, and the closing step's: answering that nothing was processed, it would have the kind ask
-        its model again, without a word, what an earlier job asked."""
+        its model again, without a word, what an earlier job processed."""
         with pytest.raises(RuntimeError, match="no history of the runs"):
             reader.processed(["asked before"])
 

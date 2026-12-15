@@ -409,7 +409,7 @@ class JobWriter:
         # The entity the rows answering a request name, as the kind gave it when it listed (`record_processed`).
         self._named: dict[str, str] = {}
         # The entities found deleted since the job read them, by `add`, which left out the rows naming them, or by a
-        # listing (JOB-85): the requests whose rows name one are not listed (`record_processed`).
+        # listing (JOB-85): a request whose rows name one, as the kind gave it, is not listed (`record_processed`).
         self._deleted_entities: set[str] = set()
 
     @property
@@ -474,8 +474,8 @@ class JobWriter:
 
         One row is left out: one that would name an entity deleted since the job read it. The entities
         are read and the rows written under one hold of the dataset's own write lock, so that a deletion
-        another process saved is seen. The writer keeps the entities it found deleted: the requests whose
-        rows name one are not listed as processed (`record_processed`).
+        another process saved is seen. The writer keeps the entities it found deleted: a request whose
+        rows name one, as the kind gives it to `record_processed`, is not listed as processed.
 
         Without entities, a row the table holds already, an earlier attempt's, names the entity it named
         then, which may not be the one given: a person may have given the box that prompted a mask another
@@ -562,15 +562,17 @@ class JobWriter:
         chunk, fails it or hands it back (`listed`, JOB-165). A request listed again — a write replayed after a
         person's save — is listed once.
 
-        A request whose rows name an entity deleted since the job read it is left out, and an earlier listing of it
-        is withdrawn: the dataset holds no answer to it, and a later job asks it again (JOB-85). Only a request
-        given in `entities` can be left out. Listing reads whether those entities still exist, as `add` reads it,
-        under the dataset's own write lock. In the `finally` of a kind's `write`, a person's save may hold that
-        lock, which never waits, after it refused the rows of a later key. The listing then goes by the entities
-        `add` found deleted under the lock: refused, it would hand the chunk back with none of the keys written
-        before listed, or turn a failure of the write into a busy dataset. The write, replayed once the save is
-        over, lists and reads again. A deletion by a save that holds the lock as the write ends counts as one made
-        after the chunk: neither is seen, and the request stays listed.
+        A request whose rows name an entity found deleted since the job read it is left out, and an earlier listing
+        of it is withdrawn: the dataset holds no answer to it, and a later job asks it again (JOB-85). Only a request
+        given in `entities` can be left out. `add` reads whether those entities still exist as it writes rows naming
+        them, and listing reads it again, both under the dataset's own write lock. In the `finally` of a kind's
+        `write`, another process may hold that lock, which never waits: a person's save, which may have refused the
+        rows of a later key. The listing then reads nothing, and goes by the entities found deleted before: refused,
+        it would hand the chunk back with none of the keys written before listed, or turn a failure of the write into
+        a busy dataset. A write the save refused is replayed once the save is over, and lists and reads again. A
+        deletion after the last read is not seen, whoever made it, and the request stays listed: one before the rows
+        were written is always seen, one once the write ended never, and one in between only if the entity is read
+        again, as the listing does when it gets the lock.
 
         Args:
             requests: For each request processed, by its digest (`JobKind.request_id`), the record it is about
@@ -596,8 +598,8 @@ class JobWriter:
     def _find_deleted(self, entity_ids: set[str]) -> None:
         """Keep those of these entities the dataset no longer holds, read under its own write lock.
 
-        Unless another process holds that lock, which never waits — a person's save: the entities `add` found
-        deleted under it stand (`record_processed`).
+        Unless another process holds that lock, which never waits — a person's save: nothing is read, and only the
+        entities found deleted before stand (`record_processed`).
         """
         unknown = entity_ids - self._deleted_entities
         if not unknown:

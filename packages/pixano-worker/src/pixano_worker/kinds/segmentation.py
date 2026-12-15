@@ -17,8 +17,9 @@ and a person who fixes its class fixes both. Masks arrive pending review, beside
 holds already: a person's, another model's, or this model's own, from before its box moved. A person
 compares what several models propose and chooses, or merges them; a job never does.
 
-A box that an earlier job asked the same model about, with the same parameters, gets no second mask: only a
-box added or moved since prompts the model.
+A box an earlier job processed with the same model and parameters, at its place, gets no second mask. A box added
+or moved since prompts the model, and so does one the earlier job did not process, such as a box of an image it
+quarantined, or one whose mask named an object it found deleted, once the box names another.
 """
 
 import logging
@@ -184,7 +185,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
     def process(self, reader: JobReader, payload: dict[str, Any], params: SegmentationParams) -> dict[str, Any]:
         """Segment the boxes of each image of a batch, and return the masks, with the fate of each image.
 
-        One call per image, with all its boxes but those an earlier job asked about: the model encodes
+        One call per image, with all its boxes but those an earlier job processed: the model encodes
         the image once and answers each box from that. An image without a box left to segment is
         **skipped**, with no call. One that cannot be found, whose size cannot be known — its boxes could
         not be placed in pixels — or that the inference refuses goes to **quarantine**, its record in the
@@ -303,9 +304,9 @@ class SegmentationKind(JobKind[SegmentationParams]):
         provenance = writer.provenance()
         written = done = 0
         # The object each mask names, by the request of its box. A box whose mask names an object deleted before the
-        # chunk's write ends, before the mask was written or after, is not listed (`JobWriter.record_processed`): given
-        # another object, it is asked about again. A box whose mask came back empty has no row, and is listed whatever
-        # became of its object: the model answered it.
+        # mask was written is not listed, nor one deleted after it, before the write ends, when the listing gets the
+        # dataset's lock (`JobWriter.record_processed`): given another object, it is asked about again. A box whose
+        # mask came back empty has no row, and is listed whatever became of its object: the model answered it.
         entities: dict[str, str] = {}
         try:
             for medium in result["media"]:
@@ -342,7 +343,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
     def _left_to_ask(
         self, reader: JobReader, view_ids: Sequence[str], params: SegmentationParams
     ) -> dict[str, dict[str, Any]]:
-        """The boxes of each image that no earlier job asked about at their place, by what identifies the request.
+        """The boxes of each image that no earlier job processed at their place, by what identifies the request.
 
         An image without a box is a request too, which asks nothing: None stands for its box. An image left with
         no request is not returned.

@@ -1200,8 +1200,8 @@ class _OutlastedOnceListed:
 
 
 class TestAJobSubmittedAgain:
-    """What an earlier job asked its model is not asked again, and what the job itself asked is (JOB-161, JOB-82):
-    whatever ended the chunks that asked it, and whatever became of the queue since (JOB-163 to JOB-165)."""
+    """What an earlier job processed is not asked again, and what the job itself asked is (JOB-161, JOB-82):
+    whatever ended the chunks that processed it, and whatever became of the queue since (JOB-163 to JOB-165)."""
 
     async def test_a_chunk_whose_worker_died_before_its_end_asks_again_and_a_later_job_does_not(
         self,

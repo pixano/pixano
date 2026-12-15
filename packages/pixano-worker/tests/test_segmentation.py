@@ -863,7 +863,7 @@ class TestAgainstRealLance:
 
 
 class TestTheBoxesLeftToSegment:
-    """Submitted again, a job asks its model about the boxes no earlier one asked about (JOB-161)."""
+    """Submitted again, a job asks its model about the boxes no earlier one processed (JOB-161)."""
 
     @pytest.fixture
     def segmented(self, scene: _Scene) -> _Scene:
@@ -926,7 +926,7 @@ class TestTheBoxesLeftToSegment:
         assert {row for row in before if row[0] == "masks"} <= rows_of(segmented.path)
 
     def test_a_box_given_another_object_gets_no_second_mask(self, segmented: _Scene) -> None:
-        """As when a person merges two objects: an earlier job asked about the box where it is."""
+        """As when a person merges two objects: an earlier job processed the box where it is."""
         _box(segmented.as_a_person(), "b1", "v1", CAR_PX, entity_id="e-b2")
         before = rows_of(segmented.path)
 

@@ -12,8 +12,8 @@ object it names in the entities table, its class in the field the interface read
 
 Every box the model finds is written, beside those the image holds already: a person's, another
 model's, or this model's own from a job with other parameters. A person compares what several models
-propose and chooses, or merges them; a job never does. An image where an earlier job ran the same model
-with the same parameters is skipped.
+propose and chooses, or merges them; a job never does. An image an earlier job processed with the same
+model and parameters is skipped.
 """
 
 import logging
@@ -156,10 +156,10 @@ class DetectionKind(JobKind[DetectionParams]):
     def process(self, reader: JobReader, payload: dict[str, Any], params: DetectionParams) -> dict[str, Any]:
         """Detect on each medium of a batch, and return its boxes, with the fate of each medium.
 
-        A medium an earlier job asked the same about is **skipped**, before it is read. One that cannot
-        be found, whose size cannot be known — its boxes could not be placed — or that the inference
-        refuses goes to **quarantine**, its record in the detail. Otherwise it is **produced**, even
-        with no box: a medium where the model sees nothing is an answer.
+        A medium an earlier job processed with the same model and parameters is **skipped**, before it
+        is read. One that cannot be found, whose size cannot be known — its boxes could not be placed —
+        or that the inference refuses goes to **quarantine**, its record in the detail. Otherwise it is
+        **produced**, even with no box: a medium where the model sees nothing is an answer.
 
         The size comes from the view, and from the image itself when the view has none: a
         dataset imported by URI records no size, and quarantining all of it would make it

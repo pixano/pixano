@@ -51,9 +51,9 @@ among the proposals, a job never does. `write` adds them all, through `JobWriter
 creates a table either, except the embeddings kind for its model's vectors: `plan` refuses a dataset
 that lacks one the job writes into, and names it (`reader.has_table`).
 
-**A job does not ask its model what an earlier one asked** (JOB-161): the same model, the same parameters and
-the same prompt, about the same key. A kind that writes annotations or entities identifies what it asks
-(`JobKind.request_id`), and skips, before it reads a medium, what an earlier job processed
+**A job does not ask its model again what an earlier one processed** (JOB-161): the same model, the same
+parameters and the same prompt, about the same key. A kind that writes annotations or entities identifies what it
+asks (`JobKind.request_id`), and skips, before it reads a medium, what an earlier job processed
 (`JobReader.processed`). Its `write` ends by listing what it processed itself (`JobWriter.record_processed`).
 Neither is in the dataset: the engine records what `write` listed in the history of the runs, in PostgreSQL,
 when the chunk's attempt ends, and answers `JobReader.processed` from it (JOB-165). A kind never reaches it.
@@ -357,12 +357,14 @@ class JobKind(ABC, Generic[ParamsT]):
         system's single point of writing, and reads through it only. It writes everything
         `process` found: the one thing the dataset decides is whether an entity a row names still
         exists, and the writer reads it (`JobWriter.add`). Listing what the job processed reads that
-        same thing again, for the requests whose rows name an entity that was there before the job:
-        a request whose rows, as the dataset holds them, name one deleted since is not processed
-        (`JobWriter.record_processed`). What is read here belongs to the same serialisation as the
-        write: the runner holds its per-dataset write lock around the whole call. A writer role that
-        serialises whole `write` calls across workers, as the runner does within one, will need no
-        change to a single job kind (backend-processing §20).
+        same thing again, for the requests whose rows name an entity that was there before the job,
+        when the kind gives it: a request whose rows, as the dataset holds them, name one deleted
+        since is not processed, unless another process holds the dataset's lock as the listing runs.
+        The listing then reads nothing, and goes by what was read before (`JobWriter.record_processed`).
+        What is read here belongs to the same serialisation as the write: the runner holds its
+        per-dataset write lock around the whole call. A writer role that serialises whole `write`
+        calls across workers, as the runner does within one, will need no change to a single job
+        kind (backend-processing §20).
 
         Args:
             writer: Where to write through, already bound to the dataset and the job.

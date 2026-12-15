@@ -270,7 +270,7 @@ per dataset (backend-processing §20). The runner waits five minutes at most for
 ### What an earlier job processed
 
 A kind that writes annotations or entities does not ask its model again what an earlier job
-already asked it (JOB-161): the same model, asked the same thing about the same key, would only
+already processed (JOB-161): the same model, asked the same thing about the same key, would only
 propose again what a person is already comparing. With another model, other parameters or another
 prompt, it runs. The engine keeps what each job processed in the history of the runs, in
 PostgreSQL. A kind never reaches it: it goes through its reader and its writer (JOB-165).
@@ -289,18 +289,20 @@ PostgreSQL. A kind never reaches it: it goes through its reader and its writer (
   after the rows: listed before them, a request would be skipped by every later job, though the
   dataset might hold no answer to it. Processed means produced or skipped, never quarantined: a
   quarantined key got no answer, and runs again. `entities` gives the object a request's rows name,
-  when it was there before the job. Only such a request is left out, when its object was deleted
-  before the chunk's write ends, before its rows were written or after (JOB-85): the listing reads
-  whether the object still exists under the dataset's lock, and goes by what `add` found under it
-  when a person's save holds the lock. A deletion once the write ended, or by a save that holds the
-  lock as it ends, is not seen: the request is recorded as processed. A segmentation gives the
-  object each of its masks names, read from the mask once `add` returned: a mask an earlier attempt
-  of the chunk wrote names the object its box named then, and `add` gives the row that object (§2).
-  A box whose mask names an object deleted before its chunk's write ends is asked about again, once
-  it names another. Tracking gives none: its request names the object it follows, and a later job
-  could add nothing on that object once it is deleted. The writer keeps the list, and the engine
-  records it when it finishes the chunk, fails it or hands it back as transient. Detection and
-  segmentation list in a `finally`, image by image, so that a job submitted again does not ask
+  when it was there before the job. Only such a request is left out, when the write finds its
+  object deleted (JOB-85): `add` reads whether the object still exists as it writes rows naming it,
+  and the listing reads it again as the write ends, both under the dataset's lock. When another
+  process holds the lock as the listing runs — a person's save —, the listing reads nothing and
+  goes by what was read before. A deletion after the last read is not seen, whoever made it, and
+  the request is recorded as processed: one before the rows were written is always seen, one once
+  the write ended never, and one in between only if the object is read again, as the listing does
+  when it gets the lock. A segmentation gives the object each of its masks names, read from the
+  mask once `add` returned: a mask an earlier attempt of the chunk wrote names the object its box
+  named then, and `add` gives the row that object (§2). A box left out is asked about again, once
+  it names another object. Tracking gives none: its request names the object it follows, and a
+  later job could add nothing on that object once it is deleted. The writer keeps the list, and the
+  engine records it when it finishes the chunk, fails it or hands it back as transient. Detection
+  and segmentation list in a `finally`, image by image, so that a job submitted again does not ask
   again what they wrote before a later image failed. Tracking lists only once every object of its
   video is written.
 
@@ -403,7 +405,7 @@ work — the job, the key, the rank (`derive_row_id`) — and adds only the rows
 the table does not hold yet. A replayed chunk gives its rows the identifiers they had, so it
 adds nothing twice, and never writes over a row a person reviewed between two attempts. Another
 job's rows, even of the same kind and model, take identifiers of their own, and are added
-beside, unless that job asks what an earlier one asked, and skips it (§1, "What an earlier job
+beside, unless that job asks what an earlier one processed, and skips it (§1, "What an earlier job
 processed"). The write only inserts: no row is updated or deleted, whoever made it, and nothing
 the dataset holds keeps a result out (JOB-83 to JOB-85).
 
@@ -477,7 +479,7 @@ means for a kind:
   entity gets this without asking — and so does a kind that writes its rows on another kind's
   objects, whose pending rows a person's fix of the object accepts, though nobody looked at them
   (backend-processing §19).
-- **Nothing keeps a result out.** A later job that runs — it asks what no earlier job asked
+- **Nothing keeps a result out.** A later job that runs — it asks what no earlier job processed
   (§1, "What an earlier job processed") — and finds an object again writes it again, pending,
   beside the row already there, whoever made that row: a kind compares no result with the
   annotations and entities of the dataset, and leaves none out because of them (JOB-85). A

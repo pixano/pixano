@@ -50,7 +50,7 @@ def _no_history(dataset: DatasetKey, request_ids: list[str]) -> set[str]:
 
     Raises:
         RuntimeError: Always: answering that nothing was processed would make the kind ask its model again what
-            an earlier job asked, without a word.
+            an earlier job processed, without a word.
     """
     raise RuntimeError(
         "this reader has no history of the runs: a kind asks which of its requests an earlier job processed while "
