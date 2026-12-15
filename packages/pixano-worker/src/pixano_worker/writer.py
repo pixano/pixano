@@ -477,10 +477,17 @@ class JobWriter:
         another process saved is seen. The writer keeps the entities it found deleted: the requests whose
         rows name one are not listed as processed (`record_processed`).
 
+        Without entities, a row the table holds already, an earlier attempt's, names the entity it named
+        then, which may not be the one given: a person may have given the box that prompted a mask another
+        object in between. The row given gets the entity the table's row names, and that is the entity
+        whose existence the writer reads. A kind that lists a request by the entity its rows name
+        (`record_processed`) reads it from them once `add` returned.
+
         Args:
             table_name: The target table.
             key: What these rows are about: an image, or a video and an entity.
-            rows: Every row of the key for this table. Their `id` is overwritten.
+            rows: Every row of the key for this table. Their `id` is overwritten, and so is the `entity_id`
+                of a row the table holds already, without entities (above).
             entities: One entity per row, when the rows are annotations of new objects. Their `id` is
                 overwritten, and each row's `entity_id` set to it.
             ranks: Each row's rank, the same when the chunk runs again: the frame, for a track's rows, or the
@@ -502,7 +509,7 @@ class JobWriter:
         added_entities: list[Any] = []
         with self.dataset.write_lock():
             if entities is None:
-                rows = self._naming_no_deleted_entity(rows)
+                rows = self._naming_no_deleted_entity(table_name, rows)
             else:
                 for entity, row in zip(entities, rows, strict=True):
                     entity.id = row.entity_id = row.id
@@ -518,10 +525,18 @@ class JobWriter:
             self._count_write(table_name)
         return [row.id for row in added]
 
-    def _naming_no_deleted_entity(self, rows: Sequence[Any]) -> list[Any]:
-        """These rows, but those that name an entity the dataset no longer holds: the writer keeps that entity."""
+    def _naming_no_deleted_entity(self, table_name: str, rows: Sequence[Any]) -> list[Any]:
+        """These rows, but those that name an entity the dataset no longer holds: the writer keeps that entity.
+
+        A row the table holds already gets the entity the table's row names, which is checked in its place
+        (`add`).
+        """
         # Not every row names one: a classification may be of its record alone.
-        named = {row.entity_id for row in rows if getattr(row, "entity_id", "")}
+        naming = [row for row in rows if getattr(row, "entity_id", "")]
+        held = {stored.id: stored.entity_id for stored in self._held_rows(table_name, {row.id for row in naming})}
+        for row in naming:
+            row.entity_id = held.get(row.id, row.entity_id)
+        named = {row.entity_id for row in naming if row.entity_id}
         gone = named - self._held(ENTITY_TABLE, named)
         if gone:
             logger.info("job %s: nothing written on %d object(s) deleted meanwhile", self.job_id, len(gone))
@@ -530,7 +545,11 @@ class JobWriter:
 
     def _held(self, table_name: str, ids: set[str]) -> set[str]:
         """Those of these identifiers a table holds."""
-        return {row.id for batch in batched(ids) for row in self.read(table_name, f"id IN {to_sql_list(batch)}")}
+        return {row.id for row in self._held_rows(table_name, ids)}
+
+    def _held_rows(self, table_name: str, ids: set[str]) -> list[Any]:
+        """The rows a table holds under these identifiers."""
+        return [row for batch in batched(ids) for row in self.read(table_name, f"id IN {to_sql_list(batch)}")]
 
     def record_processed(
         self, requests: Mapping[str, tuple[str, str]], entities: Mapping[str, str] | None = None
@@ -551,13 +570,15 @@ class JobWriter:
         `add` found deleted under the lock: refused, it would hand the chunk back with none of the keys written
         before listed, or turn a failure of the write into a busy dataset. The write, replayed once the save is
         over, lists and reads again. A deletion by a save that holds the lock as the write ends counts as one made
-        after the chunk.
+        after the chunk: neither is seen, and the request stays listed.
 
         Args:
             requests: For each request processed, by its digest (`JobKind.request_id`), the record it is about
                 and the key it was asked about. A key quarantined is not one: it got no answer, so it runs again.
             entities: The entity the rows answering a request name, for the requests whose rows name one that
-                was there before the job: the object of a box whose mask a segmentation wrote.
+                was there before the job: the object a segmentation's mask names. It is read from the mask once
+                `add` returned, since a mask an earlier attempt of the chunk wrote names the object its box named
+                then (`add`).
         """
         if not requests:
             return

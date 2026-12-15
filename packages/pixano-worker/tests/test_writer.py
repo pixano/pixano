@@ -757,6 +757,29 @@ class TestWhatWasProcessed:
         assert writer.listed is not None
         assert list(writer.listed.requests) == ["b"]
 
+    @pytest.mark.parametrize("before", [True, False], ids=["before the write", "once it is written"])
+    def test_a_request_whose_row_an_earlier_attempt_wrote_is_listed_by_the_object_that_row_names(
+        self, scene, before: bool
+    ) -> None:
+        """A chunk run again adds no row its first attempt wrote. A person gave the box another object in between:
+        the row given gets the old one, which the table's row names, and the request is listed by it. That object
+        deleted, before the write or once it is written, leaves the request out (JOB-85)."""
+        scene.add_data("entities", [scene.info.entity(id=entity_id, record_id="r1") for entity_id in ("old", "new")])
+        first = self._writer(scene, "segmentation")
+        first.add("masks", "v1", self._masks(first, "old"), ranks=["b1"])
+        if before:
+            open_dataset(scene.path).delete_data("entities", ["old"])
+        writer = self._writer(scene, "segmentation")
+        (again,) = self._masks(writer, "new")
+
+        assert writer.add("masks", "v1", [again], ranks=["b1"]) == []
+        if not before:
+            open_dataset(scene.path).delete_data("entities", ["old"])
+        writer.record_processed({"a": ("r1", "v1")}, {"a": again.entity_id})
+
+        assert again.entity_id == "old"
+        assert writer.listed is None
+
     def test_a_listing_a_save_refuses_the_lock_goes_by_what_add_found(
         self, scene, writing, monkeypatch: pytest.MonkeyPatch
     ) -> None:

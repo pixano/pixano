@@ -1362,6 +1362,47 @@ class TestAJobSubmittedAgain:
         masks = open_dataset(tmp_path / "library" / "ds").get_data("masks")
         assert sorted(mask.entity_id for mask in masks) == ["e1", "e2"]
 
+    async def test_a_box_whose_mask_names_an_object_deleted_before_its_chunk_runs_again_is_asked_about_again(
+        self,
+        declared: psycopg.Connection,
+        adb: psycopg.AsyncConnection,
+        registry: Registry,
+        segmenter: _Segmenter,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The first attempt writes both masks, and its worker dies before the chunk ends. A person then gives the
+        first box a new object, and deletes the old one, which its mask names. The chunk, run again, adds nothing:
+        that mask still names the old object, which no longer exists, so the box is not recorded (JOB-85). A job
+        submitted again asks about that box alone, and gives the new object its mask."""
+
+        async def dies(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        first = _submit(declared, {"model": "sam"}, "segmentation")
+        with monkeypatch.context() as dying:
+            dying.setattr(queue, "finish", dies)
+            await _run_jobs(adb, registry, tmp_path / "library", "worker-dead")
+        person = open_dataset(tmp_path / "library" / "ds")
+        person.add_data("entities", [Entity(id="e1-new", record_id="r1")])
+        (box,) = person.get_data("bboxes", ids=["b1"])
+        person.update_data("bboxes", [box.model_copy(update={"entity_id": "e1-new"})])
+        person.delete_data("entities", ["e1"])
+
+        await queue.release_own(adb, "worker-dead")
+        await _run_jobs(adb, registry, tmp_path / "library")
+
+        assert await runner.job_outcome(adb, first) == {"produced": 2, "skipped": 0, "quarantined": 0}
+        assert _processed(declared) == [(_box_request(registry, tmp_path / "library", "b2"), first, "r2", "v2")]
+
+        second = _submit(declared, {"model": "sam"}, "segmentation")
+        await _run_jobs(adb, registry, tmp_path / "library")
+
+        assert segmenter.images == ["/medias/a.png", "/medias/b.png"] * 2 + ["/medias/a.png"]
+        assert await runner.job_outcome(adb, second) == {"produced": 1, "skipped": 1, "quarantined": 0}
+        masks = open_dataset(tmp_path / "library" / "ds").get_data("masks")
+        assert sorted(mask.entity_id for mask in masks) == ["e1", "e1-new", "e2"]
+
     async def test_what_a_write_that_timed_out_by_itself_wrote_is_recorded(
         self,
         declared: psycopg.Connection,

@@ -247,8 +247,8 @@ class SegmentationKind(JobKind[SegmentationParams]):
                     {
                         "view_id": view.id,
                         "record_id": view.record_id,
-                        # What its masks answer: listed once they are written.
-                        "requests": list(left[view.id]),
+                        # What its masks answer, by the box each asked about: listed once they are written.
+                        "requests": {request_id: box.id for request_id, box in left[view.id].items()},
                         # Each under the box that prompted it. An empty mask outlines nothing: there is
                         # nothing to review, so nothing to write.
                         "masks": {
@@ -282,16 +282,6 @@ class SegmentationKind(JobKind[SegmentationParams]):
             "quarantined": quarantined,
             # Each box answered, by what was asked about it: its record, and the image it was asked about.
             "processed": {request_id: (view.record_id, view.id) for view in settled for request_id in left[view.id]},
-            # The object each mask names, by the request of its box. A box whose object was deleted meanwhile, before
-            # its mask was written or after, is not listed (`JobWriter.record_processed`): given another object, it is
-            # asked about again. A box whose mask came back empty has no row, and is listed whatever became of its
-            # object: the model answered it.
-            "entities": {
-                request_id: box.entity_id
-                for medium in media
-                for request_id, box in left[medium["view_id"]].items()
-                if box is not None and box.id in medium["masks"]
-            },
             "phases_s": {"read": read_s, "inference": inference_s},
         }
 
@@ -312,6 +302,11 @@ class SegmentationKind(JobKind[SegmentationParams]):
         schema = writer.table_schema(table)
         provenance = writer.provenance()
         written = done = 0
+        # The object each mask names, by the request of its box. A box whose mask names an object deleted before the
+        # chunk's write ends, before the mask was written or after, is not listed (`JobWriter.record_processed`): given
+        # another object, it is asked about again. A box whose mask came back empty has no row, and is listed whatever
+        # became of its object: the model answered it.
+        entities: dict[str, str] = {}
         try:
             for medium in result["media"]:
                 rows = [
@@ -320,6 +315,12 @@ class SegmentationKind(JobKind[SegmentationParams]):
                 ]
                 # Ranked by box: when the chunk runs again, a person may have drawn, moved or deleted some.
                 written += len(writer.add(table, medium["view_id"], rows, ranks=list(medium["masks"])))
+                # Read from the rows once `add` returned: a mask an earlier attempt of the chunk wrote names the object
+                # its box named then, maybe not the one it names now, and a person may have deleted that object since.
+                named = {box_id: row.entity_id for box_id, row in zip(medium["masks"], rows, strict=True)}
+                entities.update(
+                    {request_id: named[box_id] for request_id, box_id in medium["requests"].items() if box_id in named}
+                )
                 done += 1
         finally:
             # Also when a later image fails the write: submitted again, the job asks nothing it wrote twice. A person's
@@ -327,7 +328,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
             # stands.
             pending = {request_id for medium in result["media"][done:] for request_id in medium["requests"]}
             listed = {key: record for key, record in result["processed"].items() if key not in pending}
-            writer.record_processed(listed, result["entities"])
+            writer.record_processed(listed, entities)
         phases = result.get("phases_s", {})
         log.info(
             "job %s: phases read %.3f s, inference %.3f s, write %.3f s (%d mask(s))",

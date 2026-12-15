@@ -358,11 +358,11 @@ class JobKind(ABC, Generic[ParamsT]):
         `process` found: the one thing the dataset decides is whether an entity a row names still
         exists, and the writer reads it (`JobWriter.add`). Listing what the job processed reads that
         same thing again, for the requests whose rows name an entity that was there before the job:
-        a request whose rows name one deleted since is not processed (`JobWriter.record_processed`).
-        What is read here belongs to the same serialisation as the write: the runner holds its
-        per-dataset write lock around the whole call. A writer role that serialises whole `write`
-        calls across workers, as the runner does within one, will need no change to a single job
-        kind (backend-processing §20).
+        a request whose rows, as the dataset holds them, name one deleted since is not processed
+        (`JobWriter.record_processed`). What is read here belongs to the same serialisation as the
+        write: the runner holds its per-dataset write lock around the whole call. A writer role that
+        serialises whole `write` calls across workers, as the runner does within one, will need no
+        change to a single job kind (backend-processing §20).
 
         Args:
             writer: Where to write through, already bound to the dataset and the job.

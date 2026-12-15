@@ -1005,6 +1005,40 @@ class TestTheBoxesLeftToSegment:
         assert (outcome.produced, [request.boxes for request in scene.inference.calls]) == (1, [[list(CAR_PX)]])
         assert sorted(mask.entity_id for mask in _masks(scene)) == ["e-b1", "e-b2", "truck"]
 
+    @pytest.mark.parametrize(
+        ("deleted", "asked", "masks"),
+        [(True, [[list(CAR_PX)]], ["e-b1", "truck"]), (False, [], ["e-b1"])],
+        ids=["the old one deleted", "the old one kept"],
+    )
+    def test_a_box_given_another_object_before_its_chunk_runs_again_is_listed_by_the_object_its_mask_names(
+        self, scene: _Scene, deleted: bool, asked: list[list[list[int]]], masks: list[str]
+    ) -> None:
+        """The first attempt writes the box's mask, and its worker dies before the chunk ends: nothing is recorded.
+        A person then gives the box a new object. The chunk, run again, asks about the box again and adds nothing:
+        the mask the first attempt wrote answers it, on the old object (JOB-83). With the old object deleted, that
+        mask names nothing any more: the box is not listed, and a later job gives the new object its mask (JOB-85).
+        With the old object kept, the box is listed, as when no attempt was lost."""
+        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
+        params = _params(scene)
+        (chunk,) = scene.plan(params)
+        first = scene.kind.process(scene.reader(), chunk.payload, params)
+        scene.kind.write(scene.writer(params), first, chunk.payload, params)
+        person = scene.as_a_person()
+        _box(person, "b1", "v1", CAR_PX, "truck", entity_id="truck")
+        if deleted:
+            person.delete_data("entities", ["e-b1"])
+        again = scene.kind.process(scene.reader(), chunk.payload, params)
+        writer = scene.writer(params)
+        scene.kind.write(writer, again, chunk.payload, params)
+        scene.history.record(writer)
+        assert [mask.entity_id for mask in _masks(scene)] == ["e-b1"]
+        scene.inference.calls.clear()
+
+        _run(scene, "job-2")
+
+        assert [request.boxes for request in scene.inference.calls] == asked
+        assert sorted(mask.entity_id for mask in _masks(scene)) == masks
+
     def test_a_box_whose_mask_came_back_empty_is_listed_whatever_became_of_its_object(self, scene: _Scene) -> None:
         """It has no row to name its object: the model answered it. Given a new object, the old one deleted, before
         the write, the box is not asked about again."""

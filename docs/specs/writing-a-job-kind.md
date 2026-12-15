@@ -292,13 +292,15 @@ PostgreSQL. A kind never reaches it: it goes through its reader and its writer (
   when it was there before the job. Only such a request is left out, when its object was deleted
   meanwhile, before its rows were written or after (JOB-85): the listing reads whether the object
   still exists under the dataset's lock, and goes by what `add` found under it when a person's save
-  holds the lock. A segmentation gives the object of each box whose mask it writes: a box whose
-  object was deleted during the job is asked about again, once it names another. Tracking gives
-  none: its request names the object it follows, and a later job could add nothing on that object
-  once it is deleted. The writer keeps the list, and the engine records it when it finishes the
-  chunk, fails it or hands it back as transient. Detection and segmentation list in a `finally`,
-  image by image, so that a job submitted again does not ask again what they wrote before a later
-  image failed. Tracking lists only once every object of its video is written.
+  holds the lock. A segmentation gives the object each of its masks names, read from the mask once
+  `add` returned: a mask an earlier attempt of the chunk wrote names the object its box named then,
+  and `add` gives the row that object (§2). A box whose mask names an object deleted during the job
+  is asked about again, once it names another. Tracking gives none: its request names the object
+  it follows, and a later job could add nothing on that object once it is deleted. The writer
+  keeps the list, and the engine records it when it finishes the chunk, fails it or hands it back
+  as transient. Detection and segmentation list in a `finally`, image by image, so that a job
+  submitted again does not ask again what they wrote before a later image failed. Tracking lists
+  only once every object of its video is written.
 
 A kind that computes derived data, vectors or statistics, computes it again in every job: it
 neither asks nor lists.
@@ -406,9 +408,11 @@ box's identifier (`add(..., entities=...)`). The entities are written first, sin
 name them. An entity whose row the table holds already is not added again: a person may have
 given that row to another object since, and deleted this one. Without entities — a kind writing
 on objects it does not own, as segmentation and tracking do — a row that names an entity
-deleted since the job read it is left out: it would name nothing. What `add` reads and what it
-writes share one hold of the dataset's own write lock, so a deletion another process saved is
-seen.
+deleted since the job read it is left out: it would name nothing. A row the table holds already,
+an earlier attempt's, gets the entity the table's row names, which may not be the one the kind
+gave: a person may have given the box that prompted a mask another object in between. What `add`
+reads and what it writes share one hold of the dataset's own write lock, so a deletion another
+process saved is seen.
 
 **Choose the key carefully.** It should be the smallest thing the output is about — an image
 for detection and segmentation, a video and an entity for tracking. The identifiers of its rows
