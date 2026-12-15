@@ -76,8 +76,8 @@ items, such as the label kind's `record_ids`, which would copy every identifier 
 
 A kind whose `source_type` is `model` also gets `review_status = "pending"` in its
 provenance: its rows arrive to be reviewed. A human's annotation, or the output of a kind that
-runs no model, carries no status. A later run touches no row, pending or accepted: it adds its
-own beside them (§2).
+runs no model, carries no status. A later run touches no row, pending or accepted: when it runs at
+all (§1, "What an earlier job processed"), it adds its own beside them (§2).
 
 ### `prepare(writer, params)` — optional
 
@@ -290,17 +290,19 @@ PostgreSQL. A kind never reaches it: it goes through its reader and its writer (
   dataset might hold no answer to it. Processed means produced or skipped, never quarantined: a
   quarantined key got no answer, and runs again. `entities` gives the object a request's rows name,
   when it was there before the job. Only such a request is left out, when its object was deleted
-  meanwhile, before its rows were written or after (JOB-85): the listing reads whether the object
-  still exists under the dataset's lock, and goes by what `add` found under it when a person's save
-  holds the lock. A segmentation gives the object each of its masks names, read from the mask once
-  `add` returned: a mask an earlier attempt of the chunk wrote names the object its box named then,
-  and `add` gives the row that object (§2). A box whose mask names an object deleted during the job
-  is asked about again, once it names another. Tracking gives none: its request names the object
-  it follows, and a later job could add nothing on that object once it is deleted. The writer
-  keeps the list, and the engine records it when it finishes the chunk, fails it or hands it back
-  as transient. Detection and segmentation list in a `finally`, image by image, so that a job
-  submitted again does not ask again what they wrote before a later image failed. Tracking lists
-  only once every object of its video is written.
+  before the chunk's write ends, before its rows were written or after (JOB-85): the listing reads
+  whether the object still exists under the dataset's lock, and goes by what `add` found under it
+  when a person's save holds the lock. A deletion once the write ended, or by a save that holds the
+  lock as it ends, is not seen: the request is recorded as processed. A segmentation gives the
+  object each of its masks names, read from the mask once `add` returned: a mask an earlier attempt
+  of the chunk wrote names the object its box named then, and `add` gives the row that object (§2).
+  A box whose mask names an object deleted before its chunk's write ends is asked about again, once
+  it names another. Tracking gives none: its request names the object it follows, and a later job
+  could add nothing on that object once it is deleted. The writer keeps the list, and the engine
+  records it when it finishes the chunk, fails it or hands it back as transient. Detection and
+  segmentation list in a `finally`, image by image, so that a job submitted again does not ask
+  again what they wrote before a later image failed. Tracking lists only once every object of its
+  video is written.
 
 A kind that computes derived data, vectors or statistics, computes it again in every job: it
 neither asks nor lists.
@@ -320,6 +322,8 @@ annotations or entities, the writer offers:
   of its key, the same when the chunk runs again: a number, or the identifier of the row it comes
   from. By default, a row's rank is its place among `rows`. It returns the identifiers of the
   rows added: none when an earlier attempt added them all.
+- **`writer.record_processed(requests, entities)`** — lists what the chunk processed, at the end
+  of `write`, after the rows, for the engine to record ("What an earlier job processed", above).
 - **`writer.ensure_label_field()`** — the entity field a class goes into, chosen as the
   interface reads a class (`category`, `label`, `name`, `class`, else the first text field). A
   dataset whose entities hold no text field gains `category`, empty for the entities already
@@ -463,8 +467,8 @@ means for a kind:
   edited stays as they left it. A model's row with no status — re-imported from JSONL — counts
   as pending where the worker tells a person's work (`is_a_persons_work`): it reads the status
   from the definition the application reads too, `pixano.schemas.NOT_REVIEWED_STATUSES`. The
-  contract suite checks that a later job adds its rows beside an earlier one's, which stay as
-  they were (`test_kind_contract.py`).
+  contract suite checks that a later job of another model adds its rows beside an earlier one's,
+  which stay as they were, and that one asking the same adds nothing (`test_kind_contract.py`).
 - **Fixing what an entity says accepts.** A person who changes an entity a kind wrote or
   annotated — the class of a detected object, for instance — saves an edit of every model
   annotation that names it and is still pending: the API makes them `accepted`, so the review
