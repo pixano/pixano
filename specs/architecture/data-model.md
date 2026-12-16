@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-07
+**Last agreed change:** 2026-12-16
 **Covers:** `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`
 
 ## Purpose and concepts
@@ -25,6 +25,8 @@ The words this spec uses:
 - A **record** is the logical unit of a dataset (`Record`, table `records`): one image (COCO), one robot episode (LeRobot v3), one driving log or scene (123D), or one multimodal item (Pixano JSONL).
 - A **record component** is a row attached to a record by `record_id` (`RecordComponent`): a view, entity, dynamic state, annotation, time-series chunk, embedding, or statistic.
 - A **view** is a visual, textual, document, or 3D sensor observation belonging to a record (`View`): `Image`, `CalibratedImage`, `SequenceFrame`, `Video`, `PointCloud`, `CalibratedPointCloud`, `PointCloudFrame`, `Text`, or `PDF`. Multiple logical views of the same family (such as six cameras) share one physical table and are separated by `logical_name`.
+- A **value image** is an `Image`, a `CalibratedImage` or a `SequenceFrame` that holds one number per pixel, which a screen cannot show as it is: a `.npy` array, or a PNG or a TIFF of one channel whose numbers are whole numbers of more than 8 bits or floating-point numbers. A depth, a temperature or a scanner's intensity makes one.
+- The **range** of a value image is a minimum and a maximum, two finite numbers, the minimum below the maximum: the values between the two are told apart, and a value outside them reads as the nearer one.
 - An **entity** is a real-world object or agent tracked across views and frames of a record (`Entity`, table `entities`), optionally with time-varying attributes in `EntityDynamicState` (`entity_dynamic_states`).
 - An **entity annotation** is a label or geometry attached to an entity (`EntityAnnotation`: `BBox`, `BBox3D`, `CompressedRLE`, `KeyPoints`, `KeyPoints3D`, `MultiPath`, `Classification`, `Relation`, `TextSpan`, `Tracklet`, and in target `Event`). An **entity group annotation** attaches to zero or more entities (`EntityGroupAnnotation`: `Message`).
 - A **sensor calibration** is the static intrinsic projection model and `float64` SE(3) mounting transform of a sensor in a record (`sensor_calibrations`, target).
@@ -186,6 +188,24 @@ _Today:_ media-only folders, GUI `unlabeled_videos`, and `LeRobotImporter` defau
 _Why:_ decoding full high-resolution images or multi-megabyte videos just to paint a 20-card explorer grid saturates storage bandwidth and API CPU.
 
 _Today:_ `Image` and `SequenceFrame` stamp 64×64 PNGs on the row-flush path only (skipped on Arrow flushes), `Video` has no poster extraction (`src/pixano/datasets/io/engine.py`), and explorer thumbnail requests (`?size=256`) bypass `View.preview` and decode full `raw_bytes` on every uncached request (`src/pixano/api/routers/views.py`, `src/pixano/api/routers/records.py`).
+
+**DATA-59 (target).** A value image MUST be stored as the file its source gave, and MUST NOT be converted to 8 bits. The `format` of a `.npy` MUST be `NPY`, its `height` the number of rows of its array, and its `width` the number of columns.
+
+_Why:_ the values are the data. A conversion keeps 256 levels of them, chosen before anybody looks at the image, and neither a person nor a model can find the rest again.
+
+_Today:_ a PNG or a TIFF is stored as its file, whatever its depth. So is a `.npy`, with the `format` `NPY`, when the import need not read its size ([IO-141](./import-export.md#media-embed-or-uri), target, says when). `Image.from_uri`, `Image.from_bytes` and `Image.open` read every image with Pillow, which opens no `.npy` (`src/pixano/schemas/views/image.py`).
+
+**DATA-60 (target).** The **automatic range** of a value image MUST go from the 1st to the 99th percentile of its finite values, each taken by the nearest rank, so that it is one of these values. When the two are equal, it MUST go from the smallest finite value to the largest. An image whose finite values all equal `v` MUST have the range `v` to `v + 1`, and an image with none the range 0 to 1. The automatic range of an image MUST be computed the same way wherever it is used: in the interface, for a preview and for a model.
+
+_Why:_ the interface, a thumbnail and a model then take the same range for the same image. The cut leaves out 1 % of the values at each end, so that a few extreme pixels do not take the colors of all the others: with 0.3 % of the pixels at 900 and the others around 40, with a standard deviation of 10, the middle half of the pixels shares 5 of the 256 grays over the whole extent, and 73 over this range. An empty or a constant image is common, such as a frame taken before the sensor starts, and still needs a range to be shown on.
+
+_Today:_ nothing computes one.
+
+**DATA-61 (target).** Every small picture that Pixano makes of a value image MUST be painted in gray on its automatic range (DATA-60): the minimum and a pixel with no value (NaN) black, the maximum white. That holds for its preview (DATA-24), for a thumbnail made for a request or for the plan of an import, and for its place in the mosaic of its dataset.
+
+_Why:_ the range that a person chose stays in their browser ([UI-98](./legacy-app.md#workspace-value-images), target), and these pictures are the same for everybody. They are there to recognize the image, not to read its values.
+
+_Today:_ they are made with no range. Pillow refuses the stored preview of an unsigned 16-bit image whose longer side reaches 256 pixels, and of every floating-point image, and the import does not say so (`_generate_preview`, `src/pixano/schemas/views/image.py`; `_stamp_image_previews`, `src/pixano/datasets/io/engine.py`). A thumbnail of a given size, where Pillow makes it, is turned into 8 bits (`_resize_from_blob`, `src/pixano/api/routers/views.py`): a 16-bit image comes out almost all white, and values between 0 and 1 all black. A `.npy` gets none.
 
 **DATA-25 (target).** Sensor calibration MUST be stored once per `(record_id, sensor_id)` in `sensor_calibrations` (referenced by views via nullable `sensor_id`) using canonical **ISO 8855 FLU** body coordinates (`+x` forward, `+y` left, `+z` up), **RDF** camera optical coordinates (`+x` right, `+y` down, `+z` forward), **`float64` SE(3)** rigid transforms (`translation: float64[3]`, quaternion `[qw, qx, qy, qz]: float64[4]`) strictly directed **`child_to_parent`** (such as `sensor_to_ego`), and a discriminated `projection_model` (`pinhole`, `fisheye_mei`, `ftheta`, `kannala_brandt`, `equirectangular`, `depth`, `lidar`, `radar`) with typed distortion parameters ([ARCH-16](./overview.md#data-plane)).
 
@@ -646,3 +666,4 @@ flowchart TB
 - 2026-12-02: a job writes annotations and entities under identifiers derived from the job and its work, and only adds rows, never updating or deleting one (DATA-15, target, now scoped to annotations and entities); this reverses the decision of 2026-10-20 that a rerun of the same model replaces its own unreviewed rows. Every dataset holds, empty until something fills it, the Lance table of every canonical annotation family, `entities`, `entity_dynamic_states` and the two statistics tables, created by the import and by `pixano-api` at its startup, never by a job or a request (DATA-54, target, a teammate's proposal); DATA-42 and DATA-46 say so. The words say which kind of table is meant, and the on-disk layout puts `statistic_definitions.lance` in the library's `.pixano/` folder ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-04: the Lance table `processed_keys` lists what each job processed (DATA-55, target), and joins the tables every dataset holds (DATA-54, target). Chosen by @vmulet-benzo so that a job does not run the same request twice ([JOB-161](./jobs.md#writing-into-a-dataset)), and for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-07: the Lance table `processed_keys` goes (DATA-55 removed), and with it its place in the list of DATA-54: the worker keeps what a job processed in PostgreSQL, with the history of its runs, under the dataset's identifier and creation date ([JOB-163](./jobs.md#the-history-of-the-runs), target), so that a dataset made from an export, or made again under the same identifier, still starts with nothing processed. The words say that PostgreSQL holds that history once JOB-163 is reached, and the open question on `provenance_runs` asks whether a dataset copies it. Decided by @vmulet-benzo, for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-16: a value image, one number per pixel that a screen cannot show as it is, is stored as its file, `.npy` included (DATA-59, target). Its previews are painted in gray on an automatic range, the same for a person, a thumbnail and a model (DATA-60 and DATA-61, targets). Decided by @vmulet-benzo: Pixano keeps the values, and turns them into colors only to show them. Proposed here, for @jrabary to approve: the automatic range and its cuts at 1 % and 99 %, and the gray of the previews (#TBD).

@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-05
+**Last agreed change:** 2026-12-16
 **Covers:** `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`
 
 ## Purpose and concepts
@@ -222,6 +222,18 @@ _Why:_ the same reason as IO-29: such a video is probed at ingest for its size a
 
 _Today:_ only an import that extracts frames checks the tools at analyze. A video embedded without ffprobe fails at ingest, when its `Video` row probes it (`PixanoJsonlImporter._video_row`, `src/pixano/datasets/io/formats/pixano_jsonl/importer.py`; `probe_video`, `src/pixano/datasets/io/media.py`).
 
+**IO-141 (target).** An import, the app's import wizard included, MUST take a `.npy`, a `.tif` or a `.tiff` file as an image wherever its source holds or names one: in a folder of images, in a folder of frames, in a view or a frame of a JSONL line, as the image of a COCO file.
+
+_Why:_ `.npy` is how programs save an array of measured values, the [value images](./data-model.md#purpose-and-concepts) of `data-model.md`, and a TIFF file carries either extension. A file left out without a word looks imported.
+
+_Today:_ a media-only import knows neither `.npy` nor `.tif` (`_IMAGE_SUFFIXES`, `src/pixano/datasets/io/formats/pixano_jsonl/media_only.py`, which the import wizard copies in `ui/apps/pixano/src/components/library/import-wizard/layoutPreflight.ts`): it refuses a source that holds nothing else, and leaves these files out with no finding when other images sit beside them. JSONL and COCO take a `.npy` only when they need not read its size: an image whose width and height the source gives, or a file at a remote URI. Any other one passes analyze, then fails the import (`probe_image`, `src/pixano/datasets/io/media.py`).
+
+**IO-142 (target).** A `.npy` that an import takes MUST hold one real number per pixel, in an array of rows and columns, where an axis of length 1 beside them does not count. An import MUST refuse any other array that it reads, with a message that names the file, at analyze when it probes that file (IO-18), else at ingest. It MUST NOT load an array of Python objects.
+
+_Why:_ nothing in the file says what several numbers per pixel stand for (see [Open questions](#open-questions)), and a guess would show a wrong image. Loading Python objects runs what the file holds. A `.npy` that stays at a remote URI (IO-23, IO-24) is not read at import.
+
+_Today:_ no import reads what a `.npy` holds.
+
 ### Pixano JSONL v2
 
 **IO-30.** Pixano JSONL v2 MUST be strict. A key outside the grammar, an annotation kind outside it, and a view the schema does not declare MUST be error findings, with their location and the closest valid name. A payload MUST be read by the kind of the view the schema declares, never guessed from its shape. The grammar MUST NOT accept aliases.
@@ -273,6 +285,12 @@ _Why:_ a folder of media is the most common source, and must import without writ
 **IO-38.** When the import spec names neither a workspace nor views, a media-only import MUST take the workspace `video` if its source holds videos or frame folders, else `image` if it holds images. A workspace the import spec names MUST win.
 
 _Why:_ a folder of media then opens in the workspace that shows it, with no setting to give.
+
+**IO-143 (target).** Two files of one folder of frames whose names differ by their extension alone MUST be an error finding, as they are in a folder of images (`duplicate_view_stem`).
+
+_Why:_ a source often keeps each frame twice, its values in a `.npy` and a picture of them in a `.png`. Read in the order of their names (IO-37), the two make one video where every frame comes twice, once as values and once as a picture.
+
+_Today:_ a folder of frames takes every image file it holds, with no finding: a `.jpg` and a `.png` of one name make two frames (`frame_folder_files`, `src/pixano/datasets/io/formats/pixano_jsonl/media_only.py`).
 
 **IO-39.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): the workspace of a source of texts alone came from the open PR #856, and may return with that PR, under a new number (SPEC-5), in its own spec PR.
 
@@ -868,6 +886,7 @@ The constants that the rules name, with their values today. A rule binds the mec
 - **The statistics follow-up of an `add` import into a dataset of an older Pixano.** Under IO-106, [DATA-54](./data-model.md) and [JOB-162](./jobs.md#writing-into-a-dataset) (targets), an `add` import creates no Lance table, nor does the statistics job, and `pixano-api` gives an older dataset the tables it lacks when it starts. Until `pixano-api` restarts, the statistics job is refused on such a dataset, and IO-79 does not hold: accepting that amends IO-79. [`jobs.md`](./jobs.md#open-questions) asks which way out to take; one of its options amends IO-106.
 - **Whether the rule against deleting binds an import that runs as a job.** [JOB-84](./jobs.md#writing-into-a-dataset) (target) forbids a job to delete an annotation or an entity, or to write over one, whoever made it. An import is to become a job of the queue ([ARCH-23](./overview.md#execution-plane), target). Does JOB-84 then bind it? An `overwrite` import replaces the whole dataset, a person's work included (IO-53). Every flush of an `add` import upserts its rows on their ids (IO-54), so an `add` import of a source imported before writes over the rows a person edited since, which keep their ids (IO-35).
 - **What the plan shows once every dataset holds every Lance table.** Under [DATA-54](./data-model.md) (target), every dataset declares in its `info.json` the Lance table of every annotation family, whatever its import's schema declared (IO-106, target). The plan holds the schema the import will create (IO-15). Does it show every slot, or the slots the import declared (IO-8)? An export no longer raises the question: it declares the kinds whose Lance tables hold rows, or whose class has fields of its own, and leaves out a kind whose table holds no row and whose class has no field of its own ([API-94](./rest-api.md#the-datasets), target). Imported again, such a kind takes its base schema again (IO-106), and no tracklet is derived where no entity had one, so the round trip of IO-40 holds. Today the `pixano_jsonl` exporter declares every annotation slot that `info.json` declares, when the shorthand can write the schema (`SchemaSpec.from_dataset_info`, `src/pixano/datasets/io/spec.py`), which DATA-54 would make every slot.
+- **A `.npy` of several numbers per pixel, and a TIFF of several images.** IO-142 refuses the first. Undecided: does an import take an array of three channels as a color image, and one of more channels, such as a multispectral image, as one view or as one view per channel? And how does a source say which axis of the array holds the channels? An import takes the second whole, such as the stack of a microscope, and the app does not open it (`loadImagesFromViews`, `ui/apps/pixano/src/lib/utils/imageLoadUtils.ts`). Undecided: is it one view, one view per image, or a video?
 
 ## Decision log
 
@@ -881,3 +900,4 @@ The constants that the rules name, with their values today. A rule binds the mec
 - 2026-11-25: moved from `docs/specs/data-import-export.md` ([#886](https://github.com/pixano/pixano/pull/886)).
 - 2026-12-02: an import is to create with its dataset every Lance table of [DATA-54](./data-model.md), whatever its schema declares, and its schema still decides the classes of the slots it declares and which kinds it reads (IO-106, target; IO-8, IO-37, IO-46, the JSONL grammar). It writes no row into the statistics Lance tables, which it is to create empty (IO-10). A Lance table added since an `add` import, by the startup of `pixano-api` too, refuses its rollback (IO-64). Two questions are open: whether [JOB-84](./jobs.md#writing-into-a-dataset) binds an import that runs as a job of the queue, and what the plan and a JSONL export declare once every dataset holds every Lance table (IO-15, IO-40). A table is a Lance table, unless the spec names it a SQLite table ([#886](https://github.com/pixano/pixano/pull/886)).
 - 2026-12-05: the review of the move. Rules that restate the code say until when they hold where an ARCH or DATA target replaces their mechanism, and every rule an open question would change defers to it or is named by it. The targets IO-107, IO-108, IO-111, IO-115 to IO-117, IO-120, IO-123 to IO-135 (IO-130 for `pixano_jsonl` only), IO-137 and IO-138 are added, where the code leaves an obvious behaviour or the architecture of 0.8.0. IO-39 and IO-86, which came from the open PRs #856 and #858, are removed; so are IO-110, IO-114 and IO-121, which restated another spec or were undecided, and IO-109, IO-112, IO-113, IO-118, IO-119, IO-122 and IO-136, whose choices are open questions. The default of `frames: extract`, the statistics of an `add` import, how `/io` answers a refused request and what the plan shows under IO-106 are open questions; an export declares the kinds that hold rows (API-94) ([#886](https://github.com/pixano/pixano/pull/886)).
+- 2026-12-16: an import takes `.npy` and `.tif` files as images (IO-141, target), a `.npy` of one number per pixel only (IO-142, target), so that people can look at the value images ([DATA-59](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target) and models can read them. Decided by @vmulet-benzo: the files taken are `.npy`, 16-bit PNG and TIFF. Proposed here, for the tech lead to approve: a folder of frames that holds one name twice is refused (IO-143, target) (#TBD).
