@@ -422,7 +422,7 @@ class CocoImporter(DatasetImporter):
                     coords=[x / width, y / height, w / width, h / height],
                     format="xywh",
                     is_normalized=True,
-                    confidence=1.0,
+                    confidence=float(annotation.get("score", 1.0)),
                     **common,
                 )
             )
