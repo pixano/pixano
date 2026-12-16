@@ -115,6 +115,31 @@ class TestCocoImporter:
         assert keypoints.states == ["visible", "invisible", "hidden"]
         assert dataset.open_table("masks").count_rows() == 1  # polygon converted to RLE
 
+    def test_annotation_score_becomes_bbox_confidence(self, tmp_path: Path):
+        source = tmp_path / "score_src"
+        (source / "train").mkdir(parents=True)
+        shutil.copy(IMAGE_JPG_ASSET_URL, source / "train" / "img1.jpg")
+        payload = {
+            "images": [{"id": 1, "file_name": "img1.jpg", "width": 586, "height": 640}],
+            "categories": [{"id": 1, "name": "oospores", "supercategory": "fungi"}],
+            "annotations": [
+                {"id": 10, "image_id": 1, "category_id": 1, "bbox": [10, 10, 100, 200], "score": 0.42},
+                {"id": 11, "image_id": 1, "category_id": 1, "bbox": [20, 20, 50, 60]},
+            ],
+        }
+        (source / "instances_train.json").write_text(json.dumps(payload))
+
+        result = import_dataset(source, tmp_path / "data", _spec("coco_score"), importer=CocoImporter())
+        from pixano.datasets import Dataset
+
+        dataset = Dataset(result.dataset_path)
+        boxes = {box.entity_id: box for box in dataset.get_data("bboxes")}
+        assert len(boxes) == 2
+        scored = next(box for box in boxes.values() if box.confidence != 1.0)
+        assert scored.confidence == pytest.approx(0.42)
+        unscored = next(box for box in boxes.values() if box.confidence == 1.0)
+        assert unscored.confidence == 1.0
+
     def test_unknown_category_is_an_analyze_error(self, tmp_path: Path):
         source = tmp_path / "bad_src"
         source.mkdir()
