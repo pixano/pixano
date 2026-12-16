@@ -194,9 +194,9 @@ _Why:_ the app builds that kind's parameters itself, as the statistics an import
 
 _Today:_ the legacy form lists the statistics kind, and shows its parameter as one it cannot render (`ui/apps/pixano/src/components/jobs/SchemaField.svelte`).
 
-**UI-106 (target).** For a kind that takes the range of each view ([JOB-190](./jobs.md#the-job-kind-contract), target), the Jobs form MUST let the person give one to each view of images or frames. Each view MUST start on the automatic range, and the form MUST offer beside it the range that the browser remembers for that view (UI-98).
+**UI-106 (target).** For a kind that takes the range of each view ([JOB-190](./jobs.md#the-job-kind-contract), target), the Jobs form MUST let the person give one to each view whose first image or frame is a value image, and MUST show none for any other view. Each MUST start on the automatic range, and the form MUST offer beside it the range that the browser remembers for that view (UI-98).
 
-_Why:_ the range that the person set is in their browser, where the job cannot read it. Taken without asking, it would make a job run again on every image after a small move of the slider, and add its annotations beside the earlier ones ([JOB-161](./jobs.md#writing-into-a-dataset), target).
+_Why:_ the range that the person set is in their browser, where the job cannot read it. Taken without asking, it would make a job run again on every image after a small move of the slider, and add its annotations beside the earlier ones ([JOB-161](./jobs.md#writing-into-a-dataset), target). On any other image a range changes nothing ([INF-38](./inference.md#value-images), target), and one image tells what a view holds without reading them all.
 
 _Today:_ the form cannot show a parameter that holds one range per view: it says to leave it to its default (`fieldKind`, `ui/apps/pixano/src/components/jobs/schemaForm.ts`).
 
@@ -374,7 +374,7 @@ _Why:_ a screen shows 256 levels of a color, while the values can be thousands, 
 
 _Today:_ a still value image is read as a 16-bit one and painted in gray, on a range that starts at 0 to 65535 (`loadImagesFromViews`, `normalize16BitImage`, `ui/apps/pixano/src/lib/utils/imageLoadUtils.ts`): values between 0 and 1 all show black until the person types another range. The negative values of a 16-bit TIFF show white, as the highest do. A `.npy` does not open, nor does a TIFF of 32-bit whole numbers or of 64-bit floating-point ones. The browser itself decodes the frames of a video (`createImageBitmap`, `ui/apps/pixano/src/lib/workers/videoFrameWorker.ts`) and the crops (`Thumbnail.svelte`, `EntityCard.svelte` and `RelinkAnnotation.svelte`, under `ui/apps/pixano/src/components/workspace/`), with no range.
 
-**UI-94 (target).** Each view of a record MUST have its own range and its own palette, set in the Display settings, for still images and for videos.
+**UI-94 (target).** Each view of a record that shows a value image MUST have its own range and its own palette, set in the Display settings, for still images and for videos. The Display settings MUST show neither for any other view.
 
 _Why:_ the views of a record can measure different things, such as a depth and a temperature, which no single range shows.
 
@@ -392,7 +392,7 @@ _Why:_ a few extreme pixels, such as one hot spot, stretch the whole extent unti
 
 _Today:_ the Display settings offer neither.
 
-**UI-97 (target).** The range and the palette of a view MUST stay the same from one image to the next, and from one record of the dataset to the next, until the person changes them. A view for which the browser remembers no palette (UI-98) MUST open in gray. One for which it remembers no range MUST open on the automatic range of the first value image shown that holds two different finite values. A value image shown before that one MUST show on its own automatic range.
+**UI-97 (target).** The range and the palette of a view MUST stay the same from one image to the next, and from one record of the dataset to the next, until the person changes them. The value images of a view for which the browser remembers no palette (UI-98) MUST open in gray. When it remembers no range for the view, they MUST open on the automatic range of the first of them shown that holds two different finite values. One shown before it MUST show on its own automatic range.
 
 _Why:_ a color then stands for the same value in every image, and the images can be compared. A range set again for each image would show each one better, and compare none. An empty image says nothing of the range of the others.
 
@@ -416,7 +416,7 @@ _Why:_ a screen shows 256 grays, and more than a thousand colors along a palette
 
 _Today:_ a value image shows in gray, with no scale.
 
-**UI-101 (target).** The app MUST show the value of the pixel under the pointer, as the file holds it, whatever the range and the palette.
+**UI-101 (target).** When the pointer is on a value image, the app MUST show the value of the pixel under it, as the file holds it, whatever the range and the palette.
 
 _Why:_ a color gives a value only roughly, and beyond the range it gives none.
 
@@ -428,7 +428,7 @@ _Why:_ painted, it would read as a measured value. Left transparent, it would to
 
 _Today:_ such a pixel shows black, as the minimum does (`normalize16BitImage`). The video workspace draws each frame over the one shown before (`pushImageToCanvasView`, `ui/apps/pixano/src/lib/utils/videoOperations.ts`).
 
-**UI-103 (target).** A still image or a frame that is not a value image MUST show its own colors, with no range and no palette. That includes a TIFF, and a color image of 16-bit whole numbers, each channel from 0, black, to 65535, full. Where an open question leaves its colors undecided, as for a color image of floating-point numbers or a `.npy` of several numbers per pixel, the app MUST say that it cannot show it.
+**UI-103 (target).** A still image or a frame that is not a value image, such as a JPEG or an 8-bit PNG, MUST show its own colors, with no range and no palette. That includes an 8-bit TIFF, and a color image of 16-bit whole numbers, each channel from 0, black, to 65535, full. Where an open question leaves its colors undecided, as for a color image of floating-point numbers or a `.npy` of several numbers per pixel, the app MUST say that it cannot show it.
 
 _Why:_ its channels already make a color, and a model gets the same one. An import takes a TIFF wherever it takes an image ([IO-141](./import-export.md#media-embed-or-uri), target), and a browser need not decode one.
 
@@ -498,4 +498,4 @@ _Why:_ the deployment turns the new UI on (`ACTIVATE_UI_V1_0`), and the server p
 - 2026-11-25: first draft, taken from what docs/ said (`docs/specs/backend-processing.md`, `docs/specs/data-import-export.md`, `docs/releases/0.9-followups.md`, `docs/OPEN_QUESTIONS.md`, and `docs/running-by-hand.md`) and checked against the code ([#887](https://github.com/pixano/pixano/pull/887)).
 - 2026-12-06: the rules taken from open pull requests are removed, the clustering column (UI-17) and tracking to the end (UI-46 to UI-52), until those pull requests bring their own spec PRs. A Reject deletes the entity only when no stored row names it (UI-32, target), as decided on 2026-10-20, which the draft had left open. Starting embeddings again from nothing holds until ARCH-23 moves their computation to the queue (UI-25), and the tools Setup leaves out are an open question ([#887](https://github.com/pixano/pixano/pull/887)).
 - 2026-12-06: the spec follows the decisions of 2026-12-02 and 2026-12-04 on the jobs spec: a job only adds, and a rerun of the same model no longer replaces its rows, so the Whys of UI-35 and UI-43 and the question on two writers no longer rest on it; every dataset holds every annotation table, so UI-6's Why and the question on tables read once say what a slot and a job still add; an empty table counts as absent, so the Library's card counts only the kinds a dataset holds rows of (UI-79, target) ([#887](https://github.com/pixano/pixano/pull/887)).
-- 2026-12-16: the Workspace shows value images, images of one number per pixel such as `.npy` arrays and 16-bit or floating-point files, on a range and a palette that the person chooses (UI-93 to UI-105, targets), and a job started from the app can take that range (UI-106, target). They replace the 16-bit range from 0 to 65535. Decided by @vmulet-benzo: the person chooses the two ends, and a value beyond one takes its color (UI-93); the range stays from one image to the next (UI-97); it lives in each person's browser (UI-98); a pixel with no value shows a pattern (UI-102); a 16-bit color image shows with no range (UI-103); the models are part of this change (UI-105); the Jobs form starts on the automatic range, and offers the person's own beside it (UI-106). The rest is proposed here, for the tech lead to approve ([#919](https://github.com/pixano/pixano/pull/919)).
+- 2026-12-16: the Workspace shows value images, images of one number per pixel such as `.npy` arrays and 16-bit or floating-point files, on a range and a palette that the person chooses (UI-93 to UI-105, targets), and a job started from the app can take that range (UI-106, target). They replace the 16-bit range from 0 to 65535. Decided by @vmulet-benzo: the person chooses the two ends, and a value beyond one takes its color (UI-93); the range stays from one image to the next (UI-97); it lives in each person's browser (UI-98); a pixel with no value shows a pattern (UI-102); an image that is not a value image, a 16-bit color one included, shows its own colors with no range (UI-103); the models are part of this change (UI-105); the Jobs form starts on the automatic range, and offers the person's own beside it (UI-106). The rest is proposed here, for the tech lead to approve ([#919](https://github.com/pixano/pixano/pull/919)).
