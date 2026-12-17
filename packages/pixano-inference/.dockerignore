@@ -1,0 +1,32 @@
+.git
+.github
+.venv
+# Each model package keeps its own environment next to its pyproject.toml.
+**/.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+dist
+build
+site
+htmlcov
+.coverage
+coverage.xml
+*.egg-info
+tests
+docs/assets
+plans
+deploy
+media
+uv.lock
+# Never send secrets or local env into the build context.
+.env
+.env.*
+*.pem
+*.key
+*.crt
+secrets
+.DS_Store

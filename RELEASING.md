@@ -44,7 +44,9 @@ The model only works if `main` can be released on any day, including by someone 
 | `License header` | The copyright header is present in `.py`, `.ts`, and `.svelte` files                                                           |
 | `Specs`          | A pull request that changes a specification changes nothing else and carries the `spec-change` label                           |
 
-Every workflow runs on every pull request, whatever files it changes, and each one ends with a check named after it: `Backend`, `Frontend`, `Docker`, `Documentation`, `License header`, and `Specs`. A pull request merges only when these six have passed, with one approving review, and with every commit signed off (`git commit -s`). A pull request that changes a path listed in `.github/CODEOWNERS` also needs the approval of that path's owner.
+Every one of these workflows runs on every pull request, whatever files it changes, and each one ends with a check named after it: `Backend`, `Frontend`, `Docker`, `Documentation`, `License header`, and `Specs`. A pull request merges only when these six have passed, with one approving review, and with every commit signed off (`git commit -s`). A pull request that changes a path listed in `.github/CODEOWNERS` also needs the approval of that path's owner.
+
+A seventh workflow, `Inference`, holds the tests of `packages/pixano-inference`: its core, its model plug-ins and its image. It runs only on the pull requests that change that directory, so it cannot be a required check: look at its result before you merge one.
 
 A job added to a workflow must also be added to the `needs` list of that workflow's last job. Otherwise its failure does not block the merge.
 
@@ -214,3 +216,4 @@ This section lists what the repository still lacks relative to the process above
 - **0.8 line.** If 0.8 needs a patch, `release/0.8` is created from the `v0.8.0` tag. Its workflows predate this document: they trigger on `releases/**` and do not report the six checks, so both have to be fixed on that branch first. The old `releases/0.8` branch has the same content as the tag but holds the detailed 0.8 history, which the squashed release commit on `main` does not: archive it as a tag before deleting it.
 - **Slow and end-to-end tests.** Tests marked `slow`, `hub`, and `e2e` never run in CI, and no test drives the UI in a browser. A scheduled run on `main` is needed, and the manual checks of step 1 should shrink as it grows.
 - **Worker package.** `packages/pixano-worker` has its own version and no publication step in `Publish`. Whether it is released together with Pixano is still to be decided.
+- **Inference packages.** `packages/pixano-inference` has its own versions too, and no publication step in `Publish`. A checkout of `pixano` and the worker image take it from this repository, but whatever installs the wheel of `pixano` takes it from PyPI: the app image, and the `Wheel` job. A change `pixano` needs there must therefore be on PyPI before the pull request that uses it can merge (PM-100). Its documentation site, <https://pixano.github.io/pixano-inference/>, is not deployed from here either.

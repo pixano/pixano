@@ -19,10 +19,6 @@ runs a small CLIP model on CPU, at about three images per second.
 About 20 minutes the first time, mostly image builds and a model download.
 
 ```sh
-# The inference server is a sibling repository, used as is: the compose builds its image and
-# adds the CLIP embedding plugin on top (see docker-compose.inference.yml).
-git clone https://github.com/pixano/pixano-inference.git ../pixano-inference
-
 cp .env.example .env
 # The demo runs in the new UI, which the app only serves once enabled.
 sed -i.bak 's/^ACTIVATE_UI_V1_0=.*/ACTIVATE_UI_V1_0=true/' .env && rm .env.bak

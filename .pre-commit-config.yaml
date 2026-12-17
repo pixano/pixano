@@ -33,9 +33,16 @@ repos:
     rev: v1.13.0
     hooks:
       - id: mypy
-        exclude: ^(tests|ui)/
+        exclude: ^(tests|ui|packages/pixano-inference)/
         additional_dependencies:
           - types-PyYAML
+      # A run of its own: mypy refuses two modules of one name, and both sides have some.
+      - id: mypy
+        name: mypy (pixano-inference)
+        files: ^packages/pixano-inference/
+        exclude: ^packages/pixano-inference/(docs|tests|deploy)/
+        additional_dependencies:
+          - types-requests
   - repo: local
     hooks:
       - id: check_license_header
@@ -43,4 +50,11 @@ repos:
         entry: python check_license_header.py
         language: python
         files: (\.ts|\.py|\.svelte)$
+        pass_filenames: false
+      # pixano-inference came with a header and a check of its own.
+      - id: check_license_header_inference
+        name: check license header (pixano-inference)
+        entry: python packages/pixano-inference/check_license_header.py
+        language: python
+        files: ^packages/pixano-inference/.*\.(py|md|ya?ml)$
         pass_filenames: false
