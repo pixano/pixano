@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-16
+**Last agreed change:** 2026-12-17
 **Covers:** `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`
 
 ## Purpose and concepts
@@ -76,11 +76,17 @@ _Why:_ a server that runs code a client names runs anyone's code. An installed p
 
 _Why:_ the same file then imports the same way from the interface, the command line and a script. Today the routes take every key of the `dataset.yaml` that the request does not give, `mode` included (`_spec_payload_for_source`, `src/pixano/api/routers/data_io.py`).
 
-**IO-133 (target).** Inside `schema`, a key of a view, of a slot, or of `record`, `entity` and `entity_dynamic_state`, other than `kind` and `attrs`, MUST be refused.
+**IO-133 (target).** Inside `schema`, a key of a view, of a slot, or of `record`, `entity` and `entity_dynamic_state`, other than `kind`, `attrs` and the `pixel_values` of a view (IO-144, target), MUST be refused.
 
 _Why:_ the import spec is strict (IO-7): a misspelled `atrs` would otherwise import a view without its attributes, and no word.
 
 _Today:_ `SchemaSpec` refuses a key at its own level only. Inside each mapping it reads `kind` and `attrs`, and ignores any other key (`SchemaSpec.compile`, `src/pixano/datasets/io/spec.py`).
+
+**IO-144 (target).** An import MUST take the pixel values of a view ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target) from its import spec, as the key `pixel_values` of that view in `schema` or in `schema_manifest`, or from the schema that its format supplies (IO-8). Analyze MUST make an error finding of pixel values that DATA-62 does not allow, and of pixel values on a view that holds neither images nor frames. The plan MUST show them with the schema (IO-15), and the `pixano_jsonl` exporter MUST write them in its `dataset.yaml` (IO-40).
+
+_Why:_ the person who imports knows the sensor, and most files do not say it. Declared in the import spec, the type and the range of a view are known before its first image is opened, by the import and by all that follows. COCO has no place for them: the import of a COCO export takes them from its own import spec.
+
+_Today:_ an import reads the class and the fields of a view and drops any other key without a word, in `schema` (IO-133) as in `schema_manifest` (`_deserialize_table_schema`, `src/pixano/datasets/dataset_schema.py`): pixel values declared in either never reach the dataset.
 
 **IO-8.** The schema an import declares MUST come from one of three places, in this order: `schema_manifest`, copied as it is; the `schema` shorthand, compiled over the preset of the workspace; the preset of the workspace alone. A format with a schema of its own (COCO, LeRobot) MUST supply it when the import spec declares none. The types a shorthand can declare MUST be the field types of `info.json` other than a fixed-size vector, each alone or as a list; a fixed-size vector needs `schema_manifest`. A field of type `dict` MUST need a custom importer. That schema MUST give the dataset its views and the classes of the slots it declares. IO-106 (target) adds the Lance tables of [DATA-54](./data-model.md) whose slots it does not declare.
 
@@ -222,17 +228,29 @@ _Why:_ the same reason as IO-29: such a video is probed at ingest for its size a
 
 _Today:_ only an import that extracts frames checks the tools at analyze. A video embedded without ffprobe fails at ingest, when its `Video` row probes it (`PixanoJsonlImporter._video_row`, `src/pixano/datasets/io/formats/pixano_jsonl/importer.py`; `probe_video`, `src/pixano/datasets/io/media.py`).
 
-**IO-141 (target).** An import, the app's import wizard included, MUST take a `.npy`, a `.tif` or a `.tiff` file as an image wherever its source holds or names one: in a folder of images, in a folder of frames, in a view or a frame of a JSONL line, as the image of a COCO file.
+**IO-141 (target).** An import, the app's import wizard included, MUST take a `.npy`, a `.tif` or a `.tiff` file as an image wherever its source holds or names one: in a folder of images, in a folder of frames, in a view or a frame of a JSONL line, as the image of a COCO file. IO-143 says which ones a folder leaves out.
 
 _Why:_ `.npy` is how programs save an array of measured values, the [value images](./data-model.md#purpose-and-concepts) of `data-model.md`, and a TIFF file carries either extension. A file left out without a word looks imported.
 
-_Today:_ a media-only import knows neither `.npy` nor `.tif` (`_IMAGE_SUFFIXES`, `src/pixano/datasets/io/formats/pixano_jsonl/media_only.py`, which the import wizard copies in `ui/apps/pixano/src/components/library/import-wizard/layoutPreflight.ts`): it refuses a source that holds nothing else, and leaves these files out with no finding when other images sit beside them. JSONL and COCO take a `.npy` only when they need not read its size: an image whose width and height the source gives, or a file at a remote URI. Any other one passes analyze, then fails the import (`probe_image`, `src/pixano/datasets/io/media.py`).
+_Today:_ a media-only import knows neither `.npy` nor `.tif` (`_IMAGE_SUFFIXES`, `src/pixano/datasets/io/formats/pixano_jsonl/media_only.py`, which the import wizard copies in `ui/apps/pixano/src/components/library/import-wizard/layoutPreflight.ts`): it refuses a source that holds nothing else, and leaves these files out with no finding when other images sit beside them. JSONL and COCO take a `.npy` only when they need not read its size: an image whose width and height the source gives, or one at a remote URI, unless a COCO source also holds its file. Any other one passes analyze, then fails the import (`probe_image`, `src/pixano/datasets/io/media.py`).
 
-**IO-142 (target).** A `.npy` that an import takes MUST hold one real number per pixel, in an array of rows and columns, where an axis of length 1 beside them does not count. An import MUST refuse any other array that it reads, with a message that names the file, at analyze when it probes that file (IO-18), else at ingest. It MUST NOT load an array of Python objects.
+**IO-142 (target).** A `.npy` that an import takes MUST hold one real number per pixel, in an array of rows and columns, where an axis of length 1 beside them does not count. An import MUST refuse any other array that it reads and that IO-143 does not leave out, with a message that names the file, at analyze when it probes that file (IO-18), else at ingest. It MUST NOT load an array of Python objects.
 
-_Why:_ nothing in the file says what several numbers per pixel stand for (see [Open questions](#open-questions)), and a guess would show a wrong image. Loading Python objects runs what the file holds. A `.npy` that stays at a remote URI (IO-23, IO-24) is not read at import.
+_Why:_ nothing in the file says what several numbers per pixel stand for (see [Open questions](#open-questions)), and a guess would show a wrong image. Loading Python objects runs what the file holds. IO-146 says what an import knows of a `.npy` that it does not read.
 
 _Today:_ no import reads what a `.npy` holds.
+
+**IO-145 (target).** An import MUST read from the file itself the type and the size of every `.npy` that it embeds, and of every image that it embeds in a view that declares its pixel values (IO-144). Of the value images that it reads so, it MUST refuse one whose type is not the declared one, or whose size is not the one that its source gives, with a message that names the file and what differs, at analyze when it probes that file (IO-18), else at ingest. Analyze MUST probe at least one embedded image of each view that the metadata it reads names (IO-124). It MUST add a warning finding for an ordinary image that it probes in a view that declares its pixel values and, in a view that declares none, for a value image that it probes and for a `.npy` that stays at a remote URI.
+
+_Why:_ the ranges, the invalid values and the conversion of a view are written for one type, and are wrong on another. A view may hold ordinary images beside its value images, but the person who declared it may have mixed up two folders. The second warning comes while the person can still declare the view: without it, its range is guessed from one image.
+
+_Today:_ when the source gives both the width and the height of an image, an import takes them without reading the file, even one that it embeds: a `.npy` of 30 rows and 40 columns, given as 7 wide and 9 high by its JSONL line, is stored as 7 × 9 (`PixanoJsonlImporter._image_row`, `src/pixano/datasets/io/formats/pixano_jsonl/importer.py`). Nothing checks a type.
+
+**IO-146 (target).** For an image that stays at a remote URI (IO-23, IO-24) and that it does not read, an import MUST store the size that its source gives, and an unknown size ([DATA-13](./data-model.md#schemas-types-timestamps-and-serialization), target) when it gives none. It MUST NOT guess the type of its numbers: the dataset knows the one that the view declares (IO-144), and no other. The file decides once somebody opens it ([DATA-64](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
+
+_Why:_ reading every remote file to know it would download the whole source. The declaration tells the type and the range of the view without that, and the header of a file gives its own type and size to whoever opens it, such as the app or a model server. A source that knows the sizes should give them: a detection or a segmentation job puts an image of unknown size, which it cannot open either, in quarantine ([JOB-110](./jobs.md#the-detection-kind)).
+
+_Today:_ the size that a JSONL line or a COCO file gives is stored, else 0 × 0, unless the COCO source also holds the file, which the import then reads (`CocoImporter`, `src/pixano/datasets/io/formats/coco/importer.py`). A frame of a JSONL line has no key for a size, and is stored as 0 × 0 when it is remote (`PixanoJsonlImporter._sequence_rows`). Nothing says the type.
 
 ### Pixano JSONL v2
 
@@ -286,11 +304,11 @@ _Why:_ a folder of media is the most common source, and must import without writ
 
 _Why:_ a folder of media then opens in the workspace that shows it, with no setting to give.
 
-**IO-143 (target).** Two files of one folder of frames whose names differ by their extension alone MUST be an error finding, as they are in a folder of images (`duplicate_view_stem`).
+**IO-143 (target).** In media-only mode (IO-37), the `.npy` and `.tif` files of a source that also holds other media MUST NOT change how an import reads those. The import MUST leave out, with a warning finding that names them, the ones whose folder also holds images of another format, and a whole folder of them when its arrays are not images (IO-142) or when it would make ambiguous a layout that is not without it. A `.npy` and a `.tif` of one name MUST be an error finding in a folder of frames too (`duplicate_view_stem`).
 
-_Why:_ a source often keeps each frame twice, its values in a `.npy` and a picture of them in a `.png`. Read in the order of their names (IO-37), the two make one video where every frame comes twice, once as values and once as a picture.
+_Why:_ a folder of photos often holds arrays that are not images, such as the features of each photo, and a source often keeps each frame twice, its values in a `.npy` and a picture of them in a `.png`. Such a source imports today, its pictures alone, and must not stop. Taken as images, `a.npy` and `a.jpg` in one folder would be a duplicate that refuses the import or, in a folder of frames, a video where every frame comes twice. A person who wants the arrays gives them a folder beside the one of the pictures, which makes them a view.
 
-_Today:_ a folder of frames takes every image file it holds, with no finding: a `.jpg` and a `.png` of one name make two frames (`frame_folder_files`, `src/pixano/datasets/io/formats/pixano_jsonl/media_only.py`).
+_Today:_ these files are left out without a word, since no folder takes them (IO-141).
 
 **IO-39.** Removed on 2026-12-03 ([#886](https://github.com/pixano/pixano/pull/886)): the workspace of a source of texts alone came from the open PR #856, and may return with that PR, under a new number (SPEC-5), in its own spec PR.
 
@@ -392,9 +410,9 @@ _Today:_ the JSONL export writes no time series, and can write an incomplete ann
 
 _Why:_ a person says once what may happen to a dataset already there. An `add` import builds its rows with the classes of its own schema (IO-8), and writes them into the Lance tables of the dataset, whose schema it does not compare with its own (IO-126).
 
-**IO-126 (target).** Analyze of an `add` import MUST compare the schema the import would write with the dataset's, and MUST make an error finding of each view, and each attribute, that the import writes and the dataset does not hold.
+**IO-126 (target).** Analyze of an `add` import MUST compare the schema the import would write with the dataset's, and MUST make an error finding of each view, and each attribute, that the import writes and the dataset does not hold, and of each view whose pixel values the import declares otherwise than the dataset (IO-144), a field left out counting as its default. An import that declares none for a view MUST take those of the dataset, and check against them the images that it adds (IO-145).
 
-_Why:_ such a row cannot be written. Found at analyze, the difference costs nothing; found at a flush, it ends the import halfway.
+_Why:_ such a row cannot be written. Found at analyze, the difference costs nothing; found at a flush, it ends the import halfway. Pixel values hold for a whole view, the images already there included, which an import that adds must not change.
 
 _Today:_ nothing compares them (`ImportEngine._run_add`, `src/pixano/datasets/io/engine.py`): the import fails at the first flush whose rows the dataset's Lance tables refuse, after the flushes before it are written.
 
@@ -717,7 +735,7 @@ An `ImportSpec`, as a `dataset.yaml` file writes it. Every level refuses a key i
 | `format`                         | `auto`                                                                                         | A format name, or `auto` (IO-5).                                                                                                                                                                    |
 | `media.mode`                     | `embed` (for LeRobot, IO-123, target)                                                          | `embed` or `uri` (IO-22, IO-23).                                                                                                                                                                    |
 | `media.uri_prefix`               | none                                                                                           | In `uri`, the prefix put before a local path that IO-23 would otherwise refuse; a text view (IO-28) and a COCO image (IO-42) do not take it. [DATA-22](./data-model.md) (target) bounds the result. |
-| `schema.views`                   | none                                                                                           | Each logical view name, with its kind (`image`, `video`, `sequence_frames`, `text`, `point_cloud`), or `{kind, attrs}`. Views of one kind share their attrs.                                        |
+| `schema.views`                   | none                                                                                           | Each logical view name, with its kind (`image`, `video`, `sequence_frames`, `text`, `point_cloud`), or `{kind, attrs, pixel_values}` (IO-144, target). Views of one kind share their attrs.         |
 | `schema.record`, `schema.entity` | none                                                                                           | `{attrs}`: the fields added to the record or to the entity.                                                                                                                                         |
 | `schema.entity_dynamic_state`    | none                                                                                           | `{attrs}`: the fields of the per-frame states of an entity.                                                                                                                                         |
 | `schema.annotations`             | the preset's                                                                                   | A list of slots, or a mapping of each slot to `{attrs}`. It replaces the slots of the preset: the kinds read, their classes, and until IO-106 (target) the annotation Lance tables.                 |
@@ -729,6 +747,25 @@ An `ImportSpec`, as a `dataset.yaml` file writes it. Every level refuses a key i
 | `options`                        | `{}`                                                                                           | The options of the format (IO-13). `pixano_jsonl`: `frames`, `fps`, `max_frames_per_video` (IO-37). `lerobot`: `episodes`, `frames`, `max_frames_per_episode`, `tolerance_s` (IO-46).               |
 
 A field the shorthand declares takes one of the types IO-8 names: a field type of `info.json` other than a fixed-size vector, alone or as a list. It has no key for a field that may be null (IO-138).
+
+A color camera, and a depth camera that declares its pixel values:
+
+```yaml
+schema:
+  views:
+    rgb:
+      kind: image
+    depth:
+      kind: image
+      pixel_values:
+        modality: depth
+        dtype: uint16
+        unit: m
+        scale: 0.001
+        valid_range: [200, 10000]
+        invalid_values: [0, 65535]
+        default_display_range: [500, 5000]
+```
 
 ## Pixano JSONL v2 grammar
 
@@ -901,3 +938,4 @@ The constants that the rules name, with their values today. A rule binds the mec
 - 2026-12-02: an import is to create with its dataset every Lance table of [DATA-54](./data-model.md), whatever its schema declares, and its schema still decides the classes of the slots it declares and which kinds it reads (IO-106, target; IO-8, IO-37, IO-46, the JSONL grammar). It writes no row into the statistics Lance tables, which it is to create empty (IO-10). A Lance table added since an `add` import, by the startup of `pixano-api` too, refuses its rollback (IO-64). Two questions are open: whether [JOB-84](./jobs.md#writing-into-a-dataset) binds an import that runs as a job of the queue, and what the plan and a JSONL export declare once every dataset holds every Lance table (IO-15, IO-40). A table is a Lance table, unless the spec names it a SQLite table ([#886](https://github.com/pixano/pixano/pull/886)).
 - 2026-12-05: the review of the move. Rules that restate the code say until when they hold where an ARCH or DATA target replaces their mechanism, and every rule an open question would change defers to it or is named by it. The targets IO-107, IO-108, IO-111, IO-115 to IO-117, IO-120, IO-123 to IO-135 (IO-130 for `pixano_jsonl` only), IO-137 and IO-138 are added, where the code leaves an obvious behaviour or the architecture of 0.8.0. IO-39 and IO-86, which came from the open PRs #856 and #858, are removed; so are IO-110, IO-114 and IO-121, which restated another spec or were undecided, and IO-109, IO-112, IO-113, IO-118, IO-119, IO-122 and IO-136, whose choices are open questions. The default of `frames: extract`, the statistics of an `add` import, how `/io` answers a refused request and what the plan shows under IO-106 are open questions; an export declares the kinds that hold rows (API-94) ([#886](https://github.com/pixano/pixano/pull/886)).
 - 2026-12-16: an import takes `.npy` and `.tif` files as images (IO-141, target), a `.npy` of one number per pixel only (IO-142, target), so that people can look at the value images ([DATA-59](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target) and models can read them. Decided by @vmulet-benzo: the files taken are `.npy`, 16-bit PNG and TIFF. Proposed here, for the tech lead to approve: a folder of frames that holds one name twice is refused (IO-143, target) ([#919](https://github.com/pixano/pixano/pull/919)).
+- 2026-12-17: an import spec declares the pixel values of a view ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), which the plan shows and a JSONL export writes back (IO-144, target; IO-133 amended). Asked by the review of [#919](https://github.com/pixano/pixano/pull/919), with what an import knows of an array that it leaves at a remote URI (IO-146, target). Proposed here, for the tech lead to approve: an import refuses a value image that is not of the declared type, or not of the size that its source gives, and warns of an ordinary image in a view that declares its pixel values and of value images in a view that declares none (IO-145, target); an `add` import cannot change what a view declares (IO-126 amended); a `.npy` or a `.tif` in a folder of other images is left out with a warning, where the first draft refused some of these folders (IO-143 amended).

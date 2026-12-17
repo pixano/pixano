@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-16
+**Last agreed change:** 2026-12-17
 **Covers:** `ui/apps/pixano/`
 
 ## Purpose and concepts
@@ -33,7 +33,7 @@ The words this spec uses:
 - **Review mode** is a mode of the Workspace that brings the model rows still to review forward, one at a time, from record to record.
 - The **review queue** is the server's answer to "which record holds a model row still to review next" (`GET /datasets/{id}/review/next`).
 - A **statistic** is a value computed for each record, or each entity, of a dataset, such as how many boxes a record holds. It lives in a column of the dataset's statistics tables ([DATA-45](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene)). The **default statistics** are a few statistics computed for every dataset they apply to, by a job an import queues.
-- A **value image** is a still image, or a frame of a video, that holds one number per pixel, which a screen cannot show as it is ([`data-model.md`](./data-model.md#purpose-and-concepts)). Its **range** is the minimum and the maximum between which the app spreads the colors of its **palette**, from the first to the last.
+- A **value image** is a still image, or a frame of a video, whose pixels are numbers to read, not colors to show. Any other is an **ordinary image**. [`data-model.md`](./data-model.md#purpose-and-concepts) defines both, with the **pixel values** that a view declares, the pixels that **hold no value** and the **valid values**. The **range** of a value image is the minimum and the maximum between which the app spreads the colors of its **palette**, from the first to the last.
 - The **Overview** is a view of the Explorer. It shows a card for each thing measured: a histogram of numbers, or the count of each value.
 - A **follow-up** is a job that an import queues once its data is in: the embeddings job, the statistics job.
 - The **tracking job** is the worker's job kind `tracking`. It follows an entity from a frame of a video to the video's end, and proposes its mask, its box, or both, on each later frame, pending review.
@@ -105,6 +105,12 @@ _Today:_ the wizard counts an offer as shown once it has read it available, from
 **UI-11.** Once an import is done, the import tray MUST say what became of each follow-up. A follow-up that was not needed MUST NOT read as a refusal.
 
 _Why:_ a dataset with nothing to count needs no statistics job. That is not a failure. Today the tray writes it in its plain color.
+
+**UI-109 (target).** Review MUST show, with each view of the plan, the pixel values that the view declares ([IO-144](./import-export.md#the-import-spec), target).
+
+_Why:_ they do not change once the dataset is made ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target): Review is where the person can still see a wrong unit, or a range given in meters for numbers in millimeters.
+
+_Today:_ Review shows the name and the kind of each view (`ui/apps/pixano/src/components/library/import-wizard/ReviewStep.svelte`).
 
 **UI-76.** The import wizard MUST delete the upload session it opened when the source is replaced, when the format or the task changes, and when the upload fails or is stopped.
 
@@ -194,9 +200,9 @@ _Why:_ the app builds that kind's parameters itself, as the statistics an import
 
 _Today:_ the legacy form lists the statistics kind, and shows its parameter as one it cannot render (`ui/apps/pixano/src/components/jobs/SchemaField.svelte`).
 
-**UI-106 (target).** For a kind that takes the range of each view ([JOB-190](./jobs.md#the-job-kind-contract), target), the Jobs form MUST let the person give one to each view whose first image or frame is a value image, and MUST show none for any other view. Each MUST start on the automatic range, and the form MUST offer beside it the range that the browser remembers for that view (UI-98).
+**UI-106 (target).** For a kind that takes the range of each view ([JOB-190](./jobs.md#the-job-kind-contract), target), the Jobs form MUST show a range for each view that declares its pixel values and for each view for which the browser remembers a range (UI-98), and for no other. It MUST NOT open an image to tell which views these are. Each range MUST start on the one that the job takes by itself, the default display range of the view or else the automatic range, and the form MUST offer beside it the one that the browser remembers.
 
-_Why:_ the range that the person set is in their browser, where the job cannot read it. Taken without asking, it would make a job run again on every image after a small move of the slider, and add its annotations beside the earlier ones ([JOB-161](./jobs.md#writing-into-a-dataset), target). On any other image a range changes nothing ([INF-38](./inference.md#value-images), target), and one image tells what a view holds without reading them all.
+_Why:_ the range that the person set is in their browser, where the job cannot read it. Taken without asking, it would make a job run again on every image after a small move of the slider, and add its annotations beside the earlier ones ([JOB-161](./jobs.md#writing-into-a-dataset), target). One view can hold ordinary images and value images, and its first image can be either: it tells nothing of the others. On the ordinary ones a range changes nothing ([INF-38](./inference.md#value-images), target). To give a range to a view that declares nothing, the person first sets it in the Workspace, on one of its value images, where they see what it does.
 
 _Today:_ the form cannot show a parameter that holds one range per view: it says to leave it to its default (`fieldKind`, `ui/apps/pixano/src/components/jobs/schemaForm.ts`).
 
@@ -380,21 +386,21 @@ _Why:_ the views of a record can measure different things, such as a depth and a
 
 _Today:_ all the views share one range, and there is no palette (`filters`, `ui/apps/pixano/src/lib/stores/workspaceStores.svelte.ts`). The Display settings show that range only when the last view to load is not an 8-bit one, so a depth beside a photo may have none (`loadImagesFromViews`). For a video, the Display settings hold the image smoothing alone (`ui/apps/pixano/src/components/workspace/Toolbar/DisplaySettings.svelte`).
 
-**UI-95 (target).** The person MUST be able to set the two ends of a range with a slider and by typing them, decimal and negative numbers included. The slider MUST run over the finite values of the image shown, never over what their type can hold. A typed number MAY lie outside them, and MUST stay as it was typed. A range whose minimum is not below its maximum MUST NOT be taken.
+**UI-95 (target).** The person MUST be able to set the two ends of a range with a slider and by typing them, decimal and negative numbers included. The slider MUST run over the valid range that the view declares ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), else over the valid, finite values of the image shown, never over what their type can hold. A typed number MAY lie outside them, and MUST stay as it was typed. A range whose minimum is not below its maximum MUST NOT be taken.
 
 _Why:_ the values can fill a tiny part of what their type holds: temperatures from 20 to 40 take no visible part of a slider from 0 to 65535. A typed number can be one that this image does not reach and the next one does.
 
 _Today:_ the slider runs from 0 to 65535 by steps of 1, whatever the image holds. The two ends can be typed, decimal and negative numbers included, but the slider brings them back to its own steps when it moves, or when the Display settings open again: 0.25 to 0.75 becomes 0 to 1 (`DisplaySettings.svelte`).
 
-**UI-96 (target).** The Display settings MUST offer to set the range to the automatic range of the image shown ([DATA-60](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), and to the whole extent of its finite values. When the image does not hold two different finite values, its automatic range MUST stand for that extent, on the slider too (UI-95).
+**UI-96 (target).** The Display settings MUST offer to set the range to the default display range that the view declares, when it declares one, to the automatic range of the image shown ([DATA-60](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), and to the whole extent of its valid, finite values. When the image does not hold two different ones, its automatic range MUST stand for that extent, on the slider too (UI-95).
 
 _Why:_ a few extreme pixels, such as one hot spot, stretch the whole extent until most of the image shares a few colors. The whole extent is where the person finds these pixels.
 
 _Today:_ the Display settings offer neither.
 
-**UI-97 (target).** The range and the palette of a view MUST stay the same from one image to the next, and from one record of the dataset to the next, until the person changes them. The value images of a view for which the browser remembers no palette (UI-98) MUST open in gray. When it remembers no range for the view, they MUST open on the automatic range of the first of them shown that holds two different finite values. One shown before it MUST show on its own automatic range.
+**UI-97 (target).** The range and the palette of a view MUST stay the same from one image to the next, and from one record of the dataset to the next, until the person changes them. The value images of a view for which the browser remembers no palette (UI-98) MUST open in gray. When it remembers no range for the view, they MUST open on the default display range that the view declares ([DATA-63](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). When the view declares none, they MUST open on the automatic range of the first of them shown that holds two different valid, finite values, one of another type than the declared one not counting (UI-108), and one shown before it MUST show on its own automatic range.
 
-_Why:_ a color then stands for the same value in every image, and the images can be compared. A range set again for each image would show each one better, and compare none. An empty image says nothing of the range of the others.
+_Why:_ a color then stands for the same value in every image, and the images can be compared. A range set again for each image would show each one better, and compare none. The range that the view declares is right for all of its images, the one of the first image shown for that image alone: a depth of 1000 to 1200 would leave a later one, at 4000 to 5000, all white until the person moves the range. An empty image says nothing of the range of the others.
 
 _Today:_ the range of the still images stays from one record to the next, and starts at 0 to 65535, whatever the images hold.
 
@@ -416,19 +422,19 @@ _Why:_ a screen shows 256 grays, and more than a thousand colors along a palette
 
 _Today:_ a value image shows in gray, with no scale.
 
-**UI-101 (target).** When the pointer is on a value image, the app MUST show the value of the pixel under it, as the file holds it, whatever the range and the palette.
+**UI-101 (target).** When the pointer is on a value image, the app MUST show the number of the pixel under it, as the file holds it, whatever the range and the palette, and MUST say when that pixel holds no value.
 
 _Why:_ a color gives a value only roughly, and beyond the range it gives none.
 
 _Today:_ the Workspace shows no value.
 
-**UI-102 (target).** A pixel that holds no value (NaN) MUST show a pattern that no palette gives, such as a checkerboard. It MUST NOT show a color of the palette, nor what lies behind the image: the page, or the frame shown before.
+**UI-102 (target).** A pixel that holds no value, be it NaN or a number that the view declares invalid or outside its valid range ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), MUST show a pattern that no palette gives, such as a checkerboard. It MUST NOT show a color of the palette, nor what lies behind the image: the page, or the frame shown before.
 
 _Why:_ painted, it would read as a measured value. Left transparent, it would too: the page is almost black in the dark theme and almost white in the light one, the two ends of the gray palette.
 
-_Today:_ such a pixel shows black, as the minimum does (`normalize16BitImage`). The video workspace draws each frame over the one shown before (`pushImageToCanvasView`, `ui/apps/pixano/src/lib/utils/videoOperations.ts`).
+_Today:_ a NaN shows black, as the minimum does (`normalize16BitImage`), and a number that stands for a bad measure, such as 65535, shows as a measured one. The video workspace draws each frame over the one shown before (`pushImageToCanvasView`, `ui/apps/pixano/src/lib/utils/videoOperations.ts`).
 
-**UI-103 (target).** A still image or a frame that is not a value image, such as a JPEG or an 8-bit PNG, MUST show its own colors, with no range and no palette. That includes an 8-bit TIFF, and a color image of 16-bit whole numbers, each channel from 0, black, to 65535, full. Where an open question leaves its colors undecided, as for a color image of floating-point numbers or a `.npy` of several numbers per pixel, the app MUST say that it cannot show it.
+**UI-103 (target).** An ordinary image MUST show its own colors, with no range and no palette, in a view that declares its pixel values too. A JPEG is one, and so is an 8-bit PNG or TIFF, unless it is gray and its view declares that type ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). So is a color image of 16-bit whole numbers, each channel from 0, black, to 65535, full. Where an open question leaves its colors undecided, as for a color image of floating-point numbers or a `.npy` of several numbers per pixel, the app MUST say that it cannot show it.
 
 _Why:_ its channels already make a color, and a model gets the same one. An import takes a TIFF wherever it takes an image ([IO-141](./import-export.md#media-embed-or-uri), target), and a browser need not decode one.
 
@@ -440,11 +446,23 @@ _Why:_ 128 frames of 1920 × 1080 numbers of 4 bytes weigh 1 GB in the memory of
 
 _Today:_ a request asks for up to 128 frames, and 96 decoded frames are kept for each view, whatever they weigh (`NETWORK_BATCH_SIZE`, `BASE_MEMORY_CACHE_SIZE`, `ui/apps/pixano/src/lib/utils/videoOperations.ts`).
 
-**UI-105 (target).** When a person runs a model on a value image from the Workspace, the app MUST send with the call the range on which the image is shown, set by the person or automatic ([INF-37](./inference.md#value-images), target). It MUST NOT reuse the embedding of the image, nor the mask logits, that the model computed on another range.
+**UI-105 (target).** When a person runs a model on a value image from the Workspace, the app MUST send with the call the range on which the image is shown, whether or not the person set it ([INF-37](./inference.md#value-images), target). For a video whose view has no range yet, its frames shown so far being constant (UI-97), it MUST send none, and the inference finds one ([INF-39](./inference.md#value-images), target). It MUST NOT reuse the embedding of the image, nor the mask logits, that the model computed on another range.
 
 _Why:_ the person points at what they see, so the model must read the image on the same range.
 
 _Today:_ the calls carry no range (`ui/apps/pixano/src/lib/api/inferenceApi.ts`).
+
+**UI-107 (target).** When a view declares a unit or a conversion ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), each number of its value images that the app shows, under the pointer (UI-101), at the ends of the range (UI-95) and at those of the scale (UI-100), MUST come with its converted value and its unit, as in `1500 (1.5 m)`. A number that the conversion leaves as it is MUST show once, with its unit. The range itself MUST stay in the numbers of the file.
+
+_Why:_ a person thinks in meters or in degrees, not in what the sensor writes: 1500 says less than 1.5 m. The models, the jobs and the declaration give their ranges in the numbers of the file, and one range written in two ways would be confused sooner or later.
+
+_Today:_ no view declares a unit.
+
+**UI-108 (target).** A value image whose file holds another type than the one that its view declares, or another size than the one that the dataset records, if it records one ([DATA-64](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), MUST show as the file holds it, and the app MUST say so, naming both. One of another type MUST show on its own automatic range, all its numbers but NaN taken as valid and none converted, and MUST NOT change the range of the view.
+
+_Why:_ the person must still see the file, to find what is wrong with it. Read without a word with what its view declares, a depth in meters in a view in millimeters would hold no valid value, and pass for an empty one.
+
+_Today:_ no view declares a type, and the app does not compare the size of an image with the one that the dataset records.
 
 ### Routes and the state of the Explorer
 
@@ -490,7 +508,7 @@ _Why:_ the deployment turns the new UI on (`ACTIVATE_UI_V1_0`), and the server p
 - **The text and the spans of the entity linking workspace.** The app labels an entity by `name` first, so a class written in another field, such as `category`, does not show. Overlapping mentions show one mark per character. A text that an import keeps at its `https://` or `s3://` URI is stored with an empty `content` (`src/pixano/datasets/io/formats/pixano_jsonl/importer.py`), and the workspace, which reads `content` alone, shows nothing of it (`TiptapAnnotator.svelte`, `ui/apps/pixano/src/components/workspace/textAnnotator/`). Undecided: label an entity by the field that holds its class; show overlapping mentions; show a text held by its `uri`, which waits on the open question of [`rest-api.md`](./rest-api.md#open-questions) on how a browser reaches media held outside the dataset.
 - **Brightness, contrast, smoothing and the other display settings on a value image.** The Display settings also change the brightness, the contrast, the channels and the histogram of a still image, and smooth every image unless the person turns it off (`ui/apps/pixano/src/components/workspace/Toolbar/DisplaySettings.svelte`). On a value image, each would change the colors painted, which would no longer match the scale (UI-100): enlarged with smoothing, the border between two pixels shows colors that stand for neither. Undecided: are the first four hidden for a value image, whose range and palette do the same work, or kept? Is a value image smoothed?
 - **A range for a color image of more than 8 bits.** UI-103 shows a 16-bit color image as an 8-bit one, so one that uses a small part of its 16 bits shows dark. Undecided: does it get a range, which must then reach the previews and the models too (DATA-60, INF-37)? And how does a color image of floating-point numbers show?
-- **The unit of the values.** Nothing in a dataset says whether the numbers of a value image are degrees, millimeters or counts. Undecided: does a view carry a unit, which amends [`data-model.md`](./data-model.md), and do the scale and the value under the pointer show it?
+- **Declaring pixel values in the import wizard.** For raw media, the wizard uploads the media files alone, without a `dataset.yaml`, and names the views itself when there are several (`matchesUpload`, `buildRawSchemaSpec`, under `ui/apps/pixano/src/components/library/import-wizard/`). A person can then declare pixel values ([IO-144](./import-export.md#the-import-spec), target) only in its Advanced JSON, where they write every view again. Undecided: does Setup offer fields for them, view by view? And does it fill them with the type that it reads in the files chosen?
 - **The confidence filter hides boxes with no score.** Such a box holds -1. Moved above zero, the filter hides every box the tracking job proposed. Undecided: should the filter keep boxes with no score?
 
 ## Decision log
@@ -499,3 +517,4 @@ _Why:_ the deployment turns the new UI on (`ACTIVATE_UI_V1_0`), and the server p
 - 2026-12-06: the rules taken from open pull requests are removed, the clustering column (UI-17) and tracking to the end (UI-46 to UI-52), until those pull requests bring their own spec PRs. A Reject deletes the entity only when no stored row names it (UI-32, target), as decided on 2026-10-20, which the draft had left open. Starting embeddings again from nothing holds until ARCH-23 moves their computation to the queue (UI-25), and the tools Setup leaves out are an open question ([#887](https://github.com/pixano/pixano/pull/887)).
 - 2026-12-06: the spec follows the decisions of 2026-12-02 and 2026-12-04 on the jobs spec: a job only adds, and a rerun of the same model no longer replaces its rows, so the Whys of UI-35 and UI-43 and the question on two writers no longer rest on it; every dataset holds every annotation table, so UI-6's Why and the question on tables read once say what a slot and a job still add; an empty table counts as absent, so the Library's card counts only the kinds a dataset holds rows of (UI-79, target) ([#887](https://github.com/pixano/pixano/pull/887)).
 - 2026-12-16: the Workspace shows value images, images of one number per pixel such as `.npy` arrays and 16-bit or floating-point files, on a range and a palette that the person chooses (UI-93 to UI-105, targets), and a job started from the app can take that range (UI-106, target). They replace the 16-bit range from 0 to 65535. Decided by @vmulet-benzo: the person chooses the two ends, and a value beyond one takes its color (UI-93); the range stays from one image to the next (UI-97); it lives in each person's browser (UI-98); a pixel with no value shows a pattern (UI-102); an image that is not a value image, a 16-bit color one included, shows its own colors with no range (UI-103); the models are part of this change (UI-105); the Jobs form starts on the automatic range, and offers the person's own beside it (UI-106). The rest is proposed here, for the tech lead to approve ([#919](https://github.com/pixano/pixano/pull/919)).
+- 2026-12-17: the app follows the pixel values that a view declares ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target): a view opens on its default display range (UI-97 amended), and the value under the pointer says when the pixel holds none (UI-101 amended). Asked by the review of [#919](https://github.com/pixano/pixano/pull/919), which also asked how the Jobs form knows a view that mixes ordinary images and value images. Proposed here, for the tech lead to approve: the slider runs over the valid range of the view (UI-95 amended); its invalid values show the pattern (UI-102 amended); the Jobs form opens no image, and shows a range for each view that declares its pixel values or whose range the browser remembers (UI-106 amended); the converted value shows beside the number, which answers the open question on the unit (UI-107, target); a file that contradicts its view or its recorded size shows as it is, and the app says so (UI-108, target); Review shows the pixel values of each view (UI-109, target), and declaring them in the wizard is an open question.
