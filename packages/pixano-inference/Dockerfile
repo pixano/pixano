@@ -60,8 +60,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     set -eux; \
     # Install torch AND torchvision from the same index so the CPU/cu124 selection is honoured
     # for both and their CUDA builds stay ABI-coherent (torchvision is required by
-    # transformers and sam-2).
-    if [ -n "${TORCH_INDEX_URL}" ]; then uv pip install torch torchvision --index-url "${TORCH_INDEX_URL}"; fi; \
+    # transformers and sam-2). Below 2.16, which removed torch.jit.script: sam-2 calls it.
+    if [ -n "${TORCH_INDEX_URL}" ]; then uv pip install "torch<2.16" torchvision --index-url "${TORCH_INDEX_URL}"; fi; \
     # The local packages (core, torch helpers, models) point at each
     # other through [tool.uv.sources] path entries, which uv would install EDITABLE (paths into
     # /build, lost once the runtime stage copies only /opt/venv). --no-sources installs them as

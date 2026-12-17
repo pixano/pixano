@@ -12,6 +12,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The Docker image installs torch below 2.16.** torch 2.16 removed `torch.jit.script`, which
+  sam-2 calls: in an image built for the CPU with it, `Sam2ImageModel` did not load.
+
 ## [0.7.1] - 2026-10-08
 
 An additive release: no wire field is removed or renamed, and a model package written against
