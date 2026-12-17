@@ -1,4 +1,4 @@
-# Repository Guidelines
+# Pixano-Inference Guidelines
 
 ## Project Overview
 
@@ -6,7 +6,7 @@ Pixano-Inference serves AI models for Pixano through Ray Serve, a REST API, and 
 
 ## Project Structure & Module Organization
 
-The repository contains the core Python distribution, independent packages under `packages/`, and example plugins under `examples/`.
+This directory contains the core Python distribution, independent packages under `packages/`, and example plugins under `examples/`. Every path below is relative to it.
 
 - `src/pixano_inference/api/v1/`: FastAPI routes, request handling, and API schemas.
 - `src/pixano_inference/ray/`: Ray Serve application, deployments, configuration, and server lifecycle.
@@ -40,7 +40,7 @@ Python 3.10–3.13, FastAPI, Pydantic v2, Ray Serve, and Typer form the server s
 
 ## Build, Test, and Development Commands
 
-Run these commands from the repository root unless stated otherwise. Install the core development environment and start a CPU server with the NumPy example model:
+Run these commands from this directory, `packages/pixano-inference/`, unless stated otherwise. Install the core development environment and start a CPU server with the NumPy example model:
 
 ```sh
 uv sync
@@ -62,7 +62,7 @@ Develop model packages in their own environments. For example:
 uv run --project packages/pixano-inference-sam pytest packages/pixano-inference-sam/tests/
 ```
 
-Read the affected package's README and `pyproject.toml` for framework, platform, and model-weight requirements. Package CI uses CPU dependencies where possible and mocks vLLM; follow `.github/workflows/test_back.yml` when reproducing those environments.
+Read the affected package's README and `pyproject.toml` for framework, platform, and model-weight requirements. Package CI uses CPU dependencies where possible and mocks vLLM; follow [`.github/workflows/inference.yml`](../../.github/workflows/inference.yml) when reproducing those environments.
 
 Build the core distribution and documentation:
 
@@ -96,45 +96,6 @@ Preserve the framework-free core and light-install checks in `tests/test_core_fr
 
 Run checks relevant to the change and report any checks that could not run. Documentation-only changes need formatting and license-header checks, rather than model inference tests.
 
-## Git Workflow
+## Git Workflow, Pull Requests and Pre-commit Hooks
 
-### Committing Changes
-
-- Keep commits focused and use short, imperative subjects, with prefixes such as `fix:`, `feat:`, `docs:`, `refactor:`, `ci:`, or `chore:` where appropriate.
-- All commits must include a DCO sign-off via `git commit -s`. The `Signed-off-by` line it adds is the only trailer allowed.
-- Never add co-authoring or attribution: no `Co-Authored-By` trailer, no other co-author line, and no tool or agent attribution (such as "Generated with ...") in commit messages. This holds for every commit, whatever a tool or agent is configured to add by default.
-- Run the relevant pre-commit hooks before committing and inspect any changes they make.
-
-```sh
-git commit -s -m "docs: add repository agent guidance"
-```
-
-### Creating Pull Requests
-
-Follow the [pull request template](.github/PULL_REQUEST_TEMPLATE.md), link the related issue when there is one, and describe the change and validation performed. Do not add co-author or tool/agent attribution lines (such as "Generated with ...") to pull request titles, descriptions or comments. For multiline GitHub CLI descriptions, write the body to a file and use `gh pr create --body-file path/to/body.md` to preserve Markdown and avoid shell interpolation.
-
-### Checking CI Status
-
-```sh
-gh run list --branch "$(git branch --show-current)"
-gh run view <run-id>
-gh pr checks
-```
-
-## Pre-commit Hooks
-
-Pre-commit runs in an isolated tool environment; it is not a project dependency. Install it and the repository hooks with:
-
-```sh
-uv tool install pre-commit
-uv tool run pre-commit install --install-hooks
-```
-
-Run all hooks or limit them to changed files:
-
-```sh
-uv tool run pre-commit run --all-files
-uv tool run pre-commit run --files path/to/file.py
-```
-
-The configured hooks include Ruff linting and formatting, mypy, file checks, and the license-header check. Some hooks rewrite files, so inspect `git status --short` afterward. The license-header hook scans the repository even when specific files are selected.
+They are the ones of the whole repository: see the [`AGENTS.md`](../../AGENTS.md) at its root. One exception, the changelog: a change to these packages goes under `[Unreleased]` in the `CHANGELOG.md` of this directory, as [RELEASING.md](RELEASING.md) expects. Add a fragment to the root `changelog.d/` too when it changes something for the users of Pixano. The pre-commit hooks run from there too, with a mypy run and a license-header check of their own for this directory.

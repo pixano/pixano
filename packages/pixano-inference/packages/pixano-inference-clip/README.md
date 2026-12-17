@@ -26,7 +26,7 @@ pip install pixano-inference[clip]   # or: pip install pixano-inference-clip
 From the repository (`uv` also installs the core from it):
 
 ```bash
-uv pip install "pixano-inference-clip @ git+https://github.com/pixano/pixano-inference#subdirectory=packages/pixano-inference-clip"
+uv pip install "pixano-inference-clip @ git+https://github.com/pixano/pixano#subdirectory=packages/pixano-inference/packages/pixano-inference-clip"
 # or, from a clone:  uv pip install ./packages/pixano-inference-clip
 ```
 

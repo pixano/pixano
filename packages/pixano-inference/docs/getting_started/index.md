@@ -19,7 +19,7 @@
     For a development install, clone the repo and sync:
 
     ```bash
-    cd pixano-inference
+    cd pixano/packages/pixano-inference
     uv sync
     ```
 
@@ -32,7 +32,7 @@
     For a development install:
 
     ```bash
-    cd pixano-inference
+    cd pixano/packages/pixano-inference
     pip install -e ".[server]"
     ```
 
@@ -55,7 +55,7 @@ pip install pixano-inference[sam,grounding-dino]
 ```
 
 To install a model package from the repository instead (a clone, or a git URL such as
-`"pixano-inference-sam @ git+https://github.com/pixano/pixano-inference#subdirectory=packages/pixano-inference-sam"`),
+`"pixano-inference-sam @ git+https://github.com/pixano/pixano#subdirectory=packages/pixano-inference/packages/pixano-inference-sam"`),
 use `uv pip install`, which also resolves the core from the repository.
 
 | Extra              | Package                             | Models                             | Framework             |

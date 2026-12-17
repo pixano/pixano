@@ -25,18 +25,16 @@ export PIXANO_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano
 
 ## 2. The inference server
 
-A checkout of [pixano-inference](https://github.com/pixano/pixano-inference), its CLIP
-embedding, YOLO detection and SAM 2.1 segmentation plugins, and a model list. The list the
-demo uses on CPU is in this repository:
+The server in `packages/pixano-inference`, its CLIP embedding, YOLO detection and SAM 2.1
+segmentation plugins, and a model list, the one the demo uses on CPU. From the root of this
+repository:
 
 ```sh
-git clone https://github.com/pixano/pixano-inference.git ../pixano-inference
-cd ../pixano-inference
-git checkout v0.7.1   # the release Pixano's client requires
+cd packages/pixano-inference
 uv sync
-# The SAM 2.1 and CLIP plugins and the YOLO example, from the checkout; the sam-2 library, from
+# The SAM 2.1 and CLIP plugins and the YOLO example, from this folder; the sam-2 library, from
 # GitHub at the commit their Dockerfile pins; Ultralytics at the version the compose pins. Into
-# the checkout's environment, named, since `uv pip` would otherwise take an activated one.
+# this folder's environment, named, since `uv pip` would otherwise take an activated one.
 uv pip install --python .venv/bin/python \
   ./packages/pixano-inference-sam ./packages/pixano-inference-clip ./examples/yolo \
   "sam-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4" \
@@ -45,7 +43,7 @@ cd -
 
 PIXANO_INFERENCE_MEDIA_ROOTS=/srv/pixano/data/media \
 PIXANO_INFERENCE_WEIGHTS_DIR=/srv/pixano/inference-weights \
-  uv run --directory ../pixano-inference pixano-inference \
+  uv run --directory packages/pixano-inference pixano-inference \
   --host 127.0.0.1 --port 7463 --config "$PWD/docker/inference/models.cpu.py"
 ```
 

@@ -4,7 +4,7 @@ For the Pixano team and its agents. [`AGENTS.md`](../AGENTS.md) sends you here b
 
 ## Why not the compose stack
 
-`docker-compose.yml` builds the app from `dockerfiles/Dockerfile.source`, which copies `src/` and `ui/` into the image and builds both frontends there. It builds the worker from `packages/pixano-worker/Dockerfile`, which copies `src/` and the worker's source. Only the data and the media are mounted. So under compose, a code change needs a rebuild, and a rebuild takes minutes:
+`docker-compose.yml` builds the app from `dockerfiles/Dockerfile.source`, which copies `src/` and `ui/` into the image and builds both frontends there. It takes `pixano-inference` from PyPI, as an installed `pixano` does. It builds the worker from `packages/pixano-worker/Dockerfile`, which copies `src/`, the source of `packages/pixano-inference` and the worker's. Only the data and the media are mounted. So under compose, a code change needs a rebuild, and a rebuild takes minutes:
 
 ```sh
 docker compose up -d --build pixano          # or pixano-worker
@@ -25,7 +25,7 @@ docker compose up -d postgres
 docker compose -f docker-compose.yml -f docker-compose.inference.yml up -d postgres pixano-inference
 ```
 
-- **The overlay's build:** it builds the inference from an unmodified clone of pixano-inference at v0.7.1, `../pixano-inference` from your worktree by default. Set `PIXANO_INFERENCE_REPO` in `.env` to the absolute path of one clone that all your worktrees share.
+- **The overlay's build:** it builds the inference from `packages/pixano-inference` of your worktree. After a change there, rebuild it: add `--build` to the command above.
 - **A shared inference server**, started by someone else or by another agent: use its address. Restart it or change its models only with the user's agreement. A restart re-reads the model list mounted from the checkout that started it (`docker/inference/models.cpu.py` under the overlay), and everyone who uses it loses it in the meantime.
 - **Media:** the overlay's inference reads media only under `PIXANO_MEDIA_DIR` of `.env` (`./data/media`), mounted at `/medias`. Keep your data directory's `media/` there.
 - **The full stack already up:** stop its app and worker before you run them by hand, since they hold port 7492 and write to the same library: `docker compose stop pixano pixano-worker`.
@@ -44,7 +44,7 @@ It does not reload: stop it (Ctrl-C) and start it again after a change. To reloa
 
 ```sh
 DATA_DIR=./data uv run uvicorn pixano.api.main:create_app --factory --reload \
-  --reload-dir src/pixano --host 127.0.0.1 --port 7492
+  --reload-dir src/pixano --reload-dir packages/pixano-inference/src --host 127.0.0.1 --port 7492
 ```
 
 - `DATA_DIR` is the data directory (`data_dir` in `src/pixano/api/settings.py`). Without it, the factory uses the current directory.
@@ -107,7 +107,7 @@ PIXANO_WORKER_ID="dev-$(basename "$PWD")" \
 - **Media roots:** `PIXANO_MEDIA_ROOT` is where the worker sees the media, and `PIXANO_INFERENCE_MEDIA_ROOT` is where the inference sees the same folder: `/medias` for the overlay's container, the host path only for an inference run by hand. The worker translates one into the other before each call.
 - **Media designated by path** (`uri` import mode) are stored under the `uri_prefix` the import gave, so a worker sends them only when that prefix lies under its own `PIXANO_MEDIA_ROOT`. This worker (`$PWD/data/media`) and the compose one (`/medias`) do not read each other's: check such jobs in one setup, or use embedded media.
 - **At start:** it installs the job schema in PostgreSQL, which the API's job endpoints need, then waits for the inference.
-- **No reload:** it also runs `src/pixano`, installed in editable mode. After a change to either, stop it (Ctrl-C) and start it again. On Ctrl-C it lets its chunks in flight finish for up to 30 s, then hands the rest back to the queue.
+- **No reload:** it also runs `src/pixano` and the client of `packages/pixano-inference`, installed in editable mode. After a change to one of them, stop it (Ctrl-C) and start it again. On Ctrl-C it lets its chunks in flight finish for up to 30 s, then hands the rest back to the queue.
 - **`PIXANO_WORKER_ID`** keeps its identity across restarts. Without it, the identity is `host:pid`, new at each start, and the chunks of a worker killed hard come back only when their lease ends, two minutes later. With it, the next start takes them back at once (`queue.py`). Two live workers must never share an identity, and every agent on the machine has the same `$USER`: hence the worktree's name.
 
 ## Several stacks on one machine

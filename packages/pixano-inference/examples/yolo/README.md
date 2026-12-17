@@ -21,7 +21,7 @@ and shipped as one installable package. Use it as a template for your own detect
 
 ## Run it
 
-All commands are run from the repository root.
+All commands are run from `packages/pixano-inference/`.
 
 ```bash
 # 1. Install the package in its own environment (the Pixano Inference server + ultralytics)

@@ -21,7 +21,7 @@ pip install pixano-inference[grounding-dino]   # or: pip install pixano-inferenc
 From the repository (`uv` also installs the core from it):
 
 ```bash
-uv pip install "pixano-inference-grounding-dino @ git+https://github.com/pixano/pixano-inference#subdirectory=packages/pixano-inference-grounding-dino"
+uv pip install "pixano-inference-grounding-dino @ git+https://github.com/pixano/pixano#subdirectory=packages/pixano-inference/packages/pixano-inference-grounding-dino"
 # or, from a clone:  uv pip install ./packages/pixano-inference-grounding-dino
 ```
 

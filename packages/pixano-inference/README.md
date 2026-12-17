@@ -19,7 +19,7 @@
 
 [![GitHub version](https://img.shields.io/github/v/release/pixano/pixano-inference?label=release&logo=github)](https://github.com/pixano/pixano-inference/releases)
 [![PyPI version](https://img.shields.io/pypi/v/pixano-inference?color=blue&label=release&logo=pypi&logoColor=white)](https://pypi.org/project/pixano-inference/)
-[![Tests](https://img.shields.io/github/actions/workflow/status/pixano/pixano-inference/test_back.yml?branch=main)](https://github.com/pixano/pixano-inference/actions/workflows/test_back.yml)
+[![Tests](https://img.shields.io/github/actions/workflow/status/pixano/pixano/inference.yml?label=tests&branch=main)](https://github.com/pixano/pixano/actions/workflows/inference.yml)
 [![Documentation](https://img.shields.io/website?url=https%3A%2F%2Fpixano.github.io%2Fpixano-inference%2F&up_message=online&down_message=offline&label=docs)](https://pixano.github.io/pixano-inference/)
 [![Python version](https://img.shields.io/pypi/pyversions/pixano-inference?color=important&logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-CeCILL--C-blue.svg)](LICENSE)
@@ -110,8 +110,8 @@ and the [numpy detector](examples/numpy_detector) a model with no ML framework a
 ## Development
 
 ```bash
-git clone https://github.com/pixano/pixano-inference.git
-cd pixano-inference
+git clone https://github.com/pixano/pixano.git
+cd pixano/packages/pixano-inference
 uv sync
 uv run pytest -m "not integration" tests/
 ```

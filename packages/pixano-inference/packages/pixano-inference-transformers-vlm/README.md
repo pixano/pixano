@@ -25,7 +25,7 @@ pip install pixano-inference[transformers-vlm]   # or: pip install pixano-infere
 From the repository (`uv` also installs the core from it):
 
 ```bash
-uv pip install "pixano-inference-transformers-vlm @ git+https://github.com/pixano/pixano-inference#subdirectory=packages/pixano-inference-transformers-vlm"
+uv pip install "pixano-inference-transformers-vlm @ git+https://github.com/pixano/pixano#subdirectory=packages/pixano-inference/packages/pixano-inference-transformers-vlm"
 # or, from a clone:  uv pip install ./packages/pixano-inference-transformers-vlm
 ```
 

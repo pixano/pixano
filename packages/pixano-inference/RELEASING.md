@@ -8,6 +8,10 @@
 
 # Releasing
 
+> This is how the repository `pixano/pixano-inference` releases. The code has moved to
+> `pixano/pixano`, whose workflows do not publish these distributions or their documentation yet
+> (PM-100).
+
 A release publishes nine distributions to PyPI and the versioned documentation, all from the
 `Publish` workflow, which runs when a GitHub release is published.
 

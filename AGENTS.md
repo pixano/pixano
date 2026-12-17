@@ -37,6 +37,11 @@ Backend modules are organized as follows:
 - `src/pixano/utils`: shared utilities.
 - `tests`: unit and e2e test modules.
 
+Two other components live under `packages/`, each with its own `pyproject.toml`, lockfile and tests:
+
+- `packages/pixano-worker`: the job runner, built on `pixano`.
+- `packages/pixano-inference`: the model server, its client and wire schemas, and its model plug-ins (`packages/pixano-inference/packages/`). It never imports `pixano`. `pixano` and `pixano-worker` import only its client and its schemas. Read its [`AGENTS.md`](./packages/pixano-inference/AGENTS.md) before you change it.
+
 ## Tech Stack
 
 The backend uses FastAPI for the server, LanceDB as the dataset engine, Python for implementation, and `uv` for dependency management and builds. The frontend uses SvelteKit, Svelte 5, TypeScript, and `pnpm`. UI libraries differ per app: `ui/apps/web` uses Tailwind CSS, bits-ui, Konva, Three.js with Threlte, Tiptap and lucide-svelte; the legacy `ui/apps/pixano` uses Tailwind CSS, bits-ui, Konva with svelte-konva, D3/Chart.js, ONNX Runtime Web, Tiptap and phosphor-svelte.
@@ -102,6 +107,12 @@ The worker package lives in `packages/pixano-worker/` with its own lockfile and 
 
 ```sh
 uv run --directory packages/pixano-worker pytest
+```
+
+So does the model server, in `packages/pixano-inference/`:
+
+```sh
+uv run --directory packages/pixano-inference pytest -m "not integration" tests/
 ```
 
 ### Tests that need a live PostgreSQL

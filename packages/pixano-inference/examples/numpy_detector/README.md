@@ -30,7 +30,7 @@ it takes to make a model available by name.
 ## Try it
 
 The package is self-contained (its own `pyproject.toml` and `uv.lock`), and its environment
-holds the Pixano Inference core plus the model, installed editable for live iteration:
+holds the Pixano Inference core plus the model, installed editable for live iteration. From `packages/pixano-inference/`:
 
 ```bash
 uv sync --project examples/numpy_detector
