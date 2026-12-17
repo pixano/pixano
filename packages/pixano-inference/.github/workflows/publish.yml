@@ -1,0 +1,213 @@
+# =================================
+# Copyright: CEA-LIST/DIASI/SIALV
+# Author : pixano@cea.fr
+# License: CECILL-C
+# =================================
+
+name: Publish
+
+on:
+  release:
+    types: [published]
+  # Re-publish a tag with the current workflow file, e.g. after bringing PyPI projects online.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.6.0)"
+        required: true
+
+permissions:
+  contents: write
+
+# Every distribution of this repository goes to PyPI. The torch helpers and the model packages
+# go first (they depend on the core by name only, resolved at install time), then the core, so
+# a run that fails midway never leaves a core on PyPI whose extras cannot resolve. The
+# deprecated pixano-inference-client alias goes last: it depends on the core it re-exports.
+# Each PyPI project needs a trusted publisher for this workflow (repository
+# pixano/pixano-inference, workflow publish.yml) --
+# unless the repository secret PYPI_API_TOKEN holds an account-scoped PyPI token, which the
+# jobs then use instead; that token can also create projects that do not exist yet.
+jobs:
+  check_version:
+    name: Release tag matches the package version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Compare the tag with src/pixano_inference/__version__.py
+        run: |
+          version=$(grep -oP '__version__\s*=\s*"\K[^"]+' src/pixano_inference/__version__.py)
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          if [ "${tag#v}" != "$version" ]; then
+            echo "release tag '$tag' does not match __version__ '$version'"
+            exit 1
+          fi
+
+  publish_packages:
+    name: Publish ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    needs: check_version
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - pixano-inference-torch
+          - pixano-inference-sam
+          - pixano-inference-clip
+          - pixano-inference-grounding-dino
+          - pixano-inference-transformers-vlm
+          - pixano-inference-vllm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install hatch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install hatch
+
+      - name: Build
+        working-directory: packages/${{ matrix.package }}
+        run: hatch build
+
+      # Each project needs its own trusted publisher on PyPI, and PyPI only lets a few pending
+      # ones exist at a time. Until every project has one, list the packages to hold back in the
+      # repository variable PYPI_SKIP_PACKAGES (space-separated names): they are still built, not
+      # uploaded. Publish one later by re-running just its job. Versioned on their own, unchanged
+      # packages are skipped, not failed.
+      - name: Publish
+        if: ${{ !contains(vars.PYPI_SKIP_PACKAGES, matrix.package) }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/${{ matrix.package }}/dist
+          skip-existing: true
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+  publish_core:
+    name: Publish pixano-inference
+    runs-on: ubuntu-latest
+    needs: publish_packages
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install hatch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install hatch
+
+      - name: Build
+        run: hatch build
+
+      # The tag check above guarantees a new core version; skip-existing keeps re-runs of the
+      # workflow idempotent once the core is up.
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+  publish_client:
+    name: Publish pixano-inference-client
+    runs-on: ubuntu-latest
+    needs: publish_core
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install hatch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install hatch
+
+      - name: Build
+        working-directory: packages/pixano-inference-client
+        run: hatch build
+
+      # The alias keeps its own version; a release of the core that does not change it
+      # skips the upload instead of failing on the existing files.
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/pixano-inference-client/dist
+          skip-existing: true
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+  deploy_docs:
+    name: Publish documentation website
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set VERSION environment variable
+        run: echo "VERSION=$(grep -oP '__version__\s*=\s*"\K[0-9a-zA-Z]+\.[0-9a-zA-Z]+\.[0-9a-zA-Z]+' src/pixano_inference/__version__.py)" >> $GITHUB_ENV
+
+      - name: Configure git credentials
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Create cache_id for key creation
+        run: echo "cache_id=$(date --utc '+%V')" >> $GITHUB_ENV
+
+      - name: Create cache key with cache_id
+        uses: actions/cache@v4
+        with:
+          key: mkdocs-material-${{ env.cache_id }}
+          path: .cache
+          restore-keys: |
+            mkdocs-material-
+
+      - name: Install dependencies
+        run: |
+          pip install ".[server,docs]"
+
+      - name: Publish documentation website
+        run: mike deploy --push --update-aliases ${{ env.VERSION }} stable
