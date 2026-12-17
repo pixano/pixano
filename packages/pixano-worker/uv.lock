@@ -1107,7 +1107,7 @@ requires-dist = [
     { name = "opencv-python", specifier = ">=4.7.0,<5.0.0" },
     { name = "pandas", specifier = ">=1.5.0,<3.0.0" },
     { name = "pillow", specifier = ">=12.3.0,<13.0.0" },
-    { name = "pixano-inference", specifier = ">=0.7.1,<0.8.0" },
+    { name = "pixano-inference", editable = "../pixano-inference" },
     { name = "polars", specifier = ">1.7.0,<2.0.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.1,<4.0.0" },
     { name = "pycocotools", specifier = ">=2.0.0,<3.0.0" },
@@ -1129,14 +1129,14 @@ test = [
     { name = "mediapy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "pytest-bdd", specifier = ">=9.0.1" },
     { name = "pytest-cov" },
     { name = "pytest-mock" },
 ]
 
 [[package]]
 name = "pixano-inference"
-version = "0.7.1"
-source = { registry = "https://pypi.org/simple" }
+source = { editable = "../pixano-inference" }
 dependencies = [
     { name = "httpx" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1144,9 +1144,54 @@ dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/99/8c/e6e68a7194096463141512fc27210b654c9a27775cb39610272d03d46ec3/pixano_inference-0.7.1.tar.gz", hash = "sha256:7ea9152ef3ca8d1316ac550ff5d6e96f1195cd25877ab68da3f09a31def94e05", size = 82217, upload-time = "2026-10-08T19:33:11.801Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4f/99/e73bef89c7e04e5c2b90af0a7ab96893332cb12c7f75fae2f0e01f44f19d/pixano_inference-0.7.1-py3-none-any.whl", hash = "sha256:664a9ea1b135d5e99cf1c128723c7cde80e14637e5fa04ea196124b3b7f9a063", size = 111424, upload-time = "2026-10-08T19:33:10.373Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.100.0" },
+    { name = "httpx" },
+    { name = "jinja2", marker = "extra == 'server'", specifier = ">=3.1.6" },
+    { name = "mike", marker = "extra == 'docs'", specifier = ">=2.1.0,<3.0.0" },
+    { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6.0,<2.0.0" },
+    { name = "mkdocs-gen-files", marker = "extra == 'docs'", specifier = ">=0.5.0" },
+    { name = "mkdocs-literate-nav", marker = "extra == 'docs'", specifier = ">=0.6.0" },
+    { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5.0,<10.0.0" },
+    { name = "mkdocs-redirects", marker = "extra == 'docs'", specifier = ">=1.2.1" },
+    { name = "mkdocstrings-python", marker = "extra == 'docs'", specifier = ">=1.7.0" },
+    { name = "numpy", specifier = ">=1.26.0,<3.0.0" },
+    { name = "pillow", marker = "extra == 'masks'", specifier = ">=9.0.0" },
+    { name = "pillow", marker = "extra == 'server'", specifier = ">=12.3.0" },
+    { name = "pixano-inference-clip", marker = "extra == 'clip'", editable = "../pixano-inference/packages/pixano-inference-clip" },
+    { name = "pixano-inference-grounding-dino", marker = "extra == 'grounding-dino'", editable = "../pixano-inference/packages/pixano-inference-grounding-dino" },
+    { name = "pixano-inference-sam", marker = "extra == 'sam'", editable = "../pixano-inference/packages/pixano-inference-sam" },
+    { name = "pixano-inference-torch", marker = "extra == 'torch'", editable = "../pixano-inference/packages/pixano-inference-torch" },
+    { name = "pixano-inference-transformers-vlm", marker = "extra == 'transformers-vlm'", editable = "../pixano-inference/packages/pixano-inference-transformers-vlm" },
+    { name = "pixano-inference-vllm", marker = "extra == 'vllm'", editable = "../pixano-inference/packages/pixano-inference-vllm" },
+    { name = "prometheus-client", marker = "extra == 'server'", specifier = ">=0.16.0" },
+    { name = "pycocotools", marker = "extra == 'masks'" },
+    { name = "pycocotools", marker = "extra == 'server'" },
+    { name = "pydantic", specifier = ">=2.0.0,<3.0.0" },
+    { name = "pydantic-settings", marker = "extra == 'server'", specifier = ">=2.14.2" },
+    { name = "pytest", marker = "extra == 'test'" },
+    { name = "pytest-asyncio", marker = "extra == 'test'" },
+    { name = "pytest-cov", marker = "extra == 'test'" },
+    { name = "pytest-httpx", marker = "extra == 'test'" },
+    { name = "pytest-mock", marker = "extra == 'test'" },
+    { name = "python-dotenv", marker = "extra == 'server'", specifier = ">=1.2.2,<2.0.0" },
+    { name = "python-multipart", marker = "extra == 'server'", specifier = ">=0.0.30" },
+    { name = "pyyaml", marker = "extra == 'server'", specifier = ">=6.0.0" },
+    { name = "ray", extras = ["serve"], marker = "extra == 'server'", specifier = ">=2.56.0,<3.0.0" },
+    { name = "requests", marker = "extra == 'server'", specifier = ">=2.33.0" },
+    { name = "responses", marker = "extra == 'test'" },
+    { name = "typer", marker = "extra == 'server'", specifier = ">=0.9.0" },
+    { name = "typing-extensions" },
+    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.31.0" },
+]
+provides-extras = ["clip", "docs", "grounding-dino", "masks", "sam", "server", "test", "torch", "transformers-vlm", "vllm"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pixano-inference", extras = ["server", "test", "docs"] },
+    { name = "pixano-numpy-detector", editable = "../pixano-inference/examples/numpy_detector" },
 ]
 
 [[package]]

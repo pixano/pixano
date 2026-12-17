@@ -7,8 +7,8 @@
 # Overlay: an inference built and run on this machine.
 #
 # For local mode only. In the lab and in the cloud, pixano-inference is a separate
-# deployment with its own GPU capacity: drop this overlay and simply point
-# PIXANO_INFERENCE_URL at it.
+# deployment with its own GPU capacity (packages/pixano-inference/docker-compose.yml starts one):
+# drop this overlay and simply point PIXANO_INFERENCE_URL at it.
 #
 #   docker compose -f docker-compose.yml -f docker-compose.inference.yml up
 #
@@ -17,10 +17,10 @@
 # without a GPU, fast enough for a demonstration. For real capacity, switch the build args to
 # GPU (see below) and mount your own model list in place of docker/inference/models.cpu.py.
 #
-# The image is the one pixano-inference's own Dockerfile produces, from an UNMODIFIED
-# checkout of it (PIXANO_INFERENCE_REPO) at v0.7.1, the release Pixano's client requires. Its
-# build args choose the plugins: MODEL_PACKAGES installs the SAM 2.1 and CLIP packages of
-# that tree, EXTRA_PACKAGES its YOLO example. Nothing of ours is added to the image.
+# The image is the one pixano-inference's own Dockerfile produces, from its source in this
+# repository, packages/pixano-inference. Its build args choose the plugins: MODEL_PACKAGES installs
+# the SAM 2.1 and CLIP packages of that tree, EXTRA_PACKAGES its YOLO example. Nothing else is
+# added to the image.
 #
 # The build fetches sam-2 from GitHub, and the first start fetches the SAM weights from
 # huggingface.co into the weights volume (HF_HOME, /data/hf): both need the network once.
@@ -35,7 +35,7 @@
 services:
   pixano-inference:
     build:
-      context: ${PIXANO_INFERENCE_REPO:-../pixano-inference}
+      context: ./packages/pixano-inference
       dockerfile: Dockerfile
       args:
         # CPU variant: torch CPU. GPU variant: remove this line (the Dockerfile's default is a

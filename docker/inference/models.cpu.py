@@ -7,9 +7,9 @@
 """Models served by the local-mode inference: an embedding model, a detector, a segmenter and a tracker, on CPU.
 
 Mounted into the `pixano-inference` container by `docker-compose.inference.yml`, and passed to a
-server started by hand (docs/running-by-hand.md). It lives in this repository, not in
-pixano-inference, because it describes what *this* stack needs to be demonstrable on a machine
-with no GPU — a deployment's own choice of models is its own file.
+server started by hand (docs/running-by-hand.md). It lives here, not in
+packages/pixano-inference, because it describes what *this* stack needs to be demonstrable on a
+machine with no GPU — a deployment's own choice of models is its own file.
 
 MobileCLIP2-S2 is small enough to run on CPU at a usable pace, about three images per second.
 Its weights are fetched once on first load and cached in the inference's persistent volume.
