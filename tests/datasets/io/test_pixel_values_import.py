@@ -1,0 +1,427 @@
+# =====================================
+# Copyright: CEA-LIST/DIASI/SIALV/LVA
+# Author : pixano@cea.fr
+# License: CECILL-C
+# =====================================
+
+"""An import takes the pixel values of a view from its spec (IO-144), refuses unknown keys (IO-133),
+and an import that adds to a dataset declares them as the dataset does, or not at all (IO-126)."""
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+from lancedb.pydantic import Vector
+
+from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.dataset_schema import _serialize_table_schema
+from pixano.datasets.io import ImportSpec, SourceRef, SpecValidationError, analyze, export_dataset, import_dataset
+from pixano.datasets.io.errors import InvalidPixelValuesError
+from pixano.datasets.io.formats.coco import CocoImporter
+from pixano.datasets.io.formats.lerobot import LeRobotImporter
+from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
+from pixano.datasets.io.spec import SchemaSpec, resolve_dataset_info
+from pixano.datasets.workspaces import WorkspaceType
+from pixano.schemas import Image, Record, SequenceFrame, Video
+from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
+from tests.datasets.io._toy_importer import ToyImporter
+from tests.datasets.io.formats.test_lerobot_importer import make_v3_dataset
+
+
+DEPTH_IMAGES = Path(__file__).parents[2] / "assets" / "depth_images"
+COCO_SOURCE = Path(__file__).parents[2] / "assets" / "coco_dataset"
+
+DEPTH = {
+    "modality": "depth",
+    "dtype": "uint16",
+    "unit": "m",
+    "scale": 0.001,
+    "valid_range": [200, 10000],
+    "invalid_values": [0, 65535],
+    "default_display_range": [500, 5000],
+}
+
+
+def _compile(schema: dict, workspace: WorkspaceType = WorkspaceType.IMAGE) -> DatasetInfo:
+    return SchemaSpec.model_validate(schema).compile(workspace)
+
+
+class TestImportSpecReadsPixelValues:
+    def test_views_of_images_and_frames(self):
+        info = _compile(
+            {
+                "views": {
+                    "rgb": {"kind": "image"},
+                    "depth": {"kind": "image", "pixel_values": DEPTH},
+                    "thermal": {
+                        "kind": "sequence_frames",
+                        "pixel_values": {"modality": "thermal", "dtype": "float32"},
+                    },
+                }
+            },
+            WorkspaceType.VIDEO,
+        )
+
+        assert set(info.pixel_values) == {"depth", "thermal"}
+        assert info.pixel_values["depth"].to_declaration() == DEPTH
+        assert info.views["thermal"] is SequenceFrame
+
+    def test_written_back_as_they_were_declared(self):
+        info = _compile({"views": {"rgb": "image", "depth": {"kind": "image", "pixel_values": DEPTH}}})
+
+        schema = SchemaSpec.from_dataset_info(info).model_dump(exclude_defaults=True, exclude_none=True)
+
+        assert schema["views"] == {"rgb": {"kind": "image"}, "depth": {"kind": "image", "pixel_values": DEPTH}}
+        assert SchemaSpec.model_validate(schema).compile(WorkspaceType.IMAGE).pixel_values == info.pixel_values
+
+    @pytest.mark.parametrize("kind", ["video", "text", "point_cloud"])
+    def test_refused_on_a_view_that_holds_neither_images_nor_frames(self, kind: str):
+        with pytest.raises(InvalidPixelValuesError, match="neither images nor frames"):
+            _compile({"views": {"v": {"kind": kind, "pixel_values": DEPTH}}})
+
+    def test_refused_when_data_62_does_not_allow_them(self):
+        with pytest.raises(InvalidPixelValuesError, match=r"View 'depth'.*dtype.*uint12"):
+            _compile({"views": {"depth": {"kind": "image", "pixel_values": {**DEPTH, "dtype": "uint12"}}}})
+        with pytest.raises(InvalidPixelValuesError, match="colormap"):
+            _compile({"views": {"depth": {"kind": "image", "pixel_values": {**DEPTH, "colormap": "viridis"}}}})
+
+    def test_from_schema_manifest(self):
+        manifest = {
+            "record": _serialize_table_schema(Record),
+            "views": {"depth": {**_serialize_table_schema(Image), "pixel_values": DEPTH}},
+        }
+        info = resolve_dataset_info(ImportSpec.model_validate({"schema_manifest": manifest}))
+        assert info.pixel_values["depth"].to_declaration() == DEPTH
+
+        manifest["views"]["depth"]["pixel_values"] = {"modality": "depth"}
+        with pytest.raises(InvalidPixelValuesError, match="dtype"):
+            resolve_dataset_info(ImportSpec.model_validate({"schema_manifest": manifest}))
+
+        manifest["views"] = {"clip": {**_serialize_table_schema(Video), "pixel_values": DEPTH}}
+        with pytest.raises(InvalidPixelValuesError, match="neither images nor frames"):
+            resolve_dataset_info(ImportSpec.model_validate({"schema_manifest": manifest}))
+
+
+class TestUnknownSchemaKeys:
+    """IO-133: inside `schema`, only `kind`, `attrs` and a view's `pixel_values`."""
+
+    @pytest.mark.parametrize(
+        "schema,where",
+        [
+            ({"views": {"image": {"kind": "image", "atrs": {"a": "str"}}}}, "View 'image'"),
+            ({"record": {"attrs": {}, "pixel_values": DEPTH}}, "record"),
+            ({"entity": {"attr": {"category": "str"}}}, "entity"),
+            ({"entity_dynamic_state": {"attrs": {}, "kind": "x", "extra": 1}}, "entity_dynamic_state"),
+            ({"annotations": {"bbox": {"attrs": {}, "pixel_values": DEPTH}}}, "Annotation slot 'bbox'"),
+        ],
+    )
+    def test_refused(self, schema: dict, where: str):
+        with pytest.raises(SpecValidationError, match=rf"{where}: unknown key"):
+            _compile(schema)
+
+    def test_refused_in_the_record_that_lerobot_rebuilds(self, tmp_path: Path):
+        spec = ImportSpec.model_validate({"format": "lerobot", "schema": {"record": {"atrs": {"operator": "str"}}}})
+
+        plan = analyze(make_v3_dataset(tmp_path / "ds"), spec, importer=LeRobotImporter())
+
+        assert "record: unknown key(s) atrs" in plan.report.findings["invalid_schema"].suggestion
+        assert plan.report.findings["invalid_schema"].count == 1
+
+    def test_an_analysis_that_does_not_read_the_schema_still_reports_them(self):
+        """COCO's analyze does not read the schema: analyze resolves it, and reports what fails."""
+        spec = ImportSpec.model_validate(
+            {"format": "coco", "schema": {"views": {"image": {"kind": "image", "atrs": {}}}, "annotations": ["bbox"]}}
+        )
+
+        plan = analyze(COCO_SOURCE, spec, importer=CocoImporter())
+
+        assert not plan.report.is_valid
+        assert "View 'image': unknown key(s) atrs" in plan.report.findings["invalid_schema"].suggestion
+
+    def test_refused_in_a_folder_of_media_whose_views_are_found_by_layout(self, tmp_path: Path):
+        spec = ImportSpec.model_validate({"format": "pixano_jsonl", "schema": {"record": {"atrs": {"a": "str"}}}})
+
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), spec)
+
+        assert "record: unknown key(s) atrs" in plan.report.findings["invalid_schema"].suggestion
+
+    def test_a_spec_that_declares_no_schema_may_not_resolve(self, tmp_path: Path):
+        """An `--info-py` import declares no schema, and takes its own: analyze does not refuse it."""
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), ImportSpec.model_validate({"format": "pixano_jsonl"}))
+        assert plan.report.is_valid
+
+    def test_known_keys_still_read(self):
+        info = _compile(
+            {
+                "views": {"image": {"kind": "image", "attrs": {"reviewed": "bool"}}},
+                "record": {"attrs": {"license": "str"}},
+                "entity": {"attrs": {"category": "str"}},
+                "annotations": {"bbox": {"attrs": {"quality": "float"}}},
+            }
+        )
+        assert "reviewed" in info.views["image"].model_fields and "quality" in info.bbox.model_fields
+
+
+def _seed_depth_folder(directory: Path) -> Path:
+    directory.mkdir(parents=True)
+    for image in sorted(DEPTH_IMAGES.glob("*.png")):
+        shutil.copy(image, directory / image.name)
+    return directory
+
+
+def _depth_spec(name: str = "depth", pixel_values: dict | None = DEPTH, **payload) -> ImportSpec:
+    view: dict = {"kind": "image"}
+    if pixel_values is not None:
+        view["pixel_values"] = pixel_values
+    return ImportSpec.model_validate(
+        {
+            "format": "pixano_jsonl",
+            "dataset": {"name": name, "workspace": "image"},
+            "schema": {"views": {"depth": view}},
+            **payload,
+        }
+    )
+
+
+class TestAnalyze:
+    def test_the_plan_shows_them_with_the_schema(self, tmp_path: Path):
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec())
+
+        assert plan.report.is_valid
+        assert plan.inferred_schema["views"]["depth"]["pixel_values"] == {"offset": 0.0, **DEPTH}
+
+    def test_a_view_that_declares_none_shows_null(self, tmp_path: Path):
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec(pixel_values=None))
+        assert plan.inferred_schema["views"]["depth"]["pixel_values"] is None
+
+    def test_invalid_pixel_values_are_an_error_finding_of_a_folder_of_media(self, tmp_path: Path):
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec(pixel_values={**DEPTH, "scale": 0}))
+
+        assert not plan.report.is_valid
+        finding = plan.report.findings["invalid_pixel_values"]
+        assert finding.count == 1 and "scale" in finding.suggestion
+        assert "invalid_spec" not in plan.report.findings
+
+    def test_invalid_pixel_values_are_an_error_finding_of_a_metadata_source(self, tmp_path: Path):
+        source = tmp_path / "jsonl"
+        (source / "train").mkdir(parents=True)
+        shutil.copy(IMAGE_JPG_ASSET_URL, source / "train" / "a.jpg")
+        (source / "train" / "metadata.jsonl").write_text(json.dumps({"views": {"image": "a.jpg"}}) + "\n")
+        spec = ImportSpec.model_validate(
+            {
+                "format": "pixano_jsonl",
+                "dataset": {"name": "jsonl", "workspace": "image"},
+                "schema": {"views": {"image": {"kind": "image", "pixel_values": {"modality": "depth"}}}},
+            }
+        )
+
+        plan = analyze(source, spec)
+
+        assert not plan.report.is_valid
+        assert "dtype" in plan.report.findings["invalid_pixel_values"].suggestion
+
+    def test_invalid_pixel_values_are_an_error_finding_of_coco(self):
+        spec = ImportSpec.model_validate(
+            {
+                "format": "coco",
+                "schema": {
+                    "views": {"image": {"kind": "image", "pixel_values": {**DEPTH, "dtype": "uint12"}}},
+                    "annotations": ["bbox", "mask"],
+                },
+            }
+        )
+
+        plan = analyze(COCO_SOURCE, spec, importer=CocoImporter())
+
+        assert not plan.report.is_valid
+        assert "uint12" in plan.report.findings["invalid_pixel_values"].suggestion
+
+    def test_an_integer_too_large_is_an_error_finding_not_a_crash(self, tmp_path: Path):
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec(pixel_values={**DEPTH, "scale": 10**400}))
+        assert "finite number" in plan.report.findings["invalid_pixel_values"].suggestion
+
+    def test_invalid_pixel_values_are_an_error_finding_of_lerobot(self, tmp_path: Path):
+        spec = ImportSpec.model_validate(
+            {"format": "lerobot", "schema": {"views": {"top": {"pixel_values": {**DEPTH, "dtype": "bool"}}}}}
+        )
+
+        plan = analyze(make_v3_dataset(tmp_path / "ds"), spec, importer=LeRobotImporter())
+
+        assert plan.report.findings["invalid_pixel_values"].count == 1
+        assert "invalid_schema" not in plan.report.findings
+
+    def test_lerobot_keeps_them_beside_its_state_vectors(self, tmp_path: Path):
+        spec = ImportSpec.model_validate({"format": "lerobot", "schema": {"views": {"top": {"pixel_values": DEPTH}}}})
+
+        info = LeRobotImporter().resolve_info(spec, SourceRef.from_string(str(make_v3_dataset(tmp_path / "ds"))))
+
+        assert info.timeseries is not None
+        assert info.pixel_values["top"].to_declaration() == DEPTH
+
+
+def _toy_spec(mode: str = "create", pixel_values: dict | None = None, schema_views: dict | None = None) -> ImportSpec:
+    payload: dict = {
+        "dataset": {"name": "toy_ds", "workspace": "image"},
+        "format": "toy",
+        "mode": mode,
+        "ids": {"namespace": "toy"},
+    }
+    if pixel_values is not None:
+        schema_views = {"image": {"kind": "image", "pixel_values": pixel_values}}
+    if schema_views is not None:
+        payload["schema"] = {"views": schema_views}
+    return ImportSpec.model_validate(payload)
+
+
+def _toy_import(data_dir: Path, spec: ImportSpec, **kwargs):
+    return import_dataset("unused-source", data_dir, spec, importer=ToyImporter(num_records=3), **kwargs)
+
+
+class TestAddMode:
+    def test_an_import_that_declares_none_takes_the_datasets(self, tmp_path: Path):
+        created = _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
+
+        _toy_import(tmp_path, _toy_spec(mode="add"))
+
+        info = json.loads((created.dataset_path / "info.json").read_text())
+        assert info["views"]["image"]["pixel_values"] == {"offset": 0.0, **DEPTH}
+
+    def test_the_same_declaration_written_otherwise_is_accepted(self, tmp_path: Path):
+        _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
+        same = {**DEPTH, "offset": 0, "invalid_values": [65535, 0]}
+
+        plan = analyze("unused-source", _toy_spec("add", same), importer=ToyImporter(num_records=3), data_dir=tmp_path)
+
+        assert plan.report.is_valid
+        _toy_import(tmp_path, _toy_spec("add", same))
+
+    def test_another_declaration_is_an_error_finding(self, tmp_path: Path):
+        _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
+        other = _toy_spec("add", {**DEPTH, "unit": "mm"})
+
+        plan = analyze("unused-source", other, importer=ToyImporter(num_records=3), data_dir=tmp_path)
+
+        finding = plan.report.findings["pixel_values_mismatch"]
+        assert finding.count == 1
+        assert finding.samples[0].json_pointer == "/schema/views/image/pixel_values"
+        with pytest.raises(SpecValidationError, match="Analysis found 1 error"):
+            _toy_import(tmp_path, other)
+
+    def test_each_view_declared_otherwise_is_a_finding(self, tmp_path: Path):
+        both = {"image": {"kind": "image", "pixel_values": DEPTH}, "depth": {"kind": "image", "pixel_values": DEPTH}}
+        _toy_import(tmp_path, _toy_spec(schema_views=both))
+        other = {name: {**view, "pixel_values": {**DEPTH, "unit": "mm"}} for name, view in both.items()}
+
+        plan = analyze(
+            "unused-source",
+            _toy_spec("add", schema_views=other),
+            importer=ToyImporter(num_records=3),
+            data_dir=tmp_path,
+        )
+
+        finding = plan.report.findings["pixel_values_mismatch"]
+        assert finding.count == 2
+        assert {sample.json_pointer for sample in finding.samples} == {
+            "/schema/views/image/pixel_values",
+            "/schema/views/depth/pixel_values",
+        }
+
+    def test_the_finding_points_at_schema_manifest_when_the_import_declares_them_there(self, tmp_path: Path):
+        _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
+        manifest = {
+            "record": _serialize_table_schema(Record),
+            "views": {"image": {**_serialize_table_schema(Image), "pixel_values": {**DEPTH, "unit": "mm"}}},
+        }
+        spec = ImportSpec.model_validate(
+            {
+                "dataset": {"name": "toy_ds", "workspace": "image"},
+                "format": "toy",
+                "mode": "add",
+                "schema_manifest": manifest,
+            }
+        )
+
+        plan = analyze("unused-source", spec, importer=ToyImporter(num_records=3), data_dir=tmp_path)
+
+        sample = plan.report.findings["pixel_values_mismatch"].samples[0]
+        assert sample.json_pointer == "/schema_manifest/views/image/pixel_values"
+
+    def test_no_pixel_values_for_a_view_that_declares_none(self, tmp_path: Path):
+        _toy_import(tmp_path, _toy_spec())
+
+        plan = analyze(
+            "unused-source", _toy_spec("add", DEPTH), importer=ToyImporter(num_records=3), data_dir=tmp_path
+        )
+
+        assert "pixel_values_mismatch" in plan.report.findings
+
+    def test_the_import_refuses_a_plan_analyzed_without_the_dataset(self, tmp_path: Path):
+        created = _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
+        before = (created.dataset_path / "info.json").read_text()
+        other = _toy_spec("add", {**DEPTH, "unit": "mm"})
+        plan = analyze("unused-source", other, importer=ToyImporter(num_records=3))
+        assert plan.report.is_valid
+
+        with pytest.raises(SpecValidationError, match="declares the pixel values of 'image' otherwise"):
+            _toy_import(tmp_path, other, plan=plan)
+
+        assert (created.dataset_path / "info.json").read_text() == before
+        assert not list((created.dataset_path / "imports").glob("*.manifest.json"))
+
+    def test_an_overwrite_makes_the_dataset_again_and_may_declare_others(self, tmp_path: Path):
+        created = _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
+        other = _toy_spec("overwrite", {**DEPTH, "unit": "mm"})
+
+        plan = analyze("unused-source", other, importer=ToyImporter(num_records=3), data_dir=tmp_path)
+        assert plan.report.is_valid
+
+        _toy_import(tmp_path, other)
+        written = json.loads((created.dataset_path / "info.json").read_text())
+        assert written["views"]["image"]["pixel_values"]["unit"] == "mm"
+
+
+class TestExport:
+    def test_dataset_yaml_declares_them_and_the_round_trip_keeps_them(self, tmp_path: Path):
+        """IO-40: import, export, import again gives the same ids and the same pixel values."""
+        spec = _depth_spec(ids={"namespace": "depth"})
+        first = import_dataset(_seed_depth_folder(tmp_path / "raw"), tmp_path / "data1", spec)
+        exported = export_dataset(Dataset(first.dataset_path), tmp_path / "exported")
+
+        declared = yaml.safe_load((exported / "dataset.yaml").read_text())
+        assert declared["schema"]["views"]["depth"]["pixel_values"] == DEPTH
+
+        second = import_dataset(
+            exported,
+            tmp_path / "data2",
+            ImportSpec.from_yaml(exported / "dataset.yaml"),
+            importer=PixanoJsonlImporter(),
+        )
+        first_dataset, second_dataset = Dataset(first.dataset_path), Dataset(second.dataset_path)
+        assert second_dataset.info.pixel_values == first_dataset.info.pixel_values
+        assert sorted(row.id for row in second_dataset.get_data("images")) == sorted(
+            row.id for row in first_dataset.get_data("images")
+        )
+
+    def test_schema_manifest_declares_them_when_the_shorthand_cannot(self, tmp_path: Path):
+        # A vector is outside the shorthand: the exporter writes schema_manifest.
+        exotic_record = type(
+            "ExoticRecord", (Record,), {"__annotations__": {"embedding": Vector(4)}, "embedding": [0.0] * 4}
+        )
+        info = DatasetInfo(
+            id="exotic",
+            name="exotic",
+            workspace=WorkspaceType.IMAGE,
+            record=exotic_record,
+            views={"depth": Image},
+            pixel_values={"depth": DEPTH},
+        )
+        dataset = Dataset.create(tmp_path / "library" / "exotic", info)
+
+        exported = export_dataset(dataset, tmp_path / "exported")
+
+        declared = yaml.safe_load((exported / "dataset.yaml").read_text())
+        assert "schema" not in declared
+        assert declared["schema_manifest"]["views"]["depth"]["pixel_values"] == DEPTH
+        assert resolve_dataset_info(ImportSpec.from_yaml(exported / "dataset.yaml")).pixel_values == info.pixel_values

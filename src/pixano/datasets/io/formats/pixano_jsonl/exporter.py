@@ -141,7 +141,11 @@ class PixanoJsonlExporter:
                 if slot_name == "records":
                     manifest["record"] = _serialize_table_schema(schema_cls)
             for logical_name, view_cls in dataset.info.views.items():
-                manifest["views"][logical_name] = _serialize_table_schema(view_cls)
+                view_manifest = _serialize_table_schema(view_cls)
+                if logical_name in dataset.info.pixel_values:
+                    # An import of the export declares them again (IO-40, IO-144).
+                    view_manifest["pixel_values"] = dataset.info.pixel_values[logical_name].to_declaration()
+                manifest["views"][logical_name] = view_manifest
             spec_payload["schema_manifest"] = manifest
         (destination / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False), encoding="utf-8")
 

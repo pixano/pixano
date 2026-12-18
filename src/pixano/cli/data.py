@@ -70,14 +70,35 @@ def _attr_summary(descriptor: dict) -> str:
     )
 
 
+def _pixel_values_summary(pixel_values: dict) -> str:
+    """One-line summary of the pixel values that a view declares (IO-144)."""
+    parts = [f"{pixel_values.get('modality')} {pixel_values.get('dtype')}"]
+    if pixel_values.get("unit"):
+        parts.append(f"unit {pixel_values['unit']}")
+    scale, offset = pixel_values.get("scale", 1), pixel_values.get("offset", 0)
+    if scale != 1 or offset != 0:
+        parts.append(f"value = number × {scale} + {offset}")
+    if pixel_values.get("valid_range"):
+        low, high = pixel_values["valid_range"]
+        parts.append(f"valid {low} to {high}")
+    if pixel_values.get("invalid_values"):
+        parts.append(f"invalid {', '.join(str(value) for value in pixel_values['invalid_values'])}")
+    if pixel_values.get("default_display_range"):
+        low, high = pixel_values["default_display_range"]
+        parts.append(f"shown on {low} to {high}")
+    return "; ".join(parts)
+
+
 def _render_inferred_schema(schema: Optional[dict]) -> None:
-    """Render the plan's resolved schema: views, custom attrs, annotation slots."""
+    """Render the plan's resolved schema: views with their pixel values, custom attrs, annotation slots."""
     if not schema:
         return
     typer.echo(f"Schema (workspace: {schema.get('workspace', 'undefined')}):")
     for view_name, descriptor in (schema.get("views") or {}).items():
         attrs = _attr_summary(descriptor)
-        typer.echo(f"- View '{view_name}': {descriptor.get('base', '?')}{f' ({attrs})' if attrs else ''}")
+        pixel_values = descriptor.get("pixel_values")
+        declared = f" — pixel values: {_pixel_values_summary(pixel_values)}" if pixel_values else ""
+        typer.echo(f"- View '{view_name}': {descriptor.get('base', '?')}{f' ({attrs})' if attrs else ''}{declared}")
     for slot in ("record", "entity", "entity_dynamic_state"):
         descriptor = schema.get(slot)
         if descriptor and descriptor.get("fields"):
@@ -325,7 +346,7 @@ def import_command(
         info = load_info(info_py)
 
     try:
-        plan = analyze(resolved_source, spec, importer=importer)
+        plan = analyze(resolved_source, spec, importer=importer, data_dir=data_dir)
     except PixanoDataError as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None

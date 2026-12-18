@@ -12,11 +12,11 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 import PIL.Image
 from lancedb.pydantic import LanceModel
-from pydantic import BaseModel, Field, ValidationError, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_serializer, field_validator, model_validator
 from typing_extensions import Self
 
 # ---------------------------------------------------------------------------
@@ -26,6 +26,7 @@ from pixano.datasets.dataset_schema import (
     _deserialize_table_schema,
     _serialize_table_schema,
 )
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features.utils.image import get_image_thumbnail, image_to_base64
 from pixano.schemas import (
@@ -49,6 +50,8 @@ from pixano.schemas import (
     View,
     canonical_table_name_for_schema,
     canonical_table_name_for_slot,
+    is_image,
+    is_sequence_frame,
     is_supported_view_schema,
     supported_dataset_info_slots,
     validate_canonical_table_map,
@@ -123,6 +126,9 @@ class DatasetInfo(BaseModel):
         statistics: The statistics the dataset holds the values of, with the job that computed
             them last (backend-processing §22).
         views: Mapping of logical view names to view schema classes.
+        pixel_values: The pixel values that a logical view of images or frames declares, by the
+            view's logical name (DATA-62). `info.json` keeps them with their view, as
+            `views.<name>.pixel_values`.
     """
 
     id: str = ""
@@ -153,7 +159,11 @@ class DatasetInfo(BaseModel):
     entity_statistics: type[EntityStatistics] | None = None
     statistics: list[ComputedStatistic] = Field(default_factory=list)
     views: dict[str, type[View]] = Field(default_factory=dict)
+    pixel_values: dict[str, PixelValueSpec] = Field(default_factory=dict)
     tables: dict[str, type[LanceModel]] = Field(default_factory=dict, exclude=True)
+    # The pixel values in info.json that this release cannot read, as they are written there:
+    # `to_json` writes them back, so that no rewrite of the file changes them (DATA-62).
+    _unread_pixel_values: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -231,6 +241,15 @@ class DatasetInfo(BaseModel):
                 )
             derived_tables[table_name] = schema_cls
 
+        for logical_name in self.pixel_values:
+            view_cls = self.views.get(logical_name)
+            if view_cls is None:
+                raise ValueError(f"Pixel values are declared for '{logical_name}', which is no view of the dataset.")
+            if not (is_image(view_cls) or is_sequence_frame(view_cls)):
+                raise ValueError(
+                    f"View '{logical_name}' declares pixel values, but it holds neither images nor frames (DATA-62)."
+                )
+
         if derived_tables:
             if "records" not in derived_tables:
                 raise ValueError("A record schema is required when defining dataset tables.")
@@ -268,15 +287,16 @@ class DatasetInfo(BaseModel):
     # Serialization
     # ------------------------------------------------------------------
 
-    _SCHEMA_FIELDS: set[str] = {"tables", "views", *_DATASET_INFO_SLOT_TYPES.keys()}
+    _SCHEMA_FIELDS: set[str] = {"tables", "views", "pixel_values", *_DATASET_INFO_SLOT_TYPES.keys()}
 
     def json_info_dump(self) -> dict:
         """Return a JSON-serializable dict of the dataset metadata, as an export carries it.
 
         This excludes all schema-type fields (``tables``, ``views``, and schema
         slot fields like ``record``, ``entity``, etc.) that contain Python class
-        objects which cannot be serialized to JSON, and the statistics the dataset
-        computed: no export carries them (backend-processing §22.3).
+        objects which cannot be serialized to JSON, the ``pixel_values`` that belong
+        to the views, and the statistics the dataset computed: no export carries them
+        (backend-processing §22.3).
         """
         return self.model_dump(exclude={*self._SCHEMA_FIELDS, "statistics"})
 
@@ -305,13 +325,19 @@ class DatasetInfo(BaseModel):
             json_fp: The path to the file where the DatasetInfo object
                 will be written.
         """
-        model_dumped = self.model_dump(exclude={"tables", *supported_dataset_info_slots(), "views"})
+        model_dumped = self.model_dump(exclude={"tables", *supported_dataset_info_slots(), "views", "pixel_values"})
         for slot_name in supported_dataset_info_slots():
             schema_cls = getattr(self, slot_name)
             model_dumped[slot_name] = _serialize_table_schema(schema_cls) if schema_cls is not None else None
-        model_dumped["views"] = {
-            logical_name: _serialize_table_schema(schema_cls) for logical_name, schema_cls in self.views.items()
-        }
+        model_dumped["views"] = {}
+        for logical_name, schema_cls in self.views.items():
+            view_payload = _serialize_table_schema(schema_cls)
+            # Kept with the view, on every write of the file (DATA-62).
+            if logical_name in self.pixel_values:
+                view_payload["pixel_values"] = self.pixel_values[logical_name].to_json()
+            elif logical_name in self._unread_pixel_values:
+                view_payload["pixel_values"] = self._unread_pixel_values[logical_name]
+            model_dumped["views"][logical_name] = view_payload
 
         # A unique temporary name per writer: sharing one `.tmp` would just move
         # the race one file along. Same directory, so the rename stays within a
@@ -355,15 +381,38 @@ class DatasetInfo(BaseModel):
                 info_json[slot_name] = _deserialize_table_schema(schema_payload)
         views_json = info_json.get("views", {})
         deserialized_views: dict[str, type[LanceModel]] = {}
+        pixel_values: dict[str, PixelValueSpec] = {}
+        unread_pixel_values: dict[str, Any] = {}
         for logical_name, schema_payload in views_json.items():
             try:
-                deserialized_views[logical_name] = _deserialize_table_schema(schema_payload)
+                view_payload = dict(schema_payload)
+                declared = view_payload.pop("pixel_values", None)
+                deserialized_views[logical_name] = _deserialize_table_schema(view_payload)
             except Exception as e:
                 # Drop views whose schema cannot be deserialized (e.g. it references a base schema
                 # not registered in this build) so the rest of the dataset stays usable instead of
                 # making every endpoint that loads this dataset fail.
                 logger.warning("Dropping view '%s' from %s with unsupported schema: %s", logical_name, json_fp, e)
+                continue
+            if declared is None:
+                continue
+            view_cls = deserialized_views[logical_name]
+            try:
+                if not (is_image(view_cls) or is_sequence_frame(view_cls)):
+                    raise ValueError("the view holds neither images nor frames")
+                pixel_values[logical_name] = PixelValueSpec.model_validate(declared)
+            except (ValidationError, ValueError) as e:
+                # As for a view that no longer reads, the rest of the dataset stays usable: the view
+                # reads as declaring none, and info.json keeps them as they are.
+                logger.warning(
+                    "Leaving out the pixel values of view '%s' from %s, which do not read: %s",
+                    logical_name,
+                    json_fp,
+                    e,
+                )
+                unread_pixel_values[logical_name] = declared
         info_json["views"] = deserialized_views
+        info_json["pixel_values"] = pixel_values
 
         # Drop the computed statistics that no longer read — composed under a rule changed since —
         # rather than every endpoint that loads the dataset failing: their columns keep their
@@ -381,6 +430,7 @@ class DatasetInfo(BaseModel):
         info_json["statistics"] = readable_statistics
 
         info = DatasetInfo.model_validate(info_json)
+        info._unread_pixel_values = unread_pixel_values
         return info
 
     # ------------------------------------------------------------------

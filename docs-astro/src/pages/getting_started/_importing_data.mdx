@@ -371,6 +371,28 @@ schema:
     thermal: { kind: image }
 ```
 
+A view of images or frames whose pixels are measures (a depth, a temperature, a `.npy` array) can say what its numbers are, with `pixel_values`:
+
+```yaml
+schema:
+  views:
+    rgb: { kind: image }
+    depth:
+      kind: image
+      pixel_values:
+        modality: depth # what the numbers measure
+        dtype: uint16 # their type in the files
+        unit: m
+        scale: 0.001 # the value is number × scale + offset
+        valid_range: [200, 10000]
+        invalid_values: [0, 65535]
+        default_display_range: [500, 5000]
+```
+
+`modality` and `dtype` are required. `dtype` is numpy's name of an integer or floating-point type of 8 to 64 bits. The ranges and the invalid values are numbers as the files hold them, before the conversion: here, 1500 reads as 1.5 m. The import that creates the dataset gives them; an `add` import declares the same, or nothing.
+
+Inside `schema`, a view, an annotation, `record`, `entity` and `entity_dynamic_state` take only `kind` and `attrs`, and a view also `pixel_values`: any other key is refused, so a typo does not pass unnoticed.
+
 Everything in the yaml can also be given as CLI flags (`--name`, `--workspace`, `--media`, …) — flags win over the file.
 
 ### Media storage: embed or URI

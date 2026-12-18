@@ -24,7 +24,13 @@ from pydantic import ValidationError
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.schemas import canonical_table_name_for_schema, canonical_table_name_for_slot
 
-from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
+from ...errors import (
+    InvalidPixelValuesError,
+    MediaResolutionError,
+    MetadataError,
+    PixanoDataError,
+    SpecValidationError,
+)
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
 from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_image, probe_video
@@ -230,7 +236,8 @@ class PixanoJsonlImporter(DatasetImporter):
             try:
                 declared = view_kinds_of(resolve_dataset_info(spec))
             except SpecValidationError as error:
-                plan.report.add("invalid_spec", Provenance(file=source.location()), suggestion=str(error))
+                code = "invalid_pixel_values" if isinstance(error, InvalidPixelValuesError) else "invalid_spec"
+                plan.report.add(code, Provenance(file=source.location()), suggestion=str(error))
                 return plan
             layout = discover_layout(source.path, declared, plan.report, folder_frames=folder_frames)
             extracts_frames = "sequence_frames" in declared.values() and not folder_frames

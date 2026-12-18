@@ -71,6 +71,7 @@ class TestDatasetInfo:
             "entity_statistics",
             "statistics",
             "views",
+            "pixel_values",
             "tables",
         }
 

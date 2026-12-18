@@ -93,6 +93,35 @@ class TestImportCommand:
         assert again.exit_code == 1
         assert "already exists" in again.output
 
+    def test_add_compares_the_pixel_values_with_the_datasets(self, tmp_path: Path):
+        """IO-126: an add import declares the pixel values of a view as its dataset does, or none."""
+        data_dir, source = _prepare_source(tmp_path)
+        spec_payload = yaml.safe_load((source / "dataset.yaml").read_text())
+        depth = {
+            "modality": "depth",
+            "dtype": "uint8",
+            "unit": "m",
+            "scale": 0.01,
+            "valid_range": [1, 254],
+            "invalid_values": [0, 255],
+            "default_display_range": [10, 200],
+        }
+        spec_payload["schema"]["views"] = {"image": {"kind": "image", "pixel_values": depth}}
+        (source / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False))
+        created = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes"])
+        assert created.exit_code == 0
+        assert (
+            "- View 'image': Image — pixel values: depth uint8; unit m; value = number × 0.01 + 0.0; valid 1 to 254; "
+            "invalid 0, 255; shown on 10 to 200"
+        ) in created.output
+
+        spec_payload["schema"]["views"]["image"]["pixel_values"] = {**depth, "unit": "mm"}
+        (source / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False))
+        added = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes", "--mode", "add"])
+
+        assert added.exit_code == 1
+        assert "pixel_values_mismatch" in added.output
+
 
 class TestExportCommand:
     """`--review-status` selects the model annotations to export (spec amendment 2026-10-05)."""

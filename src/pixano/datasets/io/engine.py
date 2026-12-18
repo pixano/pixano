@@ -46,6 +46,7 @@ from s3path import S3Path
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
+from pixano.datasets.pixel_values import PixelValueSpec, mismatched_pixel_values
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -256,7 +257,16 @@ class ImportEngine:
 
         if spec.mode == "add":
             return self._run_add(
-                importer, source, spec, plan, job_id, target_dir, sinks, started_at, resume_cursor=resume_cursor
+                importer,
+                source,
+                spec,
+                plan,
+                job_id,
+                target_dir,
+                sinks,
+                started_at,
+                resume_cursor=resume_cursor,
+                declared_pixel_values=info.pixel_values,
             )
         return self._run_build(
             importer,
@@ -434,10 +444,20 @@ class ImportEngine:
         sinks: Sequence[ProgressSink],
         started_at: float,
         resume_cursor: Cursor | None = None,
+        declared_pixel_values: Mapping[str, PixelValueSpec] | None = None,
     ) -> ImportResult:
         with dataset_mutation_lock(target_dir):
             return self._run_add_locked(
-                importer, source, spec, plan, job_id, target_dir, sinks, started_at, resume_cursor
+                importer,
+                source,
+                spec,
+                plan,
+                job_id,
+                target_dir,
+                sinks,
+                started_at,
+                resume_cursor,
+                declared_pixel_values=declared_pixel_values,
             )
 
     def _run_add_locked(
@@ -451,10 +471,19 @@ class ImportEngine:
         sinks: Sequence[ProgressSink],
         started_at: float,
         resume_cursor: Cursor | None = None,
+        declared_pixel_values: Mapping[str, PixelValueSpec] | None = None,
     ) -> ImportResult:
         if not target_dir.exists():
             raise SpecValidationError(f"Dataset '{target_dir.name}' does not exist; use mode 'create'.")
         dataset = Dataset(target_dir)
+        # Analyze reports it (IO-126); this also holds for a plan analyzed without the data directory.
+        # The import writes nothing of its own declaration: the dataset keeps its pixel values (DATA-62).
+        mismatched = mismatched_pixel_values(dataset.info.pixel_values, declared_pixel_values or {})
+        if mismatched:
+            raise SpecValidationError(
+                f"The import declares the pixel values of {', '.join(repr(name) for name in mismatched)} otherwise "
+                "than the dataset does: declare them as the dataset does, or declare none."
+            )
 
         manifest_path = target_dir / "imports" / f"{job_id}.manifest.json"
         if manifest_path.is_file():
