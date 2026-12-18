@@ -23,6 +23,18 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator, mo
 from typing_extensions import Self
 
 
+#: The fields that two declarations compare, in the order of `PixelValueSpec._comparison_key`.
+_COMPARED_FIELDS: tuple[str, ...] = (
+    "modality",
+    "dtype",
+    "unit",
+    "scale",
+    "offset",
+    "valid_range",
+    "invalid_values",
+    "default_display_range",
+)
+
 #: The types that `dtype` may name: numpy's names of the integer and floating-point types of 8 to
 #: 64 bits, whatever the order of their bytes (DATA-62).
 PIXEL_DTYPES: tuple[str, ...] = (
@@ -98,21 +110,21 @@ class PixelValueSpec(BaseModel):
     @classmethod
     def _one_word(cls, modality: str) -> str:
         if not modality or any(character.isspace() for character in modality):
-            raise ValueError(f"modality must be one word, such as 'depth', got {modality!r}")
+            raise ValueError(f"must be one word, such as 'depth', got {modality!r}")
         return modality
 
     @field_validator("dtype")
     @classmethod
     def _known_dtype(cls, dtype: str) -> str:
         if dtype not in PIXEL_DTYPES:
-            raise ValueError(f"dtype must be one of {', '.join(PIXEL_DTYPES)}, got {dtype!r}")
+            raise ValueError(f"must be one of {', '.join(PIXEL_DTYPES)}, got {dtype!r}")
         return dtype
 
     @field_validator("scale")
     @classmethod
     def _scale_not_zero(cls, scale: int | float) -> int | float:
         if scale == 0:
-            raise ValueError("scale must not be 0")
+            raise ValueError("must not be 0")
         return scale
 
     @field_validator("valid_range", "default_display_range")
@@ -142,6 +154,11 @@ class PixelValueSpec(BaseModel):
         of the declared type (DATA-62).
         """
         return self._comparison_key() == other._comparison_key()
+
+    def differing_fields(self, other: PixelValueSpec) -> list[str]:
+        """Name the fields in which two declarations of a view differ, compared as `same_declaration` does."""
+        pairs = zip(_COMPARED_FIELDS, self._comparison_key(), other._comparison_key())
+        return [field for field, mine, theirs in pairs if mine != theirs]
 
     def _comparison_key(self) -> tuple[Any, ...]:
         invalid = sorted(set(np.asarray(self.invalid_values, dtype=self.dtype).tolist()))
@@ -179,3 +196,42 @@ def mismatched_pixel_values(held: Mapping[str, PixelValueSpec], declared: Mappin
         The names of the views, sorted.
     """
     return sorted(name for name, spec in declared.items() if name not in held or not held[name].same_declaration(spec))
+
+
+def describe_mismatch(held: Mapping[str, PixelValueSpec], declared: Mapping[str, PixelValueSpec]) -> str:
+    """Say how an import that adds to a dataset declares the pixel values of its views otherwise (IO-126).
+
+    Args:
+        held: The pixel values of the dataset's views.
+        declared: The pixel values that the import declares.
+
+    Returns:
+        A message that names each view of `mismatched_pixel_values` and what differs, such as
+        "view 'depth' has unit 'cm' here and 'm' in the dataset", and says what to do.
+    """
+    parts = []
+    for name in mismatched_pixel_values(held, declared):
+        if name not in held:
+            parts.append(f"view '{name}' declares them, and the dataset declares none for it")
+            continue
+        here, there = declared[name].to_json(), held[name].to_json()
+        differences = [
+            f"{field} {_shown(here[field])} here and {_shown(there[field])} in the dataset"
+            for field in held[name].differing_fields(declared[name])
+        ]
+        parts.append(f"view '{name}' has {', '.join(differences)}")
+    return (
+        f"The import declares pixel values otherwise than the dataset: {'; '.join(parts)}. "
+        "Declare them as the dataset does, or declare none to take the dataset's."
+    )
+
+
+def _shown(value: Any) -> str:
+    """Write a field's JSON value as a message shows it."""
+    if value is None:
+        return "none"
+    if isinstance(value, str):
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_shown(item) for item in value) + "]"
+    return str(value)

@@ -82,7 +82,7 @@ def _compare_pixel_values(
 
     A field left out counts as its default, and a view that declares none takes the dataset's.
     """
-    from pixano.datasets.pixel_values import mismatched_pixel_values
+    from pixano.datasets.pixel_values import describe_mismatch, mismatched_pixel_values
     from pixano.utils import to_snake_case
 
     from .plan import Provenance
@@ -96,13 +96,14 @@ def _compare_pixel_values(
         return  # a dataset that does not open fails the import itself
     # resolve_dataset_info reads schema_manifest first, when the spec gives one (IO-8).
     declared_in = "/schema_manifest" if spec.schema_manifest is not None else "/schema"
+    # One finding keeps one suggestion: it names every view and what differs.
+    suggestion = describe_mismatch(held, info.pixel_values)
     for logical_name in mismatched_pixel_values(held, info.pixel_values):
         pointer = logical_name.replace("~", "~0").replace("/", "~1")
         plan.report.add(
             "pixel_values_mismatch",
             Provenance(file=source_ref.location(), json_pointer=f"{declared_in}/views/{pointer}/pixel_values"),
-            suggestion="An import that adds to a dataset declares the pixel values of a view as the dataset does, "
-            "or declares none and takes the dataset's.",
+            suggestion=suggestion,
         )
 
 

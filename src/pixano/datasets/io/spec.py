@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic_core import ErrorDetails
 
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.pixel_values import PixelValueSpec
@@ -142,12 +143,15 @@ def declared_pixel_values(logical_name: str, holds_images: bool, declared: Any) 
     try:
         return PixelValueSpec.model_validate(declared)
     except ValidationError as exc:
-        problems = "; ".join(
-            f"{'.'.join(str(part) for part in error['loc']) or 'pixel_values'}: "
-            f"{error['msg'].removeprefix('Value error, ')}"
-            for error in exc.errors()
-        )
+        problems = "; ".join(_problem(error) for error in exc.errors())
         raise InvalidPixelValuesError(f"View '{logical_name}': invalid pixel values: {problems}.") from None
+
+
+def _problem(error: ErrorDetails) -> str:
+    """One validation error as `field: message`, or as its message alone when it names no field."""
+    field = ".".join(str(part) for part in error["loc"])
+    message = error["msg"].removeprefix("Value error, ")
+    return f"{field}: {message}" if field else message
 
 
 # Zero-values used when an attr declares neither a default nor required=true.

@@ -46,7 +46,7 @@ from s3path import S3Path
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
-from pixano.datasets.pixel_values import PixelValueSpec, mismatched_pixel_values
+from pixano.datasets.pixel_values import PixelValueSpec, describe_mismatch, mismatched_pixel_values
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -478,12 +478,9 @@ class ImportEngine:
         dataset = Dataset(target_dir)
         # Analyze reports it (IO-126); this also holds for a plan analyzed without the data directory.
         # The import writes nothing of its own declaration: the dataset keeps its pixel values (DATA-62).
-        mismatched = mismatched_pixel_values(dataset.info.pixel_values, declared_pixel_values or {})
-        if mismatched:
-            raise SpecValidationError(
-                f"The import declares the pixel values of {', '.join(repr(name) for name in mismatched)} otherwise "
-                "than the dataset does: declare them as the dataset does, or declare none."
-            )
+        declared = declared_pixel_values or {}
+        if mismatched_pixel_values(dataset.info.pixel_values, declared):
+            raise SpecValidationError(describe_mismatch(dataset.info.pixel_values, declared))
 
         manifest_path = target_dir / "imports" / f"{job_id}.manifest.json"
         if manifest_path.is_file():

@@ -16,7 +16,7 @@ import yaml
 from pydantic import ValidationError
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.pixel_values import PixelValueSpec, mismatched_pixel_values
+from pixano.datasets.pixel_values import PixelValueSpec, describe_mismatch, mismatched_pixel_values
 from pixano.schemas import CalibratedImage, Image, Record, SequenceFrame, Text, Video
 
 
@@ -153,6 +153,43 @@ class TestPixelValueSpec:
         assert mismatched_pixel_values(held, {"depth": PixelValueSpec(modality="depth", dtype="uint16")}) == ["depth"]
         # A view that declares none cannot be given pixel values afterwards.
         assert mismatched_pixel_values(held, {"rgb": PixelValueSpec(modality="x", dtype="uint8")}) == ["rgb"]
+
+    def test_differing_fields(self):
+        spec = PixelValueSpec.model_validate(DEPTH)
+
+        assert spec.differing_fields(PixelValueSpec.model_validate({**DEPTH, "invalid_values": [65535, 0, 0]})) == []
+        assert spec.differing_fields(PixelValueSpec.model_validate({**DEPTH, "scale": 0.01, "unit": "cm"})) == [
+            "unit",
+            "scale",
+        ]
+
+    def test_describe_mismatch_names_each_view_and_what_differs(self):
+        held = {"depth": PixelValueSpec.model_validate(DEPTH)}
+        advice = "Declare them as the dataset does, or declare none to take the dataset's."
+
+        assert describe_mismatch(held, {"depth": PixelValueSpec.model_validate({**DEPTH, "unit": "cm"})}) == (
+            "The import declares pixel values otherwise than the dataset: "
+            f"view 'depth' has unit 'cm' here and 'm' in the dataset. {advice}"
+        )
+        # A field left out counts as its default.
+        assert describe_mismatch(held, {"depth": PixelValueSpec(modality="depth", dtype="uint16")}) == (
+            "The import declares pixel values otherwise than the dataset: view 'depth' has "
+            "unit none here and 'm' in the dataset, scale 1.0 here and 0.001 in the dataset, "
+            "valid_range none here and [200, 10000] in the dataset, invalid_values [] here and [0, 65535] in the "
+            f"dataset, default_display_range none here and [500, 5000] in the dataset. {advice}"
+        )
+        # Each view, in the order of their names, the one that the dataset declares nothing for included.
+        assert describe_mismatch(
+            held,
+            {
+                "rgb": PixelValueSpec(modality="x", dtype="uint8"),
+                "depth": PixelValueSpec.model_validate({**DEPTH, "dtype": "uint32"}),
+            },
+        ) == (
+            "The import declares pixel values otherwise than the dataset: "
+            "view 'depth' has dtype 'uint32' here and 'uint16' in the dataset; "
+            f"view 'rgb' declares them, and the dataset declares none for it. {advice}"
+        )
 
 
 def _info(**pixel_values) -> DatasetInfo:

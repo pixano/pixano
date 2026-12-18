@@ -121,6 +121,7 @@ class TestImportCommand:
 
         assert added.exit_code == 1
         assert "pixel_values_mismatch" in added.output
+        assert "view 'image' has unit 'mm' here and 'm' in the dataset" in added.output
 
 
 class TestExportCommand:

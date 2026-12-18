@@ -84,6 +84,13 @@ class TestImportSpecReadsPixelValues:
     def test_refused_when_data_62_does_not_allow_them(self):
         with pytest.raises(InvalidPixelValuesError, match=r"View 'depth'.*dtype.*uint12"):
             _compile({"views": {"depth": {"kind": "image", "pixel_values": {**DEPTH, "dtype": "uint12"}}}})
+        # Each message names its field once, and one about the whole declaration names none.
+        with pytest.raises(InvalidPixelValuesError) as refused:
+            _compile({"views": {"depth": {"kind": "image", "pixel_values": {**DEPTH, "dtype": "uint12"}}}})
+        assert str(refused.value).startswith("View 'depth': invalid pixel values: dtype: must be one of int8, ")
+        with pytest.raises(InvalidPixelValuesError) as refused:
+            _compile({"views": {"depth": {"kind": "image", "pixel_values": {**DEPTH, "invalid_values": [70000]}}}})
+        assert str(refused.value) == "View 'depth': invalid pixel values: uint16 cannot hold the invalid value 70000."
         with pytest.raises(InvalidPixelValuesError, match="colormap"):
             _compile({"views": {"depth": {"kind": "image", "pixel_values": {**DEPTH, "colormap": "viridis"}}}})
 
@@ -306,6 +313,10 @@ class TestAddMode:
         finding = plan.report.findings["pixel_values_mismatch"]
         assert finding.count == 1
         assert finding.samples[0].json_pointer == "/schema/views/image/pixel_values"
+        assert finding.suggestion == (
+            "The import declares pixel values otherwise than the dataset: view 'image' has unit 'mm' here and 'm' "
+            "in the dataset. Declare them as the dataset does, or declare none to take the dataset's."
+        )
         with pytest.raises(SpecValidationError, match="Analysis found 1 error"):
             _toy_import(tmp_path, other)
 
@@ -327,6 +338,10 @@ class TestAddMode:
             "/schema/views/image/pixel_values",
             "/schema/views/depth/pixel_values",
         }
+        # One finding keeps one suggestion: it names both views.
+        assert "view 'depth' has unit 'mm' here and 'm' in the dataset; view 'image' has unit 'mm'" in (
+            finding.suggestion
+        )
 
     def test_the_finding_points_at_schema_manifest_when_the_import_declares_them_there(self, tmp_path: Path):
         _toy_import(tmp_path, _toy_spec(pixel_values=DEPTH))
@@ -364,7 +379,7 @@ class TestAddMode:
         plan = analyze("unused-source", other, importer=ToyImporter(num_records=3))
         assert plan.report.is_valid
 
-        with pytest.raises(SpecValidationError, match="declares the pixel values of 'image' otherwise"):
+        with pytest.raises(SpecValidationError, match="view 'image' has unit 'mm' here and 'm' in the dataset"):
             _toy_import(tmp_path, other, plan=plan)
 
         assert (created.dataset_path / "info.json").read_text() == before
