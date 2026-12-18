@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-17
+**Last agreed change:** 2026-12-18
 **Covers:** `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`) and `src/pixano/api/routers/inference.py` (`INF`)
 
 ## Purpose and concepts
@@ -116,7 +116,7 @@ _Today:_ they read whether the dataset declares the table. `/stats` counts every
 
 **API-95 (target).** A route that answers the description of a dataset, such as `GET /datasets`, `GET /datasets/{id}` and `GET /datasets/{id}/info`, MUST answer in each of its `views`, beside the view's schema, the pixel values that the view declares ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target): `pixel_values`, with every field, the defaults included, or `null` for a view that declares none.
 
-_Why:_ a client then knows the type and the range of a view before it opens an image, and need not know the defaults. No route changes them: whether one should is an open question of [`data-model.md`](./data-model.md#open-questions).
+_Why:_ a client then knows the type and the range of a view before it opens an image, and need not know the defaults. No route changes them ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
 
 _Today:_ each view is answered as its class and its fields (`DatasetInfoResponse.serialize_views`, `src/pixano/api/models.py`).
 
@@ -627,3 +627,4 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - 2026-12-04: an empty table counts as absent in the counts, the statistics offered and the exports, and a dataset's description still lists every table (API-94, target; API-13 and API-66 amended). Decided by @vmulet-benzo ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-06: a Lance table that holds no row no longer keeps a statistic the dataset recorded as computed out of planning, nor, when it is the library's, out of the dataset's definitions (API-66 and API-94 amended; JOB-134). Decided by @vmulet-benzo ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-17: the routes that describe a dataset answer the pixel values that each view declares (API-95, target), so that a client knows the type and the range of a view before it opens an image. Asked by the review of [#919](https://github.com/pixano/pixano/pull/919).
+- 2026-12-18: API-95 no longer sends to an open question, since nothing gives or changes the pixel values of a view once its dataset exists, as decided in the review of [#919](https://github.com/pixano/pixano/pull/919) ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
