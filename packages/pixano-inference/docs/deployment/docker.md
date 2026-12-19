@@ -63,12 +63,14 @@ docker run --rm --gpus all --shm-size=8g -p 127.0.0.1:7463:7463 \
   pixano-inference --host 0.0.0.0 --port 7463 --config /config/models.py
 ```
 
-CPU-only (build the CPU image above, use a `num_gpus=0` config, no `--gpus`):
+CPU-only (a `num_gpus=0` config, no `--gpus`), here with the framework-free
+`pixano-inference:numpy` image built under [Image variants](#image-variants): it bundles the
+numpy example plugin, whose model `docker/models.numpy.py` deploys.
 
 ```bash
 docker run --rm --shm-size=2g -p 127.0.0.1:7463:7463 \
   -v "$PWD/docker/models.numpy.py:/config/models.py:ro" \
-  pixano-inference:cpu --host 0.0.0.0 --port 7463 --config /config/models.py
+  pixano-inference:numpy --host 0.0.0.0 --port 7463 --config /config/models.py
 ```
 
 The default `docker/models.py` requests a GPU (`num_gpus=1`) and the compose file reserves an
@@ -80,8 +82,9 @@ NVIDIA device, so the compose stack requires a GPU host. For CPU, use a config w
 A model package does not have to be published: bake it in from wherever it lives.
 
 ```bash
-# From a git repository (public, or private with credentials in the URL / a private index):
-docker build --build-arg EXTRA_PACKAGES="my-model @ git+https://github.com/acme/my-model.git" -t pixano-inference:acme .
+# From a git repository (public, or private with credentials in the URL / a private index).
+# No spaces around the @: the Dockerfile splits EXTRA_PACKAGES on spaces.
+docker build --build-arg EXTRA_PACKAGES="my-model@git+https://github.com/acme/my-model.git" -t pixano-inference:acme .
 ```
 
 `EXTRA_PACKAGES` are installed together with the core built from this repository, so a

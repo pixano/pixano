@@ -16,7 +16,8 @@
 #                     empty for a framework-free image. pixano-inference-sam also brings the
 #                     git-only sam-2 library.
 #   EXTRA_PACKAGES    extra requirement specs installed alongside: private model packages
-#                     from a git URL or an index, e.g. "my-model @ git+https://…". They
+#                     from a git URL or an index, e.g. "my-model@git+https://…", with no
+#                     spaces around the @ since the list is split on spaces. They
 #                     resolve pixano-inference from this build; add
 #                     ./packages/pixano-inference-torch if they need the torch helpers.
 #   INSTALL_EXAMPLE   "true" to bundle the framework-free numpy example plugin.
