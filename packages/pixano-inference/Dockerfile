@@ -72,8 +72,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     reqs=".[server]"; \
     if [ -n "${MODEL_PACKAGES}" ]; then reqs="${reqs} ./packages/pixano-inference-torch"; fi; \
     for pkg in ${MODEL_PACKAGES}; do reqs="${reqs} ./packages/${pkg}"; done; \
+    # sam-2 calls torch.jit.script, which torch 2.16 removed: torch is capped here too, for an
+    # image that takes it from PyPI (an empty TORCH_INDEX_URL).
     case " ${MODEL_PACKAGES} " in \
-        *" pixano-inference-sam "*) reqs="${reqs} sam-2@git+https://github.com/facebookresearch/sam2.git@${SAM2_REF}";; \
+        *" pixano-inference-sam "*) reqs="${reqs} sam-2@git+https://github.com/facebookresearch/sam2.git@${SAM2_REF} torch<2.16";; \
     esac; \
     if [ "${INSTALL_EXAMPLE}" = "true" ]; then reqs="${reqs} ./examples/numpy_detector"; fi; \
     uv pip install --no-sources ${reqs} ${EXTRA_PACKAGES}

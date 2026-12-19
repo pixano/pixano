@@ -33,12 +33,13 @@ repository:
 cd packages/pixano-inference
 uv sync
 # The SAM 2.1 and CLIP plugins and the YOLO example, from this folder; the sam-2 library, from
-# GitHub at the commit their Dockerfile pins; Ultralytics at the version the compose pins. Into
-# this folder's environment, named, since `uv pip` would otherwise take an activated one.
+# GitHub at the commit their Dockerfile pins; Ultralytics at the version the compose pins; torch
+# below 2.16, which removed the `torch.jit.script` that sam-2 calls. Into this folder's
+# environment, named, since `uv pip` would otherwise take an activated one.
 uv pip install --python .venv/bin/python \
   ./packages/pixano-inference-sam ./packages/pixano-inference-clip ./examples/yolo \
   "sam-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4" \
-  "ultralytics==8.4.160"
+  "ultralytics==8.4.160" "torch<2.16"
 cd -
 
 PIXANO_INFERENCE_MEDIA_ROOTS=/srv/pixano/data/media \

@@ -16,8 +16,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
-- **The Docker image installs torch below 2.16.** torch 2.16 removed `torch.jit.script`, which
-  sam-2 calls: in an image built for the CPU with it, `Sam2ImageModel` did not load.
+- **The Docker image installs torch below 2.16,** from the torch index, and from PyPI too when
+  `TORCH_INDEX_URL` is empty and the image bundles SAM 2. torch 2.16 removed `torch.jit.script`,
+  which sam-2 calls: in an image built with it, `Sam2ImageModel` did not load.
 
 ## [0.7.1] - 2026-10-08
 
