@@ -128,6 +128,24 @@ _Why:_ the legacy library card shows the progress of each split.
 
 _Why:_ the legacy library pins datasets by bookmark, and reads the bookmarks back from the answer. A toggle is not idempotent: a repeated call removes what the first added.
 
+**API-96 (target).** `POST /datasets`, with `{"name", "description"}`, MUST create an empty dataset that collects episodes: it holds no record and no structure ([ING-29](./episode-ingest.md#datasets-that-collect-episodes)), and takes episodes ([ING-33](./episode-ingest.md#datasets-that-collect-episodes)). Pixano MUST choose its ID, and MUST name its folder after the ID. The name MUST be 1 to 128 characters with no control character, and MUST NOT be another dataset's: a name taken MUST be answered 409 with the code `name_taken`. The answer MUST be 201 with the dataset's description, its ID included.
+
+_Why:_ a lab makes the dataset before its first episode, and its recorders fill it ([`episode-ingest.md`](./episode-ingest.md)). A person at a bench chooses it by its name, so two datasets must not share one. A folder named after the name would give one folder to two names, such as `a-b` and `a_b`; the recorders address the dataset by its ID.
+
+_Today:_ only an import creates a dataset, and it refuses a source that holds no record ([IO-17](./import-export.md#analysis-and-the-plan)). It names the dataset's folder after the name, folded by `to_snake_case` (`src/pixano/datasets/io/engine.py`).
+
+**API-97 (target).** `PUT /datasets/{id}/collection`, with `{"accepting": false}` or `{"accepting": true}`, MUST close a dataset that collects episodes to new deliveries, or open it again ([ING-33](./episode-ingest.md#datasets-that-collect-episodes)), and answer 200 with the dataset's description. A request that finds the dataset already in that state MUST answer the same, and change nothing. A dataset that does not collect episodes MUST be answered 400 with the code `not_a_collection`.
+
+_Why:_ a lab closes a dataset once its collection is done, so that no bench adds to it by mistake, and opens it again to collect more of the same. A `PUT` of the state, unlike a toggle (API-15), can be sent twice.
+
+_Today:_ no dataset collects episodes, and no route changes whether one does.
+
+**API-98 (target).** A route that answers the description of a dataset, such as `GET /datasets`, `GET /datasets/{id}` and `GET /datasets/{id}/info`, MUST answer its `collection`: `null` for a dataset that does not collect episodes, otherwise `{"accepting", "structure"}`, the structure being `null` while none is declared ([ING-29](./episode-ingest.md#datasets-that-collect-episodes)).
+
+_Why:_ a person sees in the interface whether a dataset takes episodes, and of what shape, before they connect a recorder to it or close it.
+
+_Today:_ the description of a dataset holds its name, its description, its bookmarks, its workspace and its schema slots (`DatasetInfo`, `src/pixano/datasets/dataset_info.py`).
+
 ### Resources
 
 **API-16.** Every annotation kind, the entities, the entity dynamic states and the time series MUST get the same routes, status codes and checks, from one declaration of the kind, at `/datasets/{dataset_id}/{path}` and `/datasets/{dataset_id}/{path}/{id}`. The records have a router of their own (`src/pixano/api/routers/records.py`), which adds the explorer's list and writes through the same service (API-19). The views are read through the view routes (API-48 to API-53), and the conversations through a read-only route built on the messages.
@@ -630,3 +648,4 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - 2026-12-18: API-95 no longer sends to an open question, since nothing gives or changes the pixel values of a view once its dataset exists, as decided in the review of [#919](https://github.com/pixano/pixano/pull/919) ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
 - 2026-12-19: asked by the second review of [#919](https://github.com/pixano/pixano/pull/919): the routes that describe a dataset write the numbers of the pixel values exactly, a whole number beyond 2⁵³ − 1 as a string, since a browser reads every number of JSON as a 64-bit floating-point number (API-95 amended, [DATA-66](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). Decided by @jrabary.
 - 2026-12-20: the routes through which a recorder delivers an episode, under `/ingest`, belong to `ING` ([`episode-ingest.md`](./episode-ingest.md)), not to this spec ([#923](https://github.com/pixano/pixano/pull/923)).
+- 2026-12-20: a person creates an empty dataset that collects episodes, closes it to new deliveries and opens it again, and the routes that describe a dataset say whether it collects episodes, and with which structure (API-96, API-97, API-98, targets; [ING-29](./episode-ingest.md#datasets-that-collect-episodes) to ING-33) ([#924](https://github.com/pixano/pixano/pull/924)).
