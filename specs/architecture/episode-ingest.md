@@ -37,7 +37,7 @@ The words this spec uses:
 
 ### Versions and access
 
-**ING-1 (target).** Every route of ingest MUST live under `/ingest/v<N>/`, where `<N>` is the version of the contract that it follows. `GET /ingest` MUST answer the versions that the server serves, each with its limits (ING-26). A request on a version that the server does not serve MUST be answered 404, with the code `unsupported_version` and the versions it serves.
+**ING-1 (target).** Every route of ingest MUST live under `/ingest/v<N>/`, where `<N>` is the version of the contract that it follows. `GET /ingest` MUST answer the versions that the server serves, each with its limits (ING-25). A request on a version that the server does not serve MUST be answered 404, with the code `unsupported_version` and the versions it serves.
 
 _Why:_ a recorder in a lab is updated months after its server, or before it. It must learn which contract the server speaks before it sends an episode. The server must keep serving the recorders it does not control ([ARCH-54](./overview.md#repository-packages-and-frontend)).
 
@@ -125,7 +125,7 @@ _Today:_ views and time series store seconds as `float`, with no clock domain ([
 
 - the version and the incarnation;
 - the manifest itself;
-- the limits on what the manifest declares (ING-26);
+- the limits on what the manifest declares (ING-25);
 - the fit of the episode to its dataset (ING-19).
 
 A refused open MUST store nothing.
@@ -134,15 +134,20 @@ _Why:_ a recorder learns whether its episode can be stored before it uploads a b
 
 _Today:_ no route takes an episode.
 
-**ING-15 (target).** Each file MUST be sent whole, with `PUT` on `{the delivery's path}/files/{path}`, its bytes as the body and a `Content-Length` equal to its size in the manifest. The server MUST check the length, the size and the SHA-256 of the body against the manifest, and refuse a `Content-Length` that differs before it stores anything. It MUST keep the file only when everything matches, and MUST then answer 201 with the paths still missing. A file that does not match MUST be answered 422 with the code `file_mismatch`, and dropped. After `max_file_attempts` mismatches of one file in a row, the delivery MUST end in the state `refused`, with the code `file_mismatch`. A file that the server already holds MUST be answered 200, and not written again. A path that the manifest does not list MUST be answered 404 with the code `unknown_file`. A file sent to a delivery that is no longer `receiving` MUST be answered 409 with the code `not_receiving`.
+**ING-15 (target).** Each file MUST be sent whole, with `PUT` on `{the delivery's path}/files/{path}`, its bytes as the body and a `Content-Length` equal to its size in the manifest. The server MUST refuse a `Content-Length` that differs from that size before it stores anything, and MUST check the SHA-256 of a body that it received whole. It MUST keep the file only when everything matches, and MUST then answer 201 with the paths still missing. A file that does not match MUST be answered 422 with the code `file_mismatch`, and dropped. Each such answer counts as one mismatch of the file: a `Content-Length` that differs from the declared size, or a whole body whose SHA-256 differs. An upload that the link interrupts before its body is whole MUST leave nothing, and MUST NOT count as a mismatch. After `max_file_attempts` mismatches of one file in a row, the delivery MUST end in the state `refused`, with the code `file_mismatch`. A file that the server already holds MUST be answered 200, and not written again. A path that the manifest does not list MUST be answered 404 with the code `unknown_file`. A file sent to a delivery that is no longer `receiving` MUST be answered 409 with the code `not_receiving`.
 
-_Why:_ an upload cut halfway leaves nothing behind. The recorder opens the delivery again, reads the files still missing, and sends again only the file that was cut, from its start. A file that keeps failing its check means that the recorder's copy no longer matches its manifest, or that the link corrupts what it carries: sending it again forever would hide that from a person.
+_Why:_ an upload cut halfway leaves nothing behind. The recorder opens the delivery again, reads the files still missing, and sends again only the file that was cut, from its start. An interruption says nothing of the file: a recorder on a poor link may be cut many times, and must not lose a good episode for it. A file that keeps failing its check means that the recorder's copy no longer matches its manifest, or that the link corrupts what it carries: sending it again forever would hide that from a person.
 
 _Today:_ an upload session writes what it receives, and checks no size and no checksum ([IO-103](./import-export.md#the-rest-routes)).
 
-**ING-16 (target).** `POST` on `{the delivery's path}/commit` MUST, once every file of the manifest is held, end the upload and start the delivery's ingest job (ING-23), and answer 202 in the state `ingesting`. On a delivery that is `failed` (ING-22), it MUST run that same job again, and answer the same. A commit on any other state MUST start nothing, and answer the state: 202 while `ingesting`, 200 once `stored` or `refused`. A commit while files are missing MUST be answered 409 with the code `files_missing` and their paths.
+**ING-16 (target).** `POST` on `{the delivery's path}/commit` MUST answer by the delivery's state:
 
-_Why:_ a recorder that lost the answer to its commit sends it again, and must not start a second ingest. A recorder whose ingest failed for a reason that is not its episode's must be able to start it again by itself.
+- `receiving`, every file of the manifest held: end the upload, start the delivery's ingest job (ING-28), and answer 202 in the state `ingesting`;
+- `receiving`, files still missing: answer 409 with the code `files_missing` and their paths;
+- `failed` (ING-22): run that same job again, and answer 202 in the state `ingesting`;
+- `ingesting`, `stored` or `refused`: start nothing, and answer the state, 202 while `ingesting`, 200 once `stored` or `refused`, whatever files it misses.
+
+_Why:_ a recorder that lost the answer to its commit sends it again, and must not start a second ingest. A recorder whose ingest failed for a reason that is not its episode's must be able to start it again by itself. A delivery refused while it missed a file has one answer, its final state: `files_missing` would ask the recorder to send a file that no longer matters.
 
 _Today:_ an import starts in a thread of the app, from a source and an import spec, and answers 202 with a job ([IO-101](./import-export.md#the-rest-routes)).
 
@@ -151,7 +156,7 @@ _Today:_ an import starts in a thread of the app, from a source and an import sp
 - `receiving`, with the files still missing;
 - `ingesting`;
 - `failed`, with its code and its reason (ING-22);
-- `stored`, with its proof (ING-25);
+- `stored`, with its proof (ING-24);
 - `refused`, with its code and its reason.
 
 An unknown delivery MUST be answered 404 with the code `unknown_delivery`.
@@ -174,7 +179,7 @@ _Why:_ an episode that does not fit cannot be reviewed or trained on with the ot
 
 _Today:_ a dataset declares no structure of its episodes. Where it would, and when the structure is fixed, is an [open question](#open-questions).
 
-**ING-20 (target).** The ingest MUST check the episode against its manifest and its format: the columns and types of each table, the IDs, the counts, the limits on what the tables hold (ING-26), and each MP4, which must be readable and hold what its row and the manifest declare. An episode that fails a check MUST end in the state `refused`, with the code `episode_invalid` and the reason. The ingest MUST then write the episode, parents first ([DATA-3](./data-model.md#core-data-model-canonical-tables-and-pure-schemas)), with the metadata of its streams. Before the episode becomes visible, it MUST read back what it wrote and compare it with what was sent:
+**ING-20 (target).** The ingest MUST check the episode against its manifest and its format: the columns and types of each table, the IDs, the counts, the limits on what the tables hold (ING-25), and each MP4, which must be readable and hold what its row and the manifest declare. An episode that fails a check MUST end in the state `refused`, with the code `episode_invalid` and the reason. The ingest MUST then write the episode, parents first ([DATA-3](./data-model.md#core-data-model-canonical-tables-and-pure-schemas)), with the metadata of its streams. Before the episode becomes visible, it MUST read back what it wrote and compare it with what was sent:
 
 - the bytes of each MP4;
 - the value digest of each table, computed again from the stored rows;
@@ -198,19 +203,19 @@ _Why:_ a job of the queue can end in `error` or `cancelled` without anything bei
 
 _Today:_ a job that fails reads `error`, and only a person runs it again ([JOB-51](./jobs.md#chunks-and-their-failures)).
 
-**ING-23 (target).** A delivery MUST have one ingest job, and at most one of its attempts MUST run at a time. The recorder's commit on a `failed` delivery and a person's retry of the job ([JOB-51](./jobs.md#chunks-and-their-failures)) MUST both run that same job again. The delivery reads `ingesting` while its job is pending or running. A run of the job whose delivery is not `ingesting`, because it was dropped, refused or stored, or because its incarnation is gone, MUST end at once and write nothing.
+**ING-28 (target).** A delivery MUST have one ingest job, and at most one of its attempts MUST run at a time. The recorder's commit on a `failed` delivery and a person's retry of the job ([JOB-51](./jobs.md#chunks-and-their-failures)) MUST both run that same job again. The delivery reads `ingesting` while its job is pending or running. A run of the job whose delivery is not `ingesting`, because it was dropped, refused or stored, or because its incarnation is gone, MUST end at once and write nothing.
 
 _Why:_ two paths start an ingest again, the recorder's and a person's. They must not run two writers of one episode at once, and a retry must not bring back a delivery that was dropped or that ended.
 
 _Today:_ a job of the queue runs again through `POST /jobs/{id}/retry` only ([JOB-51](./jobs.md#chunks-and-their-failures)).
 
-**ING-24 (target).** The ingest of an episode MUST write only that episode. It MUST NOT rewrite a row of another episode, nor queue a job of statistics or of embeddings. It MUST NOT compact a table for each episode: compaction belongs to the maintenance jobs of [DATA-49](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene) (target), and until then to the writer's compaction after a number of writes ([JOB-92](./jobs.md#writing-into-a-dataset)).
+**ING-23 (target).** The ingest of an episode MUST write only that episode. It MUST NOT rewrite a row of another episode, nor queue a job of statistics or of embeddings. It MUST NOT compact a table for each episode: compaction belongs to the maintenance jobs of [DATA-49](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene) (target), and until then to the writer's compaction after a number of writes ([JOB-92](./jobs.md#writing-into-a-dataset)).
 
 _Why:_ the cost of storing an episode must be the cost of that episode. A dataset grows by thousands of episodes, and a cost that grows with the dataset stops the collection. Statistics and embeddings are work that a person asks for, not part of storing an episode.
 
 _Today:_ an `add` import compacts every table of the dataset when it finishes (`ImportEngine._finalize`, `src/pixano/datasets/io/engine.py`). That rewrites every row already there, and the old files stay on disk until Lance cleans them up. An import may then queue the jobs of embeddings and statistics ([`jobs.md`](./jobs.md#follow-ups-after-an-import)).
 
-**ING-25 (target).** A delivery MUST be answered `stored` only once its episode is committed, durable and read back as ING-20 says. The answer MUST carry the proof:
+**ING-24 (target).** A delivery MUST be answered `stored` only once its episode is committed, durable and read back as ING-20 says. The answer MUST carry the proof:
 
 - the incarnation, and the snapshot that committed the episode (ING-21);
 - for each MP4, its size and its SHA-256 as read back from its stored row, and its frames;
@@ -225,7 +230,7 @@ _Today:_ an import's job reports the number of rows it wrote per table, and noth
 
 ### Answers, failures and limits
 
-**ING-26 (target).** Every limit that a recorder can meet MUST be set by the deployment and announced by `GET /ingest`: `max_manifest_bytes`, `max_file_bytes`, `max_files`, `max_episode_bytes`, `max_extra_bytes`, `max_chunk_samples`, `max_file_attempts` and `abandon_after_s`. Each limit MUST be checked as soon as what it bounds is known ([ARCH-39](./overview.md#security)):
+**ING-25 (target).** Every limit that a recorder can meet MUST be set by the deployment and announced by `GET /ingest`: `max_manifest_bytes`, `max_file_bytes`, `max_files`, `max_episode_bytes`, `max_extra_bytes`, `max_chunk_samples`, `max_file_attempts` and `abandon_after_s`. Each limit MUST be checked as soon as what it bounds is known ([ARCH-39](./overview.md#security)):
 
 - at the open, for what the manifest declares: its own size, its files, their sizes and their total, answered 413 with the code `too_large`;
 - at the upload, for a body whose length is not its file's declared size, answered 422 `file_mismatch` before the body is stored (ING-15);
@@ -235,7 +240,7 @@ _Why:_ one request must not fill a disk or a memory. A recorder must know the li
 
 _Today:_ no upload and no request body of the app is bounded ([ARCH-39](./overview.md#security), target).
 
-**ING-27 (target).** Every error MUST be answered as a coded error, `{"detail": {"code", "message"}}` ([API-4](./rest-api.md#every-route)), with the codes that [the routes](#the-routes-ingest1) list. The final refusals MUST be exactly these:
+**ING-26 (target).** Every error MUST be answered as a coded error, `{"detail": {"code", "message"}}` ([API-4](./rest-api.md#every-route)), with the codes that [the routes](#the-routes-ingest1) list. The final refusals MUST be exactly these:
 
 - at the open: `unsupported_version`, `unknown_dataset`, `dataset_closed`, `incarnation_gone`, `manifest_invalid`, `episode_does_not_fit`, `too_large` and `id_conflict`;
 - on a delivery: `incarnation_gone`;
@@ -259,7 +264,7 @@ _Why:_ a recorder must tell a refusal it can never cure from a failure that pass
 
 _Today:_ the coded errors of the app are `dataset_busy`, `dataset_replaced` and `id_conflict` ([API-4](./rest-api.md#every-route)).
 
-**ING-28 (target).** A delivery that stays `receiving` or `failed` longer than `abandon_after_s` after its last request MUST be dropped with its files. It is then answered 404 with the code `unknown_delivery`, and the recorder opens it again. A delivery with a commit record (ING-21) MUST NOT be dropped.
+**ING-27 (target).** A delivery that stays `receiving` or `failed` longer than `abandon_after_s` after its last request MUST be dropped with its files. It is then answered 404 with the code `unknown_delivery`, and the recorder opens it again. A delivery with a commit record (ING-21) MUST NOT be dropped.
 
 _Why:_ an upload that its recorder abandoned must not stay on the server's disk forever. A delivery whose episode is visible is no abandoned upload: dropping it would lose the record of who committed the episode, and the proof the recorder waits for.
 
@@ -432,7 +437,7 @@ open ──► receiving ──commit──► ingesting ──► stored
              │                   │   │
              │                   │   └──► refused (episode_invalid, id_conflict)
              │                   └──► failed ──commit, or a person's retry──► ingesting
-             ├── file_mismatch, max_file_attempts times ──► refused (file_mismatch)
+             ├── file_mismatch, max_file_attempts times in a row (no interruption counts) ──► refused (file_mismatch)
              └── abandon_after_s, from receiving or failed, without a commit record ──► dropped: unknown_delivery
 any state, once its incarnation is gone ──► incarnation_gone
 ```
@@ -527,7 +532,7 @@ PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2            (the manifest o
 PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2/files/records.parquet
 → 201 {… "missing": ["timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}
 PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2/files/videos/front.mp4
-✕ the link drops halfway: no answer, and the server keeps nothing of the file
+✕ the link drops halfway: no answer; the server keeps nothing of the file, and counts no mismatch (ING-15)
 PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2            (the same manifest, once the link is back)
 → 200 {… "state": "receiving", "missing": ["timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}
 … the four missing files, each answered 201
@@ -636,7 +641,7 @@ GET /ingest/v1/datasets/D/incarnations/I2/episodes/E8
 - **Frame identity.** How one frame of a stored video is named across the storage, the jobs and the annotations, since no frame is stored as a row (ING-11).
 - **The Lance layout of chunked time series.** Whether the streams of a dataset share one `timeseries` table with nullable channel columns, or are laid out otherwise (ING-12, [DATA-26](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
 - **Where an open delivery waits.** Where its files are kept until the ingest, and where the state, the commit records and the proofs of the deliveries live, until [ARCH-5](./overview.md#control-plane) (target) puts them in PostgreSQL.
-- **A committed delivery that never reaches `stored`.** A delivery with a commit record is never dropped (ING-28), and its snapshot is kept (ING-21). What a person does with one whose read back keeps failing, and when its snapshot may be released.
+- **A committed delivery that never reaches `stored`.** A delivery with a commit record is never dropped (ING-27), and its snapshot is kept (ING-21). What a person does with one whose read back keeps failing, and when its snapshot may be released.
 - **How long a proof is kept.** A repeat is answered with the proof of its delivery (ING-7), so the proof outlives the delivery's files. How long it is kept, and what a repeat is answered once it is gone.
 - **How long a version is served.** When a server may stop serving a version it announced, and how its recorders learn it in time (ING-2).
 
