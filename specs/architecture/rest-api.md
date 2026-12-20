@@ -2,14 +2,14 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-19
-**Covers:** `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`) and `src/pixano/api/routers/inference.py` (`INF`)
+**Last agreed change:** 2026-12-20
+**Covers:** `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`), `src/pixano/api/routers/ingest.py` (`ING`) and `src/pixano/api/routers/inference.py` (`INF`)
 
 ## Purpose and concepts
 
 The REST API is the HTTP surface of `pixano-api`. Today that is the app that `pixano server run` starts. The legacy app, the new UI, the command line and any other client read and write datasets through it.
 
-This spec covers every route of the app but three groups: the jobs routes (`/jobs`) belong to `JOB`, the import and export routes (`/io`, and the deprecated `/datasets/import`) to `IO`, and the inference routes (`/inference`) to `INF`. It covers the routes that describe the datasets, read and write their rows, read their views and media, review a model's annotations, list and filter the records, give the overview, the statistics, the embedding spaces and the semantic search, and tell the health of the app. It also covers how the app answers on every route: its errors, its pages, its compression, the cross-origin requests and the pages of the interface. [The routes today](#the-routes-today) lists the whole surface. What the rows hold, and the values `review_status` takes, belong to [`data-model.md`](./data-model.md) (`DATA`).
+This spec covers every route of the app but four groups: the jobs routes (`/jobs`) belong to `JOB`, the import and export routes (`/io`, and the deprecated `/datasets/import`) to `IO`, the routes through which a recorder delivers an episode (`/ingest`) to `ING` ([`episode-ingest.md`](./episode-ingest.md)), and the inference routes (`/inference`) to `INF`. It covers the routes that describe the datasets, read and write their rows, read their views and media, review a model's annotations, list and filter the records, give the overview, the statistics, the embedding spaces and the semantic search, and tell the health of the app. It also covers how the app answers on every route: its errors, its pages, its compression, the cross-origin requests and the pages of the interface. [The routes today](#the-routes-today) lists the whole surface. What the rows hold, and the values `review_status` takes, belong to [`data-model.md`](./data-model.md) (`DATA`).
 
 This spec obeys every rule of [`overview.md`](./overview.md) ([ARCH-1](./overview.md#between-the-specs)). Several of those rules are targets for the API. This spec describes the code as it is, and decides nothing against them:
 
@@ -629,3 +629,4 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - 2026-12-17: the routes that describe a dataset answer the pixel values that each view declares (API-95, target), so that a client knows the type and the range of a view before it opens an image. Asked by the review of [#919](https://github.com/pixano/pixano/pull/919).
 - 2026-12-18: API-95 no longer sends to an open question, since nothing gives or changes the pixel values of a view once its dataset exists, as decided in the review of [#919](https://github.com/pixano/pixano/pull/919) ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
 - 2026-12-19: asked by the second review of [#919](https://github.com/pixano/pixano/pull/919): the routes that describe a dataset write the numbers of the pixel values exactly, a whole number beyond 2⁵³ − 1 as a string, since a browser reads every number of JSON as a 64-bit floating-point number (API-95 amended, [DATA-66](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). Decided by @jrabary.
+- 2026-12-20: the routes through which a recorder delivers an episode, under `/ingest`, belong to `ING` ([`episode-ingest.md`](./episode-ingest.md)), not to this spec ([#PR](https://github.com/pixano/pixano/pull/PR)).
