@@ -16,8 +16,10 @@ flagged by a Finding at analyze — never silently.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -49,6 +51,28 @@ _DEFAULT_SCHEMA = {
     },
     "annotations": ["bbox", "mask", "keypoint"],
 }
+
+
+def _coco_score(annotation: dict) -> float:
+    """Read the ``score`` of a COCO annotation as the confidence of its box, 1.0 when it has none.
+
+    Analyze and ingest both read the score here, so that analyze refuses what ingest would (IO-14).
+
+    Raises:
+        ValueError: The score is not a number from 0 to 1.
+    """
+    if "score" not in annotation:
+        return 1.0
+    score = annotation["score"]
+    # ijson streams a number with a fraction as a Decimal; a bool is not a number.
+    if isinstance(score, (int, float, Decimal)) and not isinstance(score, bool):
+        try:
+            value = float(score)
+        except (OverflowError, ValueError):  # an integer too large for a float, a signaling NaN
+            value = math.nan
+        if 0.0 <= value <= 1.0:  # false for NaN and the infinities
+            return value
+    raise ValueError(f"the score {score!r} is not a number from 0 to 1")
 
 
 def _find_annotation_files(source_dir: Path) -> list[tuple[str, Path]]:
@@ -158,7 +182,7 @@ class CocoImporter(DatasetImporter):
     """Importer for COCO instances JSON (detection, segmentation, keypoints)."""
 
     format_name = "coco"
-    importer_version = "1.0.0"
+    importer_version = "1.1.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
     supports_resume = True
     deterministic_ids = True
 
@@ -243,11 +267,20 @@ class CocoImporter(DatasetImporter):
                 )
             unknown_categories: set[int] = set()
             annotation_count = 0
-            for annotation in annotation_stream:
+            for position, annotation in enumerate(annotation_stream):
                 annotation_count += 1
                 category_id = annotation.get("category_id")
                 if category_id is not None and category_id not in categories:
                     unknown_categories.add(int(category_id))
+                try:
+                    _coco_score(annotation)
+                except ValueError:
+                    plan.report.add(
+                        "invalid_score",
+                        Provenance(file=str(json_path), json_pointer=f"/annotations/{position}/score"),
+                        suggestion="A score must be a number from 0 to 1. Fix it, or leave 'score' out of an "
+                        "annotation that has none.",
+                    )
             if unknown_categories:
                 plan.report.add(
                     "unknown_category_id",
@@ -399,6 +432,10 @@ class CocoImporter(DatasetImporter):
         height: int,
     ) -> None:
         annotation_id = str(annotation.get("id", ""))
+        try:
+            score = _coco_score(annotation)
+        except ValueError as error:
+            raise MetadataError(f"Annotation '{annotation_id}': {error}.") from None
         category = categories.get(int(annotation.get("category_id", -1)), {})
         entity_id = stable_id(record_id, "ent", annotation_id)
         assert info.entity is not None
@@ -422,7 +459,7 @@ class CocoImporter(DatasetImporter):
                     coords=[x / width, y / height, w / width, h / height],
                     format="xywh",
                     is_normalized=True,
-                    confidence=float(annotation.get("score", 1.0)),
+                    confidence=score,
                     **common,
                 )
             )
