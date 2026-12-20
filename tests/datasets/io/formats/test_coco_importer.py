@@ -162,9 +162,10 @@ class TestCocoImporter:
         confidences = {round(box.coords[0] * 586): box.confidence for box in boxes}
         assert confidences == pytest.approx({10: 0.42, 20: 0.0, 30: 1.0})
 
+    # Only scores that valid JSON can hold: NaN and the infinities are tested on the parser alone, below.
     @pytest.mark.parametrize(
         "score",
-        [None, "abc", 1.2, "NaN", -0.1, -1, True, "0.5", float("nan"), float("inf"), 10**400],
+        [None, "abc", 1.2, "NaN", -0.1, -1, True, "0.5", 10**400],
         ids=[
             "null",
             "text",
@@ -174,8 +175,6 @@ class TestCocoImporter:
             "minus_one",
             "boolean",
             "number_as_text",
-            "nan",
-            "infinity",
             "huge_integer",
         ],
     )
@@ -190,6 +189,33 @@ class TestCocoImporter:
         with pytest.raises(SpecValidationError, match="Analysis found 1 error"):
             import_dataset(source, tmp_path / "data", _spec("coco_bad_score"))
         assert not (tmp_path / "data").exists()
+
+    @pytest.mark.parametrize(
+        "score",
+        [
+            float("nan"),
+            float("inf"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("1.00000000000000001"),
+            Decimal("-1e-500"),
+        ],
+        ids=["nan", "infinity", "decimal_nan", "decimal_signaling_nan", "decimal_infinity", "above_one", "below_zero"],
+    )
+    def test_score_parser_refuses_non_finite_and_out_of_range_values(self, score):
+        # json reads NaN and Infinity, which are not JSON, while ijson refuses them before any score is read. The
+        # Decimals that ijson streams are bounded as read: as floats, the last two would round to 1.0 and -0.0.
+        with pytest.raises(ValueError, match="is not a number from 0 to 1"):
+            coco_importer._coco_score({"score": score})
+
+    @pytest.mark.parametrize(
+        "score, expected",
+        [(1, 1.0), (Decimal("0"), 0.0), (Decimal("1.000"), 1.0), (Decimal("1e-500"), 0.0)],
+        ids=["integer_one", "decimal_zero", "decimal_one", "decimal_tiny"],
+    )
+    def test_score_parser_accepts_the_bounds(self, score, expected: float):
+        assert coco_importer._coco_score({"score": score}) == expected
 
     def test_invalid_score_met_at_ingest_is_a_metadata_error(self, tmp_path: Path):
         source = _score_source(tmp_path, [{"bbox": [10, 10, 100, 200], "score": "abc"}])

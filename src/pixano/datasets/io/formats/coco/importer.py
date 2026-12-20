@@ -16,7 +16,6 @@ flagged by a Finding at analyze — never silently.
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import tempfile
 from decimal import Decimal
@@ -66,12 +65,10 @@ def _coco_score(annotation: dict) -> float:
     score = annotation["score"]
     # ijson streams a number with a fraction as a Decimal; a bool is not a number.
     if isinstance(score, (int, float, Decimal)) and not isinstance(score, bool):
-        try:
-            value = float(score)
-        except (OverflowError, ValueError):  # an integer too large for a float, a signaling NaN
-            value = math.nan
-        if 0.0 <= value <= 1.0:  # false for NaN and the infinities
-            return value
+        # Compare the value as read: float() rounds 1.00000000000000001 to 1.0 and -1e-500 to -0.0. A NaN fails
+        # the comparison, but ordering a Decimal NaN raises, so it is refused first.
+        if not (isinstance(score, Decimal) and score.is_nan()) and 0 <= score <= 1:
+            return float(score)
     raise ValueError(f"the score {score!r} is not a number from 0 to 1")
 
 
