@@ -1,0 +1,48 @@
+[project]
+name = "pixano-inference-clip"
+version = "0.2.1"
+description = "CLIP-style image/text embedding models (default MobileCLIP2), packaged as a Pixano Inference plugin."
+requires-python = ">=3.10,<3.14"
+license = { file = "LICENSE" }
+readme = "README.md"
+dependencies = [
+  "pixano-inference[server] >= 0.7.1, < 0.8.0",
+  "pixano-inference-torch >= 0.2.0",
+  "torch >= 2.3.0, < 3.0.0",
+  # open_clip provides a unified API over CLIP-family models (MobileCLIP, OpenCLIP, MetaCLIP,
+  # and some SigLIP checkpoints), so this one plugin can load any of them by checkpoint spec.
+  "open_clip_torch >= 2.24.0",
+  "Pillow >= 9.0.0",
+]
+
+[project.entry-points."pixano_inference.models"]
+clip = "pixano_inference_clip"
+
+[dependency-groups]
+dev = [
+  "pytest",
+]
+
+[tool.uv]
+environments = [
+  "sys_platform == 'linux'",
+  "sys_platform == 'darwin'",
+]
+
+[tool.uv.sources]
+pixano-inference = { path = "../..", editable = true }
+pixano-inference-torch = { path = "../pixano-inference-torch", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not integration'"
+markers = [
+  "integration: deploys the model on a real Ray Serve runtime and downloads weights (deselect with '-m \"not integration\"')",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pixano_inference_clip"]

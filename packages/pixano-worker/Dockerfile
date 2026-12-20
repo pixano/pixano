@@ -25,6 +25,12 @@ WORKDIR /app
 COPY pyproject.toml uv.lock hatch_build.py README.md ./
 COPY src/ ./src/
 
+# The source of pixano-inference, which `pixano` depends on by path too, for its client and its
+# schemas. Its `server` extra and its model plug-ins are not installed: the worker only calls them.
+COPY packages/pixano-inference/pyproject.toml packages/pixano-inference/README.md \
+    packages/pixano-inference/LICENSE ./packages/pixano-inference/
+COPY packages/pixano-inference/src/ ./packages/pixano-inference/src/
+
 COPY packages/pixano-worker/ ./packages/pixano-worker/
 
 # The installation is editable, so the worker reads this source at run time, and not as root. A

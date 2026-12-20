@@ -79,6 +79,11 @@ pixano = "pixano.cli:main"
 [tool.uv]
 default-groups = ["test"]
 
+[tool.uv.sources]
+# In a checkout, the client and the wire schemas of this repository. The wheel of pixano does not know
+# this path: installed from it, pixano takes them from PyPI, in the version range above.
+pixano-inference = { path = "packages/pixano-inference", editable = true }
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -99,6 +104,11 @@ include = [
   "/hatch_build.py",
   "/pyproject.toml",
   "/uv.lock",
+  # What [tool.uv.sources] names: without it, uv cannot use the unpacked archive.
+  "/packages/pixano-inference/LICENSE",
+  "/packages/pixano-inference/README.md",
+  "/packages/pixano-inference/pyproject.toml",
+  "/packages/pixano-inference/src",
 ]
 exclude = [
   "**/.svelte-kit",
