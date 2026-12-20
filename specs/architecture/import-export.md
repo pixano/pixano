@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-19
+**Last agreed change:** 2026-12-20
 **Covers:** `src/pixano/datasets/io/`, `src/pixano/cli/data.py`, `src/pixano/api/routers/data_io.py`
 
 ## Purpose and concepts
@@ -406,9 +406,15 @@ _Today:_ the JSONL export writes no time series, and can write an incomplete ann
 
 ### Add and replace
 
-**IO-53.** `create` MUST refuse a dataset that exists. `overwrite` MUST replace it whole; whether it may still replace a person's work once imports are jobs of the queue ([JOB-84](./jobs.md#writing-into-a-dataset), target) is an [open question](#open-questions). `add` MUST write into a dataset that exists, and MUST refuse one that does not.
+**IO-53.** `create` MUST refuse a dataset that exists (by IO-147, target). `overwrite` MUST replace it whole; whether it may still replace a person's work once imports are jobs of the queue ([JOB-84](./jobs.md#writing-into-a-dataset), target) is an [open question](#open-questions). `add` MUST write into a dataset that exists, and MUST refuse one that does not.
 
 _Why:_ a person says once what may happen to a dataset already there. An `add` import builds its rows with the classes of its own schema (IO-8), and writes them into the Lance tables of the dataset, whose schema it does not compare with its own (IO-126).
+
+**IO-147 (target).** Imports (`create`, `overwrite`, `add`) and collection creation ([API-96](./rest-api.md#the-datasets), target) MUST resolve dataset names by exact UTF-8 equality across every dataset in the library, whatever its folder name, never solely through `to_snake_case(name)`. `create` MUST refuse a name already held by any dataset in the library. `overwrite` and `add` MUST resolve their target by that exact name — refusing ambiguity if existing datasets already share it — and replace or write into that dataset's folder rather than `library_dir / to_snake_case(name)`. Concurrent creations with the same name (two `create` imports, or a `create` import racing with `POST /datasets`) MUST NOT both succeed: in target, a unique constraint on `name` in the PostgreSQL catalogue ([DATA-32](./data-model.md#storage-roots-platform-and-catalogue)) enforces it in one transaction; until then, local creations serialize the name check and directory creation under one library-level lock.
+
+_Why:_ a collecting dataset is stored in a folder named after its ID (API-96). If an import checked only `library_dir / to_snake_case(name)`, a collection in folder `D123` named `pick-cube` and an import in folder `pick_cube` named `pick-cube` would coexist, and a later `overwrite` for `pick-cube` would replace the second one.
+
+_Today:_ `ImportEngine.run` resolves its target solely from `to_snake_case(spec.dataset.name or info.name)` as `self.library_dir / dataset_name` (`src/pixano/datasets/io/engine.py`), while `src/pixano/datasets/io/api.py` stores `spec.dataset.name` verbatim in `info.json`. No library-wide lock serializes creation across the library, and S3 has no file lock ([API-34](./rest-api.md#resources)).
 
 **IO-126 (target).** Analyze of an `add` import MUST compare the schema the import would write with the dataset's, and MUST make an error finding of each view, and each attribute, that the import writes and the dataset does not hold, and of each view whose pixel values the import declares otherwise than the dataset (IO-144), a field left out counting as its default. An import that declares none for a view MUST take those of the dataset, and check against them the images that it adds (IO-145).
 
@@ -940,3 +946,4 @@ The constants that the rules name, with their values today. A rule binds the mec
 - 2026-12-16: an import takes `.npy` and `.tif` files as images (IO-141, target), a `.npy` of one number per pixel only (IO-142, target), so that people can look at the value images ([DATA-59](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target) and models can read them. Decided by @vmulet-benzo: the files taken are `.npy`, 16-bit PNG and TIFF. Proposed here, for the tech lead to approve: a folder of frames that holds one name twice is refused (IO-143, target) ([#919](https://github.com/pixano/pixano/pull/919)).
 - 2026-12-17: an import spec declares the pixel values of a view ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), which the plan shows and a JSONL export writes back (IO-144, target; IO-133 amended). Asked by the review of [#919](https://github.com/pixano/pixano/pull/919), with what an import knows of an array that it leaves at a remote URI (IO-146, target). Proposed here, for the tech lead to approve: an import refuses a value image that is not of the declared type, or not of the size that its source gives, and warns of an ordinary image in a view that declares its pixel values and of value images in a view that declares none (IO-145, target); an `add` import cannot change what a view declares (IO-126 amended); a `.npy` or a `.tif` in a folder of other images is left out with a warning, where the first draft refused some of these folders (IO-143 amended).
 - 2026-12-19: decided by @jrabary in the second review of [#919](https://github.com/pixano/pixano/pull/919), which found that one probe for each view does not fit the bound of IO-18 for a source of 33 cameras: the bound comes first, analyze spends its first probes on one image of each view, those that declare pixel values first, names in a warning the views that it left unprobed, and probes no view whose images all stay at a remote URI (IO-145 amended; the Why of IO-18). An import reads a whole number of the pixel values that is written as a string exactly (IO-144 amended, [DATA-66](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
+- 2026-12-20: imports and collection creation share one exact UTF-8 dataset-name resolution rule, independent of folder name, serialized under a unique constraint in the PostgreSQL catalogue (and a local library-level lock until then) (IO-147, target; IO-53 cross-reference; [API-96](./rest-api.md#the-datasets), target) ([#924](https://github.com/pixano/pixano/pull/924)).

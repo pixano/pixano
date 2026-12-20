@@ -86,11 +86,11 @@ _Today:_ an `add` import upserts its rows on their IDs, and writes over a row th
 
 ### Datasets that collect episodes
 
-**ING-29 (target).** Each incarnation of a dataset that collects episodes MUST have at most one structure, and a new incarnation MUST start with none. A structure is a JSON object of three keys:
+**ING-29 (target).** Each incarnation of a dataset that collects episodes MUST have at most one structure, and a new incarnation MUST start with none; how an `overwrite` import replacing a dataset that collects episodes interacts with [IO-17](./import-export.md#analysis-and-the-plan), [IO-53](./import-export.md#add-and-replace) and [IO-126](./import-export.md#add-and-replace) is an [open question](#open-questions). A structure is a JSON object of three keys:
 
 - `robot_type`: the name of the recorder's kind of robot, 1 to 64 characters with no control character, such as `viperx`;
-- `cameras`: one camera at least, each with its `width` and `height`, positive integers, its `fps`, a positive number, and its `codec`, one that [the manifest](#the-manifest) allows;
-- `streams`: each with its `nominal_hz`, a positive number, and its `channels`, one at least. Each channel has its `type`, one that the manifest allows, its `names` and `units`, one string per value of its type (one for a scalar, `n` for a `fixed_size_list` of size `n`), and its `frame_id`, a string or `null`. A channel MUST NOT take the name of a column that [a stream's table](#timeseriesstreamparquet-the-chunk-rows-of-one-stream) always has.
+- `cameras`: one camera at least, each with its `width` and `height`, positive integers that fit in `int32` (`1` to `2³¹ − 1`), its `fps`, a finite positive number that fits in `float64`, and its `codec`, one that [the manifest](#the-manifest) allows;
+- `streams`: each with its `nominal_hz`, a finite positive number that fits in `float64`, and its `channels`, one at least. Each channel has its `type`, one that the manifest allows, its `names` and `units`, one string per value of its type (one for a scalar, `n` for a `fixed_size_list` of size `n`), and its `frame_id`, a string or `null`. A channel MUST NOT take the name of a column that [a stream's table](#timeseriesstreamparquet-the-chunk-rows-of-one-stream) always has.
 
 It is what a manifest declares (ING-9), without the counts of one episode, `frames` and `samples`. Two structures are the same when they are equal as JSON values, whatever the order of their keys.
 
@@ -98,7 +98,7 @@ _Why:_ an episode is reviewed, compared and trained on with the others of its da
 
 _Today:_ a dataset declares no structure of its episodes. The LeRobot importer reads `robot_type` from a dataset's `meta/info.json` and stores it nowhere (`src/pixano/datasets/io/formats/lerobot/layout.py`).
 
-**ING-30 (target).** A recorder MUST declare the structure of an incarnation with `PUT` on `/ingest/v1/datasets/{dataset_id}/incarnations/{dataset_incarnation}/structure`, the structure as its body. The first declaration MUST fix the structure for the life of the incarnation, and be answered 201 with it. A declaration of the same structure MUST be answered 200, and change nothing. A declaration of another one MUST be answered 409 with the code `structure_fixed`, saying what differs, and change nothing. A body that is not a structure (ING-29) MUST be answered 422 with the code `structure_invalid`, and a body larger than `max_manifest_bytes` 413 with the code `too_large`. The open of a delivery into an incarnation that has no structure yet MUST declare its manifest's, in the same step that stores the delivery. Of two declarations that cross, only one may fix the structure: the other is compared with it.
+**ING-30 (target).** A recorder MUST declare the structure of an incarnation with `PUT` on `/ingest/v1/datasets/{dataset_id}/incarnations/{dataset_incarnation}/structure`, the structure as its body. The first declaration MUST fix the structure for the life of the incarnation, and be answered 201 with it. A declaration of the same structure MUST be answered 200, and change nothing. A declaration of another one MUST be answered 409 with the code `structure_fixed`, saying what differs, and change nothing. A body that is not a structure (ING-29) MUST be answered 422 with the code `structure_invalid`, and MUST fix nothing. A body larger than `max_manifest_bytes`, or a structure whose episodes require more than `max_files` files (`2` plus its cameras and its streams), MUST be answered 413 with the code `too_large` (ING-25), and MUST fix nothing. The open of a delivery into an incarnation that has no structure yet MUST declare its manifest's, in the same step that stores the delivery. Of two declarations that cross, only one may fix the structure: the other is compared with it. [DATA-54](./data-model.md#core-data-model-canonical-tables-and-pure-schemas) (target) excludes view and time-series tables from automatic creation, and [JOB-162](./jobs.md#writing-into-a-dataset) (target) forbids an ingest job from creating missing canonical tables: who creates those tables when the structure becomes fixed, through this route or through the first delivery's open, is an [open question](#open-questions).
 
 _Why:_ only the recorder knows the shape of its episodes before the first one exists. It declares it when a session starts, so that it learns whether its robot fits the dataset before it records; a recorder that does not is still held to it by its first episode. Fixed once, the structure keeps the episodes of an incarnation alike, whichever bench delivers next. A person who wants another shape makes another dataset, which costs nothing while it is empty.
 
@@ -116,9 +116,9 @@ _Why:_ a person at the bench opens the dataset from the recorder, to watch its e
 
 _Today:_ the legacy app shows a dataset at `/#/explorer/{id}`, and redirects `/explorer/{id}` there ([API-9](./rest-api.md#every-route)).
 
-**ING-33 (target).** A dataset that a person made to collect episodes ([API-96](./rest-api.md#the-datasets)) MUST take them, in each of its incarnations, until a person closes it ([API-97](./rest-api.md#the-datasets)). A dataset that an import made MUST NOT take them. On a dataset that takes no episodes, `GET /ingest/v1/datasets/{dataset_id}` MUST answer `accepting` false, and the open of a delivery and a declaration (ING-30) MUST be answered 409 with the code `dataset_closed`. A delivery opened before the dataset was closed MUST go on as if it were open: its files, its commit, its ingest and its proof. Opening the dataset again MUST keep its incarnation and its structure.
+**ING-33 (target).** A dataset that a person made to collect episodes ([API-96](./rest-api.md#the-datasets)) MUST take them, in its incarnation, until a person closes it ([API-97](./rest-api.md#the-datasets)). A dataset that an import made MUST NOT take them. On a dataset that takes no episodes, `GET /ingest/v1/datasets/{dataset_id}` MUST answer `accepting` false, and the open of a new delivery and a declaration (ING-30) MUST be answered 409 with the code `dataset_closed`. A delivery opened before the dataset was closed MUST go on as if it were open: repeating its open (ING-6, ING-7), its files, its commit, its ingest and its proof. Opening the dataset again MUST keep its incarnation and its structure.
 
-_Why:_ a lab closes a dataset once its collection is done, so that no bench adds to it by mistake, and opens it again to collect more of the same. An episode whose delivery had begun was recorded while the dataset was open: refusing it halfway would set a good episode aside. Whether a dataset that an import made can take episodes is an [open question](#open-questions).
+_Why:_ a lab closes a dataset once its collection is done, so that no bench adds to it by mistake, and opens it again to collect more of the same. An episode whose delivery had begun was recorded while the dataset was open: refusing it halfway, or refusing a retry that recovers its state or its stored proof, would leave a recorder without confirmation of a good episode. Whether a dataset that an import made can take episodes, and what an `overwrite` import does to a collecting dataset, are [open questions](#open-questions).
 
 _Today:_ no dataset takes episodes.
 
@@ -274,7 +274,7 @@ _Today:_ an import's job reports the number of rows it wrote per table, and noth
 **ING-25 (target).** Every limit that a recorder can meet MUST be set by the deployment and announced by `GET /ingest`: `max_manifest_bytes`, `max_file_bytes`, `max_files`, `max_episode_bytes`, `max_extra_bytes`, `max_chunk_samples`, `max_file_attempts` and `abandon_after_s`. Each limit MUST be checked as soon as what it bounds is known ([ARCH-39](./overview.md#security)):
 
 - at the open, for what the manifest declares: its own size, its files, their sizes and their total, answered 413 with the code `too_large`;
-- at the declaration of a structure, for its size, which `max_manifest_bytes` bounds, answered 413 with the code `too_large` (ING-30);
+- at the declaration of a structure, for its size, which `max_manifest_bytes` bounds, and for the minimum number of files an episode of it requires (`2` plus its cameras and its streams), which `max_files` bounds, answered 413 with the code `too_large` (ING-30);
 - at the upload, for a body whose length is not its file's declared size, answered 422 `file_mismatch` before the body is stored (ING-15);
 - at the ingest, for what only the tables hold, such as the size of `extra` or the samples of a chunk, refused as `episode_invalid`.
 
@@ -284,7 +284,7 @@ _Today:_ no upload and no request body of the app is bounded ([ARCH-39](./overvi
 
 **ING-26 (target).** Every error MUST be answered as a coded error, `{"detail": {"code", "message"}}` ([API-4](./rest-api.md#every-route)), with the codes that [the routes](#the-routes-ingest1) list. The final refusals MUST be exactly these:
 
-- at the open: `unsupported_version`, `unknown_dataset`, `dataset_closed`, `incarnation_gone`, `manifest_invalid`, `episode_does_not_fit`, `too_large` and `id_conflict`;
+- at the open: `unsupported_version`, `unknown_dataset`, `dataset_closed` (for a new delivery only), `incarnation_gone`, `manifest_invalid`, `episode_does_not_fit`, `too_large` and `id_conflict`;
 - at the declaration of a structure: `unsupported_version`, `unknown_dataset`, `dataset_closed`, `incarnation_gone`, `structure_invalid`, `structure_fixed` and `too_large`;
 - on a delivery: `incarnation_gone`;
 - in the state `refused`: `episode_invalid`, `id_conflict` and `file_mismatch`.
@@ -470,7 +470,7 @@ value digest: aa982522621e834affa8939fa2af6774e55fa412dbc51d10308370bf0e70e67a
 | `GET /ingest/v1/datasets` | 200 `{"datasets": [{"dataset_id", "dataset_incarnation", "name", "page", "structure"}]}`: the datasets that the key reaches and that take episodes |
 | `GET /ingest/v1/datasets/{dataset_id}` | 200 `{"dataset_id", "dataset_incarnation", "accepting", "name", "page", "structure"}`. 404 `unknown_dataset` |
 | `PUT /ingest/v1/datasets/{dataset_id}/incarnations/{dataset_incarnation}/structure`, the structure as body | 201 `{"dataset_id", "dataset_incarnation", "structure"}` once it is fixed. 200 the same when this structure is already fixed. 409 `structure_fixed`, `dataset_closed`, `incarnation_gone`. 404 `unknown_dataset`. 422 `structure_invalid`. 413 `too_large` |
-| `PUT {path}`, the manifest as body | 201 `receiving` with `missing`. 200 with the current state when this manifest is already held. 409 `id_conflict`, `incarnation_gone`, `dataset_closed`. 404 `unknown_dataset`. 400 `episode_does_not_fit`. 422 `manifest_invalid`. 413 `too_large` |
+| `PUT {path}`, the manifest as body | 201 `receiving` with `missing`. 200 with the current state when this manifest is already held. 409 `id_conflict`, `incarnation_gone`, `dataset_closed` (for a new delivery only). 404 `unknown_dataset`. 400 `episode_does_not_fit`. 422 `manifest_invalid`. 413 `too_large` |
 | `PUT {path}/files/{file}`, the file's bytes as body | 201 `receiving` with `missing`. 200 when the file is already held. 422 `file_mismatch`. 404 `unknown_file`, `unknown_delivery`. 409 `not_receiving`, `incarnation_gone` |
 | `POST {path}/commit` | 202 `ingesting`. 200 `stored` or `refused`. 409 `files_missing`, `incarnation_gone`. 404 `unknown_delivery` |
 | `GET {path}` | 200 with the state. 409 `incarnation_gone`. 404 `unknown_delivery` |
@@ -691,7 +691,7 @@ PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2            (another manife
 
 Both are final. The recorder keeps `E7` for a person, and the delivery of `E2` is left as it is.
 
-**12. A dataset replaced during a delivery, and a request that arrives late.** It comes last: after it, `D` is in its incarnation `I2`.
+**12. A dataset replaced during a delivery, and a request that arrives late.** It comes last: after it, `D` is in its incarnation `I2`. This step assumes the [open question](#open-questions) on replacing a dataset that collects episodes is resolved so that `I2` still takes episodes and starts with no structure that conflicts with the replacement's records ([IO-17](./import-export.md#analysis-and-the-plan), [IO-53](./import-export.md#add-and-replace), [IO-126](./import-export.md#add-and-replace)); whatever that decision, `incarnation_gone` still ends every request naming `I1`.
 
 ```text
 PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E8            (the manifest of E8)
@@ -704,7 +704,7 @@ PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E1            (a repeat of E1
    a person decides that E8 belongs in I2, and its recorder opens it there
 PUT /ingest/v1/datasets/D/incarnations/I2/episodes/E8            (the manifest of E8)
 → 201 {… "dataset_incarnation": "I2", "state": "receiving", "missing": [the five files]}
-   I2 had no structure: this open declared the structure of E8's manifest (ING-30)
+   I2 had no structure (under the assumption above): this open declared the structure of E8's manifest (ING-30)
 POST /ingest/v1/datasets/D/incarnations/I1/episodes/E8/commit     (a commit of the first delivery, delayed on the network)
 → 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
 GET /ingest/v1/datasets/D/incarnations/I2/episodes/E8
@@ -725,8 +725,13 @@ PUT /ingest/v1/datasets/D/incarnations/I2/episodes/E9            (the manifest o
 → 409 {"detail": {"code": "dataset_closed", "message": "dataset D takes no episodes"}}
 PUT /ingest/v1/datasets/D/incarnations/I2/structure              (the structure of E8)
 → 409 {"detail": {"code": "dataset_closed", "message": "dataset D takes no episodes"}}
+PUT /ingest/v1/datasets/D/incarnations/I2/episodes/E8            (a retry of E8's open, lost before the close)
+→ 200 {… "dataset_incarnation": "I2", "state": "receiving", "missing": [the five files]}    opened before the close, E8 keeps its idempotent retry (ING-6, ING-33)
 PUT /ingest/v1/datasets/D/incarnations/I2/episodes/E8/files/records.parquet
 → 201 {… "dataset_incarnation": "I2", "state": "receiving", "missing": ["timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}    opened before the close, E8 goes on
+… the four other files, commit, and the ingest finishes while D is still closed
+PUT /ingest/v1/datasets/D/incarnations/I2/episodes/E8            (a repeat of E8, now stored)
+→ 200 {… "dataset_incarnation": "I2", "state": "stored", "proof": {…}}    retrieves the stored proof (ING-7, ING-33)
    a person opens D again
 GET /ingest/v1/datasets
 → 200 {"datasets": [{"dataset_id": "D", "dataset_incarnation": "I2", "name": "pick-cube", "page": "/explorer/D", "structure": {…}}]}    the same incarnation, the same structure
@@ -737,7 +742,8 @@ GET /ingest/v1/datasets
 ## Open questions
 
 - **Recorder keys.** What a key is, how it is issued, shown once, stored, checked, revoked and audited. Which routes a key reaches besides these. What a deployment without PostgreSQL does (ING-3).
-- **Datasets that an import made.** Whether a dataset that an import made can take episodes, and with which structure (ING-33). What an import that replaces a dataset that collects episodes may write into it, since its new incarnation starts with no structure (ING-29).
+- **Datasets that an import made.** Whether a dataset that an import made can take episodes, and with which structure (ING-33). Whether an `overwrite` import may replace a dataset that collects episodes, and if so what its new incarnation may hold and whether it still takes episodes, since [IO-17](./import-export.md#analysis-and-the-plan) requires records in the replacement, [IO-53](./import-export.md#add-and-replace) replaces a dataset whole, [IO-126](./import-export.md#add-and-replace) compares schemas only on `add`, and a new incarnation starts with no structure (ING-29).
+- **Who creates the `videos` and `timeseries` tables of a collecting dataset.** [DATA-54](./data-model.md#core-data-model-canonical-tables-and-pure-schemas) (target) excludes view and time-series tables from automatic creation, and [JOB-162](./jobs.md#writing-into-a-dataset) (target) forbids an ingest job from creating missing canonical tables. A collecting dataset starts with no structure ([API-96](./rest-api.md#the-datasets)), so its stream schemas are unknown until the first declaration. Who creates those tables and declares them when the structure becomes fixed — through `PUT .../structure` or through the open of the first delivery (ING-30) — is undecided, and interacts with the Lance layout of chunked time series below.
 - **Where a dataset keeps its structure and whether it takes episodes.** In `info.json`, whose unknown keys Pixano drops today when it writes the file again (`DatasetInfo.from_json`, `DatasetInfo.to_json`), or in the catalogue ([DATA-32](./data-model.md#storage-roots-platform-and-catalogue), target).
 - **Frame identity.** How one frame of a stored video is named across the storage, the jobs and the annotations, since no frame is stored as a row (ING-11).
 - **The Lance layout of chunked time series.** Whether the streams of a dataset share one `timeseries` table with nullable channel columns, or are laid out otherwise (ING-12, [DATA-26](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
@@ -749,4 +755,4 @@ GET /ingest/v1/datasets
 ## Decision log
 
 - 2026-12-20: first version, `ingest/1`: binary HTTP through the API, file by file. An episode is shaped as Pixano stores it, one Parquet per table and one MP4 per camera, and its ID is chosen by the recorder. Every request on a delivery names its dataset's incarnation. Uploads resume by whole files. A failed ingest can be started again, and a committed one finishes from its commit record. `stored` is answered only once the episode reads back as it was sent, with a proof made of digests that the recorder checks ([#923](https://github.com/pixano/pixano/pull/923)).
-- 2026-12-20: datasets that collect episodes. A person makes one empty ([API-96](./rest-api.md#the-datasets)). A recorder lists those that its key reaches and that take episodes, with their name, their page and their structure (ING-31, ING-32). The first declaration of an incarnation's structure fixes it, and an open declares it when no recorder did (ING-29, ING-30). The manifest names the kind of robot, and an episode fits when its structure is its incarnation's (ING-9, ING-19). A closed dataset takes no new delivery, and lets an open one finish (ING-33). `ingest/1` changes in place, since no server serves it yet (ING-2) ([#924](https://github.com/pixano/pixano/pull/924)).
+- 2026-12-20: datasets that collect episodes. A person makes one empty ([API-96](./rest-api.md#the-datasets)). A recorder lists those that its key reaches and that take episodes, with their name, their page and their structure (ING-31, ING-32). The first declaration of an incarnation's structure fixes it, checking `max_files` and representable `int32` camera dimensions and finite positive rates up front, and an open declares it when no recorder did (ING-25, ING-29, ING-30). The manifest names the kind of robot, and an episode fits when its structure is its incarnation's (ING-9, ING-19). A closed dataset refuses declarations and new deliveries, and lets deliveries opened before the close retry, finish and retrieve stored proofs (ING-26, ING-33). Who creates `videos` and `timeseries` when a structure is fixed, and how an `overwrite` import interacts with a collecting dataset (`IO-17`, `IO-53`, `IO-126`), stay open questions. `ingest/1` changes in place, since no server serves it yet (ING-2) ([#924](https://github.com/pixano/pixano/pull/924)).
