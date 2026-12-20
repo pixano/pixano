@@ -524,7 +524,7 @@ POST /ingest/v1/datasets/D/episodes/E5/commit
    the ingest writes E5, reads it back, and finds that the value digest of timeseries/joints.parquet differs
    E5 is not made visible, and the job tries again; every attempt reads back the same difference
 GET /ingest/v1/datasets/D/episodes/E5
-→ 200 {… "state": "failed", "failure": {"code": "ingest_failed", "message": "timeseries/joints.parquet does not read back as it was sent"}}
+→ 200 {… "state": "failed", "failure": {"code": "ingest_failed", "message": "the job used up its attempts: timeseries/joints.parquet does not read back as it was sent"}}
 ```
 
 The recorder never gets `stored` for `E5`, and keeps its copy. It sends the commit again later, and a person can look at the storage meanwhile.
