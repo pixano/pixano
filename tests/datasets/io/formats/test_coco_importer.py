@@ -6,11 +6,25 @@
 
 import json
 import shutil
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, import_dataset
+import pixano.datasets.io.formats.coco.importer as coco_importer
+from pixano.datasets import Dataset
+from pixano.datasets.io import (
+    FORMATS,
+    ImportSpec,
+    MetadataError,
+    PlanMismatchError,
+    Provenance,
+    SourceRef,
+    SpecValidationError,
+    analyze,
+    import_dataset,
+)
+from pixano.datasets.io.engine import ImportEngine, state_dir
 from pixano.datasets.io.formats.coco import CocoImporter
 from pixano.datasets.io.ids import namespace_prefix
 from pixano.datasets.io.testing import DatasetImporterTestCase
@@ -26,6 +40,23 @@ def _spec(name: str = "coco_val") -> ImportSpec:
     return ImportSpec.model_validate(
         {"dataset": {"name": name, "workspace": "image"}, "format": "coco", "ids": {"namespace": "coco_fix"}}
     )
+
+
+def _score_source(root: Path, annotations: list[dict]) -> Path:
+    """A COCO source of one 586 × 640 image, holding the annotations given."""
+    source = root / "score_src"
+    (source / "train").mkdir(parents=True)
+    shutil.copy(IMAGE_JPG_ASSET_URL, source / "train" / "img1.jpg")
+    payload = {
+        "images": [{"id": 1, "file_name": "img1.jpg", "width": 586, "height": 640}],
+        "categories": [{"id": 1, "name": "oospores", "supercategory": "fungi"}],
+        "annotations": [
+            {"id": 10 + position, "image_id": 1, "category_id": 1, **annotation}
+            for position, annotation in enumerate(annotations)
+        ],
+    }
+    (source / "instances_train.json").write_text(json.dumps(payload))
+    return source
 
 
 def _case(spill_threshold: int = 500_000) -> DatasetImporterTestCase:
@@ -114,6 +145,98 @@ class TestCocoImporter:
         assert keypoints.template_id == "coco-17"
         assert keypoints.states == ["visible", "invisible", "hidden"]
         assert dataset.open_table("masks").count_rows() == 1  # polygon converted to RLE
+
+    def test_annotation_score_becomes_bbox_confidence(self, tmp_path: Path):
+        source = _score_source(
+            tmp_path,
+            [
+                {"bbox": [10, 10, 100, 200], "score": 0.42},
+                {"bbox": [20, 20, 50, 60], "score": 0.0},
+                {"bbox": [30, 30, 50, 60]},
+            ],
+        )
+        result = import_dataset(source, tmp_path / "data", _spec("coco_score"), importer=CocoImporter())
+
+        # Each box is found by its x in pixels, never by the confidence under test.
+        boxes = Dataset(result.dataset_path).get_data("bboxes")
+        confidences = {round(box.coords[0] * 586): box.confidence for box in boxes}
+        assert confidences == pytest.approx({10: 0.42, 20: 0.0, 30: 1.0})
+
+    # Only scores that valid JSON can hold: NaN and the infinities are tested on the parser alone, below.
+    @pytest.mark.parametrize(
+        "score",
+        [None, "abc", 1.2, "NaN", -0.1, -1, True, "0.5", 10**400],
+        ids=[
+            "null",
+            "text",
+            "above_one",
+            "nan_text",
+            "negative",
+            "minus_one",
+            "boolean",
+            "number_as_text",
+            "huge_integer",
+        ],
+    )
+    def test_invalid_score_is_an_analyze_error(self, tmp_path: Path, score):
+        source = _score_source(tmp_path, [{"bbox": [10, 10, 100, 200], "score": score}])
+
+        finding = analyze(source, _spec("coco_bad_score")).report.findings["invalid_score"]
+        assert finding.severity == "error" and finding.count == 1
+        assert finding.samples == [
+            Provenance(file=str(source / "instances_train.json"), json_pointer="/annotations/0/score")
+        ]
+        with pytest.raises(SpecValidationError, match="Analysis found 1 error"):
+            import_dataset(source, tmp_path / "data", _spec("coco_bad_score"))
+        assert not (tmp_path / "data").exists()
+
+    @pytest.mark.parametrize(
+        "score",
+        [
+            float("nan"),
+            float("inf"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("1.00000000000000001"),
+            Decimal("-1e-500"),
+        ],
+        ids=["nan", "infinity", "decimal_nan", "decimal_signaling_nan", "decimal_infinity", "above_one", "below_zero"],
+    )
+    def test_score_parser_refuses_non_finite_and_out_of_range_values(self, score):
+        # json reads NaN and Infinity, which are not JSON, while ijson refuses them before any score is read. The
+        # Decimals that ijson streams are bounded as read: as floats, the last two would round to 1.0 and -0.0.
+        with pytest.raises(ValueError, match="is not a number from 0 to 1"):
+            coco_importer._coco_score({"score": score})
+
+    @pytest.mark.parametrize(
+        "score, expected",
+        [(1, 1.0), (Decimal("0"), 0.0), (Decimal("1.000"), 1.0), (Decimal("1e-500"), 0.0)],
+        ids=["integer_one", "decimal_zero", "decimal_one", "decimal_tiny"],
+    )
+    def test_score_parser_accepts_the_bounds(self, score, expected: float):
+        assert coco_importer._coco_score({"score": score}) == expected
+
+    def test_invalid_score_met_at_ingest_is_a_metadata_error(self, tmp_path: Path):
+        source = _score_source(tmp_path, [{"bbox": [10, 10, 100, 200], "score": "abc"}])
+        plan = analyze(source, _spec("coco_bad_score"))
+        del plan.report.findings["invalid_score"]  # as in a plan analyzed before scores were checked
+
+        with pytest.raises(MetadataError, match="Annotation '10': the score 'abc' is not a number from 0 to 1"):
+            import_dataset(source, tmp_path / "data", _spec("coco_bad_score"), plan=plan)
+
+    def test_score_streamed_as_decimal(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        # With the coco extra, ijson streams a number with a fraction as a Decimal; CI runs without it.
+        def stream_like_ijson(json_path: Path, key: str):
+            payload = json.loads(json_path.read_text(encoding="utf-8"), parse_float=Decimal)
+            return iter(payload.get(key, [])), True
+
+        monkeypatch.setattr(coco_importer, "_stream_array", stream_like_ijson)
+        source = _score_source(tmp_path, [{"bbox": [10, 10, 100, 200], "score": 0.42}])
+        result = import_dataset(source, tmp_path / "data", _spec("coco_decimal"), importer=CocoImporter())
+
+        (box,) = Dataset(result.dataset_path).get_data("bboxes")
+        assert box.confidence == pytest.approx(0.42)
 
     def test_unknown_category_is_an_analyze_error(self, tmp_path: Path):
         source = tmp_path / "bad_src"
@@ -207,3 +330,58 @@ class TestCocoWorkspaceDefault:
         spec = ImportSpec.model_validate({"format": "coco"})
         result = import_dataset(FIXTURE, tmp_path / "data", spec, importer=CocoImporter())
         assert Dataset(result.dataset_path).info.workspace == WorkspaceType.IMAGE
+
+
+class _InterruptedCoco(CocoImporter):
+    """Stops after its first image, as an import whose process dies does."""
+
+    def iter_batches(self, source, spec, plan, cursor=None):
+        for ordinal, bundle in enumerate(super().iter_batches(source, spec, plan, cursor)):
+            if ordinal == 1:
+                raise RuntimeError("interrupted after the first image")
+            yield bundle
+
+
+class _InterruptedCocoBeforeScores(_InterruptedCoco):
+    importer_version = "1.0.0"  # the importer that stored every box at confidence 1.0
+
+
+def _files(path: Path) -> dict[str, bytes]:
+    return {str(file.relative_to(path)): file.read_bytes() for file in path.rglob("*") if file.is_file()}
+
+
+class TestCocoResume:
+    @staticmethod
+    def _interrupt(data_dir: Path, importer: CocoImporter) -> dict:
+        cursors: list[dict] = []
+        with pytest.raises(RuntimeError, match="interrupted"):
+            import_dataset(
+                FIXTURE,
+                data_dir,
+                _spec(),
+                importer=importer,
+                job_id="cocojob",
+                engine=ImportEngine(
+                    data_dir, flush_rows=1, checkpoint=lambda cursor, counts: cursors.append(dict(cursor))
+                ),
+            )
+        assert cursors[-1] == {"split": "val", "image_ordinal": 1}
+        return cursors[-1]
+
+    def test_resume_refuses_a_checkpoint_from_before_scores(self, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        cursor = self._interrupt(data_dir, _InterruptedCocoBeforeScores())
+        staging = state_dir(data_dir) / "staging" / "coco_val-cocojob"
+        before = _files(staging)
+
+        # The first image was written at confidence 1.0: the rest must not be added with scores (IO-62).
+        with pytest.raises(PlanMismatchError, match="changed.*restart"):
+            import_dataset(FIXTURE, data_dir, _spec(), job_id="cocojob", resume_cursor=cursor)
+        assert _files(staging) == before
+
+    def test_resume_of_a_current_checkpoint_completes(self, tmp_path: Path):
+        data_dir = tmp_path / "data"
+        cursor = self._interrupt(data_dir, _InterruptedCoco())
+
+        result = import_dataset(FIXTURE, data_dir, _spec(), job_id="cocojob", resume_cursor=cursor)
+        assert Dataset(result.dataset_path).open_table("records").count_rows() == 3
