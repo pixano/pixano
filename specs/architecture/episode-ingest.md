@@ -428,7 +428,7 @@ The proof:
 
 ## The worked request sequence
 
-One recorder, its key `K`, dataset `D` in its incarnation `I1`, and episodes `E1` to `E6`, each like the manifest above: two cameras and one stream, five files. Hashes are shortened, and every request carries `Authorization: Bearer K`.
+One recorder, its key `K`, dataset `D` in its incarnation `I1`, and episodes `E1` to `E7`, each like the manifest above: two cameras and one stream, five files. Hashes are shortened, and every request carries `Authorization: Bearer K`.
 
 **1. Discovery.**
 
@@ -529,30 +529,30 @@ GET /ingest/v1/datasets/D/episodes/E5
 
 The recorder never gets `stored` for `E5`, and keeps its copy. It sends the commit again later, and a person can look at the storage meanwhile.
 
-**9. A dataset replaced during a delivery.**
+**9. Refusals at the open.**
 
 ```text
-PUT /ingest/v1/datasets/D/episodes/E6            (the manifest of E6, naming I1)
-→ 201 {… "state": "receiving", "missing": [the five files]}
-   a person replaces D with an `overwrite` import: D is now in its incarnation I2
-PUT /ingest/v1/datasets/D/episodes/E6/files/records.parquet
-→ 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
-PUT /ingest/v1/datasets/D/episodes/E1            (a repeat of E1, stored in I1)
-→ 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
-```
-
-Both are final. The recorder sets `E6` aside for a person, who decides whether it belongs in `I2`. It never gets the proof of `I1` for an episode that `I2` does not hold.
-
-**10. Refusals at the open.**
-
-```text
-PUT /ingest/v1/datasets/D/episodes/E7            (a manifest with a camera "top" that D does not have)
+PUT /ingest/v1/datasets/D/episodes/E6            (a manifest with a camera "top" that D does not have)
 → 400 {"detail": {"code": "episode_does_not_fit", "message": "camera 'top' is not a camera of the dataset; it has 'front' and 'wrist'"}}
 PUT /ingest/v1/datasets/D/episodes/E2            (another manifest under the ID of E2)
 → 409 {"detail": {"code": "id_conflict", "message": "episode E2 is already held with another manifest"}}
 ```
 
-Both are final. The recorder keeps `E7` for a person, and the delivery of `E2` is left as it is.
+Both are final. The recorder keeps `E6` for a person, and the delivery of `E2` is left as it is.
+
+**10. A dataset replaced during a delivery.** It comes last: after it, `D` is in its incarnation `I2`.
+
+```text
+PUT /ingest/v1/datasets/D/episodes/E7            (the manifest of E7, naming I1)
+→ 201 {… "state": "receiving", "missing": [the five files]}
+   a person replaces D with an `overwrite` import: D is now in its incarnation I2
+PUT /ingest/v1/datasets/D/episodes/E7/files/records.parquet
+→ 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
+PUT /ingest/v1/datasets/D/episodes/E1            (a repeat of E1, stored in I1)
+→ 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
+```
+
+Both are final. The recorder sets `E7` aside for a person, who decides whether it belongs in `I2`. It never gets the proof of `I1` for an episode that `I2` does not hold.
 
 ## Open questions
 
