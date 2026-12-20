@@ -566,4 +566,4 @@ Both are final. The recorder keeps `E7` for a person, and the delivery of `E2` i
 
 ## Decision log
 
-- 2026-12-20: first version, `ingest/1`: binary HTTP through the API, file by file. An episode is shaped as Pixano stores it, one Parquet per table and one MP4 per camera. Its ID is chosen by the recorder, and it is delivered into one incarnation of its dataset. Uploads resume by whole files. A failed ingest can be started again. `stored` is answered only once the episode reads back as it was sent, with a proof made of digests that the recorder checks ([#PR](https://github.com/pixano/pixano/pull/PR)).
+- 2026-12-20: first version, `ingest/1`: binary HTTP through the API, file by file. An episode is shaped as Pixano stores it, one Parquet per table and one MP4 per camera. Its ID is chosen by the recorder, and it is delivered into one incarnation of its dataset. Uploads resume by whole files. A failed ingest can be started again. `stored` is answered only once the episode reads back as it was sent, with a proof made of digests that the recorder checks ([#923](https://github.com/pixano/pixano/pull/923)).
