@@ -20,13 +20,14 @@ The words this spec uses:
 - A **recorder** is a client that delivers episodes. One robot, one vehicle or one simulator is usually one recorder.
 - An **episode** is one recording of a recorder, from its start to its end. It holds the video of each camera, the time series of its signals and its context. In a dataset, one episode is one record.
 - The **episode ID** is the UUID that the recorder gives an episode when its recording starts. It never changes.
-- An **incarnation** of a dataset is the dataset between its creation and its replacement or deletion. Its ID and its `creation_date`, as its `info.json` gives them, name it. A dataset that is replaced, or deleted and made again under the same ID, is a new incarnation.
-- A **delivery** is the transfer of one episode into one incarnation of one dataset.
-- The **manifest** is the JSON document that opens a delivery. It names the incarnation, lists the files of the episode with their sizes and checksums, and declares the cameras and streams that they hold.
+- An **incarnation** of a dataset is the dataset between its creation and its replacement or deletion. A dataset that is replaced, or deleted and made again under the same ID, is a new incarnation. Pixano names each incarnation with a token, `dataset_incarnation`, of 1 to 64 letters, digits, `.`, `_` or `-`, made from the dataset's creation date ([JOB-163](./jobs.md#the-history-of-the-runs) names a dataset by its ID and its creation date for the same reason). A recorder treats the token as opaque.
+- A **delivery** is the transfer of one episode into one incarnation of one dataset. Its **path** is `/ingest/v1/datasets/{dataset_id}/incarnations/{dataset_incarnation}/episodes/{episode_id}`: every request on a delivery names all three.
+- The **manifest** is the JSON document that opens a delivery. It lists the files of the episode with their sizes and checksums, and declares the cameras and streams that they hold.
 - The **episode files** are the files a delivery sends: one Parquet file per table, and one MP4 file per camera.
 - A **stream** is one source of time series in an episode, whose samples share their timestamps. A **channel** is one column of a stream, such as the joint positions of an arm.
 - The **commit** is the request that ends the upload of a delivery and starts its ingest.
-- The **ingest** is the work that follows the commit. It checks the delivery, writes it into the dataset and reads it back.
+- The **ingest** is the job that follows the commit. It checks the delivery, writes it into the dataset and reads it back.
+- The **commit record** of a delivery says that its episode was made visible, and in which snapshot. It is written in the same atomic step that makes the episode visible.
 - The **value digest** of a table is a SHA-256 of the values of its rows, computed as [the value digest](#the-value-digest) says. The recorder and Pixano compute it the same way, whatever wrote the bytes.
 - The **proof** is what Pixano answers once an episode is stored: what it holds of the episode, for the recorder to compare with its own copy.
 - A **final refusal** says that the episode will never be stored in that incarnation as it was sent. A recorder never sends it there again.
@@ -36,7 +37,7 @@ The words this spec uses:
 
 ### Versions and access
 
-**ING-1 (target).** Every route of ingest MUST live under `/ingest/v<N>/`, where `<N>` is the version of the contract that it follows. `GET /ingest` MUST answer the versions that the server serves, each with its limits (ING-25). A request on a version that the server does not serve MUST be answered 404, with the code `unsupported_version` and the versions it serves.
+**ING-1 (target).** Every route of ingest MUST live under `/ingest/v<N>/`, where `<N>` is the version of the contract that it follows. `GET /ingest` MUST answer the versions that the server serves, each with its limits (ING-26). A request on a version that the server does not serve MUST be answered 404, with the code `unsupported_version` and the versions it serves.
 
 _Why:_ a recorder in a lab is updated months after its server, or before it. It must learn which contract the server speaks before it sends an episode. The server must keep serving the recorders it does not control ([ARCH-54](./overview.md#repository-packages-and-frontend)).
 
@@ -56,9 +57,9 @@ _Today:_ no route authenticates its caller ([ARCH-35](./overview.md#security), t
 
 ### Datasets, incarnations and identity
 
-**ING-4 (target).** A delivery MUST be bound to one incarnation of its dataset. `GET /ingest/v1/datasets/{dataset_id}` MUST answer the dataset's current incarnation and whether it takes episodes. The manifest MUST name the incarnation that it delivers into. An open into an incarnation that the dataset no longer has MUST be answered 409 with the code `incarnation_gone`. Every later request on a delivery whose incarnation is gone MUST be answered the same, and nothing of that delivery may then land in the dataset.
+**ING-4 (target).** Every request on a delivery MUST name its incarnation, in the delivery's path. `GET /ingest/v1/datasets/{dataset_id}` MUST answer the dataset's current incarnation and whether it takes episodes. A request whose path names an incarnation that the dataset no longer has MUST be answered 409 with the code `incarnation_gone`, and nothing of that delivery may then land in the dataset. A request on one incarnation MUST NOT reach the delivery of the same episode in another.
 
-_Why:_ a dataset can be replaced whole ([IO-53](./import-export.md#add-and-replace)), or deleted and made again under its ID. An episode recorded for one dataset must not land unseen in its replacement. Nor may a repeat be confirmed by the proof of a dataset that no longer holds the episode. The worker's history already names a dataset by its ID and its creation date for the same reason ([JOB-163](./jobs.md#the-history-of-the-runs)).
+_Why:_ a dataset can be replaced whole ([IO-53](./import-export.md#add-and-replace)), or deleted and made again under its ID. An episode recorded for one dataset must not land unseen in its replacement, nor may a repeat be confirmed by the proof of a dataset that no longer holds the episode. And a request delayed on the network, from a delivery into the old incarnation, must never be taken for a request on a delivery of the same episode into the new one: the incarnation in its path tells them apart.
 
 _Today:_ an `overwrite` import replaces a dataset whole under its ID ([IO-53](./import-export.md#add-and-replace)). A route names a dataset by its ID alone. API-34's `dataset_replaced` tells a client to retry against the dataset as it now is, which is not what a delivery may do.
 
@@ -68,15 +69,15 @@ _Why:_ an ID chosen by the recorder makes a delivery sent twice one delivery. A 
 
 _Today:_ an import derives every ID from a namespace ([IO-35](./import-export.md#pixano-jsonl-v2)). Through an upload session, the namespace is the session's random ID, so the same episode sent twice makes two records. One namespace given to two episodes mixes them under one record: the record holds the second episode, and the rows that the first had beyond the second's length stay under it ([IO-54](./import-export.md#add-and-replace)).
 
-**ING-6 (target).** Opening a delivery with a manifest that the server already holds for its episode ID and incarnation MUST answer the delivery's state, and store nothing new. Opening it with another manifest MUST be answered 409 with the code `id_conflict`, and change nothing. Two manifests are the same when they are equal as JSON values, whatever the order of their keys.
+**ING-6 (target).** Opening a delivery with a manifest that the server already holds for it MUST answer the delivery's state, and store nothing new. Opening it with another manifest MUST be answered 409 with the code `id_conflict`, and change nothing. Two manifests are the same when they are equal as JSON values, whatever the order of their keys and the order of the entries of `files`.
 
-_Why:_ a recorder that lost an answer sends the same request again. It must get the answer it lost, never a second delivery ([API-24](./rest-api.md#resources)).
+_Why:_ a recorder that lost an answer sends the same request again. It must get the answer it lost, never a second delivery ([API-24](./rest-api.md#resources)). Two serializers write the same manifest in different orders: that is no conflict.
 
 _Today:_ no route takes an episode.
 
 **ING-7 (target).** A delivery MUST NOT write again an episode that is stored. A repeat of its delivery MUST answer its state and its proof, as they were when the episode was stored, and write nothing.
 
-_Why:_ a person may have reviewed the episode, or corrected its task, since it was stored. A recorder that repeats a delivery, after a lost answer or a restart, must not undo that work, and must get the receipt it lost.
+_Why:_ a person may have reviewed the episode, corrected its task, or deleted it, since it was stored. A recorder that repeats a delivery, after a lost answer or a restart, must not undo that work, and must get the receipt it lost.
 
 _Today:_ an `add` import upserts its rows on their IDs, and writes over a row that a person edited since ([IO-54](./import-export.md#add-and-replace)).
 
@@ -106,9 +107,9 @@ _Why:_ a video encoded again loses quality, and its frames may no longer match t
 
 _Today:_ the LeRobot importer decodes each frame into a JPEG row by default. In its `reference` mode it embeds the whole MP4 shard in each episode's row ([DATA-23](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), its `_Today:_` line).
 
-**ING-12 (target).** The time series of an episode MUST travel as chunk rows ([DATA-26](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)), one Parquet file per stream, every sample at its own rate. The manifest MUST give, for each channel, its type, the names of its values, their units and the frame they are expressed in.
+**ING-12 (target).** The time series of an episode MUST travel as chunk rows ([DATA-26](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)), one Parquet file per stream, every sample at its own rate. The manifest MUST give, for each channel, its type, the names of its values, their units and the frame they are expressed in. Wherever channels take an order, it MUST be the order of their names' UTF-8 bytes, never the order in which a manifest lists them.
 
-_Why:_ a policy is trained on the signals at their own rate. A row per sample is too many rows, and a downsampled signal cannot be restored.
+_Why:_ a policy is trained on the signals at their own rate. A row per sample is too many rows, and a downsampled signal cannot be restored. A JSON serializer may write the keys of an object in any order: an order that matters, such as the columns of a value digest, cannot be taken from it.
 
 _Today:_ the table `timeseries` holds one row per video frame, with `float32` vectors only, and the LeRobot importer drops the channels of one value or of more than one dimension ([DATA-26](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), its `_Today:_` line).
 
@@ -120,11 +121,11 @@ _Today:_ views and time series store seconds as `float`, with no clock domain ([
 
 ### Delivery
 
-**ING-14 (target).** A recorder MUST open a delivery with `PUT /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}`, its manifest as the body. A new delivery MUST be answered 201, in the state `receiving`, with the paths of the files still missing. Every check that can refuse the episode from its manifest alone MUST run there:
+**ING-14 (target).** A recorder MUST open a delivery with `PUT` on the delivery's path, its manifest as the body. A new delivery MUST be answered 201, in the state `receiving`, with the paths of the files still missing. Every check that can refuse the episode from its manifest alone MUST run there:
 
 - the version and the incarnation;
 - the manifest itself;
-- the limits on what the manifest declares (ING-25);
+- the limits on what the manifest declares (ING-26);
 - the fit of the episode to its dataset (ING-19).
 
 A refused open MUST store nothing.
@@ -133,24 +134,24 @@ _Why:_ a recorder learns whether its episode can be stored before it uploads a b
 
 _Today:_ no route takes an episode.
 
-**ING-15 (target).** Each file MUST be sent whole, with `PUT /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}/files/{path}`, its bytes as the body and a `Content-Length` equal to its size in the manifest. The server MUST check the size and the SHA-256 of the bytes it received against the manifest. It MUST keep the file only when both match, and MUST then answer 201 with the paths still missing. A file that does not match MUST be answered 422 with the code `file_mismatch`, and dropped. A file that the server already holds MUST be answered 200, and not written again. A path that the manifest does not list MUST be answered 404 with the code `unknown_file`. A file sent to a delivery that is no longer `receiving` MUST be answered 409 with the code `not_receiving`.
+**ING-15 (target).** Each file MUST be sent whole, with `PUT` on `{the delivery's path}/files/{path}`, its bytes as the body and a `Content-Length` equal to its size in the manifest. The server MUST check the length, the size and the SHA-256 of the body against the manifest, and refuse a `Content-Length` that differs before it stores anything. It MUST keep the file only when everything matches, and MUST then answer 201 with the paths still missing. A file that does not match MUST be answered 422 with the code `file_mismatch`, and dropped. After `max_file_attempts` mismatches of one file in a row, the delivery MUST end in the state `refused`, with the code `file_mismatch`. A file that the server already holds MUST be answered 200, and not written again. A path that the manifest does not list MUST be answered 404 with the code `unknown_file`. A file sent to a delivery that is no longer `receiving` MUST be answered 409 with the code `not_receiving`.
 
-_Why:_ an upload cut halfway leaves nothing behind. The recorder opens the delivery again, reads the files still missing, and sends again only the file that was cut, from its start.
+_Why:_ an upload cut halfway leaves nothing behind. The recorder opens the delivery again, reads the files still missing, and sends again only the file that was cut, from its start. A file that keeps failing its check means that the recorder's copy no longer matches its manifest, or that the link corrupts what it carries: sending it again forever would hide that from a person.
 
 _Today:_ an upload session writes what it receives, and checks no size and no checksum ([IO-103](./import-export.md#the-rest-routes)).
 
-**ING-16 (target).** `POST /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}/commit` MUST, once every file of the manifest is held, end the upload and start the ingest as a job of the queue ([ARCH-23](./overview.md#execution-plane)). It MUST answer 202, in the state `ingesting`. On a delivery that is `failed` (ING-22), it MUST start the ingest again, and answer the same. A commit on any other state MUST start nothing, and answer the state: 202 while `ingesting`, 200 once `stored` or `refused`. A commit while files are missing MUST be answered 409 with the code `files_missing` and their paths.
+**ING-16 (target).** `POST` on `{the delivery's path}/commit` MUST, once every file of the manifest is held, end the upload and start the delivery's ingest job (ING-23), and answer 202 in the state `ingesting`. On a delivery that is `failed` (ING-22), it MUST run that same job again, and answer the same. A commit on any other state MUST start nothing, and answer the state: 202 while `ingesting`, 200 once `stored` or `refused`. A commit while files are missing MUST be answered 409 with the code `files_missing` and their paths.
 
 _Why:_ a recorder that lost the answer to its commit sends it again, and must not start a second ingest. A recorder whose ingest failed for a reason that is not its episode's must be able to start it again by itself.
 
 _Today:_ an import starts in a thread of the app, from a source and an import spec, and answers 202 with a job ([IO-101](./import-export.md#the-rest-routes)).
 
-**ING-17 (target).** `GET /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}` MUST answer the state of the delivery:
+**ING-17 (target).** `GET` on the delivery's path MUST answer the state of the delivery:
 
 - `receiving`, with the files still missing;
 - `ingesting`;
 - `failed`, with its code and its reason (ING-22);
-- `stored`, with its proof (ING-24);
+- `stored`, with its proof (ING-25);
 - `refused`, with its code and its reason.
 
 An unknown delivery MUST be answered 404 with the code `unknown_delivery`.
@@ -173,63 +174,77 @@ _Why:_ an episode that does not fit cannot be reviewed or trained on with the ot
 
 _Today:_ a dataset declares no structure of its episodes. Where it would, and when the structure is fixed, is an [open question](#open-questions).
 
-**ING-20 (target).** The ingest MUST check the episode against its manifest and its format: the columns and types of each table, the IDs, the counts, the limits on what the tables hold (ING-25), and each MP4, which must be readable and hold what its row and the manifest declare. An episode that fails a check MUST end in the state `refused`, with the code `episode_invalid` and the reason. The ingest MUST then write the rows, parents first ([DATA-3](./data-model.md#core-data-model-canonical-tables-and-pure-schemas)). It MUST read back what it wrote, before the episode becomes visible, and compare it with what was sent: the bytes of each MP4, and the value digest of each table, computed again from the stored rows. Only when they agree may it make the whole episode visible, in one commit ([DATA-35](./data-model.md#snapshots-manifests-and-lineage)). A read back that differs MUST NOT make the episode visible. It is a failure of the storage, not of the episode (ING-22).
+**ING-20 (target).** The ingest MUST check the episode against its manifest and its format: the columns and types of each table, the IDs, the counts, the limits on what the tables hold (ING-26), and each MP4, which must be readable and hold what its row and the manifest declare. An episode that fails a check MUST end in the state `refused`, with the code `episode_invalid` and the reason. The ingest MUST then write the episode, parents first ([DATA-3](./data-model.md#core-data-model-canonical-tables-and-pure-schemas)), with the metadata of its streams. Before the episode becomes visible, it MUST read back what it wrote and compare it with what was sent:
 
-_Why:_ a reader must never see half an episode. The recorder deletes its only copy on `stored`, so a write that loses or changes a value, even with the right number of samples, must never end in `stored`.
+- the bytes of each MP4;
+- the value digest of each table, computed again from the stored rows;
+- each stream's rate, and each channel's type, value names, units and frame.
+
+Only when they agree may it make the whole episode visible, in one commit ([DATA-35](./data-model.md#snapshots-manifests-and-lineage)). A read back that differs MUST NOT make the episode visible. It is a failure of the storage, not of the episode (ING-22).
+
+_Why:_ a reader must never see half an episode. The recorder deletes its only copy on `stored`, so a write that loses or changes a value, or a unit, even with the right number of samples, must never end in `stored`.
 
 _Today:_ an `add` import writes its rows in several flushes, each visible as soon as it is written, and reads nothing back (`ImportEngine._stream`, `src/pixano/datasets/io/engine.py`).
 
-**ING-21 (target).** The ingest MUST be safe to run again at any point. A run that finds the episode's record already in the incarnation, written by this delivery, MUST NOT write it again. It recognizes that record by the `manifest_sha256` that the record holds. It MUST check what is stored as ING-20 says, and then answer `stored`. A run that finds a record of that ID written by anything else MUST end in `refused`, with the code `id_conflict`.
+**ING-21 (target).** The atomic step that makes an episode visible MUST also write the delivery's commit record: that this delivery committed the episode, and in which snapshot ([DATA-35](./data-model.md#snapshots-manifests-and-lineage)). That snapshot MUST be kept until the delivery's proof is recorded, whatever its tier ([DATA-34](./data-model.md#snapshots-manifests-and-lineage), [DATA-37](./data-model.md#snapshots-manifests-and-lineage)). Every run of the ingest MUST read the commit record first. When it exists, the run MUST NOT write the episode again, whatever the dataset holds now, a record that a person edited or deleted since included. It MUST then check the episode and make the proof from that snapshot. Only a delivery without a commit record may write its episode. One that finds a record of its episode ID that it did not commit MUST end in `refused`, with the code `id_conflict`.
 
-_Why:_ a worker can stop after the dataset holds the episode, and before the delivery reads `stored`. The next run must finish that delivery, not write a second episode, nor refuse the one it wrote.
+_Why:_ a worker can stop after the episode became visible and before the delivery reads `stored`, and a person can edit or delete the episode in between. The next run must finish that delivery from what was committed, not from what the dataset holds now. It must never write a second episode, nor bring back one that a person deleted. And the snapshot it needs must still exist.
 
-_Today:_ an import that runs again upserts its rows ([IO-54](./import-export.md#add-and-replace)). No record says which delivery wrote it.
+_Today:_ there are no snapshots, and nothing records which write made a record ([DATA-34](./data-model.md#snapshots-manifests-and-lineage), [DATA-35](./data-model.md#snapshots-manifests-and-lineage), targets). An import that runs again upserts its rows ([IO-54](./import-export.md#add-and-replace)).
 
-**ING-22 (target).** An ingest that fails for a reason that is not its episode's MUST leave the delivery in the state `failed`, with a code and a reason, and the delivery MUST keep its files. Such a reason is a job that used up its attempts, failed or was cancelled ([JOB-39](./jobs.md#chunks-and-their-failures), [JOB-56](./jobs.md#the-final-chunk), [JOB-59](./jobs.md#cancellation)), or a read back that differs (ING-20). The code is `ingest_failed`, or `ingest_cancelled` for a cancellation ([JOB-63](./jobs.md#cancellation)). `failed` is never final. The recorder starts the ingest again by sending the commit again (ING-16).
+**ING-22 (target).** An ingest that fails for a reason that is not its episode's MUST leave the delivery in the state `failed`, with a code and a reason, and the delivery MUST keep its files. Such a reason is a job that used up its attempts, failed or was cancelled ([JOB-39](./jobs.md#chunks-and-their-failures), [JOB-56](./jobs.md#the-final-chunk), [JOB-59](./jobs.md#cancellation)), or a read back that differs (ING-20). The code is `ingest_failed`, or `ingest_cancelled` for a cancellation ([JOB-63](./jobs.md#cancellation)). `failed` is never final: the recorder starts the ingest again by sending the commit again (ING-16).
 
 _Why:_ a job of the queue can end in `error` or `cancelled` without anything being wrong with the episode. Left `ingesting`, the delivery would wait forever. Made `refused`, a good episode would be set aside. The state must say what happened, and the recorder must be able to recover without a person.
 
 _Today:_ a job that fails reads `error`, and only a person runs it again ([JOB-51](./jobs.md#chunks-and-their-failures)).
 
-**ING-23 (target).** The ingest of an episode MUST write only that episode. It MUST NOT rewrite a row of another episode, nor queue a job of statistics or of embeddings. It MUST NOT compact a table for each episode: compaction belongs to the maintenance jobs of [DATA-49](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene) (target), and until then to the writer's compaction after a number of writes ([JOB-92](./jobs.md#writing-into-a-dataset)).
+**ING-23 (target).** A delivery MUST have one ingest job, and at most one of its attempts MUST run at a time. The recorder's commit on a `failed` delivery and a person's retry of the job ([JOB-51](./jobs.md#chunks-and-their-failures)) MUST both run that same job again. The delivery reads `ingesting` while its job is pending or running. A run of the job whose delivery is not `ingesting`, because it was dropped, refused or stored, or because its incarnation is gone, MUST end at once and write nothing.
+
+_Why:_ two paths start an ingest again, the recorder's and a person's. They must not run two writers of one episode at once, and a retry must not bring back a delivery that was dropped or that ended.
+
+_Today:_ a job of the queue runs again through `POST /jobs/{id}/retry` only ([JOB-51](./jobs.md#chunks-and-their-failures)).
+
+**ING-24 (target).** The ingest of an episode MUST write only that episode. It MUST NOT rewrite a row of another episode, nor queue a job of statistics or of embeddings. It MUST NOT compact a table for each episode: compaction belongs to the maintenance jobs of [DATA-49](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene) (target), and until then to the writer's compaction after a number of writes ([JOB-92](./jobs.md#writing-into-a-dataset)).
 
 _Why:_ the cost of storing an episode must be the cost of that episode. A dataset grows by thousands of episodes, and a cost that grows with the dataset stops the collection. Statistics and embeddings are work that a person asks for, not part of storing an episode.
 
 _Today:_ an `add` import compacts every table of the dataset when it finishes (`ImportEngine._finalize`, `src/pixano/datasets/io/engine.py`). That rewrites every row already there, and the old files stay on disk until Lance cleans them up. An import may then queue the jobs of embeddings and statistics ([`jobs.md`](./jobs.md#follow-ups-after-an-import)).
 
-**ING-24 (target).** A delivery MUST be answered `stored` only once its episode is committed, durable and read back as ING-20 says. The answer MUST carry the proof:
+**ING-25 (target).** A delivery MUST be answered `stored` only once its episode is committed, durable and read back as ING-20 says. The answer MUST carry the proof:
 
-- the incarnation, and the snapshot that committed the episode ([DATA-34](./data-model.md#snapshots-manifests-and-lineage));
+- the incarnation, and the snapshot that committed the episode (ING-21);
 - for each MP4, its size and its SHA-256 as read back from its stored row, and its frames;
-- for each table file, the rows and the value digest as read back from the stored rows, and for a time series its samples.
+- for each table file, the rows and the value digest as read back from the stored rows, and for a time series its samples;
+- for each stream, its rate and its channels as read back.
 
-The proof MUST be made once, from the snapshot that committed the episode, and kept with the delivery. Every later answer MUST give that same proof, whatever happens to the dataset afterwards.
+The proof MUST be made once, from the snapshot that committed the episode, and recorded with the delivery. Every later answer MUST give that same proof, whatever happens to the dataset afterwards.
 
-_Why:_ a recorder deletes its copy on nothing less. It compares each digest with the one it computes from its own copy, and keeps the copy when one differs. A proof made again later would describe a dataset that people have since edited, not what was delivered.
+_Why:_ a recorder deletes its copy on nothing less. It compares each digest with the one it computes from its own copy, and each stream with its manifest, and keeps the copy when one differs. A proof made again later would describe a dataset that people have since edited, not what was delivered.
 
 _Today:_ an import's job reports the number of rows it wrote per table, and nothing that a client could check its data against (`JobRunner._run_import`, `src/pixano/datasets/io/jobs.py`). There are no snapshots ([DATA-34](./data-model.md#snapshots-manifests-and-lineage), target).
 
 ### Answers, failures and limits
 
-**ING-25 (target).** Every limit that a recorder can meet MUST be set by the deployment and announced by `GET /ingest`: `max_manifest_bytes`, `max_file_bytes`, `max_files`, `max_episode_bytes`, `max_extra_bytes`, `max_chunk_samples` and `abandon_after_s`. Each limit MUST be checked as soon as what it bounds is known ([ARCH-39](./overview.md#security)):
+**ING-26 (target).** Every limit that a recorder can meet MUST be set by the deployment and announced by `GET /ingest`: `max_manifest_bytes`, `max_file_bytes`, `max_files`, `max_episode_bytes`, `max_extra_bytes`, `max_chunk_samples`, `max_file_attempts` and `abandon_after_s`. Each limit MUST be checked as soon as what it bounds is known ([ARCH-39](./overview.md#security)):
 
 - at the open, for what the manifest declares: its own size, its files, their sizes and their total, answered 413 with the code `too_large`;
-- at the upload, for a body longer than its file's declared size, answered 413 `too_large` before the body is stored;
+- at the upload, for a body whose length is not its file's declared size, answered 422 `file_mismatch` before the body is stored (ING-15);
 - at the ingest, for what only the tables hold, such as the size of `extra` or the samples of a chunk, refused as `episode_invalid`.
 
 _Why:_ one request must not fill a disk or a memory. A recorder must know the limits before it records, and must learn of a breach as early as the server can tell.
 
 _Today:_ no upload and no request body of the app is bounded ([ARCH-39](./overview.md#security), target).
 
-**ING-26 (target).** Every error MUST be answered as a coded error, `{"detail": {"code", "message"}}` ([API-4](./rest-api.md#every-route)), with the codes that [the routes](#the-routes-ingest1) list. The final refusals MUST be exactly these:
+**ING-27 (target).** Every error MUST be answered as a coded error, `{"detail": {"code", "message"}}` ([API-4](./rest-api.md#every-route)), with the codes that [the routes](#the-routes-ingest1) list. The final refusals MUST be exactly these:
 
 - at the open: `unsupported_version`, `unknown_dataset`, `dataset_closed`, `incarnation_gone`, `manifest_invalid`, `episode_does_not_fit`, `too_large` and `id_conflict`;
 - on a delivery: `incarnation_gone`;
-- after the commit: `episode_invalid` and `id_conflict`.
+- in the state `refused`: `episode_invalid`, `id_conflict` and `file_mismatch`.
 
 Five codes say what the recorder does next:
 
-- `file_mismatch` and `files_missing`: send the file again;
+- `file_mismatch`, answered 422 to an upload: send the file again, whole;
+- `files_missing`: send the files listed;
 - `not_receiving`: read the state;
 - `unknown_file` and `unknown_delivery`: open the delivery again.
 
@@ -244,9 +259,9 @@ _Why:_ a recorder must tell a refusal it can never cure from a failure that pass
 
 _Today:_ the coded errors of the app are `dataset_busy`, `dataset_replaced` and `id_conflict` ([API-4](./rest-api.md#every-route)).
 
-**ING-27 (target).** A delivery that stays `receiving` or `failed` longer than `abandon_after_s` after its last request MUST be dropped with its files. It is then answered 404 with the code `unknown_delivery`, and the recorder opens it again.
+**ING-28 (target).** A delivery that stays `receiving` or `failed` longer than `abandon_after_s` after its last request MUST be dropped with its files. It is then answered 404 with the code `unknown_delivery`, and the recorder opens it again. A delivery with a commit record (ING-21) MUST NOT be dropped.
 
-_Why:_ an upload that its recorder abandoned must not stay on the server's disk forever.
+_Why:_ an upload that its recorder abandoned must not stay on the server's disk forever. A delivery whose episode is visible is no abandoned upload: dropping it would lose the record of who committed the episode, and the proof the recorder waits for.
 
 _Today:_ an upload session that no import uses is removed only when the server starts ([IO-104](./import-export.md#the-rest-routes), target).
 
@@ -259,7 +274,6 @@ An episode is a manifest and the files it lists. A path is relative, made of `/`
 ```json
 {
   "contract": "ingest/1",
-  "dataset_incarnation": "2026-12-20T09:12:44.102345+00:00",
   "episode_id": "0193f6a2-7c1e-7d3a-9b2e-5f4c8a1d2e30",
   "files": [
     {"path": "records.parquet", "kind": "table", "table": "records", "bytes": 5321, "sha256": "…"},
@@ -285,8 +299,8 @@ An episode is a manifest and the files it lists. A path is relative, made of `/`
 }
 ```
 
-- `dataset_incarnation` is the incarnation, as `GET /ingest/v1/datasets/{dataset_id}` answers it.
-- `files` lists every file of the episode once: one `records` table, one `videos` table, one MP4 per camera, and one `timeseries` table per stream. `sha256` is in lowercase hexadecimal.
+- The manifest does not name the incarnation: the delivery's path does (ING-4).
+- `files` lists every file of the episode once: one `records` table, one `videos` table, one MP4 per camera, and one `timeseries` table per stream. Its order does not matter (ING-6). `sha256` is in lowercase hexadecimal.
 - `cameras` declares each camera: its size, its nominal frame rate, its codec as ffprobe names it (`h264`, `hevc` or `av1`), and its frames. The `videos` table and the MP4s must agree with it.
 - `streams` declares each stream: its nominal rate, its samples, and its channels. For each channel it gives its type, the names of its values, their units and its frame (`null` when none applies). A channel's type is `bool`, `int64`, `float32` or `float64`, or a `fixed_size_list` of `float32` or `float64` of a given size.
 
@@ -309,7 +323,7 @@ An episode is a manifest and the files it lists. A path is relative, made of `/`
 | `interrupted` | `utf8`, nullable | why the take was cut short, `null` when it was not |
 | `extra` | `large_utf8` | a JSON object, at most `max_extra_bytes`; `{}` when empty |
 
-Pixano adds the record's `split` (`default`), `created_at` and `updated_at` in UTC, `status`, `comment`, and `manifest_sha256`: the SHA-256 of the manifest that delivered it, in its canonical form (RFC 8785).
+Pixano adds the record's `split` (`default`), `created_at` and `updated_at` in UTC, `status` and `comment`.
 
 ### `videos.parquet`: one row per camera
 
@@ -342,13 +356,13 @@ Pixano adds `raw_bytes`, the MP4 as it was sent, and `preview`, a poster frame (
 | `num_samples` | `int32` | at most `max_chunk_samples` |
 | `clock_domain` | `utf8` | `episode_relative` |
 | `timestamps_ns` | `list<int64>` | one per sample, increasing |
-| `<channel>` | `list<T>` | one value per sample, `T` being the channel's type in the manifest, in the order of the manifest's channels |
+| `<channel>` | `list<T>` | one value per sample, `T` being the channel's type in the manifest; one column per channel, in the order of their names' UTF-8 bytes (ING-12) |
 
 The chunks of a stream hold its samples in order, with no gap and no overlap. Their `num_samples` add up to the stream's `samples` in the manifest.
 
 ## The value digest
 
-The value digest of a table is a SHA-256 of its values. It does not depend on how a file encoded them, or on what wrote it. Each side computes it over the columns of the format, in the order that [the episode format](#the-episode-format-ingest1) lists them: the recorder over the table it sends, and Pixano over the rows it stored. The columns that Pixano adds are left out.
+The value digest of a table is a SHA-256 of its values. It does not depend on how a file encoded them, on what wrote it, on the order of its rows, or on the order in which a manifest lists channels. Each side computes it over the columns of the format, in the order that [the episode format](#the-episode-format-ingest1) lists them, the channels of a stream in the order of their names' UTF-8 bytes: the recorder over the table it sends, and Pixano over the rows it stored. The columns that Pixano adds are left out.
 
 The bytes digested are these, in order:
 
@@ -370,16 +384,44 @@ Values are encoded so:
 
 Every integer and float is little-endian.
 
+### Reference values
+
+An implementation is right when it gives these digests. `E` stands for the episode ID `0193f6a2-7c1e-7d3a-9b2e-5f4c8a1d2e30`.
+
+A `records` table of one row:
+
+```text
+id E, session_id null, recorder_id "bench-01", operator null, take 3,
+task_text "pick up the red cube", task_id null, task_source "operator", task_provider null,
+started_at 2026-12-20T10:00:00Z, ended_at 2026-12-20T10:00:30Z, restored false,
+interrupted null, extra "{}"
+value digest: 03fb9ecc37d9c7fd6ed16011be3df8d204da0d411708f89829eabd3959c1b800
+```
+
+The `timeseries` table of a stream `joints` with two channels, `state` and `action`, each a `fixed_size_list<float32>[2]`. The columns are digested in the order `id`, `record_id`, `stream_name`, `chunk_index`, `start_timestamp_ns`, `end_timestamp_ns`, `num_samples`, `clock_domain`, `timestamps_ns`, `action`, `state`, whatever the order of the manifest's channels:
+
+```text
+id "E:ts:joints:0", record_id E, stream_name "joints", chunk_index 0,
+start 0, end 33333333, num_samples 2, clock_domain "episode_relative",
+timestamps_ns [0, 33333333], action [[0.5, -1.25], [0.5, -1.0]], state [[0.0, 1.5], [0.25, 1.5]]
+id "E:ts:joints:1", record_id E, stream_name "joints", chunk_index 1,
+start 66666667, end 100000000, num_samples 2, clock_domain "episode_relative",
+timestamps_ns [66666667, 100000000], action [[0.5, -0.75], [0.5, -0.5]], state [[0.5, 1.5], [0.75, 1.5]]
+value digest: aa982522621e834affa8939fa2af6774e55fa412dbc51d10308370bf0e70e67a
+```
+
 ## The routes (`ingest/1`)
+
+`{path}` below is the delivery's path, `/ingest/v1/datasets/{dataset_id}/incarnations/{dataset_incarnation}/episodes/{episode_id}`.
 
 | Route | Answers |
 |---|---|
 | `GET /ingest` | 200 `{"versions": {"1": {"contract": "ingest/1", "limits": {…}}}}` |
 | `GET /ingest/v1/datasets/{dataset_id}` | 200 `{"dataset_id", "dataset_incarnation", "accepting"}`. 404 `unknown_dataset` |
-| `PUT /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}`, the manifest as body | 201 `receiving` with `missing`. 200 with the current state when this manifest is already held. 409 `id_conflict`, `incarnation_gone`, `dataset_closed`. 404 `unknown_dataset`. 400 `episode_does_not_fit`. 422 `manifest_invalid`. 413 `too_large` |
-| `PUT /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}/files/{path}`, the file's bytes as body | 201 `receiving` with `missing`. 200 when the file is already held. 422 `file_mismatch`. 413 `too_large`. 404 `unknown_file`, `unknown_delivery`. 409 `not_receiving`, `incarnation_gone` |
-| `POST /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}/commit` | 202 `ingesting`. 200 `stored` or `refused`. 409 `files_missing`, `incarnation_gone`. 404 `unknown_delivery` |
-| `GET /ingest/v1/datasets/{dataset_id}/episodes/{episode_id}` | 200 with the state. 409 `incarnation_gone`. 404 `unknown_delivery` |
+| `PUT {path}`, the manifest as body | 201 `receiving` with `missing`. 200 with the current state when this manifest is already held. 409 `id_conflict`, `incarnation_gone`, `dataset_closed`. 404 `unknown_dataset`. 400 `episode_does_not_fit`. 422 `manifest_invalid`. 413 `too_large` |
+| `PUT {path}/files/{file}`, the file's bytes as body | 201 `receiving` with `missing`. 200 when the file is already held. 422 `file_mismatch`. 404 `unknown_file`, `unknown_delivery`. 409 `not_receiving`, `incarnation_gone` |
+| `POST {path}/commit` | 202 `ingesting`. 200 `stored` or `refused`. 409 `files_missing`, `incarnation_gone`. 404 `unknown_delivery` |
+| `GET {path}` | 200 with the state. 409 `incarnation_gone`. 404 `unknown_delivery` |
 
 Every route also answers 401 `key_rejected`, 403 `forbidden`, 404 `unsupported_version` under another version, 503 `busy` and 507 `storage_full`.
 
@@ -389,15 +431,16 @@ A delivery's states:
 open ──► receiving ──commit──► ingesting ──► stored
              │                   │   │
              │                   │   └──► refused (episode_invalid, id_conflict)
-             │                   └──► failed ──commit──► ingesting
-             └── abandon_after_s, from receiving or failed ──► dropped: unknown_delivery
+             │                   └──► failed ──commit, or a person's retry──► ingesting
+             ├── file_mismatch, max_file_attempts times ──► refused (file_mismatch)
+             └── abandon_after_s, from receiving or failed, without a commit record ──► dropped: unknown_delivery
 any state, once its incarnation is gone ──► incarnation_gone
 ```
 
 The body of a state, as `GET` and every route of a delivery answer it. `missing` lists paths in sorted order:
 
 ```json
-{"episode_id": "0193f6a2-…", "dataset_incarnation": "2026-12-20T09:12:44.102345+00:00", "state": "receiving", "missing": ["timeseries/joints.parquet", "videos/wrist.mp4"]}
+{"episode_id": "0193f6a2-…", "dataset_incarnation": "c20261220T091244102345Z", "state": "receiving", "missing": ["timeseries/joints.parquet", "videos/wrist.mp4"]}
 {"episode_id": "0193f6a2-…", "dataset_incarnation": "…", "state": "ingesting"}
 {"episode_id": "0193f6a2-…", "dataset_incarnation": "…", "state": "failed", "failure": {"code": "ingest_failed", "message": "the job used up its attempts: storage unreachable"}}
 {"episode_id": "0193f6a2-…", "dataset_incarnation": "…", "state": "stored", "proof": {…}}
@@ -409,7 +452,7 @@ The proof:
 ```json
 {
   "record_id": "0193f6a2-7c1e-7d3a-9b2e-5f4c8a1d2e30",
-  "dataset_incarnation": "2026-12-20T09:12:44.102345+00:00",
+  "dataset_incarnation": "c20261220T091244102345Z",
   "snapshot": "…",
   "stored_at": "2026-12-20T10:00:04.512Z",
   "videos": [
@@ -420,21 +463,24 @@ The proof:
     {"path": "records.parquet", "table": "records", "rows": 1, "value_digest": "…"},
     {"path": "videos.parquet", "table": "videos", "rows": 2, "value_digest": "…"},
     {"path": "timeseries/joints.parquet", "table": "timeseries", "stream": "joints", "rows": 1, "samples": 900, "value_digest": "…"}
-  ]
+  ],
+  "streams": {
+    "joints": {"nominal_hz": 30.0, "channels": {"action": {…}, "state": {…}}}
+  }
 }
 ```
 
-`snapshot` names the committed state of the dataset that holds the episode. It is opaque to a recorder.
+`snapshot` names the committed state of the dataset that holds the episode. It is opaque to a recorder. `streams` holds each stream's rate and channels as read back, each channel as its manifest declares it: the recorder compares them with its manifest.
 
 ## The worked request sequence
 
-One recorder, its key `K`, dataset `D` in its incarnation `I1`, and episodes `E1` to `E7`, each like the manifest above: two cameras and one stream, five files. Hashes are shortened, and every request carries `Authorization: Bearer K`.
+One recorder, its key `K`, dataset `D` in its incarnation `I1`, and episodes `E1` to `E8`, each like the manifest above: two cameras and one stream, five files. Hashes are shortened, and every request carries `Authorization: Bearer K`.
 
 **1. Discovery.**
 
 ```text
 GET /ingest
-→ 200 {"versions": {"1": {"contract": "ingest/1", "limits": {"max_manifest_bytes": 1048576, "max_file_bytes": 4294967296, "max_files": 64, "max_episode_bytes": 17179869184, "max_extra_bytes": 16384, "max_chunk_samples": 10000, "abandon_after_s": 86400}}}}
+→ 200 {"versions": {"1": {"contract": "ingest/1", "limits": {"max_manifest_bytes": 1048576, "max_file_bytes": 4294967296, "max_files": 64, "max_episode_bytes": 17179869184, "max_extra_bytes": 16384, "max_chunk_samples": 10000, "max_file_attempts": 3, "abandon_after_s": 86400}}}}
 GET /ingest/v1/datasets/D
 → 200 {"dataset_id": "D", "dataset_incarnation": "I1", "accepting": true}
 ```
@@ -442,117 +488,146 @@ GET /ingest/v1/datasets/D
 **2. A first delivery.**
 
 ```text
-PUT /ingest/v1/datasets/D/episodes/E1            (the manifest of E1, naming I1)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E1            (the manifest of E1)
 → 201 {"episode_id": "E1", "dataset_incarnation": "I1", "state": "receiving", "missing": ["records.parquet", "timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}
-PUT /ingest/v1/datasets/D/episodes/E1/files/records.parquet
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E1/files/records.parquet
 → 201 {"episode_id": "E1", "dataset_incarnation": "I1", "state": "receiving", "missing": ["timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}
 … the four other files, each answered 201, the last with "missing": []
-POST /ingest/v1/datasets/D/episodes/E1/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E1/commit
 → 202 {"episode_id": "E1", "dataset_incarnation": "I1", "state": "ingesting"}
-GET /ingest/v1/datasets/D/episodes/E1
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E1
 → 200 {… "state": "ingesting"}
-GET /ingest/v1/datasets/D/episodes/E1
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E1
 → 200 {… "state": "stored", "proof": {…}}
 ```
 
-The recorder compares the proof with its copy of `E1`. Each MP4's size and SHA-256 and each table's value digest, computed from its own files, must agree, and so must the frames and the samples. They do, so it may delete its copy.
+The recorder compares the proof with its copy of `E1`. Each MP4's size and SHA-256, each table's value digest computed from its own files, the frames, the samples and each stream's declaration must agree. They do, so it may delete its copy.
 
 **3. A repeat.** The recorder restarted, and sends `E1` again.
 
 ```text
-PUT /ingest/v1/datasets/D/episodes/E1            (the same manifest)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E1            (the same manifest)
 → 200 {… "state": "stored", "proof": {…}}    the proof of step 2, as it was; nothing is written
 ```
 
-**4. An interrupted upload.**
+**4. The same manifest, written otherwise.** Another serializer writes the manifest of `E1` with its keys and its `files` in another order, `action` before `state` among them.
 
 ```text
-PUT /ingest/v1/datasets/D/episodes/E2            (the manifest of E2)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E1            (the same manifest, in another order)
+→ 200 {… "state": "stored", "proof": {…}}    the same delivery, the same proof
+```
+
+The value digests of its tables do not change either: the channels of a stream are digested in the order of their names, whatever the order of the manifest.
+
+**5. An interrupted upload.**
+
+```text
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2            (the manifest of E2)
 → 201 {… "state": "receiving", "missing": [the five files]}
-PUT /ingest/v1/datasets/D/episodes/E2/files/records.parquet
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2/files/records.parquet
 → 201 {… "missing": ["timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}
-PUT /ingest/v1/datasets/D/episodes/E2/files/videos/front.mp4
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2/files/videos/front.mp4
 ✕ the link drops halfway: no answer, and the server keeps nothing of the file
-PUT /ingest/v1/datasets/D/episodes/E2            (the same manifest, once the link is back)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2            (the same manifest, once the link is back)
 → 200 {… "state": "receiving", "missing": ["timeseries/joints.parquet", "videos.parquet", "videos/front.mp4", "videos/wrist.mp4"]}
 … the four missing files, each answered 201
 ```
 
-**5. A commit whose answer is lost.**
+**6. A commit whose answer is lost.**
 
 ```text
-POST /ingest/v1/datasets/D/episodes/E2/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E2/commit
 ✕ the server started the ingest, but its answer is lost
-POST /ingest/v1/datasets/D/episodes/E2/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E2/commit
 → 202 {… "state": "ingesting"}      or 200 "stored" with its proof, if the ingest has finished
 ```
 
-**6. An ingest that fails, then succeeds.** `E3` is uploaded whole.
+**7. An ingest that fails, then succeeds.** `E3` is uploaded whole.
 
 ```text
-POST /ingest/v1/datasets/D/episodes/E3/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E3/commit
 → 202 {… "state": "ingesting"}
    the job cannot reach the storage, and uses up its attempts
-GET /ingest/v1/datasets/D/episodes/E3
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E3
 → 200 {… "state": "failed", "failure": {"code": "ingest_failed", "message": "the job used up its attempts: storage unreachable"}}
    the recorder keeps its copy, and waits as it does for any temporary failure
-POST /ingest/v1/datasets/D/episodes/E3/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E3/commit
 → 202 {… "state": "ingesting"}
-GET /ingest/v1/datasets/D/episodes/E3
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E3
 → 200 {… "state": "stored", "proof": {…}}
 ```
 
-**7. A worker that stops after the dataset commit.** `E4` is uploaded whole.
+**8. A worker that stops after the dataset commit.** `E4` is uploaded whole.
 
 ```text
-POST /ingest/v1/datasets/D/episodes/E4/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E4/commit
 → 202 {… "state": "ingesting"}
-   the ingest makes E4 visible in I1, and its worker stops before the delivery reads stored
-GET /ingest/v1/datasets/D/episodes/E4
+   the ingest makes E4 visible in a snapshot S4, with its commit record, and its worker stops before the delivery reads stored
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E4
 → 200 {… "state": "ingesting"}
-   the job runs again; it finds E4's record, written by this delivery (its manifest_sha256), and writes nothing
-   it reads E4 back, checks it, and makes the proof from the snapshot that committed E4
-GET /ingest/v1/datasets/D/episodes/E4
+   the job runs again; it reads the commit record, writes nothing, checks E4 in S4, and makes the proof from S4
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E4
 → 200 {… "state": "stored", "proof": {…}}
 ```
 
-**8. Stored values that differ from what was sent.** `E5` is uploaded whole.
+**9. A reviewer who deletes an episode between its commit and the recovery.** `E5` is uploaded whole.
 
 ```text
-POST /ingest/v1/datasets/D/episodes/E5/commit
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E5/commit
 → 202 {… "state": "ingesting"}
-   the ingest writes E5, reads it back, and finds that the value digest of timeseries/joints.parquet differs
-   E5 is not made visible, and the job tries again; every attempt reads back the same difference
-GET /ingest/v1/datasets/D/episodes/E5
+   the ingest makes E5 visible in a snapshot S5, with its commit record, and its worker stops
+   a reviewer deletes E5 from D
+   the job runs again; it reads the commit record, and neither writes E5 again nor looks at what D holds now
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E5
+→ 200 {… "state": "stored", "proof": {…}}    the proof made from S5, which was kept for it
+```
+
+`D` no longer holds `E5`: that is the reviewer's decision, and the recovery does not undo it. An edit instead of a deletion ends the same way: the proof describes what was committed, not the edit.
+
+**10. Stored values that differ from what was sent.** `E6` is uploaded whole.
+
+```text
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E6/commit
+→ 202 {… "state": "ingesting"}
+   the ingest writes E6, reads it back, and finds that the value digest of timeseries/joints.parquet differs
+   E6 is not made visible, and the job tries again; every attempt reads back the same difference
+GET /ingest/v1/datasets/D/incarnations/I1/episodes/E6
 → 200 {… "state": "failed", "failure": {"code": "ingest_failed", "message": "the job used up its attempts: timeseries/joints.parquet does not read back as it was sent"}}
 ```
 
-The recorder never gets `stored` for `E5`, and keeps its copy. It sends the commit again later, and a person can look at the storage meanwhile.
+The recorder never gets `stored` for `E6`, and keeps its copy. It sends the commit again later, and a person can look at the storage meanwhile.
 
-**9. Refusals at the open.**
+**11. Refusals at the open.**
 
 ```text
-PUT /ingest/v1/datasets/D/episodes/E6            (a manifest with a camera "top" that D does not have)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E7            (a manifest with a camera "top" that D does not have)
 → 400 {"detail": {"code": "episode_does_not_fit", "message": "camera 'top' is not a camera of the dataset; it has 'front' and 'wrist'"}}
-PUT /ingest/v1/datasets/D/episodes/E2            (another manifest under the ID of E2)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E2            (another manifest under the ID of E2)
 → 409 {"detail": {"code": "id_conflict", "message": "episode E2 is already held with another manifest"}}
 ```
 
-Both are final. The recorder keeps `E6` for a person, and the delivery of `E2` is left as it is.
+Both are final. The recorder keeps `E7` for a person, and the delivery of `E2` is left as it is.
 
-**10. A dataset replaced during a delivery.** It comes last: after it, `D` is in its incarnation `I2`.
+**12. A dataset replaced during a delivery, and a request that arrives late.** It comes last: after it, `D` is in its incarnation `I2`.
 
 ```text
-PUT /ingest/v1/datasets/D/episodes/E7            (the manifest of E7, naming I1)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E8            (the manifest of E8)
 → 201 {… "state": "receiving", "missing": [the five files]}
    a person replaces D with an `overwrite` import: D is now in its incarnation I2
-PUT /ingest/v1/datasets/D/episodes/E7/files/records.parquet
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E8/files/records.parquet
 → 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
-PUT /ingest/v1/datasets/D/episodes/E1            (a repeat of E1, stored in I1)
+PUT /ingest/v1/datasets/D/incarnations/I1/episodes/E1            (a repeat of E1, stored in I1)
 → 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
+   a person decides that E8 belongs in I2, and its recorder opens it there
+PUT /ingest/v1/datasets/D/incarnations/I2/episodes/E8            (the manifest of E8)
+→ 201 {… "dataset_incarnation": "I2", "state": "receiving", "missing": [the five files]}
+POST /ingest/v1/datasets/D/incarnations/I1/episodes/E8/commit     (a commit of the first delivery, delayed on the network)
+→ 409 {"detail": {"code": "incarnation_gone", "message": "dataset D was replaced: its incarnation is now I2"}}
+GET /ingest/v1/datasets/D/incarnations/I2/episodes/E8
+→ 200 {… "dataset_incarnation": "I2", "state": "receiving", "missing": [the five files]}    the delivery into I2 is untouched
 ```
 
-Both are final. The recorder sets `E7` aside for a person, who decides whether it belongs in `I2`. It never gets the proof of `I1` for an episode that `I2` does not hold.
+`incarnation_gone` is final for the deliveries into `I1`. The recorder sets `E8` aside for a person, and never gets the proof of `I1` for an episode that `I2` does not hold. The late commit names `I1` in its path, so it cannot reach the delivery of `E8` into `I2`.
 
 ## Open questions
 
@@ -560,10 +635,11 @@ Both are final. The recorder sets `E7` aside for a person, who decides whether i
 - **The structure of a dataset that collects episodes.** How a dataset is made before any episode exists, where it declares its cameras, frame rate and streams, and when that structure becomes fixed (ING-19). How a dataset is closed for collection and opened again (`dataset_closed`, `accepting`). How a recorder lists the datasets it may deliver to, with their structure.
 - **Frame identity.** How one frame of a stored video is named across the storage, the jobs and the annotations, since no frame is stored as a row (ING-11).
 - **The Lance layout of chunked time series.** Whether the streams of a dataset share one `timeseries` table with nullable channel columns, or are laid out otherwise (ING-12, [DATA-26](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
-- **Where an open delivery waits.** Where its files are kept until the ingest, and where the state and the proof of the deliveries live, until [ARCH-5](./overview.md#control-plane) (target) puts them in PostgreSQL.
+- **Where an open delivery waits.** Where its files are kept until the ingest, and where the state, the commit records and the proofs of the deliveries live, until [ARCH-5](./overview.md#control-plane) (target) puts them in PostgreSQL.
+- **A committed delivery that never reaches `stored`.** A delivery with a commit record is never dropped (ING-28), and its snapshot is kept (ING-21). What a person does with one whose read back keeps failing, and when its snapshot may be released.
 - **How long a proof is kept.** A repeat is answered with the proof of its delivery (ING-7), so the proof outlives the delivery's files. How long it is kept, and what a repeat is answered once it is gone.
 - **How long a version is served.** When a server may stop serving a version it announced, and how its recorders learn it in time (ING-2).
 
 ## Decision log
 
-- 2026-12-20: first version, `ingest/1`: binary HTTP through the API, file by file. An episode is shaped as Pixano stores it, one Parquet per table and one MP4 per camera. Its ID is chosen by the recorder, and it is delivered into one incarnation of its dataset. Uploads resume by whole files. A failed ingest can be started again. `stored` is answered only once the episode reads back as it was sent, with a proof made of digests that the recorder checks ([#923](https://github.com/pixano/pixano/pull/923)).
+- 2026-12-20: first version, `ingest/1`: binary HTTP through the API, file by file. An episode is shaped as Pixano stores it, one Parquet per table and one MP4 per camera, and its ID is chosen by the recorder. Every request on a delivery names its dataset's incarnation. Uploads resume by whole files. A failed ingest can be started again, and a committed one finishes from its commit record. `stored` is answered only once the episode reads back as it was sent, with a proof made of digests that the recorder checks ([#923](https://github.com/pixano/pixano/pull/923)).
