@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-20
+**Last agreed change:** 2026-12-21
 **Covers:** `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`), `src/pixano/api/routers/ingest.py` (`ING`) and `src/pixano/api/routers/inference.py` (`INF`)
 
 ## Purpose and concepts
@@ -94,7 +94,7 @@ _Why:_ an API client gets a JSON 404, never an HTML page, and a deep link of the
 
 **API-10.** `GET /datasets` MUST list every dataset of the library that its caller may see, in a stable order, and MUST skip a dataset it cannot describe rather than fail. It MUST answer `[]` when the library holds no dataset.
 
-_Why:_ one broken dataset must not hide the library. Today it answers `[]` too when the library cannot be found, a folder that does not exist read as empty (`DatasetInfo.load_directory`), so a mistyped `LIBRARY_DIR` shows an empty library. [DATA-30](./data-model.md#storage-roots-platform-and-catalogue) (target) makes a missing or unreachable storage root fail fast with a typed error instead. What a caller may see belongs to the rights of [ARCH-35](./overview.md#security) (target), which this spec does not decide. Today no route authenticates its caller, so every caller sees every dataset, with its name, its count and its mosaic.
+_Why:_ one broken dataset must not hide the library. Today it answers `[]` too when the library cannot be found, a folder that does not exist read as empty (`DatasetInfo.load_directory`), so a mistyped `LIBRARY_DIR` shows an empty library. [DATA-30](./data-model.md#storage-roots-platform-and-catalogue) (target) makes a missing or unreachable storage root fail fast with a typed error instead. [DATA-32](./data-model.md#storage-roots-platform-and-catalogue) (target) makes the list a query of the catalogue: it leaves out a dataset that an import is still building, and a folder that the catalogue does not name. What a caller may see belongs to the rights of [ARCH-35](./overview.md#security) (target), which this spec does not decide. Today no route authenticates its caller, so every caller sees every dataset, with its name, its count and its mosaic.
 
 **API-11.** The routes that describe a dataset MUST leave the statistics tables out: `GET /datasets` and `GET /datasets/{id}/info` carry no table, `GET /datasets/{id}` lists none of them, and `GET /datasets/{id}/stats` counts none of them.
 
@@ -103,6 +103,12 @@ _Why:_ no interface reads rows of them as it reads a view or an annotation. What
 **API-12.** `GET /datasets/{id}` MUST answer `tables` as `{table name: schema class name}`, without the tables of the embedding spaces that `embeddings.json` names, beside `info`, the dataset's description, whose schema slots and views are serialized schemas.
 
 _Why:_ both interfaces build their schema of the dataset from `tables` and the slots of `info`. A search reads an embedding space through `embeddings.json`, and its table bears no schema that a client could tell from a view's.
+
+**API-99 (target).** An answer that describes a dataset MUST name it by its ID and its name ([DATA-67](./data-model.md#storage-roots-platform-and-catalogue), target), and MUST NOT carry a path of the server's machine: `GET /datasets/{id}` MUST NOT answer `path`, `previews_path` or `thumbnail`, and an error that a route answers, or that a job keeps, MUST NOT name the folder of the library or of a dataset.
+
+_Why:_ a client can do nothing with a path of the server's machine, and no feature may depend on one ([ARCH-54](./overview.md#repository-packages-and-frontend), target). With the catalogue and the Snapshot Manifest, the folder of a dataset is named after its ID, and what `info.json` and the files beside it held comes from the catalogue and from the manifest ([DATA-32](./data-model.md#storage-roots-platform-and-catalogue), [DATA-33](./data-model.md#storage-roots-platform-and-catalogue), [DATA-67](./data-model.md#storage-roots-platform-and-catalogue), targets): a path that a client kept would name nothing. The ID is all a client needs to ask for the rest.
+
+_Today:_ `GET /datasets/{id}` answers `path`, `previews_path` and `thumbnail`, three paths on the server that both interfaces copy and never use (`DatasetResponse`, `src/pixano/api/models.py`). The 404 of `GET /datasets/{id}/info` names the folder of the library (`src/pixano/api/routers/datasets.py`), and the error of a `create` import refused for a dataset that exists names the folder of that dataset, which the import routes answer with its job (`ImportEngine`, `src/pixano/datasets/io/engine.py`).
 
 **API-13.** `GET /datasets/{id}/stats` MUST answer `{group: {table: row count}}` for every group of tables but the records and the statistics, the embeddings included. It MUST leave out an empty group, and, once API-94 (target) is reached, a table that holds no row. It MUST count 0 for a table it cannot count.
 
@@ -448,13 +454,13 @@ _Why:_ what restarts a process must not restart it because a dependency is down,
 
 **API-90.** `GET /health/ready` MUST test the library's storage (a local folder that exists, or an S3 bucket that answers), and PostgreSQL when the deployment uses it (API-92), giving each a bounded time to answer. It MUST answer 503 until the storage, and PostgreSQL when it is tested, answer, and MUST be ready again as soon as they do, without a restart. A dependency that hangs MUST NOT hold the answer past its time, nor take the threads of the other.
 
-_Why:_ a probe must learn whether the app can serve, and follow the dependency rather than the history of the process. Today the deployment uses PostgreSQL only when `PIXANO_DATABASE_URL` is set; [ARCH-2](./overview.md#topology-and-deployment) (target) makes it always.
+_Why:_ a probe must learn whether the app can serve, and follow the dependency rather than the history of the process. Today the deployment uses PostgreSQL only when `PIXANO_DATABASE_URL` is set. [ARCH-5](./overview.md#control-plane) (target) gives every deployment a production database, on PostgreSQL or SQLite, which the probe then always tests.
 
 **API-91.** `GET /health/ready` MUST ask the default inference provider, when one is connected, giving it a bounded time of its own. An inference that fails or does not answer in that time MUST be named under `degraded`, and MUST NOT make the app not ready.
 
 _Why:_ the app serves everything that needs no model without the inference ([ARCH-59](./overview.md#inference-plane)). A probe waits one second unless told otherwise, as Kubernetes does: the inference's time is shorter, so a hung inference does not cost the probe its answer.
 
-**API-92.** `GET /health/ready` MUST answer one body with 200 and with 503: `{status, missing, degraded, checks: {storage, postgresql, inference}}`, each check `{status, detail}` with the status `ok`, `unavailable` or `not_configured`. A dependency the deployment does not use MUST be `not_configured`, and fail nothing: the inference when none is connected, and today PostgreSQL when `PIXANO_DATABASE_URL` is unset, a mode that [ARCH-2](./overview.md#topology-and-deployment) (target) removes. The detail MUST be a fixed sentence, and MUST NOT carry the error of the dependency.
+**API-92.** `GET /health/ready` MUST answer one body with 200 and with 503: `{status, missing, degraded, checks: {storage, postgresql, inference}}`, each check `{status, detail}` with the status `ok`, `unavailable` or `not_configured`. A dependency the deployment does not use MUST be `not_configured`, and fail nothing: the inference when none is connected, and today PostgreSQL when `PIXANO_DATABASE_URL` is unset, a mode that ends when every deployment has a production database ([ARCH-5](./overview.md#control-plane), target). The detail MUST be a fixed sentence, and MUST NOT carry the error of the dependency.
 
 _Why:_ an operator reads what is missing. The route answers without authentication today ([ARCH-35](./overview.md#security), target), and the error of a database can name its host, its user or a password. Today the app logs that error as it is; [ARCH-42](./overview.md#security) (target) keeps secrets out of the log.
 
@@ -618,6 +624,7 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - **Does a computation of embeddings embed records or media?** The computation in the app embeds one image per record (see the bullet on ARCH-23), while the health of a space counts the still images embedded (API-80). On a dataset of several images per record, the space stays `partial` after every computation, forced or not, and the interface keeps offering one. The embeddings job of the worker embeds each medium. What a computation covers, and what resuming it skips, waits for the move to the queue ([ARCH-23](./overview.md#execution-plane), `JOB`).
 - **What does the frame batch answer without `view_name` on a record of several sequence views?** A 400, the frames of one view, or the frames of every view, each part naming its view: a part names no view today (API-52), so two parts of two cameras can carry the same frame index. Today the query keeps `batch_size` rows before it sorts them (`Dataset.get_temporal_view_batch`, `src/pixano/datasets/dataset.py`), so the parts are at most `batch_size` frames of the window, and which ones depends on the order in which the table is scanned. The legacy player always sends `view_name` (`streamViewFrameBatch`, `ui/apps/pixano/src/lib/api/viewsApi.ts`).
 - **Does `/app_models` stay?** It serves every file of the models folder to whoever reaches the app, and no client calls it.
+- **What is the readiness check of the production database called?** `GET /health/ready` names its check `postgresql` (API-92). Once the production database can be SQLite ([ARCH-5](./overview.md#control-plane), target), does the check keep that name, or take one that fits both engines?
 
 ## Decision log
 
@@ -630,3 +637,4 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - 2026-12-18: API-95 no longer sends to an open question, since nothing gives or changes the pixel values of a view once its dataset exists, as decided in the review of [#919](https://github.com/pixano/pixano/pull/919) ([DATA-62](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
 - 2026-12-19: asked by the second review of [#919](https://github.com/pixano/pixano/pull/919): the routes that describe a dataset write the numbers of the pixel values exactly, a whole number beyond 2⁵³ − 1 as a string, since a browser reads every number of JSON as a 64-bit floating-point number (API-95 amended, [DATA-66](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). Decided by @jrabary.
 - 2026-12-20: the routes through which a recorder delivers an episode, under `/ingest`, belong to `ING` ([`episode-ingest.md`](./episode-ingest.md)), not to this spec ([#923](https://github.com/pixano/pixano/pull/923)).
+- 2026-12-21: an answer that describes a dataset names it by its ID and its name, and carries no path of the server's machine (API-99, target), now that the catalogue and the Snapshot Manifest are to replace the folder named after the dataset and its `info.json` ([DATA-32](./data-model.md#storage-roots-platform-and-catalogue), [DATA-33](./data-model.md#storage-roots-platform-and-catalogue), [DATA-67](./data-model.md#storage-roots-platform-and-catalogue), targets). The `_Why:_` lines of API-10 and API-90, and API-92, follow the catalogue and the production database, on PostgreSQL or SQLite ([ARCH-5](./overview.md#control-plane) as amended the same day), and an open question asks what the readiness check is then called. No rule changes what the code does today ([#926](https://github.com/pixano/pixano/pull/926)).

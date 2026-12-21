@@ -2,8 +2,8 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-19
-**Covers:** `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`
+**Last agreed change:** 2026-12-21
+**Covers:** `src/pixano/schemas/`, `src/pixano/features/`, `src/pixano/datasets/` except `io/`, and the tables of the catalogue, the snapshots and the write leases in `src/pixano/db/`
 
 ## Purpose and concepts
 
@@ -20,7 +20,7 @@ Pixano stores datasets for physical AI alongside standard computer vision and mu
 
 The words this spec uses:
 
-- A **Lance table** is one LanceDB table, stored as a `<name>.lance` directory. A dataset's Lance tables live in its `db/`: its canonical tables and the table of each embedding space. The library holds one Lance table of its own, `statistic_definitions`, in the library's `.pixano/` folder ([JOB-131](./jobs.md#the-statistics-kind)). A **PostgreSQL table** (the control plane's; today the job queue's, in the PostgreSQL schema `pixano_jobs`, and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, in `pixano_history`) and a **SQLite table** (the import and export job store's, `<data_dir>/.pixano/jobs.sqlite`) are as [`overview.md`](./overview.md#purpose-and-concepts) defines them, and no dataset keeps its rows in either. In this spec, "table" alone means a Lance table.
+- A **Lance table** is one LanceDB table, stored as a `<name>.lance` directory. A dataset's Lance tables live in its `db/`: its canonical tables and the table of each embedding space. The library holds one Lance table of its own, `statistic_definitions`, in the library's `.pixano/` folder ([JOB-131](./jobs.md#the-statistics-kind)). A **PostgreSQL table** (today the job queue's, in the PostgreSQL schema `pixano_jobs`, and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, in `pixano_history`), a **SQLite table** (the import and export job store's, `<data_dir>/.pixano/jobs.sqlite`) and the **production database** (the one SQL database of the control plane, on PostgreSQL or SQLite) are as [`overview.md`](./overview.md#purpose-and-concepts) defines them, and no dataset keeps its rows in any of them. In this spec, "table" alone means a Lance table.
 - A **canonical table** is the Lance table of one schema family, under the physical name `src/pixano/schemas/table_names.py` gives it (`DATA-2`): `records`, a view table such as `images`, `timeseries`, `entities`, `entity_dynamic_states`, an annotation table such as `bboxes`, or a statistics table. Every table of a dataset is canonical but the per-model embedding tables (`embeddings_<space_id>`).
 - A **record** is the logical unit of a dataset (`Record`, table `records`): one image (COCO), one robot episode (LeRobot v3), one driving log or scene (123D), or one multimodal item (Pixano JSONL).
 - A **record component** is a row attached to a record by `record_id` (`RecordComponent`): a view, entity, dynamic state, annotation, time-series chunk, embedding, or statistic.
@@ -38,9 +38,12 @@ The words this spec uses:
 - A **computed statistic** is a derived numeric column per record (`record_statistics`) or per entity (`entity_statistics`), recomputable from the dataset and excluded from exports.
 - **Normalization stats** are dataset-wide per-channel summary tensors (`mean`, `std`, `min`, `max`, quantiles, counts — such as LeRobot v3 `meta/stats.json`) carried in the Snapshot Manifest for training loaders.
 - A **storage root** is a named, explicitly configured POSIX or S3-compatible root (`StorageRoot`) with its URI, credentials reference, and read-only flag.
+- The **catalogue** is the part of the production database that says which datasets exist, what each one is and which of its snapshots is current (`DATA-32`).
+- An **incarnation** of a dataset is the dataset between its creation and its replacement or deletion, as [`episode-ingest.md`](./episode-ingest.md#purpose-and-concepts) defines it. A dataset that an `overwrite` import replaces keeps its ID and starts a new incarnation, which its creation date tells apart (`DATA-67`).
 - A **snapshot** is an immutable point-in-time coordinate across all tables of a dataset: a map of `table_name -> (lance_version, lance_tag)` plus its complete metadata.
-- A **snapshot manifest** is an immutable, self-describing JSON file written beside the Lance tables of a snapshot so training loaders can read it without PostgreSQL and the catalogue can be rebuilt from storage.
-- A **write lease** is a time-bounded exclusive right to commit mutations to one dataset, issued by `pixano-api` (backed by PostgreSQL) with a strictly monotonic **fencing token**.
+- A **snapshot manifest** is an immutable, self-describing JSON file written beside the Lance tables of a snapshot so training loaders can read it without the production database and the catalogue can be rebuilt from storage.
+- A **commit marker** is an empty object written beside a snapshot manifest once its snapshot is committed. It tells a program that reads the storage alone that the manifest is a snapshot (`DATA-68`).
+- A **write lease** is a time-bounded exclusive right to commit mutations to one dataset, issued by the control plane, in the production database, with a strictly monotonic **fencing token**.
 - A **spec version** (`spec_version`) is the integer version of a dataset's on-disk layout (currently `4`).
 
 ## Rules
@@ -289,17 +292,23 @@ _Why:_ Format v2.2 unlocks Blob v2 byte-range media storage, and v2 manifest pat
 
 _Today:_ `pyproject.toml` pins `lancedb >= 0.29.0, < 0.30.0` without `pylance`, and tables are created with default LanceDB format and manifest settings (`src/pixano/datasets/dataset.py`).
 
-**DATA-32 (target).** The dataset catalogue MUST live in PostgreSQL (owned by `pixano-api`, [ARCH-5](./overview.md#control-plane), [ARCH-6](./overview.md#control-plane)), storing each dataset's ID, name, `storage_root`, relative path, `spec_version`, status, and current snapshot pointer. Listing and resolving datasets MUST query PostgreSQL and MUST NOT scan storage with `glob("*/info.json")`.
+**DATA-32 (target).** The dataset catalogue MUST live in the production database ([ARCH-5](./overview.md#control-plane)), reached through its SQL layer only ([ARCH-6](./overview.md#control-plane)), storing each dataset's ID and name (`DATA-67`), `storage_root`, relative path, `spec_version`, status, and current snapshot pointer. The status of a dataset MUST be `building` until its first snapshot is committed (`DATA-69`), and `ready` afterwards. A `building` dataset is not yet a dataset of the library: a list MUST NOT show it, and a route, a command or a job MUST NOT open it or write into it, except the import that builds it and the clean-up of `DATA-69`. Listing and resolving datasets MUST query the catalogue and MUST NOT scan storage with `glob("*/info.json")`. A folder of the storage that the catalogue does not name is not a dataset of the library either: a route, a command or a job MUST NOT list it, open it or write into it, except the rebuild of the catalogue (`DATA-36`).
 
-_Why:_ filesystem globbing does not scale on S3 or large libraries and cannot provide atomic listing, access control, or snapshot pointers (`PIX-95`).
+_Why:_ filesystem globbing does not scale on S3 or large libraries and cannot provide atomic listing, access control, or snapshot pointers (`PIX-95`). A row is also the one place that says that a dataset exists: a folder that a crashed import left, or that an older release made, is never taken for one, and a dataset that an import has half built is never shown ([IO-56](./import-export.md#atomicity-rollback-and-resume)).
 
 _Today:_ `DatasetInfo.load_directory`, `DatasetInfo.load_id`, `Dataset.list`, and `Dataset.find` scan the library directory with `directory.glob("*/info.json")` (`src/pixano/datasets/dataset_info.py`, `src/pixano/datasets/dataset.py`).
 
-**DATA-33 (target).** For datasets at the snapshot layout version, the seven per-dataset sidecar files (`info.json`, `embeddings.json`, `features_values.json`, `stats.json`, `preview.png`, `previews/dataset_preview.jpg`, `.pixano-mutation`) MUST be replaced by the single immutable Snapshot Manifest and PostgreSQL catalogue. A dataset of an older layout is read as `DATA-52` and `DATA-65` say.
+**DATA-33 (target).** For datasets at the snapshot layout version, `6`, the seven per-dataset sidecar files (`info.json`, `embeddings.json`, `features_values.json`, `stats.json`, `preview.png`, `previews/dataset_preview.jpg`, `.pixano-mutation`) MUST be replaced by the single immutable Snapshot Manifest and the catalogue (`DATA-32`). A dataset of an older layout is read as `DATA-52` and `DATA-65` say.
 
 _Why:_ seven independently written files cannot be updated atomically, causing torn state and drift between processes and on object storage.
 
 _Today:_ a dataset directory maintains up to seven separate sidecar files, two of them written non-atomically (`DatasetStatistic.to_json`, `DatasetFeaturesValues.to_json`) without cross-file transactions (`src/pixano/datasets/dataset.py`, `dataset_info.py`, `dataset_stat.py`, `dataset_features_values.py`, `locking.py`).
+
+**DATA-67 (target).** Pixano MUST choose the ID of a dataset when it creates it, whatever `id` the description that a caller gives carries, and the ID MUST NOT change afterwards: not when a person renames the dataset, and not when an `overwrite` import replaces it whole ([IO-53](./import-export.md#add-and-replace)), which starts a new incarnation of the same dataset. The name of a dataset is a label: it MUST be unique among the `ready` datasets of the library, compared as exact text, and MUST NOT decide where the dataset is stored. A `building` dataset does not hold its name: when two imports build a new dataset under one name, the first to commit takes it, and the commit of the other MUST be refused. Each incarnation MUST be stored in a folder of its own, whose path the catalogue holds. That path MUST be made from the ID, never from the name, and MUST NOT change while the incarnation lives.
+
+_Why:_ a route, a job, a write lease and a recorder name a dataset by its ID, so the ID has to last as long as the dataset does, and its creation date tells its incarnations apart ([ING-4](./episode-ingest.md#datasets-incarnations-and-identity), [JOB-163](./jobs.md#the-history-of-the-runs)). An ID taken from a caller could name two datasets. A folder made from the name moves when the dataset is renamed, and two names can make the same folder. A folder for each incarnation lets an `overwrite` build beside the dataset that it replaces, and publish by a transaction, not by a rename (`DATA-69`). An import that failed does not keep its name from the next one, as today.
+
+_Today:_ the folder of a dataset is `to_snake_case(name)`. Its ID is a random value that the import writes into `info.json` when it builds the dataset, unless the `DatasetInfo` that a caller gives carries one, which the import keeps, and nothing checks that two datasets do not share an ID (`ImportEngine._run_build`, `src/pixano/datasets/io/engine.py`). An `overwrite` builds a new dataset, under an ID of its own, and renames it into the folder of the one it replaces ([IO-57](./import-export.md#atomicity-rollback-and-resume)). A `create` import refuses a name whose folder exists, when it starts and again when it publishes, and nothing else compares two names. The routes find a dataset by its ID, and an import or an export by its name.
 
 ### Snapshots, manifests and lineage
 
@@ -309,17 +318,29 @@ _Why:_ Lance versions individual tables, not whole multi-table datasets; a snaps
 
 _Today:_ there are no snapshots and no Lance tags; each table's version advances independently in place (`src/pixano/datasets/dataset.py`).
 
-**DATA-35 (target).** Every multi-table mutation MUST commit through a **two-phase fenced protocol**: (1) under a write lease, write Lance table updates, pin Lance tags, and write the immutable Snapshot Manifest to storage; (2) ask `pixano-api` to atomically insert the snapshot and advance the dataset ref in one PostgreSQL transaction that asserts the writer's `fencing_token` is still active ([ARCH-6](./overview.md#control-plane), [ARCH-13](./overview.md#data-plane), [ARCH-14](./overview.md#data-plane)). Readers pinned to an earlier snapshot MUST NEVER see half-written multi-table state; uncommitted versions or manifests left by a crash MUST remain invisible until swept by garbage collection.
+**DATA-35 (target).** Every multi-table mutation MUST commit through a **two-phase fenced protocol**: (1) under a write lease, write Lance table updates, pin Lance tags, and write the immutable Snapshot Manifest to storage; (2) commit through the SQL layer of the control plane, which a worker reaches through `pixano-api`: one transaction of the production database atomically inserts the snapshot and advances the dataset ref, and asserts that the writer's `fencing_token` is still active and that the snapshot belongs to the dataset's current incarnation, or to the one that this commit publishes (`DATA-69`) ([ARCH-6](./overview.md#control-plane), [ARCH-13](./overview.md#data-plane), [ARCH-14](./overview.md#data-plane)). Readers pinned to an earlier snapshot MUST NEVER see half-written multi-table state; uncommitted versions or manifests left by a crash MUST remain invisible, to a program that reads the storage alone as well (`DATA-68`), until swept by garbage collection.
 
 _Why:_ without a single atomic visibility flip, a crash mid-insert or mid-delete leaves orphaned entities, broken foreign keys, and inconsistent counts across tables.
 
 _Today:_ `Dataset.add_records`, `merge_records`, and `delete_records` mutate tables sequentially in a loop with no cross-table atomicity (`src/pixano/datasets/dataset.py`).
 
-**DATA-36 (target).** Every snapshot MUST write a self-describing, immutable **Snapshot Manifest** (`manifests/s-{seq:012d}-{snapshot_id}.json`) beside its Lance tables, recording `manifest_version`, `dataset_id`, `snapshot_id`, `snapshot_seq`, `parent_snapshot_id`, `tier`, `fencing_token`, UTC `created_at`, `spec_version`, dataset metadata, logical `views` with the pixel values that each declares (`DATA-62`), per-table `{slot, group, lance_version, lance_tag, row_count, schema_hash, arrow_schema, indexes, blob_columns}`, `embedding_spaces`, `statistics`, `normalization_stats`, `constraints`, `provenance`, and a SHA-256 `checksum` ([ARCH-13](./overview.md#data-plane)). Training loaders (PyTorch, JAX, LeRobot, 123D, Ray, DuckDB) MUST be able to open and stream any published snapshot from storage alone without PostgreSQL, and the PostgreSQL catalogue MUST be rebuildable from storage manifests.
+**DATA-36 (target).** Every snapshot MUST write a self-describing, immutable **Snapshot Manifest** (`manifests/s-{seq:012d}-{snapshot_id}.json`) beside its Lance tables, recording `manifest_version`, `dataset_id`, `snapshot_id`, `snapshot_seq`, `parent_snapshot_id`, `tier`, `fencing_token`, UTC `created_at`, `spec_version`, dataset metadata, logical `views` with the pixel values that each declares (`DATA-62`), per-table `{slot, group, lance_version, lance_tag, row_count, schema_hash, arrow_schema, indexes, blob_columns}`, `embedding_spaces`, `statistics`, `normalization_stats`, `constraints`, `provenance`, and a SHA-256 `checksum` ([ARCH-13](./overview.md#data-plane)). Training loaders (PyTorch, JAX, LeRobot, 123D, Ray, DuckDB) MUST be able to open and stream any published snapshot from storage alone without the production database (`DATA-68` says which manifests are snapshots), and the catalogue MUST be rebuildable from storage manifests.
 
 _Why:_ training clusters read object storage directly at full throughput without control-plane access, and self-describing manifests make object storage the durable source of truth for disaster recovery.
 
 _Today:_ no snapshot manifest exists (`src/pixano/datasets/io/manifest.py` is only a local add-import rollback journal).
+
+**DATA-68 (target).** A snapshot is committed when the transaction of `DATA-35` commits, and not before. Once it has, the process that ran the transaction MUST write the snapshot's **commit marker** to storage: an empty object beside the manifest, under the manifest's name with `.committed` in place of `.json`. It MUST then record in the catalogue that the marker is written. A marker MUST NOT be written for a snapshot that the catalogue does not hold. A committed snapshot whose marker is not recorded MUST get it before the next commit on its dataset, and within a bounded time when no commit follows: `pixano-api` MUST look for such snapshots when it starts, and at regular intervals afterwards. Each of these is an explicit write under the write lease of the dataset, never a side effect of a read (`DATA-39`, `DATA-42`). A program that reads the storage alone MUST take a manifest for a snapshot only when its marker exists.
+
+_Why:_ a crash can stop a writer between its manifest and its transaction, or just after the transaction. In the first case the manifest names a snapshot that was never committed. Its file name and its sequence number look like any other: without the marker, a program that reads the storage alone would take it for a snapshot, and for the latest one. In the second case the snapshot is committed and lacks only its marker: the catalogue says so, and the marker is written later. The marker comes after the transaction, never before. So its presence proves the commit, and its absence only makes a reader of the storage wait.
+
+_Today:_ there is no snapshot, no manifest and no marker. A program that opens the folder of a dataset reads the latest version of each Lance table, whatever a writer is in the middle of (`src/pixano/datasets/dataset.py`).
+
+**DATA-69 (target).** A `create` or an `overwrite` import MUST build its incarnation in the folder of that incarnation (`DATA-67`), which the catalogue MUST record, with the import that builds it, before the first write into it. The build writes into a folder that is not yet the dataset, and holds no write lease before its commit (`DATA-39`, `DATA-41`). The import MUST publish by the commit of `DATA-35`, and by nothing else: the transaction that commits the first snapshot of the incarnation also makes the dataset `ready` (`DATA-32`) or, for an `overwrite`, makes the new incarnation the current one. From then on the folder is the dataset: the import MUST NOT build into it again, and a cancel, a resume or a clean-up of the import MUST NOT delete it. A snapshot of an incarnation that was replaced MUST NOT be committed. Pixano MUST NOT publish, replace or delete a dataset by renaming a folder. The folder of a build that ended without that commit MUST be deleted, and after it the row of a dataset that never became `ready`, only once it is certain that nothing builds into the folder or can resume into it ([IO-58](./import-export.md#atomicity-rollback-and-resume)). The folder of an incarnation that was replaced MUST be deleted only once none of its snapshots is retained (`DATA-37`, [ING-21](./episode-ingest.md#ingest-and-proof)) and no reader can still be inside it (`DATA-49`). Both are explicit clean-ups, never the side effect of a read (`DATA-42`).
+
+_Why:_ a rename is atomic on one local filesystem only. It does not exist on S3, it needs a staging folder on the disk of the library, and an `overwrite` needs two renames, with a journal to finish what a crash left ([IO-56](./import-export.md#atomicity-rollback-and-resume), [IO-57](./import-export.md#atomicity-rollback-and-resume)). One transaction publishes on every storage. A crash then leaves the old state or the new one, with a folder to clean and nothing to repair. A job that began before an `overwrite` fails at its next commit, and writes nothing into the dataset that replaced the one it knew, as [ING-4](./episode-ingest.md#datasets-incarnations-and-identity) says of a delivery. The folder of what an `overwrite` replaced still holds the snapshots that a published release, an export or the proof of a delivery names (`DATA-37`, `DATA-38`, [ING-21](./episode-ingest.md#ingest-and-proof)): it is deleted only after them. A clean-up that guessed that a build is dead would delete an import that still runs elsewhere.
+
+_Today:_ a `create` or an `overwrite` import builds in `<data_dir>/.pixano/staging/` and renames its folder into the library, an `overwrite` through a journal and a trash folder. The app replays the journals and deletes the stagings that nothing needs when it starts (`ImportEngine`, `src/pixano/datasets/io/engine.py`; `boot_recover`, `src/pixano/datasets/io/jobs.py`). The routes refuse an import when the library is on S3 ([IO-70](./import-export.md#the-job-store)).
 
 **DATA-37 (target).** Snapshots MUST belong to one of two tiers — `draft` (routine edits and job commits, eligible for retention GC) or `published` (frozen, named releases retained until explicitly archived or deleted) — and every snapshot MUST record its lineage (`parent_snapshot_id`, `operation`, `job_id`, `actor`, `created_at`) ([ARCH-18](./overview.md#data-plane)).
 
@@ -335,13 +356,13 @@ _Today:_ exports stream whatever latest table versions happen to exist when the 
 
 ### Concurrency, write leases and read-only open
 
-**DATA-39 (target).** Every write to a dataset — from `pixano-api`, `pixano-worker`, or the CLI — MUST hold a per-dataset **write lease** issued by `pixano-api` (backed by PostgreSQL) with a strictly monotonic `BIGINT` `fencing_token`, bounded TTL, and heartbeat renewal, and MUST commit against that token through `pixano-api` ([ARCH-6](./overview.md#control-plane), [ARCH-14](./overview.md#data-plane)). `filelock` and process-local thread locks MUST NOT protect datasets.
+**DATA-39 (target).** Every write to a dataset — from `pixano-api`, `pixano-worker`, or the CLI — MUST hold a per-dataset **write lease** issued by the control plane, in the production database, with a strictly monotonic 64-bit integer `fencing_token`, bounded TTL, and heartbeat renewal, and MUST commit against that token ([ARCH-14](./overview.md#data-plane)). A worker MUST get its lease from `pixano-api`, and commit through it. `pixano-api` and the `pixano data` commands MUST do both through the SQL layer ([ARCH-6](./overview.md#control-plane)). `filelock` and process-local thread locks MUST NOT protect datasets.
 
 _Why:_ POSIX file locks fail on NFS and do not exist on S3, and process-local locks do not coordinate across API replicas or multiple workers; a database lease expires cleanly when its holder crashes.
 
 _Today:_ local writes take a `FileLock` beside the dataset (`src/pixano/datasets/locking.py`), which is a silent no-op on `S3Path`; workers add an in-process `threading.Lock` per dataset (`packages/pixano-worker/src/pixano_worker/runner.py`).
 
-**DATA-40 (target).** Writing a Snapshot Manifest to storage MUST use conditional creation (`If-None-Match: *` on S3/GCS, `O_CREAT | O_EXCL` on POSIX) keyed by `snapshot_seq`, in addition to the PostgreSQL fencing-token check ([ARCH-14](./overview.md#data-plane)).
+**DATA-40 (target).** Writing a Snapshot Manifest to storage MUST use conditional creation (`If-None-Match: *` on S3/GCS, `O_CREAT | O_EXCL` on POSIX) keyed by `snapshot_seq`, in addition to the fencing-token check of the production database ([ARCH-14](./overview.md#data-plane)).
 
 _Why:_ storage-level conditional creation prevents a paused zombie writer whose lease expired from overwriting or colliding with the next writer's manifest even during a split-brain window.
 
@@ -353,7 +374,7 @@ _Why:_ holding a dataset lease across long GPU batches freezes human annotators;
 
 _Today:_ `dataset_mutation_lock` fails immediately (`timeout=0`) (`src/pixano/datasets/locking.py`), workers hold their dataset lock across `prepare`, per-item write loops, and in-lock compactions (`packages/pixano-worker/src/pixano_worker/runner.py`), and interactive saves carry no optimistic concurrency check.
 
-**DATA-42 (target).** Opening, listing, inspecting, or reading a dataset MUST NOT write to storage: no migration of its layout, no creation of a missing Lance table, no lazy preview generation, no lock-file creation, and no SQLite mutation ([ARCH-15](./overview.md#data-plane)). A Lance table of `DATA-54` that a dataset lacks is created by an explicit write, with the dataset or by `pixano-api` at its startup, never by a read.
+**DATA-42 (target).** Opening, listing, inspecting, or reading a dataset MUST NOT write to storage: no migration of its layout, no creation of a missing Lance table, no lazy preview generation, no lock-file creation, and no write to a SQLite table ([ARCH-15](./overview.md#data-plane)). A Lance table of `DATA-54` that a dataset lacks is created by an explicit write, with the dataset or by `pixano-api` at its startup, never by a read.
 
 _Why:_ reads that write fail on read-only mounts and object storage, and create destructive races when mixed versions of the API, CLI, and workers inspect the same library.
 
@@ -415,7 +436,7 @@ _Why:_ read-only inspection stays safe on mounted archives and across rolling up
 
 _Today:_ `Dataset.__init__` automatically acquires `dataset_mutation_lock` and runs `_migrate_storage()` in place on open, logging a warning and continuing unmigrated if the write fails (`src/pixano/datasets/dataset.py`).
 
-**DATA-53 (target).** Once the layout of a dataset is declared stable (`DATA-65`), migrating a dataset to a newer `spec_version` MUST be an explicit, idempotent `pixano-worker` job (`migrate`), triggered via `pixano-api` or the CLI (`pixano data migrate <dataset>`, which submits and follows the job through `pixano-api`), executing under a write lease and publishing a new snapshot ([ARCH-6](./overview.md#control-plane), [ARCH-15](./overview.md#data-plane), [ARCH-23](./overview.md#execution-plane)).
+**DATA-53 (target).** Once the layout of a dataset is declared stable (`DATA-65`), migrating a dataset to a newer `spec_version` MUST be an explicit, idempotent `pixano-worker` job (`migrate`), triggered via `pixano-api` or the CLI (`pixano data migrate <dataset>`, which submits the job and follows it), executing under a write lease and publishing a new snapshot ([ARCH-6](./overview.md#control-plane), [ARCH-15](./overview.md#data-plane), [ARCH-23](./overview.md#execution-plane)).
 
 _Why:_ explicit, leased, resumable migrations prevent accidental background corruption and give operators a predictable rollout workflow for terabyte libraries.
 
@@ -436,7 +457,7 @@ This section records the code as it stands today. It changes as target rules los
 ```text
 <data_dir>/
 ├── .pixano/
-│   ├── jobs.sqlite                 # Import/export job store (SQLite WAL; target: PostgreSQL)
+│   ├── jobs.sqlite                 # Import/export job store (SQLite WAL; target: the production database)
 │   ├── staging/  trash/  journal/  locks/  sources/  uploads/
 └── library/
     ├── .pixano/
@@ -515,9 +536,9 @@ Audited against `origin/main` on 2026-11-24 (answering the open question in [`sp
 
 ```mermaid
 sequenceDiagram
-    participant W as Writer (API or Worker)
+    participant W as Writer (a worker)
     participant API as pixano-api (Control Plane)
-    participant PG as PostgreSQL Catalogue
+    participant PG as Catalogue (production database)
     participant ST as Storage Root (S3 / MinIO / POSIX)
 
     W->>API: Acquire write lease (dataset_id, holder_id, ttl)
@@ -532,24 +553,32 @@ sequenceDiagram
 
     Note over W,PG: Phase 2 - Atomic visibility flip
     W->>API: Commit snapshot (S_{n+1}, parent=S_n, token=T, manifest_path, table_versions)
-    API->>PG: TX: Verify lease (token == T AND not expired) + INSERT dataset_snapshots + UPDATE dataset_refs (main -> S_{n+1})
-    PG-->>API: Committed S_{n+1} + NOTIFY dataset_changed(dataset_id, S_{n+1})
+    API->>PG: TX: Verify lease (token == T AND not expired) + incarnation still current + INSERT dataset_snapshots + UPDATE dataset_refs (main -> S_{n+1})
+    PG-->>API: Committed S_{n+1} (on PostgreSQL, + NOTIFY dataset_changed(dataset_id, S_{n+1}))
+
+    Note over API,ST: After the commit - the commit marker, for a reader of the storage alone (DATA-68)
+    API->>ST: PUT manifests/s-{seq:012d}-{id}.committed (empty)
+    API->>PG: Record that the marker is written
     API-->>W: 200 OK (S_{n+1})
     W->>API: Release lease (token = T)
 ```
+
+The diagram shows a worker. `pixano-api` and a `pixano data` command take the lease and commit through the SQL layer themselves (`DATA-39`).
 
 ### Target control and data plane layout
 
 ```mermaid
 flowchart TB
-    subgraph Control["Control Plane (PostgreSQL, owned by pixano-api)"]
+    subgraph Control["Control Plane (the production database, reached through the SQL layer)"]
         SR["storage_roots (name, uri, kind, options_ref, read_only)"]
-        DS["datasets (id, name, root_id, rel_path, spec_version, status)"]
-        SN["dataset_snapshots (snapshot_id, dataset_id, seq, parent_id, tier, manifest_path, table_versions_json, fencing_token, job_id)"]
+        DS["datasets (id, name, root_id, spec_version, status)"]
+        INC["dataset_incarnations (dataset_id, created_at, rel_path, state, built_by)"]
+        SN["dataset_snapshots (snapshot_id, dataset_id, incarnation, seq, parent_id, tier, manifest_path, table_versions_json, fencing_token, job_id, marker_written_at)"]
         RF["dataset_refs (dataset_id, ref_name, snapshot_id)"]
         WL["dataset_write_leases (dataset_id PK, holder_id, fencing_token, expires_at)"]
         SR --> DS
-        DS --> SN
+        DS --> INC
+        INC --> SN
         DS --> RF
         RF --> SN
         DS --> WL
@@ -557,7 +586,7 @@ flowchart TB
 
     subgraph Data["Data Plane (Storage Root: S3 / MinIO / POSIX)"]
         subgraph DatasetDir["{root}/{dataset_rel_path}/"]
-            MF["manifests/s-000000000042-{id}.json (immutable, self-describing, Arrow schemas, normalization_stats, SHA-256)"]
+            MF["manifests/s-000000000042-{id}.json (immutable, self-describing, Arrow schemas, normalization_stats, SHA-256), and its commit marker s-000000000042-{id}.committed"]
             subgraph LanceDB["db/ (Lance Format v2.2 + v2 Manifest Paths)"]
                 REC["records.lance (id, split, status, map_id, UTC timestamps, custom fields)"]
                 VIEWS["videos / images / sequence_frames / point_clouds / texts / pdfs (Lance Blob v2 raw_bytes XOR immutable uri + 256px preview + timestamp_ns + sensor_id)"]
@@ -574,7 +603,7 @@ flowchart TB
     end
 
     subgraph Readers["Direct & API Readers"]
-        TRAIN["Training Loaders (PyTorch / JAX / LeRobot / 123D / Ray / DuckDB) - zero PostgreSQL"]
+        TRAIN["Training Loaders (PyTorch / JAX / LeRobot / 123D / Ray / DuckDB) - no production database"]
         API_R["pixano-api Read-Through Cache (keyed by snapshot_id)"]
     end
 
@@ -585,7 +614,7 @@ flowchart TB
     ANN -.->|"run_id"| PROV
     TRAIN -->|"reads manifest + Lance tables + Blob v2 byte ranges directly"| MF
     TRAIN --> LanceDB
-    API_R -->|"resolves ref via PG, reads pinned snapshot"| LanceDB
+    API_R -->|"resolves ref via the catalogue, reads pinned snapshot"| LanceDB
 ```
 
 ### Priority #1 format mapping
@@ -696,11 +725,16 @@ flowchart TB
 - **Relations and events full contract (`PIX-66`).** Once the French `PIX-66` document is translated and reviewed: directed versus symmetric relations, N-ary/role-attributed participants, event taxonomies, and whether relations and events enter the review queue.
 - **Moving sensors and cross-dataset HD maps (123D and robotics).** Should moving sensors (robot wrist cameras, gimbals) store time-varying extrinsics as a `timeseries` pose stream linked from `sensor_calibrations`? And should HD maps always live inside each dataset's `map_elements` table, or also be shareable across multiple datasets in the catalogue?
 - **LeRobot v3 `image`-dtype parquet columns and browser video codecs.** How should LeRobot datasets that embed raw PNG/JPEG frames inside Parquet columns (instead of MP4 shards) be ingested into `videos` vs `sequence_frames`, and how does AV1 playback for the legacy app align with the video-codec open question in [`specs/architecture/overview.md`](./overview.md#open-questions)?
-- **Lance Namespace REST.** Mirroring [`specs/architecture/overview.md`](./overview.md#open-questions): should the PostgreSQL catalogue also expose `lance-namespace` REST endpoints so Spark, Ray, and DuckDB open Pixano datasets by URI?
+- **Lance Namespace REST.** Mirroring [`specs/architecture/overview.md`](./overview.md#open-questions): should the catalogue also expose `lance-namespace` REST endpoints so Spark, Ray, and DuckDB open Pixano datasets by URI?
 - **Incremental follow-up deltas (embeddings and statistics).** How should `add`-mode imports diff against `parent_snapshot_id` so follow-up embeddings and statistics jobs compute only newly added media and records instead of recomputing the entire dataset?
 - **Partitioning at extreme scale (>100M rows).** Do very large tables (`bboxes`, `masks`, `timeseries`, `embeddings`) stay single Lance tables relying on fragment layout and scalar/vector indexes, or require logical partitioning (by `split` or ingestion epoch) for localized compaction?
 - **A canonical family added by a newer Pixano.** Does a canonical family that a newer Pixano adds (`keypoints3d` with `DATA-4`, `events` with `DATA-20`) count as a layout change (`DATA-51`)? And who creates its empty Lance table in the datasets that exist: the startup pass of `DATA-54`, or the `migrate` job (`DATA-53`, target)? The same questions hold for `provenance_runs` (`DATA-5`, `DATA-16`, targets), the Lance table the rows a job writes are to name their run in, and two more. Does it join the list of `DATA-54`? That list leaves it out, so neither an import (IO-106, target) nor the startup pass creates it, and [JOB-162](./jobs.md#writing-into-a-dataset) (target) forbids a job to create it in a dataset that exists. And does it copy what the worker's history of the runs keeps in PostgreSQL ([JOB-163](./jobs.md#the-history-of-the-runs), target), so that a dataset says how its rows were made without PostgreSQL?
-- **A dataset of another layout version in the library.** Until the layout is stable, a release opens no dataset whose `spec_version` is not its own (`DATA-65`, target). Does the library list such a dataset, with its version and a word to import it again, or leave it out?
+- **A dataset of another layout version in the library.** Until the layout is stable, a release opens no dataset whose `spec_version` is not its own (`DATA-65`, target). Does the library list such a dataset, with its version and a word to import it again, or leave it out? The same is asked of a folder that an older release made and that the catalogue does not name (`DATA-32`, target): it is not a dataset of the library, and nothing says yet how a person learns that it is there.
+- **The snapshots of a dataset that people edit.** The catalogue is reached in steps, and an import commits a snapshot (`DATA-69`) before every write does (`DATA-35`). Between the two, what does the current snapshot of a dataset say of the rows that a person or a job wrote since: does it pin the versions it was committed with, so that a reader of the storage alone misses the later edits, or does it follow the latest version of each table until the next commit?
+- **What the storage alone tells.** `DATA-68` tells a program that reads the storage alone which manifests are snapshots. It does not tell which snapshot is the current one, nor, between an `overwrite` and the clean-up of the folder that it replaced, which incarnation is: a manifest does not name its incarnation, and nothing says whether the snapshots of a new incarnation are numbered after those of the one that it replaces. The rebuild of the catalogue from the storage (`DATA-36`) needs both.
+- **A manifest that a crash left.** `DATA-40` creates a manifest on a condition keyed by its sequence number, and `DATA-36` names the file after that number and the ID of the snapshot. Does a manifest that was never committed hold its number, so that the next writer takes the one after, or can two manifests carry one number? And which garbage collection sweeps it (`DATA-35`)?
+- **When a build is dead.** `DATA-69` deletes the folder of a build only once nothing builds into it or can resume into it. Until the import jobs are in the production database ([ARCH-5](./overview.md#control-plane), target), their state is in the job store of one data directory, and an import called from Python has no job: what tells every process that a build is dead?
+- **A dataset that is deleted.** What becomes of its row, and can its ID ever name another dataset? [ING-4](./episode-ingest.md#datasets-incarnations-and-identity) allows a dataset to be deleted and made again under its ID, while `DATA-67` has Pixano choose every ID.
 
 ## Decision log
 
@@ -711,7 +745,8 @@ flowchart TB
 - 2026-12-02: a job writes annotations and entities under identifiers derived from the job and its work, and only adds rows, never updating or deleting one (DATA-15, target, now scoped to annotations and entities); this reverses the decision of 2026-10-20 that a rerun of the same model replaces its own unreviewed rows. Every dataset holds, empty until something fills it, the Lance table of every canonical annotation family, `entities`, `entity_dynamic_states` and the two statistics tables, created by the import and by `pixano-api` at its startup, never by a job or a request (DATA-54, target, a teammate's proposal); DATA-42 and DATA-46 say so. The words say which kind of table is meant, and the on-disk layout puts `statistic_definitions.lance` in the library's `.pixano/` folder ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-04: the Lance table `processed_keys` lists what each job processed (DATA-55, target), and joins the tables every dataset holds (DATA-54, target). Chosen by @vmulet-benzo so that a job does not run the same request twice ([JOB-161](./jobs.md#writing-into-a-dataset)), and for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-07: the Lance table `processed_keys` goes (DATA-55 removed), and with it its place in the list of DATA-54: the worker keeps what a job processed in PostgreSQL, with the history of its runs, under the dataset's identifier and creation date ([JOB-163](./jobs.md#the-history-of-the-runs), target), so that a dataset made from an export, or made again under the same identifier, still starts with nothing processed. The words say that PostgreSQL holds that history once JOB-163 is reached, and the open question on `provenance_runs` asks whether a dataset copies it. Decided by @vmulet-benzo, for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
-- 2026-12-16: a value image, one number per pixel that a screen cannot show as it is, is stored as its file, `.npy` included (DATA-59, target). Its previews are painted in gray on an automatic range, the same for a person, a thumbnail and a model (DATA-60 and DATA-61, targets). Decided by @vmulet-benzo: Pixano keeps the values, and turns them into colors only to show them. Proposed here, for @jrabary to approve: the automatic range and its cuts at 1 % and 99 %, and the gray of the previews ([#919](https://github.com/pixano/pixano/pull/919)).
+- 2026-12-16: a value image, one number per pixel that a screen cannot show as it is, is stored as its file, `.npy` included (DATA-59, target). Its previews are painted in gray on an automatic range, the same for a person, a thumbnail and a model (DATA-60 and DATA-61, targets). Decided by @vmulet-benzo: Pixano keeps the values, and turns them into colors only to show them. Proposed here, for @jrabary to approve: a dataset is `building` until its first snapshot is committed, and neither a `building` dataset nor a folder that the catalogue does not name is a dataset of the library (DATA-32 amended); Pixano chooses the ID of a dataset, which keeps it for life, an `overwrite` starts a new incarnation of it in a folder of its own, and its name is a label, unique among the `ready` datasets (DATA-67, new); a commit marker, written after the transaction, tells a program that reads the storage alone which manifests are snapshots (DATA-68, new; DATA-36 amended); an import publishes by that commit, never by a rename, the commit checks the incarnation, and the folder that a build or a replacement leaves is deleted only when nothing needs it (DATA-69, new; DATA-35 amended); a read writes to no SQLite table, which leaves a production database on SQLite free to record a read (DATA-42 amended). The spec now covers the tables of the catalogue, the snapshots and the write leases in `src/pixano/db/`. Six open questions follow: what a person learns of a folder that the catalogue does not name, what the current snapshot says of later edits, what the storage alone tells of the current snapshot and of the current incarnation, what becomes of a manifest that a crash left, what tells that a build is dead, and what becomes of a deleted dataset ([#919](https://github.com/pixano/pixano/pull/919)).
 - 2026-12-17: the review of [#919](https://github.com/pixano/pixano/pull/919) asked how Pixano knows the range of a view before it opens the first image. A logical view may now declare its pixel values, with the fields that the review gives (DATA-62, target), and the Snapshot Manifest records them (DATA-36 amended). A range chosen by a person or for a job comes first, then the declared one, then the automatic one, which leaves out the pixels that hold no value (DATA-63, target; DATA-60 and DATA-61 amended). Proposed here, for @jrabary to approve: a declaration does not change once its dataset is made, and an open question asks about it; a number outside the valid range holds no value, as an invalid one; a gray image of 8 bits is a value image in a view that declares its type; a file that contradicts the declared type or the recorded size is refused, or shown without the declaration (DATA-64, target); a `.npy` left unread at a remote URI has the size that its source gives, or none (DATA-59 amended).
 - 2026-12-18: decided in the review of [#919](https://github.com/pixano/pixano/pull/919): whoever imports a dataset declares the pixel values of its views, and nothing gives a view pixel values or changes them once the dataset exists: a dataset that lacks them, or whose pixel values are wrong, is imported again (DATA-62 amended). The open question on it is closed.
 - 2026-12-19: decided by @jrabary in the second review of [#919](https://github.com/pixano/pixano/pull/919): until a spec PR declares the layout of a dataset stable, a release opens, writes and migrates only the datasets of its own `spec_version`, and refuses the others, which are imported again (DATA-65, target), since a release that knows no pixel values drops them from `info.json` when it keeps a bookmark. DATA-52 and DATA-53 wait for that day, and DATA-33 sends to them. Pixel values come with layout version 5, which every dataset of that release takes (DATA-62 amended), and the snapshot layout moves to version 6. The numbers of the pixel values and of the ranges keep their exact value, a whole number beyond 2⁵³ − 1 written in JSON as a string (DATA-66, target), and a constant image at the largest finite 64-bit floating-point number takes a finite range (DATA-60 amended). An open question asks whether the library lists a dataset of another layout version.
+- 2026-12-21: decided by @jrabary: the catalogue comes before the rest of the target, in the production database, on PostgreSQL or SQLite, which [`overview.md`](./overview.md#decision-log) defines the same day. DATA-32, DATA-33, DATA-35, DATA-36, DATA-39 and DATA-40 name it where they named PostgreSQL, and a writer that is not a worker takes its lease and commits through the SQL layer, where every writer went through `pixano-api` (DATA-35, DATA-39 and DATA-53 amended). The snapshot layout is version `6`, as the line of 2026-12-19 says (DATA-33 amended). Proposed here, for @jrabary to approve: a dataset is `building` until its first snapshot is committed, and a folder that the catalogue does not name is not a dataset (DATA-32 amended); a dataset keeps its ID for life, an `overwrite` starts a new incarnation of it in a folder of its own, and its name is a unique label (DATA-67, new); a commit marker, written after the transaction, tells a program that reads the storage alone which manifests are snapshots (DATA-68, new; DATA-36 amended); an import publishes by that commit, never by a rename, and an incarnation that was replaced takes no commit (DATA-69, new); a read writes to no SQLite table, which leaves a production database on SQLite free to record a read (DATA-42 amended). Four open questions follow: what a person learns of a folder that the catalogue does not name, what the current snapshot says of later edits, what the storage alone tells of the current snapshot and of the current incarnation, and what becomes of a deleted dataset ([#926](https://github.com/pixano/pixano/pull/926)).
