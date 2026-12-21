@@ -26,6 +26,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
+from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.utils import to_snake_case
 
@@ -457,7 +458,7 @@ def export_command(
         exported = export_dataset(
             resolved, destination, format=format, media=media, options=options, review_statuses=review_status
         )
-    except (PixanoDataError, FileNotFoundError) as error:
+    except (PixanoDataError, FileNotFoundError, DatasetSpecVersionError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' exported to '{exported}'.")
@@ -491,6 +492,8 @@ def optimize_dataset(
         typer.echo(f"Error: no dataset at '{target}'.", err=True)
         raise typer.Exit(code=1)
     try:
+        # Before the lock, whose file it writes (DATA-65).
+        Dataset.check_spec_version(target)
         with dataset_mutation_lock(target):
             ds = Dataset(target)
             mark_dataset_mutated(target)
@@ -498,7 +501,7 @@ def optimize_dataset(
             for name in ds.info.tables:
                 ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
-    except DatasetBusyError as error:
+    except (DatasetBusyError, DatasetSpecVersionError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")
@@ -573,7 +576,7 @@ def jobs_command(
 
         try:
             removed = JobRunner(store, data_dir).rollback(job_id)
-        except PixanoDataError as error:
+        except (PixanoDataError, DatasetSpecVersionError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
         summary = ", ".join(f"{name}: -{count}" for name, count in removed.items()) or "version restore"
@@ -604,6 +607,8 @@ def fix_creation_dates(
     for info_json in sorted(library_dir.glob("*/info.json")):
         dataset_name = info_json.parent.name
         try:
+            # Before the lock, whose file it writes (DATA-65): refused, the dataset is told as an error and skipped.
+            Dataset.check_spec_version(info_json.parent)
             with dataset_mutation_lock(info_json.parent):
                 raw_info = json.loads(info_json.read_text(encoding="utf-8"))
                 if raw_info.get("creation_date", ""):

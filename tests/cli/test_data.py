@@ -27,6 +27,7 @@ from tests.datasets.io._review_fixture import (
 )
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
 from tests.fixtures.job_queue import queued_jobs
+from tests.fixtures.spec_version import OTHER_SPEC_VERSIONS, files_of, refusal, set_spec_version
 
 
 runner = CliRunner()
@@ -658,3 +659,81 @@ class TestSayingWhatBecameOfTheFollowUps:
         out, err = capsys.readouterr()
         assert out == "Embeddings (clip) queued as job j1: follow it in the dataset's Jobs panel.\n"
         assert err == "Embeddings (siglip) not queued: no worker\n"
+
+
+class TestADatasetOfAnotherLayout:
+    """Refused by each command that would open or write it, with nothing written; the others are served (DATA-65)."""
+
+    @staticmethod
+    def _library(tmp_path: Path, spec_version: int | None) -> tuple[Path, Path]:
+        """`voc_like` of another layout version beside `current` of this one, and the source of both."""
+        data_dir, source = _prepare_source(tmp_path)
+        for name in ("voc_like", "current"):
+            imported = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes", "--name", name])
+            assert imported.exit_code == 0, imported.output
+        set_spec_version(data_dir / "library" / "voc_like", spec_version)
+        return data_dir, source
+
+    @pytest.mark.parametrize("spec_version", OTHER_SPEC_VERSIONS)
+    def test_export(self, tmp_path: Path, spec_version: int | None):
+        data_dir, _ = self._library(tmp_path, spec_version)
+        before = files_of(data_dir / "library")
+
+        result = runner.invoke(app, ["data", "export", str(data_dir), "voc_like", str(tmp_path / "exported")])
+
+        assert result.exit_code == 1
+        assert f"Error: {refusal(data_dir / 'library' / 'voc_like', spec_version)}" in result.output
+        assert not (tmp_path / "exported").exists()
+        assert files_of(data_dir / "library") == before
+        served = runner.invoke(app, ["data", "export", str(data_dir), "current", str(tmp_path / "current")])
+        assert served.exit_code == 0, served.output
+
+    @pytest.mark.parametrize("spec_version", OTHER_SPEC_VERSIONS)
+    def test_optimize(self, tmp_path: Path, spec_version: int | None):
+        data_dir, _ = self._library(tmp_path, spec_version)
+        before = files_of(data_dir / "library")
+
+        result = runner.invoke(app, ["data", "optimize", str(data_dir), "voc_like"])
+
+        assert result.exit_code == 1
+        assert f"Error: {refusal(data_dir / 'library' / 'voc_like', spec_version)}" in result.output
+        assert files_of(data_dir / "library") == before
+
+    @pytest.mark.parametrize("spec_version", OTHER_SPEC_VERSIONS)
+    def test_an_import_that_adds_to_it(self, tmp_path: Path, spec_version: int | None):
+        data_dir, source = self._library(tmp_path, spec_version)
+        # Pixel values that the dataset does not declare: the import ends on its version, not on them.
+        spec_payload = yaml.safe_load((source / "dataset.yaml").read_text())
+        depth = {"modality": "depth", "dtype": "uint8"}
+        spec_payload["schema"]["views"] = {"image": {"kind": "image", "pixel_values": depth}}
+        (source / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False))
+        before = files_of(data_dir / "library")
+
+        added = runner.invoke(
+            app, ["data", "import", str(data_dir), str(source), "--yes", "--mode", "add", "--name", "voc_like"]
+        )
+
+        assert added.exit_code == 1
+        assert "- Error: spec_version_mismatch" in added.output
+        assert refusal(data_dir / "library" / "voc_like", spec_version) in added.output
+        assert "pixel_values_mismatch" not in added.output
+        assert files_of(data_dir / "library") == before
+
+    @pytest.mark.parametrize("spec_version", OTHER_SPEC_VERSIONS)
+    def test_fix_creation_dates_tells_it_and_goes_on(self, tmp_path: Path, spec_version: int | None):
+        data_dir, _ = self._library(tmp_path, spec_version)
+        for name in ("voc_like", "current"):
+            info_json = data_dir / "library" / name / "info.json"
+            raw = json.loads(info_json.read_text(encoding="utf-8"))
+            raw.pop("creation_date")
+            info_json.write_text(json.dumps(raw, indent=4), encoding="utf-8")
+        before = {path: info for path, info in files_of(data_dir / "library").items() if "voc_like" in path}
+
+        result = runner.invoke(app, ["data", "fix-creation-dates", str(data_dir)])
+
+        assert result.exit_code == 0, result.output
+        assert f"Error processing 'voc_like': {refusal(data_dir / 'library' / 'voc_like', spec_version)}" in (
+            result.output
+        )
+        assert "Updated 'current'" in result.output
+        assert {path: info for path, info in files_of(data_dir / "library").items() if "voc_like" in path} == before

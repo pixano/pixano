@@ -179,6 +179,9 @@ def toggle_dataset_bookmark(
             detail=f"Invalid bookmark type '{bookmark}'. Must be one of {BOOKMARK_TYPES}.",
         )
 
+    # `load_id` refuses a dataset of another layout version, before the lock, whose file it writes: a
+    # release that keeps a bookmark rewrites `info.json`, and would drop from such a dataset what it
+    # does not know of it (DATA-65).
     try:
         info, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
     except FileNotFoundError as exc:

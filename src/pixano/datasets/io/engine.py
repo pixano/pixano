@@ -47,6 +47,7 @@ from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
 from pixano.datasets.pixel_values import PixelValueSpec, describe_mismatch, mismatched_pixel_values
+from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -238,6 +239,15 @@ class ImportEngine:
                 raise ResumeError(
                     f"No staging directory for job '{job_id}' — the build cannot resume; restart the import."
                 )
+            self._check_staged_spec_version(staging_dir, job_id)
+        if spec.mode == "add" and target_dir.exists():
+            # Before anything is written, the lock's file included: an import adds only to a dataset of
+            # this release's layout (DATA-65). An overwrite replaces the dataset without opening it.
+            try:
+                Dataset.check_spec_version(target_dir)
+            except DatasetSpecVersionError as error:
+                # An error that ends an import is a PixanoDataError (IO-116), with the words of analyze.
+                raise SpecValidationError(str(error)) from error
         source_fingerprint = importer.source_fingerprint(source, spec)
         if plan.source_fingerprint and plan.source_fingerprint != source_fingerprint:
             raise PlanMismatchError("The source changed after analysis; analyze it again before importing.")
@@ -281,6 +291,28 @@ class ImportEngine:
             started_at,
             resume_cursor=resume_cursor,
         )
+
+    @staticmethod
+    def _check_staged_spec_version(staging_dir: Path, job_id: str) -> None:
+        """Refuse to resume a build that a release of another layout version staged (DATA-65).
+
+        Checked before anything is written, the staging lock's file included. The build was never
+        promoted, so no export of it exists: the import starts again from its source. A staging
+        dataset that does not read fails the build itself, as before.
+
+        Raises:
+            ResumeError: If the staged dataset is of another layout version than this release's.
+        """
+        try:
+            Dataset.check_spec_version(staging_dir)
+        except DatasetSpecVersionError as error:
+            raise ResumeError(
+                f"Job '{job_id}' staged its dataset at layout version {error.spec_version}, and this release of "
+                f"Pixano opens only version {error.expected}: the build cannot resume. Import it again with this "
+                "release, from its source."
+            ) from error
+        except (OSError, ValueError):
+            pass
 
     # ------------------------------------------------------------------
     # create / overwrite: staged build + atomic promotion
@@ -776,6 +808,9 @@ class ImportEngine:
         The shared writer lock excludes cooperative API, CLI and Python writers
         until the complete restore and metadata update have finished.
         """
+        if target_dir.exists():
+            # Before the lock, whose file it writes (DATA-65).
+            Dataset.check_spec_version(target_dir)
         with dataset_mutation_lock(target_dir):
             return self._rollback_locked(target_dir, job_id)
 

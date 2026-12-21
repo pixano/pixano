@@ -15,10 +15,11 @@ from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetSpecVersionError
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features import Record
 from tests.fixtures.datasets.builders.builder import DatasetBuilderImageBboxesKeypoint, DatasetBuilderVQA
+from tests.fixtures.spec_version import OTHER_SPEC_VERSIONS, files_of, refusal, set_spec_version
 
 
 class TestDatasetBuilder:
@@ -55,6 +56,23 @@ class TestDatasetBuilder:
         assert attempts == [0, 1, 2]
         assert result.num_rows == 3
         assert result.get_records(ids="interleaved") is None
+
+    @pytest.mark.parametrize("spec_version", OTHER_SPEC_VERSIONS)
+    def test_add_refuses_a_dataset_of_another_layout_before_its_lock(self, tmp_path, spec_version):
+        """Nothing is written (DATA-65), not even the lock's file, which sits beside the dataset."""
+        dataset = Dataset.create(tmp_path / "ds", DatasetInfo(record=Record))
+        set_spec_version(dataset.path, spec_version)
+        before = files_of(tmp_path)
+
+        class Builder(DatasetBuilder):
+            def generate_data(self):
+                yield {"records": Record(id="added")}
+
+        with pytest.raises(DatasetSpecVersionError) as refused:
+            Builder(dataset.path, DatasetInfo(record=Record)).build(mode="add")
+
+        assert str(refused.value) == refusal(dataset.path, spec_version)
+        assert files_of(tmp_path) == before
 
     def test_init_str(
         self,

@@ -32,7 +32,12 @@ from pydantic import create_model
 from s3path import S3Path
 
 from pixano.datasets.queries import TableQueryBuilder
-from pixano.datasets.utils.errors import DatasetAccessError, DatasetPaginationError, DatasetReplacedError
+from pixano.datasets.utils.errors import (
+    DatasetAccessError,
+    DatasetPaginationError,
+    DatasetReplacedError,
+    DatasetSpecVersionError,
+)
 from pixano.datasets.utils.integrity import (
     IntegrityCheck,
     check_table_integrity,
@@ -50,10 +55,8 @@ from pixano.schemas import (
     ViewEmbedding,
     build_record_embedding_schema,
     canonical_table_name_for_slot,
-    is_entity_annotation,
     is_image,
     is_sequence_frame,
-    is_video,
     is_view_embedding,
     media_type_of,
     statistics_slot,
@@ -214,6 +217,9 @@ class Dataset:
 
         Args:
             path: Path to the dataset.
+
+        Raises:
+            DatasetSpecVersionError: If the dataset's layout is of another version than this release's.
         """
         self.path = path
 
@@ -239,6 +245,9 @@ class Dataset:
             self._directory_identity = (path_stat.st_dev, path_stat.st_ino)
             self._info_mtime_ns = self._info_file.stat().st_mtime_ns
         self._write_depth = 0
+        # Before anything else is read: a layout of another version may hold what this release
+        # cannot read, and opened, it would be read wrong or broken without a word (DATA-65).
+        self.check_spec_version(self.path)
         self.info = DatasetInfo.from_json(self._info_file)
         validate_canonical_table_map(self.info.tables)
         # The embeddings tables are internal to the search engine (not part of the public dataset
@@ -251,23 +260,6 @@ class Dataset:
         self.previews_path = self.path / self._PREVIEWS_PATH
 
         self._db_connection = self._connect()
-        if self.info.spec_version < self._CURRENT_SPEC_VERSION:
-            try:
-                # Concurrent openers should observe the finished upgrade, not
-                # fall back to an obsolete schema while another opener writes.
-                with dataset_mutation_lock(self.path, timeout=5):
-                    with self.write_lock():
-                        if self.info.spec_version < self._CURRENT_SPEC_VERSION:
-                            self._migrate_storage()
-            except Exception as exc:
-                # A read-only dataset stays readable at the old layout; writes will
-                # surface the missing columns explicitly.
-                logger.warning(
-                    "Dataset %s: spec version %d migration failed, continuing unmigrated: %s",
-                    self.path,
-                    self._CURRENT_SPEC_VERSION,
-                    exc,
-                )
         self._num_rows_cache: int | None = None
 
     def is_stale(self) -> bool:
@@ -336,35 +328,30 @@ class Dataset:
                 self._info_mtime_ns = self._info_file.stat().st_mtime_ns
 
     # ------------------------------------------------------------------
-    # Storage-layout migrations
+    # Storage-layout version
     # ------------------------------------------------------------------
 
-    _CURRENT_SPEC_VERSION: int = 4
+    # The layout this release writes, and the only one it opens (DATA-51, DATA-62, DATA-65).
+    _CURRENT_SPEC_VERSION: int = 5
 
-    @dataset_write
-    def _migrate_storage(self) -> None:
-        """Bring an older on-disk layout up to the current spec version.
+    @classmethod
+    def check_spec_version(cls, path: Path) -> None:
+        """Refuse a dataset whose layout is of another version than this release's, older or newer (DATA-65).
 
-        Versions 2 and 3 add columns that their schemas expect, backfilled with the value the
-        schema defaults to: version 2 the ``Video`` time window, version 3 the
-        ``review_status`` of entity annotations. Version 4 stores the real end of each
-        ``Video`` window instead of the ``-1.0`` end-of-media marker (DATA-13). Every step is
-        idempotent, so a dataset opened at version 1 goes through all three.
+        Until the layout is declared stable, a layout of another version is not opened, written nor
+        migrated: it is imported again. Only the version is read from `info.json`, and nothing is
+        written, so that a caller about to take the dataset's lock, whose file the lock writes,
+        refuses it first.
 
-        Local openers serialize the upgrade and refresh the metadata before
-        calling this method. External ``add_columns`` races converge by
-        re-reading the table schema. The ``info.json`` rewrite is atomic and
-        idempotent (all writers produce identical content).
+        Args:
+            path: Path to the dataset.
+
+        Raises:
+            DatasetSpecVersionError: If the dataset's layout is of another version than this release's.
         """
-        if self.info.spec_version < 2:
-            self._backfill_columns(is_video, {"from_timestamp": "0.0", "to_timestamp": "-1.0"})
-        if self.info.spec_version < 3:
-            self._backfill_columns(is_entity_annotation, {"review_status": "''"})
-        if self.info.spec_version < 4:
-            self._end_open_video_windows()
-
-        self._patch_info_json({"spec_version": self._CURRENT_SPEC_VERSION})
-        self.info.spec_version = self._CURRENT_SPEC_VERSION
+        spec_version = DatasetInfo.read_spec_version(path / cls._INFO_FILE)
+        if spec_version != cls._CURRENT_SPEC_VERSION:
+            raise DatasetSpecVersionError(path, spec_version, cls._CURRENT_SPEC_VERSION)
 
     @dataset_write
     def ensure_entity_text_field(self, name: str) -> None:
@@ -682,29 +669,6 @@ class Dataset:
             return
         _replace_file(self._info_file, content, stat.S_IMODE(self._info_file.stat().st_mode))
 
-    def _end_open_video_windows(self) -> None:
-        """Replace the ``-1.0`` end-of-media marker of every video window with its real end.
-
-        The end becomes ``from_timestamp + duration``, or null when the duration is unknown (0),
-        which needs the column to accept nulls: a layout older than version 4 declares it
-        non-nullable. Idempotent: a nullable column is left as it is, and no row is negative once
-        the step has run.
-        """
-        for table_name, schema_cls in self.info.tables.items():
-            if not is_video(schema_cls):
-                continue
-            table = self.open_table(table_name)
-            try:
-                if not table.schema.field("to_timestamp").nullable:
-                    table.alter_columns({"path": "to_timestamp", "nullable": True})
-                table.update(
-                    where="to_timestamp < 0 AND duration > 0",
-                    values_sql={"to_timestamp": "from_timestamp + duration"},
-                )
-                table.update(where="to_timestamp < 0", values_sql={"to_timestamp": "CAST(NULL AS DOUBLE)"})
-            finally:
-                self._table_handles.pop(table_name, None)
-
     def _backfill_columns(self, applies_to: Callable[[type], bool], columns: dict[str, str]) -> None:
         """Add the columns missing from every table whose schema ``applies_to`` selects.
 
@@ -783,7 +747,9 @@ class Dataset:
         # Create directory structure
         path.mkdir(parents=True)
 
-        # Write info.json
+        # Write info.json, at this release's layout whatever the info says: a dataset is at the
+        # version of the release that makes it (DATA-62, DATA-65).
+        info.spec_version = cls._CURRENT_SPEC_VERSION
         info_file = path / cls._INFO_FILE
         info.to_json(info_file)
 
@@ -1841,8 +1807,8 @@ class Dataset:
     def _in_table_order(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
         """Give an upsert its columns in the order the table stores them.
 
-        A column added by a storage migration lands at the end of the Lance schema, while the
-        pydantic schema may declare it in the middle — ``review_status`` sits after
+        A column added to a table that exists (``add_columns``) lands at the end of the Lance schema,
+        while the pydantic schema may declare it in the middle — ``review_status`` sits after
         ``view_id``. Lance's ``merge_insert`` does not match columns by name once the ``id``
         index covers fragments written in the other order: the upsert then fails, or corrupts
         the match ("fragment id does not exist", "ambiguous merge insert"). Rows whose schema
@@ -1850,8 +1816,8 @@ class Dataset:
 
         Only data holding exactly the table's columns is reordered. Rebuilding rows against
         the table's schema would drop every field the table lacks and null every column the
-        rows lack: on a dataset whose migration failed, a write carrying a review status would
-        be answered as stored and lose it. Any other set of columns reaches Lance as it came,
+        rows lack: to a table without the review status column, a write carrying a review status
+        would be answered as stored and lose it. Any other set of columns reaches Lance as it came,
         which refuses a column the table does not store and leaves alone a column the rows do
         not carry.
         """
@@ -2150,18 +2116,21 @@ class Dataset:
 
         Returns:
             The found dataset.
+
+        Raises:
+            FileNotFoundError: If no dataset of the directory has this ID.
+            DatasetSpecVersionError: If the dataset found is of another layout version than this release's.
         """
+        # Found by its ID alone: `Dataset` refuses a dataset of another layout version before it reads
+        # its description, which this release may not read (DATA-65).
         # Fast path: try direct path first (dataset dir often matches id)
         direct = directory / id / "info.json"
-        if direct.exists():
-            info = DatasetInfo.from_json(direct)
-            if info.id == id:
-                return Dataset(direct.parent)
+        if direct.exists() and DatasetInfo.read_id(direct) == id:
+            return Dataset(direct.parent)
 
         # Fallback: scan all directories
         for json_fp in directory.glob("*/info.json"):
-            info = DatasetInfo.from_json(json_fp)
-            if info.id == id:
+            if DatasetInfo.read_id(json_fp) == id:
                 return Dataset(json_fp.parent)
         raise FileNotFoundError(f"Dataset {id} not found in {directory}")
 

@@ -108,7 +108,7 @@ class TestDatasetInfo:
         assert dumped["preview"] == "/preview"
         assert dumped["workspace"] == "image"
         assert dumped["storage_mode"] == "filesystem"
-        assert dumped["spec_version"] == 4
+        assert dumped["spec_version"] == 5
         assert isinstance(dumped["creation_date"], str) and dumped["creation_date"]
         assert dumped["bookmarks"] == []
         assert dumped["record"] == {"base": "Record", "fields": {}}
@@ -486,7 +486,7 @@ class TestSpecVersion:
     def test_defaults_to_the_current_layout_for_new_infos(self):
         from pixano.datasets import Dataset
 
-        assert DatasetInfo().spec_version == Dataset._CURRENT_SPEC_VERSION == 4
+        assert DatasetInfo().spec_version == Dataset._CURRENT_SPEC_VERSION == 5
 
     def test_absent_in_json_means_version_1(self):
         temp_file = Path(tempfile.NamedTemporaryFile(suffix=".json").name)
@@ -503,3 +503,23 @@ class TestSpecVersion:
 }"""
         )
         assert DatasetInfo.from_json(temp_file).spec_version == 1
+        assert DatasetInfo.read_spec_version(temp_file) == 1
+
+    def test_read_alone_from_a_description_this_release_cannot_read(self, tmp_path: Path):
+        """A layout of another version may hold what this release cannot read (DATA-65)."""
+        info_file = tmp_path / "info.json"
+        info_file.write_text(
+            json.dumps({"spec_version": 6, "record": {"base": "RecordOfALaterRelease", "fields": {}}})
+        )
+
+        assert DatasetInfo.read_spec_version(info_file) == 6
+        with pytest.raises(ValueError, match="RecordOfALaterRelease"):
+            DatasetInfo.from_json(info_file)
+
+    def test_not_read_from_a_file_that_holds_no_object(self, tmp_path: Path):
+        """Refused as a file that does not read, which a reader of the library skips."""
+        info_file = tmp_path / "info.json"
+        info_file.write_text("[5]")
+
+        with pytest.raises(ValueError, match="holds no JSON object"):
+            DatasetInfo.read_spec_version(info_file)

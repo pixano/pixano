@@ -36,7 +36,7 @@ from typing import Any, Callable, Sequence
 import shortuuid
 
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetSpecVersionError
 
 from .errors import JobStateError, PixanoDataError
 from .plan import ImportPlan
@@ -638,7 +638,8 @@ class JobRunner:
                     follow_ups=follow_ups,
                 )
                 self._discard_upload_source(source)
-            except PixanoDataError as error:
+            # A dataset of another layout version, refused (DATA-65), is recorded as the refusals are.
+            except (PixanoDataError, DatasetSpecVersionError) as error:
                 cancelled = self.store.cancel_requested(job_id)
                 self.store.update_job(
                     job_id,
@@ -726,7 +727,8 @@ class JobRunner:
                 self.store.update_job(
                     job_id, status="done", progress={"phase": "done", "message": str(exported), "final": True}
                 )
-            except PixanoDataError as error:
+            # A dataset of another layout version, refused (DATA-65), is recorded as the refusals are.
+            except (PixanoDataError, DatasetSpecVersionError) as error:
                 self.store.update_job(
                     job_id, status="error", error={"type": type(error).__name__, "message": str(error)}
                 )

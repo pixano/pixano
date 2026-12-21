@@ -44,6 +44,18 @@ DEPTH = {
 }
 
 
+# A view of the largest unsigned type: its invalid value and the end of its range are beyond 2⁵³ − 1.
+UINT64 = {
+    "modality": "depth",
+    "dtype": "uint64",
+    "valid_range": [0, 18446744073709551614],
+    "invalid_values": [18446744073709551615],
+}
+# As JSON writes them, and as a spec may give them (DATA-66).
+UINT64_IN_JSON = {**UINT64, "valid_range": [0, "18446744073709551614"], "invalid_values": ["18446744073709551615"]}
+UINT64_ANSWERED = {**UINT64_IN_JSON, "unit": None, "scale": 1.0, "offset": 0.0, "default_display_range": None}
+
+
 def _compile(schema: dict, workspace: WorkspaceType = WorkspaceType.IMAGE) -> DatasetInfo:
     return SchemaSpec.model_validate(schema).compile(workspace)
 
@@ -109,6 +121,78 @@ class TestImportSpecReadsPixelValues:
         manifest["views"] = {"clip": {**_serialize_table_schema(Video), "pixel_values": DEPTH}}
         with pytest.raises(InvalidPixelValuesError, match="neither images nor frames"):
             resolve_dataset_info(ImportSpec.model_validate({"schema_manifest": manifest}))
+
+
+class TestExactNumbers:
+    """DATA-66: a whole number beyond 2⁵³ − 1 keeps its value, given as a number or as a string of digits."""
+
+    @pytest.mark.parametrize("given", [UINT64, UINT64_IN_JSON], ids=["numbers", "strings"])
+    def test_the_import_spec_reads_them(self, tmp_path: Path, given: dict):
+        info = _compile({"views": {"depth": {"kind": "image", "pixel_values": given}}})
+        assert info.pixel_values["depth"].invalid_values == (18446744073709551615,)
+        assert info.pixel_values["depth"].valid_range == (0, 18446744073709551614)
+
+        # From a dataset.yaml, where a plain whole number or a quoted string of digits says it.
+        spec = {
+            "format": "pixano_jsonl",
+            "dataset": {"name": "depth", "workspace": "image"},
+            "schema": {"views": {"depth": {"kind": "image", "pixel_values": given}}},
+        }
+        (tmp_path / "dataset.yaml").write_text(yaml.safe_dump(spec))
+        resolved = resolve_dataset_info(ImportSpec.from_yaml(tmp_path / "dataset.yaml"))
+        assert resolved.pixel_values == info.pixel_values
+
+        # From schema_manifest, which the export writes when the shorthand cannot say the schema (IO-40).
+        manifest = {
+            "record": _serialize_table_schema(Record),
+            "views": {"depth": {**_serialize_table_schema(Image), "pixel_values": given}},
+        }
+        from_manifest = resolve_dataset_info(ImportSpec.model_validate({"schema_manifest": manifest}))
+        assert from_manifest.pixel_values == info.pixel_values
+
+    @pytest.mark.parametrize("given", [UINT64, UINT64_IN_JSON], ids=["numbers", "strings"])
+    def test_the_plan_writes_them_as_strings(self, tmp_path: Path, given: dict):
+        plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec(pixel_values=given))
+
+        assert plan.report.is_valid
+        assert plan.inferred_schema["views"]["depth"]["pixel_values"] == UINT64_ANSWERED
+        assert plan.model_dump(mode="json")["inferred_schema"]["views"]["depth"]["pixel_values"] == UINT64_ANSWERED
+
+    def test_the_export_writes_them_as_strings_and_the_round_trip_keeps_them(self, tmp_path: Path):
+        first = import_dataset(
+            _seed_depth_folder(tmp_path / "raw"), tmp_path / "data1", _depth_spec(pixel_values=UINT64)
+        )
+        assert json.loads((first.dataset_path / "info.json").read_text())["views"]["depth"]["pixel_values"] == (
+            UINT64_ANSWERED
+        )
+        exported = export_dataset(Dataset(first.dataset_path), tmp_path / "exported")
+
+        declared = yaml.safe_load((exported / "dataset.yaml").read_text())
+        assert declared["schema"]["views"]["depth"]["pixel_values"] == UINT64_IN_JSON
+
+        second = import_dataset(
+            exported,
+            tmp_path / "data2",
+            ImportSpec.from_yaml(exported / "dataset.yaml"),
+            importer=PixanoJsonlImporter(),
+        )
+        imported_again = Dataset(second.dataset_path).info.pixel_values["depth"]
+        assert imported_again == Dataset(first.dataset_path).info.pixel_values["depth"]
+        assert imported_again.invalid_values == (18446744073709551615,)
+        assert imported_again.valid_range == (0, 18446744073709551614)
+
+    @pytest.mark.parametrize("given", [None, UINT64, UINT64_IN_JSON], ids=["none", "numbers", "strings"])
+    def test_an_add_import_declaring_the_same_or_none_keeps_them(self, tmp_path: Path, given: dict | None):
+        created = _toy_import(tmp_path, _toy_spec(pixel_values=UINT64))
+
+        plan = analyze(
+            "unused-source", _toy_spec("add", given), importer=ToyImporter(num_records=3), data_dir=tmp_path
+        )
+        assert plan.report.is_valid
+        _toy_import(tmp_path, _toy_spec("add", given))
+
+        written = json.loads((created.dataset_path / "info.json").read_text())
+        assert written["views"]["image"]["pixel_values"] == UINT64_ANSWERED
 
 
 class TestUnknownSchemaKeys:
@@ -247,7 +331,9 @@ class TestAnalyze:
 
     def test_an_integer_too_large_is_an_error_finding_not_a_crash(self, tmp_path: Path):
         plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec(pixel_values={**DEPTH, "scale": 10**400}))
-        assert "finite number" in plan.report.findings["invalid_pixel_values"].suggestion
+        assert f"scale: the whole number 1{'0' * 39}… is too large" in (
+            plan.report.findings["invalid_pixel_values"].suggestion
+        )
 
     def test_invalid_pixel_values_are_an_error_finding_of_lerobot(self, tmp_path: Path):
         spec = ImportSpec.model_validate(

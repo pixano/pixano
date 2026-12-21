@@ -32,6 +32,21 @@ DEPTH = {
 }
 
 
+# A view of the largest unsigned type, whose invalid value and the end of whose range are beyond 2⁵³ − 1.
+UINT64 = {
+    "modality": "depth",
+    "dtype": "uint64",
+    "valid_range": [0, 18446744073709551614],
+    "invalid_values": [18446744073709551615],
+}
+# As JSON writes them, and as a spec may give them (DATA-66).
+UINT64_IN_JSON = {**UINT64, "valid_range": [0, "18446744073709551614"], "invalid_values": ["18446744073709551615"]}
+
+# What the refusal of a number written as a text says to write instead.
+EXPONENT_ADVICE = "in YAML, an exponent needs a dot and a sign: write 0.001 or 1.0e-3, 1000 or 1.0e+3"
+NUMBER_ADVICE = "write a number, or a whole number as the string of its decimal digits"
+
+
 class TestPixelValueSpec:
     def test_reads_every_field_and_keeps_integers(self):
         spec = PixelValueSpec.model_validate(DEPTH)
@@ -105,19 +120,31 @@ class TestPixelValueSpec:
         with pytest.raises(ValidationError):
             PixelValueSpec.model_validate(payload)
 
-    def test_a_number_that_yaml_reads_as_a_text_says_how_to_write_it(self):
-        with pytest.raises(ValidationError, match="write 0.001 or 1.0e-3"):
-            PixelValueSpec.model_validate(yaml.safe_load("{modality: depth, dtype: uint16, scale: 1e-3}"))
+    @pytest.mark.parametrize("written", ["1e-3", "1.0e3"], ids=["no-dot", "no-sign"])
+    def test_a_number_that_yaml_reads_as_a_text_says_how_to_write_it(self, written: str):
+        """PyYAML reads an exponent as a number only with a dot and a sign."""
+        with pytest.raises(ValidationError, match="an exponent needs a dot and a sign: write 0.001 or 1.0e-3"):
+            PixelValueSpec.model_validate(yaml.safe_load(f"{{modality: depth, dtype: uint16, scale: {written}}}"))
         assert (
             PixelValueSpec.model_validate(yaml.safe_load("{modality: d, dtype: uint16, scale: 1.0e-3}")).scale == 0.001
+        )
+        assert (
+            PixelValueSpec.model_validate(yaml.safe_load("{modality: d, dtype: uint16, scale: 1.0e+3}")).scale == 1000
         )
 
     @pytest.mark.parametrize(
         "changes",
-        [{"scale": 10**400}, {"offset": -(10**400)}, {"valid_range": [0, 10**400]}, {"invalid_values": [10**400]}],
+        [
+            {"scale": 10**400},
+            {"offset": -(10**400)},
+            {"valid_range": [0, 10**400]},
+            {"valid_range": [0, "1" * 400]},
+            {"invalid_values": [10**400]},
+        ],
     )
-    def test_an_integer_too_large_for_a_float_is_not_a_finite_number(self, changes: dict):
-        with pytest.raises(ValidationError, match="finite number"):
+    def test_an_integer_too_large_for_a_float_is_too_large(self, changes: dict):
+        # Its first digits shown, not all of them.
+        with pytest.raises(ValidationError, match=r"the whole number -?1[0-9]{38,39}… is too large"):
             PixelValueSpec.model_validate({**DEPTH, "dtype": "uint64", **changes})
 
     def test_invalid_values_fit_a_floating_type(self):
@@ -200,6 +227,100 @@ def _info(**pixel_values) -> DatasetInfo:
         views={"rgb": Image, "depth": Image},
         pixel_values=pixel_values,
     )
+
+
+class TestExactNumbers:
+    """DATA-66: a number keeps its exact value, and JSON writes a whole number beyond ±(2⁵³ − 1) as its digits."""
+
+    @pytest.mark.parametrize("given", [UINT64, UINT64_IN_JSON], ids=["numbers", "strings"])
+    def test_read_from_numbers_or_from_strings_of_digits(self, given: dict):
+        spec = PixelValueSpec.model_validate(given)
+
+        assert spec.valid_range == (0, 18446744073709551614)
+        assert spec.invalid_values == (18446744073709551615,)
+        assert all(type(number) is int for number in (*spec.valid_range, *spec.invalid_values))
+        assert spec.to_declaration() == UINT64_IN_JSON
+        assert spec.to_json() == {
+            **UINT64_IN_JSON,
+            "unit": None,
+            "scale": 1.0,
+            "offset": 0.0,
+            "default_display_range": None,
+        }
+        assert PixelValueSpec.model_validate(json.loads(json.dumps(spec.to_json()))) == spec
+
+    @pytest.mark.parametrize(
+        "number,written",
+        [
+            (9007199254740991, 9007199254740991),
+            (9007199254740992, "9007199254740992"),
+            (-9007199254740991, -9007199254740991),
+            (-9007199254740992, "-9007199254740992"),
+        ],
+    )
+    def test_a_whole_number_beyond_2_53_minus_1_is_written_as_a_string(self, number: int, written: int | str):
+        spec = PixelValueSpec(
+            modality="intensity",
+            dtype="int64",
+            offset=number,
+            valid_range=sorted([0, number]),
+            invalid_values=[number],
+            default_display_range=sorted([0, number]),
+        )
+
+        in_json = spec.to_json()
+
+        bounds = [0, written] if number > 0 else [written, 0]
+        assert in_json["offset"] == written
+        assert in_json["valid_range"] == in_json["default_display_range"] == bounds
+        assert in_json["invalid_values"] == [written]
+        assert PixelValueSpec.model_validate(json.loads(json.dumps(in_json))) == spec
+
+    def test_a_view_of_a_floating_type_keeps_every_number_a_json_number(self):
+        spec = PixelValueSpec(modality="intensity", dtype="float64", valid_range=[-1e20, 1e20], invalid_values=[2**60])
+
+        assert spec.to_json()["valid_range"] == [-1e20, 1e20]
+        assert spec.to_json()["invalid_values"] == [2**60]
+        # A string of digits still reads as the whole number it writes.
+        assert PixelValueSpec(modality="intensity", dtype="float32", invalid_values=["-5"]).invalid_values == (-5,)
+
+    @staticmethod
+    def _refusal(text: str) -> str:
+        with pytest.raises(ValidationError) as refused:
+            PixelValueSpec(modality="intensity", dtype="uint64", invalid_values=[text])
+        return refused.value.errors()[0]["msg"]
+
+    @pytest.mark.parametrize("text", ["1e-3", "1.0e3"])
+    def test_an_exponent_is_refused_and_says_how_yaml_reads_one(self, text: str):
+        """PyYAML reads an exponent as a text without a dot, or without a sign."""
+        assert self._refusal(text) == f"Value error, expected a number, got the text {text!r}: {EXPONENT_ADVICE}"
+
+    # Arabic-Indic and full-width digits, which `float` reads too, are no decimal digits.
+    @pytest.mark.parametrize("text", ["5.0", "+5", " 5", "0x10", "5_000", "", "NaN", "inf", "٥", "５"])
+    def test_any_other_text_is_refused(self, text: str):
+        assert self._refusal(text) == f"Value error, expected a number, got the text {text!r}: {NUMBER_ADVICE}"
+
+    def test_kept_exact_in_info_json(self, tmp_path: Path):
+        dataset = Dataset.create(tmp_path / "value_images", _info(depth=UINT64))
+
+        written = json.loads((dataset.path / "info.json").read_text())
+
+        assert written["views"]["depth"]["pixel_values"] == {
+            **UINT64_IN_JSON,
+            "unit": None,
+            "scale": 1.0,
+            "offset": 0.0,
+            "default_display_range": None,
+        }
+        assert Dataset(dataset.path).info.pixel_values["depth"] == PixelValueSpec.model_validate(UINT64)
+
+    def test_a_mismatch_shows_them_as_numbers(self):
+        held = {"depth": PixelValueSpec.model_validate(UINT64)}
+        declared = {"depth": PixelValueSpec.model_validate({**UINT64, "valid_range": [0, 18446744073709551613]})}
+
+        assert "valid_range [0, 18446744073709551613] here and [0, 18446744073709551614] in the dataset" in (
+            describe_mismatch(held, declared)
+        )
 
 
 class TestDatasetInfoPixelValues:

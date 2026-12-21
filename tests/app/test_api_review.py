@@ -13,7 +13,6 @@ here too: a person's edit of an entity accepts the model's pending annotations n
 kind's own score stays the model's through a person's edit, following what it scores.
 """
 
-import json
 import tempfile
 from functools import lru_cache
 from pathlib import Path
@@ -40,6 +39,7 @@ from pixano.features import (
     TextSpan,
     Tracklet,
 )
+from tests.fixtures.spec_version import files_of, refusal, set_spec_version
 
 
 DATASET_ID = "review"
@@ -782,43 +782,25 @@ class TestEachKindsScoreIsTheModels:
         )
 
 
-# The spec version of a dataset whose annotation tables have no review status yet.
-SPEC_VERSION_BEFORE_REVIEW = 2
-
-
-def _without_status_column(dataset: Dataset, table_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Put a table back at the layout before review statuses, as a library that could not migrate.
-
-    The dataset says it is at spec version 2, and the migration that would add the column fails,
-    as on a read-only library: the dataset opens at the old layout (`Dataset.__init__`).
-    """
+def _without_status_column(dataset: Dataset, table_name: str) -> None:
+    """Take its status column from a table, whose schema still declares it."""
     dataset.open_table(table_name).drop_columns(["review_status"])
-    info_file = dataset.path / "info.json"
-    info_json = json.loads(info_file.read_text(encoding="utf-8"))
-    info_json["spec_version"] = SPEC_VERSION_BEFORE_REVIEW
-    info_file.write_text(json.dumps(info_json), encoding="utf-8")
-
-    def read_only(_dataset: Dataset) -> None:
-        raise PermissionError("read-only library")
-
-    monkeypatch.setattr(Dataset, "_migrate_storage", read_only)
 
 
-class TestDatasetThatCouldNotMigrate:
-    """A table without the status column: a decision cannot be stored in it, so its rows are
-    outside the review. The API still answers."""
+class TestATableWithoutTheStatusColumn:
+    """A decision cannot be stored in it, so its rows are outside the review. The API still answers."""
 
-    def test_the_queue_skips_a_table_without_the_column(self, dataset: Dataset, monkeypatch: pytest.MonkeyPatch):
-        _without_status_column(dataset, "masks", monkeypatch)
+    def test_the_queue_skips_it(self, dataset: Dataset):
+        _without_status_column(dataset, "masks")
         client = _client(dataset)
 
         # r5's only pending row is a mask. r1 and r3 hold pending boxes.
         assert _next(client) == {"record_id": "r1", "remaining": 2}
         assert "review_status" not in Dataset(dataset.path).open_table("masks").schema.names
 
-    def test_an_entity_edit_accepts_nothing_in_a_table_without_the_column(self, monkeypatch: pytest.MonkeyPatch):
+    def test_an_entity_edit_accepts_nothing_in_it(self):
         dataset = _labelled_dataset()
-        _without_status_column(dataset, "bboxes", monkeypatch)
+        _without_status_column(dataset, "bboxes")
         client = _client(dataset)
         boxes_version = Dataset(dataset.path).open_table("bboxes").version
 
@@ -831,3 +813,17 @@ class TestDatasetThatCouldNotMigrate:
         assert _get(client, "bboxes", "box_car")["coords"] == BOX_COORDS
         # The classifications table has the column: its row is accepted as anywhere else.
         assert _get(client, "classifications", "cls_car")["review_status"] == "accepted"
+
+
+def test_a_dataset_of_the_layout_before_review_statuses_is_refused(dataset: Dataset):
+    """Version 2, which a release migrated as it opened it: this one opens no other layout (DATA-65)."""
+    set_spec_version(dataset.path, 2)
+    before = files_of(dataset.path.parent)
+    client = _client(dataset)
+
+    queue = client.get(NEXT)
+    decision = client.put(f"{BASE}/bboxes/box_r1_pending", json={"review_status": "accepted"})
+
+    assert (queue.status_code, decision.status_code) == (409, 409)
+    assert queue.json() == decision.json() == {"detail": refusal(dataset.path, 2)}
+    assert files_of(dataset.path.parent) == before

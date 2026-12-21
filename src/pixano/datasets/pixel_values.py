@@ -15,11 +15,20 @@ to the view, not to a class or a row, and an import gives it (IO-144).
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from typing import Annotated, Any
 
 import numpy as np
-from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from typing_extensions import Self
 
 
@@ -34,6 +43,9 @@ _COMPARED_FIELDS: tuple[str, ...] = (
     "invalid_values",
     "default_display_range",
 )
+
+#: The fields that hold numbers, alone or in a range or a list.
+_NUMBER_FIELDS: tuple[str, ...] = ("scale", "offset", "valid_range", "invalid_values", "default_display_range")
 
 #: The types that `dtype` may name: numpy's names of the integer and floating-point types of 8 to
 #: 64 bits, whatever the order of their bytes (DATA-62).
@@ -52,22 +64,39 @@ PIXEL_DTYPES: tuple[str, ...] = (
 )
 
 
+#: 2⁵³ − 1, JavaScript's `Number.MAX_SAFE_INTEGER`. A reader that reads JSON numbers as 64-bit
+#: floating-point numbers, a browser for one, may round a whole number beyond it, or below its
+#: opposite: JSON writes such a number as the string of its decimal digits (DATA-66).
+MAX_EXACT_JSON_INTEGER = 2**53 - 1
+
+# A whole number written as the string of its decimal digits, a minus sign before them or not (DATA-66).
+_WHOLE_NUMBER_TEXT = re.compile(r"-?[0-9]+")
+
+# A number with an exponent, which PyYAML reads as a text without a dot, as `1e-3`, or without a sign
+# in its exponent, as `1.0e3`. ASCII digits only: `float` reads others too, such as '٥'.
+_EXPONENT_TEXT = re.compile(r"[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)[eE][-+]?[0-9]+")
+
+
 def _finite_number(value: Any) -> Any:
-    """Accept a finite number as it is given, an integer staying an integer."""
+    """Accept a finite number as it is given, an integer staying an integer.
+
+    A string of decimal digits, a minus sign before them or not, reads as the whole number that it
+    writes, whatever the type of the view (DATA-66). Any other text is refused.
+    """
     if isinstance(value, str):
-        try:
-            float(value)
-        except ValueError:
-            pass
+        if _WHOLE_NUMBER_TEXT.fullmatch(value):
+            return _finite_number(int(value))
+        if _EXPONENT_TEXT.fullmatch(value):
+            advice = "in YAML, an exponent needs a dot and a sign: write 0.001 or 1.0e-3, 1000 or 1.0e+3"
         else:
-            # PyYAML reads `1e-3` as a text: only `1.0e-3` or `0.001` is a number there.
-            raise ValueError(f"expected a number, got the text {value!r}: in YAML, write 0.001 or 1.0e-3, not 1e-3")
+            advice = "write a number, or a whole number as the string of its decimal digits"
+        raise ValueError(f"expected a number, got the text {value!r}: {advice}")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"expected a number, got {value!r}")
     try:
         finite = math.isfinite(value)
-    except OverflowError:  # an integer too large for a float
-        finite = False
+    except OverflowError:  # an integer too large for a float: finite, but no number can be computed from it
+        raise ValueError(f"the whole number {value!r:.40}… is too large") from None
     if not finite:
         raise ValueError(f"expected a finite number, got {value!r:.40}")
     return value
@@ -77,11 +106,23 @@ def _finite_number(value: Any) -> Any:
 Number = Annotated[int | float, BeforeValidator(_finite_number)]
 
 
+def _exact_json_number(number: Any) -> Any:
+    """Write a number beyond ±(2⁵³ − 1) as the string of its decimal digits, and leave any other as it is.
+
+    A floating-point number that large is a whole number, so the digits are exact.
+    """
+    if isinstance(number, (int, float)) and abs(number) > MAX_EXACT_JSON_INTEGER:
+        return str(int(number))
+    return number
+
+
 class PixelValueSpec(BaseModel):
     """The pixel values of a logical view of images or frames (DATA-62).
 
     `valid_range`, `invalid_values` and `default_display_range` are numbers as the files hold them,
-    before the conversion `number × scale + offset`.
+    before the conversion `number × scale + offset`. Each number keeps its exact value: in JSON, a
+    number of a view of an integer type beyond ±(2⁵³ − 1) is the string of its decimal digits, and
+    such a string reads as the number (DATA-66).
 
     Attributes:
         modality: What the numbers measure, such as `depth`, `thermal` or `intensity`. Pixano shows
@@ -134,6 +175,26 @@ class PixelValueSpec(BaseModel):
             raise ValueError(f"the first number must be below the second, got {list(bounds)}")
         return bounds
 
+    # On the model and not on its fields: pydantic leaves a default in a dump that excludes them
+    # when the field has a serializer of its own, and `to_declaration` excludes them.
+    @model_serializer(mode="wrap", when_used="json")
+    def _exact_in_json(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Write a number of a view of an integer type beyond ±(2⁵³ − 1) as the string of its digits (DATA-66).
+
+        Such a view holds whole numbers, and so do its ranges. A view of a floating-point type keeps
+        every number, however large, a JSON number.
+        """
+        serialized = handler(self)
+        if np.dtype(self.dtype).kind not in "iu":
+            return serialized
+        for field in _NUMBER_FIELDS:
+            value = serialized.get(field)
+            if isinstance(value, list):
+                serialized[field] = [_exact_json_number(number) for number in value]
+            elif value is not None:
+                serialized[field] = _exact_json_number(value)
+        return serialized
+
     @model_validator(mode="after")
     def _invalid_values_fit_the_type(self) -> Self:
         dtype = np.dtype(self.dtype)
@@ -174,11 +235,11 @@ class PixelValueSpec(BaseModel):
         )
 
     def to_json(self) -> dict[str, Any]:
-        """Return every field, the defaults included, as JSON values (API-95)."""
+        """Return every field, the defaults included, as JSON values (API-95, DATA-66)."""
         return self.model_dump(mode="json")
 
     def to_declaration(self) -> dict[str, Any]:
-        """Return the fields that differ from their defaults: what an import spec declares (IO-144)."""
+        """Return the fields that differ from their defaults: what an import spec declares (IO-144, DATA-66)."""
         return self.model_dump(mode="json", exclude_defaults=True)
 
 
@@ -214,7 +275,8 @@ def describe_mismatch(held: Mapping[str, PixelValueSpec], declared: Mapping[str,
         if name not in held:
             parts.append(f"view '{name}' declares them, and the dataset declares none for it")
             continue
-        here, there = declared[name].to_json(), held[name].to_json()
+        # Not their JSON values: a number written as a string there would show as a text here.
+        here, there = declared[name].model_dump(), held[name].model_dump()
         differences = [
             f"{field} {_shown(here[field])} here and {_shown(there[field])} in the dataset"
             for field in held[name].differing_fields(declared[name])
@@ -227,11 +289,11 @@ def describe_mismatch(held: Mapping[str, PixelValueSpec], declared: Mapping[str,
 
 
 def _shown(value: Any) -> str:
-    """Write a field's JSON value as a message shows it."""
+    """Write a field's value as a message shows it."""
     if value is None:
         return "none"
     if isinstance(value, str):
         return repr(value)
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_shown(item) for item in value) + "]"
     return str(value)

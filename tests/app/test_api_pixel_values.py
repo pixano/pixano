@@ -34,6 +34,22 @@ DEPTH = {
 }
 # Every field, the defaults included (API-95).
 DEPTH_ANSWERED = {**DEPTH, "offset": 0.0}
+# A view of the largest unsigned type: a whole number beyond 2⁵³ − 1 is answered as its digits (DATA-66).
+FAR = {
+    "modality": "depth",
+    "dtype": "uint64",
+    "valid_range": [0, 18446744073709551614],
+    "invalid_values": [18446744073709551615],
+}
+FAR_ANSWERED = {
+    **FAR,
+    "unit": None,
+    "scale": 1.0,
+    "offset": 0.0,
+    "valid_range": [0, "18446744073709551614"],
+    "invalid_values": ["18446744073709551615"],
+    "default_display_range": None,
+}
 THERMAL_ANSWERED = {
     "modality": "thermal",
     "dtype": "float32",
@@ -61,8 +77,8 @@ def library(tmp_path: Path) -> Path:
         name="value_images",
         workspace=WorkspaceType.IMAGE,
         record=Record,
-        views={"rgb": Image, "depth": Image, "thermal": Image},
-        pixel_values={"depth": DEPTH, "thermal": {"modality": "thermal", "dtype": "float32"}},
+        views={"rgb": Image, "depth": Image, "thermal": Image, "far": Image},
+        pixel_values={"depth": DEPTH, "thermal": {"modality": "thermal", "dtype": "float32"}, "far": FAR},
     )
     Dataset.create(library / "value_images", info)
     return library
@@ -72,6 +88,7 @@ def _assert_views(views: dict) -> None:
     assert views["depth"]["pixel_values"] == DEPTH_ANSWERED
     assert views["depth"]["base"] == "Image"
     assert views["thermal"]["pixel_values"] == THERMAL_ANSWERED
+    assert views["far"]["pixel_values"] == FAR_ANSWERED
     assert views["rgb"]["pixel_values"] is None
 
 
@@ -103,6 +120,7 @@ class TestDatasetRoutes:
         written = json.loads((library / "value_images" / "info.json").read_text())
         assert written["bookmarks"] == ["TODO"]
         assert written["views"]["depth"]["pixel_values"] == DEPTH_ANSWERED
+        assert written["views"]["far"]["pixel_values"] == FAR_ANSWERED
 
     def test_a_declaration_that_does_not_read_answers_null_and_stays(self, library: Path):
         info_json = library / "value_images" / "info.json"

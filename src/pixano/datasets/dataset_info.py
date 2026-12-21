@@ -106,7 +106,8 @@ class DatasetInfo(BaseModel):
         workspace: Workspace type.
         storage_mode: How media data is stored.
         spec_version: Version of the on-disk dataset layout this dataset conforms to
-            (datasets written before the field existed load as version 1).
+            (datasets written before the field existed load as version 1). A dataset of another
+            version than this release's is not opened (`Dataset.check_spec_version`, DATA-65).
         record: Main record schema.
         entity: Entity schema.
         entity_dynamic_state: Entity dynamic state schema.
@@ -140,7 +141,7 @@ class DatasetInfo(BaseModel):
     bookmarks: list[str] = Field(default_factory=list)
     workspace: WorkspaceType = WorkspaceType.UNDEFINED
     storage_mode: Literal["filesystem", "embedded", "mixed"] = "filesystem"
-    spec_version: int = 4
+    spec_version: int = 5
     record: type[Record] | None = None
     entity: type[Entity] | None = None
     entity_dynamic_state: type[EntityDynamicState] | None = None
@@ -314,7 +315,7 @@ class DatasetInfo(BaseModel):
         (`Path.write_text` truncates, then writes) let two of them interleave at
         the byte level and leave a document that is neither version: a shorter
         one followed by the tail of a longer one, which no longer parses. Same
-        technique as the spec-version migration in `dataset.py`.
+        technique as `Dataset._patch_info_json`.
 
         The rename removes torn files, not lost updates: concurrent writers
         still race and the last rename wins. That is tolerable here because they
@@ -351,6 +352,54 @@ class DatasetInfo(BaseModel):
         except BaseException:
             tmp_fp.unlink(missing_ok=True)
             raise
+
+    @staticmethod
+    def _read_document(json_fp: Path) -> dict[str, Any]:
+        """Read an `info.json` as the JSON object that it holds, without reading the description in it.
+
+        Raises:
+            ValueError: If the file holds no JSON object.
+        """
+        document = json.loads(json_fp.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise ValueError(f"{json_fp} holds no JSON object")
+        return document
+
+    @staticmethod
+    def read_spec_version(json_fp: Path) -> int:
+        """Read the layout version from an `info.json`, and nothing else of it.
+
+        A layout of another version may hold what this release cannot read: its version is read
+        first, to say which it is (DATA-65).
+
+        Args:
+            json_fp: JSON file path.
+
+        Returns:
+            The version, 1 for a dataset written before the field existed.
+
+        Raises:
+            ValueError: If the file holds no JSON object.
+        """
+        return DatasetInfo._read_document(json_fp).get("spec_version", 1)
+
+    @staticmethod
+    def read_id(json_fp: Path) -> str:
+        """Read the dataset's ID from an `info.json`, and nothing else of it.
+
+        A dataset is found by its ID before its description is read: a layout of another version
+        may hold what this release cannot read, and is refused for its version (DATA-65).
+
+        Args:
+            json_fp: JSON file path.
+
+        Returns:
+            The ID, empty when the file holds none, as `from_json` reads it.
+
+        Raises:
+            ValueError: If the file holds no JSON object.
+        """
+        return DatasetInfo._read_document(json_fp).get("id", "")
 
     @staticmethod
     def from_json(
@@ -463,12 +512,24 @@ class DatasetInfo(BaseModel):
         Returns:
             The list of DatasetInfo and the paths of the datasets.
         """
+        from pixano.datasets.dataset import Dataset
+        from pixano.datasets.utils.errors import DatasetSpecVersionError
+
         library: list[DatasetInfo] | list[tuple[DatasetInfo, Path]] = []
 
         # Browse directory (dot-directories such as engine staging/trash are not datasets)
         for json_fp in sorted(directory.glob("*/info.json")):
             if json_fp.parent.name.startswith("."):
                 continue
+            try:
+                # Before its description, which this release may not read: a dataset of another layout
+                # version is left out, and the log says what to do with it (DATA-65).
+                Dataset.check_spec_version(json_fp.parent)
+            except DatasetSpecVersionError as error:
+                logger.warning("Leaving out %s from the list of datasets: %s", json_fp.parent, error)
+                continue
+            except (OSError, ValueError):
+                pass  # an info.json that does not read is told below
             try:
                 info: DatasetInfo = DatasetInfo.from_json(json_fp)
             except Exception as e:
@@ -480,8 +541,6 @@ class DatasetInfo(BaseModel):
             try:
                 preview_path = json_fp.parent.resolve() / "previews/dataset_preview.jpg"
                 if not preview_path.exists():
-                    from pixano.datasets.dataset import Dataset
-
                     dataset = Dataset(json_fp.parent)
                     info.preview = dataset.generate_preview()
                 else:
@@ -528,23 +587,31 @@ class DatasetInfo(BaseModel):
 
         Returns:
             The DatasetInfo.
+
+        Raises:
+            FileNotFoundError: If no dataset of the directory has this ID.
+            DatasetSpecVersionError: If the dataset of this ID is of another layout version than this release's.
         """
+        from pixano.datasets.dataset import Dataset
+
         for json_fp in directory.glob("*/info.json"):
             if json_fp.parent.name.startswith("."):
                 continue
+            # Found by its ID alone, then refused for its version before its description is read, which
+            # this release may not read (DATA-65).
+            if DatasetInfo.read_id(json_fp) != id:
+                continue
+            Dataset.check_spec_version(json_fp.parent)
             info = DatasetInfo.from_json(json_fp)
-            if info.id == id:
-                try:
-                    preview_path = json_fp.parent / "previews/dataset_preview.jpg"
-                    if not preview_path.exists():
-                        from pixano.datasets.dataset import Dataset
-
-                        dataset = Dataset(json_fp.parent)
-                        info.preview = dataset.generate_preview()
-                    else:
-                        thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
-                        info.preview = image_to_base64(thumb, "JPEG")
-                except Exception:
-                    info.preview = ""
-                return (info, json_fp.parent) if return_path else info
+            try:
+                preview_path = json_fp.parent / "previews/dataset_preview.jpg"
+                if not preview_path.exists():
+                    dataset = Dataset(json_fp.parent)
+                    info.preview = dataset.generate_preview()
+                else:
+                    thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
+                    info.preview = image_to_base64(thumb, "JPEG")
+            except Exception:
+                info.preview = ""
+            return (info, json_fp.parent) if return_path else info
         raise FileNotFoundError(f"No dataset found with ID {id}")

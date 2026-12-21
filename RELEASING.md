@@ -103,7 +103,7 @@ Replace `X.Y.0` with the version being released.
 - The fragments in `changelog.d/` match what was merged since the previous release (`uvx towncrier build --draft --version X.Y.0` against `git log --oneline v<previous>..origin/main`).
 - The wheel needs no manual check: on every pull request, the `Wheel` job of `Backend` builds it, installs it in a clean environment, and starts it.
 
-- The application has been checked by hand, with every feature flag at its default, on a **copy** of a real data directory (opening a dataset can migrate it):
+- The application has been checked by hand, with every feature flag at its default, on a **copy** of a real data directory, since a release must not open a library that a later one has written to. A release opens only the datasets of its own layout version (`spec_version` in their `info.json`): when it changes that version, the datasets of the copy are imported again first, exported with the previous release and imported with this one:
   - the server starts and lists the existing datasets with the right record counts;
   - a dataset opens, media display, and existing annotations render;
   - an annotation can be created, saved, and found again after a reload;

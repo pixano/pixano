@@ -75,6 +75,35 @@ def _report_schema_error(plan: ImportPlan, source_ref: SourceRef, error: Excepti
     plan.report.add(code, Provenance(file=source_ref.location()), suggestion=str(error))
 
 
+def _report_another_layout_version(
+    plan: ImportPlan, spec: ImportSpec, info: DatasetInfo, source_ref: SourceRef, data_dir: Path
+) -> bool:
+    """Make an error finding of the dataset an add import adds to, when its layout is of another version.
+
+    Such a dataset is not added to, and nothing else of it is compared: it is imported again (DATA-65).
+
+    Returns:
+        Whether it is of another version.
+    """
+    from pixano.datasets.dataset import Dataset
+    from pixano.datasets.utils.errors import DatasetSpecVersionError
+    from pixano.utils import to_snake_case
+
+    from .plan import Provenance
+
+    dataset_dir = data_dir / "library" / to_snake_case(_dataset_name(spec, info, source_ref))
+    if not (dataset_dir / Dataset._INFO_FILE).is_file():
+        return False  # no dataset: the import says that it is missing
+    try:
+        Dataset.check_spec_version(dataset_dir)
+    except DatasetSpecVersionError as error:
+        plan.report.add("spec_version_mismatch", Provenance(file=source_ref.location()), suggestion=str(error))
+        return True
+    except (OSError, ValueError):
+        pass  # a dataset that does not open fails the import itself
+    return False
+
+
 def _compare_pixel_values(
     plan: ImportPlan, spec: ImportSpec, info: DatasetInfo, source_ref: SourceRef, data_dir: Path
 ) -> None:
@@ -122,7 +151,8 @@ def analyze(
         limits: Bounds of the analysis.
         importer: Explicit importer instance (advanced; bypasses the registry).
         data_dir: The Pixano data directory the import will write to. Given, the analysis of an
-            ``add`` import compares the pixel values it declares with its dataset's (IO-126).
+            ``add`` import refuses a dataset of another layout version (DATA-65), and compares the
+            pixel values it declares with its dataset's (IO-126).
 
     Returns:
         The import plan.
@@ -155,7 +185,8 @@ def analyze(
     if plan.inferred_schema is None and info is not None:
         plan.inferred_schema = serialize_dataset_info_schema(info)
     if info is not None and data_dir is not None and spec.mode == "add":
-        _compare_pixel_values(plan, spec, info, source_ref, Path(data_dir))
+        if not _report_another_layout_version(plan, spec, info, source_ref, Path(data_dir)):
+            _compare_pixel_values(plan, spec, info, source_ref, Path(data_dir))
     plan.spec_fingerprint = spec.fingerprint()
     if plan.report.is_valid:
         plan.source_fingerprint = resolved.source_fingerprint(source_ref, spec)
@@ -211,6 +242,10 @@ def import_dataset(
     if plan is None:
         plan = analyze(source, spec, importer=resolved, data_dir=data_dir)
     if not plan.report.is_valid:
+        another_layout = plan.report.findings.get("spec_version_mismatch")
+        if another_layout is not None:
+            # Not the source to fix, but the dataset to import again: the error names both versions (DATA-65).
+            raise SpecValidationError(another_layout.suggestion)
         raise SpecValidationError(
             f"Analysis found {plan.report.error_count} error(s); fix the source or inspect the plan report."
         )

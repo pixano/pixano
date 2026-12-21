@@ -20,7 +20,7 @@ from pixano.__version__ import __version__
 from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetSpecVersionError
 
 
 # Media blobs are already compressed (JPEG/PNG/MP4); running them through gzip
@@ -95,6 +95,12 @@ def create_app(settings: Settings = Settings()) -> FastAPI:
     @app.exception_handler(DatasetBusyError)
     async def dataset_busy_handler(_request, error: DatasetBusyError):
         return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
+
+    # Whatever route meets a dataset of another layout version: the request is not at fault, the
+    # dataset is imported again (DATA-65, API-4).
+    @app.exception_handler(DatasetSpecVersionError)
+    async def dataset_spec_version_handler(_request, error: DatasetSpecVersionError):
+        return JSONResponse(status_code=409, content={"detail": str(error)})
 
     # Boot recovery: replay interrupted staging journals and mark orphaned
     # import jobs as interrupted (spec §8/§9).
