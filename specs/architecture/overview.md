@@ -2,8 +2,8 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-07
-**Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/`
+**Last agreed change:** 2026-12-21
+**Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/db/`, `src/pixano/utils/`, and the list of packages under `packages/`
 
 ## Purpose and concepts
 
@@ -15,32 +15,34 @@ This spec says what Pixano is made of, and how its parts reach each other.
 
 The words this spec uses:
 
-- A **component** is a program that runs on its own. The target has five: `pixano-api`, `pixano-worker`, `pixano-mcp`, `pixano-inference` and PostgreSQL. Today there are four: `pixano-mcp` does not exist, and `pixano-api` is the app that `pixano server run` starts.
+- A **component** is a program that runs on its own. The target has five: `pixano-api`, `pixano-worker`, `pixano-mcp`, `pixano-inference` and PostgreSQL, which a deployment on SQLite does not run (ARCH-5). Today there are four: `pixano-mcp` does not exist, and `pixano-api` is the app that `pixano server run` starts.
 - A **plane** is a group of components with one role. Pixano has six, listed below.
+- The **product** is the data that Pixano delivers: the Lance tables of a dataset, with the manifest that describes them.
+- The **production database** is the one SQL database that holds what produces the product: the state of the control plane (ARCH-5). Its engine is PostgreSQL or SQLite. In a spec, the word "production" never tells the size or the stage of a deployment.
 - A **provider** is a server of models that Pixano calls: a `pixano-inference` server, or an external one (vLLM, OpenAI, Gemini, Ollama, any HTTP endpoint).
 - A **snapshot** is one version of a dataset. It never changes once it is published.
-- A **manifest** is a file written beside the Lance tables of a snapshot. It describes the snapshot, so that a program can read it without PostgreSQL.
+- A **manifest** is a file written beside the Lance tables of a snapshot. It describes the snapshot, so that a program can read it without the production database.
 - A **write lease** is the right to write to one dataset. One writer holds it at a time, for a limited time.
 - A **fencing token** is a number that only grows. Each lease gets a higher one, and a write that carries an old one is refused. A writer that lost its lease can then no longer write.
 - A **read-through cache** keeps a copy of what was read, to answer faster the next time. It can be lost at any moment.
 - A **Lance table** is a table stored in Lance (ARCH-11). A dataset is a set of Lance tables: its records, its views, its entities, its annotations, its time series, its embeddings and its statistics. The library keeps one Lance table of its own, `statistic_definitions`, with the statistics people compose.
-- A **PostgreSQL table** is a table of the control plane (ARCH-5). Today PostgreSQL holds the tables of the queue of jobs, in the schema `pixano_jobs`, and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, those of the history of the runs, in the schema `pixano_history`, which the worker owns and migrates until ARCH-6. A PostgreSQL table never holds the rows of a dataset.
-- A **SQLite table** is a table of the store of import and export jobs, `<data_dir>/.pixano/jobs.sqlite`, or of a temporary file that a large import spills to. ARCH-5 (target) moves the import and export jobs to PostgreSQL.
+- A **PostgreSQL table** is a table of the control plane that only PostgreSQL holds. Today these are the tables of the queue of jobs, in the schema `pixano_jobs`, and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, those of the history of the runs, in the schema `pixano_history`, which the worker owns and migrates until ARCH-6 and ARCH-7. A deployment on SQLite has none of them until the queue runs on SQLite (ARCH-2). A PostgreSQL table never holds the rows of a dataset.
+- A **SQLite table** is a table of the store of import and export jobs, `<data_dir>/.pixano/jobs.sqlite`, or of a temporary file that a large import spills to. ARCH-5 (target) moves the import and export jobs into the production database. A table of the production database is never called a SQLite table, whichever engine holds it.
 
-Every spec uses these three words in the sense given here.
+Every spec uses the three kinds of table, and the production database, in the sense given here.
 
 The six planes:
 
 1. **Presentation and SDK.** The user interface, the `pixano` command line, and the Python SDK that data pipelines and training loaders use. The interface is the legacy app (`ui/apps/pixano`), served by `pixano-api`, until a desktop application, built in its own repository, can replace it.
 2. **Agents.** `pixano-mcp`, a Model Context Protocol server. An AI agent uses it to search, sort and inspect datasets and to run jobs, with the same rights as a person.
-3. **Control and queries.** `pixano-api` and PostgreSQL. They hold everything that is not the data itself: the catalogue of datasets, the pointer to each one's current snapshot, lineage, the queue of jobs, the registry of workers, the write leases, the providers, the accounts and their rights, the audit log.
+3. **Control and queries.** `pixano-api` and the production database. They hold everything that is not the data itself: the catalogue of datasets, the pointer to each one's current snapshot, lineage, the queue of jobs, the registry of workers, the write leases, the providers, the accounts and their rights, the audit log.
 4. **Execution.** `pixano-worker`. It runs every long job: import, export, compaction, embeddings, detection, segmentation, video tracking, statistics, chains of jobs.
 5. **Data.** Lance (LanceDB), on S3-compatible or POSIX storage. It holds the tables, the annotations, the vector indexes, the time series, the media and the manifests of the snapshots.
 6. **Inference.** One or several providers. They serve the interactive tools and the jobs.
 
 The same six planes run everywhere. Three kinds of deployment differ only by their configuration and their size:
 
-- **A workstation:** one machine, with Docker Compose or plain processes.
+- **A workstation:** one machine, with Docker Compose or plain processes. Its production database can be a SQLite file.
 - **A lab, possibly cut off from the internet:** a private network, a shared PostgreSQL, a NAS or MinIO, GPUs on site, a local single sign-on.
 - **A cloud cluster:** several replicas of `pixano-api`, `pixano-worker` and `pixano-mcp` on Kubernetes, a managed PostgreSQL, S3 or GCS, GPU pools that grow and shrink.
 
@@ -54,11 +56,11 @@ _Why:_ the parts are designed one at a time, by different people and agents. One
 
 ### Topology and deployment
 
-**ARCH-2 (target).** Every deployment MUST run all the planes: `pixano-api` with PostgreSQL, at least one `pixano-worker`, the Lance storage, and the providers it is configured with. Pixano MUST NOT offer a mode without PostgreSQL and a worker.
+**ARCH-2 (target).** Every deployment MUST run all the planes: `pixano-api` with the production database (ARCH-5), at least one `pixano-worker`, the Lance storage, and the providers it is configured with. Pixano MUST NOT offer a mode without the production database and a worker, and MUST run the same code whichever engine holds the database. Until the queue of jobs runs on SQLite, which waits for the worker to get its work from `pixano-api` (ARCH-24), a deployment on SQLite MUST run no job of the queue, and MUST say so wherever one is asked for ([JOB-74](./jobs.md#the-jobs-routes)).
 
-_Why:_ a second, smaller mode needs its own code for jobs, locks and metadata. The two modes drift apart, and what works on a laptop stops telling what works in production.
+_Why:_ a second, smaller mode needs its own code for jobs, locks and metadata. The two modes drift apart, and what works on a laptop stops telling what works on a cluster. With SQLite behind the same SQL layer (ARCH-5), a person alone installs Pixano and nothing else, and still runs that one code. The queue comes last: the worker sends its SQL itself, written for PostgreSQL, and a second queue written for SQLite would be the smaller mode that this rule forbids.
 
-_Today:_ the app runs alone: `pixano init`, then `pixano server run`. Without `PIXANO_DATABASE_URL`, the jobs routes answer 503, and an import that asks for its follow-up jobs reports that no queue is configured; by default it asks for none (`src/pixano/api/routers/jobs.py`, `src/pixano/api/jobs/follow_ups.py`). Import and export need no PostgreSQL.
+_Today:_ the app runs alone: `pixano init`, then `pixano server run`. Without `PIXANO_DATABASE_URL`, the jobs routes answer 503, and an import that asks for its follow-up jobs reports that no queue is configured; by default it asks for none (`src/pixano/api/routers/jobs.py`, `src/pixano/api/jobs/follow_ups.py`). Import and export need no PostgreSQL. The app has no production database on SQLite: without that variable, the only SQL it holds is the SQLite store of its import and export jobs (ARCH-5).
 
 **ARCH-3.** Every link between two components MUST be configured from outside the code: an address, and credentials when the link needs them. A component MUST NOT assume that another one runs on the same host, in the same process or in a container.
 
@@ -72,23 +74,29 @@ _Today:_ nothing checks it. The code reaches the internet at least on request: f
 
 ### Control plane
 
-**ARCH-5 (target).** PostgreSQL MUST be the only store of the state of the control plane: the catalogue of datasets, the pointer to each current snapshot, lineage, the jobs and their events, the registry of workers, the write leases, the providers, the accounts, their rights and the audit log. SQLite MUST NOT hold jobs or metadata at run time.
+**ARCH-5 (target).** One SQL database, the production database, MUST be the only store of the state of the control plane: the catalogue of datasets, the pointer to each current snapshot, lineage, the jobs and their events, the registry of workers, the write leases, the providers, the accounts, their rights and the audit log. Its engine MUST be PostgreSQL or SQLite, as the deployment configures it (ARCH-60), and Pixano MUST reach either through one SQL layer, built on SQLAlchemy, with the same tables and the same migrations (ARCH-7). The engine MUST be SQLite only where one process of `pixano-api` serves the deployment, with the file on a local disk of its machine. Outside the production database, SQLite MUST NOT hold jobs or metadata at run time.
 
-_Why:_ with one transactional store, the replicas of the API, the command line and the workers cannot disagree on the state.
+_Why:_ with one transactional store, the replicas of the API, the command line and the workers cannot disagree on the state. One layer gives a person alone a database that is a file, and a team a server, without a second code for either. A SQLite file takes one writer at a time, its locks do not hold on a network disk, and it cannot tell another process that something changed (ARCH-9): several replicas need PostgreSQL.
 
-_Today:_ PostgreSQL holds the queue of the worker's jobs, the six tables of the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`), and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, in the schema `pixano_history`, and nothing else. Import and export jobs, and the embeddings jobs that the app runs, are in a SQLite file, `<data_dir>/.pixano/jobs.sqlite` (`src/pixano/datasets/io/jobs.py`, `src/pixano/api/embeddings.py`, `docs/specs/data-import-export.md`). The providers and the interactive tracking jobs are in the memory of the app. There is no catalogue, no account, no right and no audit log.
+_Today:_ there is no SQL layer: the app and the worker each send their own SQL to PostgreSQL with psycopg (`src/pixano/api/jobs/`, `packages/pixano-worker/src/pixano_worker/queue.py`), and nothing depends on SQLAlchemy. PostgreSQL holds the queue of the worker's jobs, the six tables of the schema `pixano_jobs` (`packages/pixano-worker/src/pixano_worker/sql/schema.sql`), and, once [JOB-163](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, in the schema `pixano_history`, and nothing else. Import and export jobs, and the embeddings jobs that the app runs, are in a SQLite file, `<data_dir>/.pixano/jobs.sqlite` (`src/pixano/datasets/io/jobs.py`, `src/pixano/api/embeddings.py`, `docs/specs/data-import-export.md`). The providers and the interactive tracking jobs are in the memory of the app. There is no catalogue, no account, no right and no audit log: the app finds a dataset by listing the folders of the library ([DATA-32](./data-model.md#storage-roots-platform-and-catalogue), target).
 
-**ARCH-6 (target).** `pixano-api` MUST be the only component that connects to PostgreSQL, and it owns the schema. `pixano-worker`, `pixano-mcp`, the interface, the command line and the SDK MUST NOT hold PostgreSQL credentials or send SQL to it.
+**ARCH-6 (target).** The SQL layer of the package `pixano` (ARCH-5) MUST be the only code that connects to the production database, and it owns the schema. It MUST run in two places only: in `pixano-api`, and in the `pixano` commands that set up and manage a deployment, `pixano init` and `pixano data`, run on the machine of `pixano-api` with its settings. `pixano-worker`, `pixano-mcp`, the interface, the SDK and a command run from any other machine MUST NOT hold the credentials of the database or send SQL to it: they reach the control plane through `pixano-api` (ARCH-24, ARCH-33, ARCH-35).
 
-_Why:_ one owner means one place for the SQL and for the migrations. The credentials of the database stay off remote GPU machines, and the control plane can be migrated without breaking the workers.
+_Why:_ one layer means one place for the SQL and for the migrations, on both engines. The credentials of the database stay off remote GPU machines, and the control plane can be migrated without breaking the workers. `pixano init` runs before any API can answer, since it creates the database (ARCH-60). The `pixano data` commands run beside the API, by the person who already holds its settings: sending them through the API would add a step, and no protection.
 
-_Today:_ the worker connects to PostgreSQL, claims its work with SQL and owns the schema of the queue, and, once [JOB-164](./jobs.md#the-history-of-the-runs) (target) is reached, the schema of the history of the runs, which it migrates (`docs/specs/backend-processing.md` §2 to §4: "The worker shares nothing with the API but PostgreSQL and the storage"). That stays the rule for the worker until this mark is removed. The app connects too, to submit jobs, to read them, their events and the kinds that the workers declared, and to cancel or retry them (`src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`). Its readiness probe connects as well (`src/pixano/api/routers/health.py`). The command line connects only around an import. Before `pixano data import` starts, it reads the job kinds that the workers declared, when a follow-up follows the deployment's default. When the import ends, and when an import resumed by `pixano data jobs <data_dir> resume` ends, it submits the jobs that follow an import: embeddings and statistics (`src/pixano/cli/data.py`, `src/pixano/api/jobs/follow_ups.py`). It reads no job of the queue: `pixano data jobs` lists the jobs of the SQLite store.
+_Today:_ the worker connects to PostgreSQL, claims its work with SQL and owns the schema of the queue, and, once [JOB-164](./jobs.md#the-history-of-the-runs) (target) is reached, the schema of the history of the runs, which it migrates (`docs/specs/backend-processing.md` §2 to §4: "The worker shares nothing with the API but PostgreSQL and the storage"). That stays the rule for the worker until this mark is removed. The app connects too, to submit jobs, to read them, their events and the kinds that the workers declared, and to cancel or retry them (`src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`). Its readiness probe connects as well (`src/pixano/api/routers/health.py`). The command line connects only around an import. Before `pixano data import` starts, it reads the job kinds that the workers declared, when a follow-up follows the deployment's default. When the import ends, and when an import resumed by `pixano data jobs <data_dir> resume` ends, it submits the jobs that follow an import: embeddings and statistics (`src/pixano/cli/data.py`, `src/pixano/api/jobs/follow_ups.py`). It reads no job of the queue: `pixano data jobs` lists the jobs of the SQLite store. The app and the worker each send SQL of their own, since there is no common layer (ARCH-5), and `pixano init` connects to nothing (ARCH-60).
 
-**ARCH-7 (target).** Every change to the schema of the control plane MUST go through a migration that is versioned and only goes forward. The schema MUST NOT be dropped and recreated to change it.
+**ARCH-7 (target).** Every change to the schema of the production database MUST go through a migration that is versioned and only goes forward, run by Alembic. One sequence of migrations MUST serve both engines. The schema MUST NOT be dropped and recreated to change it. `pixano init` MUST be the only thing that applies a migration (ARCH-60). `pixano-api` MUST NOT create or change a table of that database, when it starts or while it runs, and MUST refuse to start on a database that is missing or behind its code, with a message that names the command to run. `pixano-worker` MUST do the same for as long as it connects to the database itself (ARCH-6).
 
-_Why:_ in production, PostgreSQL holds what cannot be rebuilt: the catalogue, lineage, the rights, the audit log and the history of the jobs.
+_Why:_ the production database holds what cannot be rebuilt: the catalogue, lineage, the rights, the audit log and the history of the jobs. One command that migrates makes an upgrade a step that someone runs and sees, the same on both engines: a server that starts never changes the schema under another one, and a server that only serves needs no right to change it. A server that refuses says what to run. One that migrated on its own would hide a change that cannot be undone.
 
-_Today:_ the queue's schema has no migration engine, on purpose. A changed schema is wiped and recreated, and `SCHEMA_VERSION` makes a worker refuse a stale one (`docs/specs/backend-processing.md` §5, which plans the runner for the day the database holds something that cannot be rebuilt). Once [JOB-164](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, the first thing PostgreSQL holds that cannot be rebuilt, changes only through numbered migrations that go forward, which the worker applies at startup.
+_Today:_ the queue's schema has no migration engine, on purpose. A changed schema is wiped and recreated, and `SCHEMA_VERSION` makes a worker refuse a stale one (`docs/specs/backend-processing.md` §5, which plans the runner for the day the database holds something that cannot be rebuilt). Once [JOB-164](./jobs.md#the-history-of-the-runs) (target) is reached, the history of the worker's runs, the first thing PostgreSQL holds that cannot be rebuilt, changes only through numbered migrations that go forward, which the worker applies at startup. Nothing depends on Alembic. The worker installs the queue's schema when it starts ([JOB-4](./jobs.md#the-queue-and-its-schema)), and `pixano init` reaches no database (ARCH-60).
+
+**ARCH-60 (target).** `pixano init <data_dir>` MUST set up the production database of a deployment. With no `PIXANO_DATABASE_URL`, the database MUST be a SQLite file inside `<data_dir>`, which the command creates when it is missing. On either engine, the command MUST then apply every migration that the database has not recorded (ARCH-7). Run again on a database that is up to date, it MUST change nothing, and two runs at the same moment MUST apply each migration once. It MUST NOT lay out the storage: no folder for the library, the media or the models. The code that first writes into a folder creates it.
+
+_Why:_ what a deployment is lives in its production database, not in a tree of folders. A library on S3 has no folder to make, and an empty folder made in advance says nothing true. One command that creates and migrates makes the first install and every upgrade the same step. The images and the Compose file already run it before `pixano server run`: a new image migrates the database before its server starts, and replicas that start together run it together.
+
+_Today:_ `pixano init <data_dir>` creates four folders, `library`, `media`, `models` and `.pixano`, and reaches no database (`src/pixano/cli/init.py`). The two images and the Compose file run it before `pixano server run` (`dockerfiles/`, `docker-compose.yml`). An import creates `library` when it is missing, the store of the import and export jobs creates `.pixano`, and the app creates `models` (`src/pixano/datasets/io/engine.py`, `src/pixano/datasets/io/jobs.py`, `src/pixano/api/main.py`).
 
 **ARCH-8 (target).** `pixano-api` MUST NOT keep shared state in the memory of one process: no map of providers, no registry of jobs, no thread that runs a job. Any replica MUST be able to answer any request.
 
@@ -98,9 +106,9 @@ _Today:_ the providers are in the settings of the process (`Settings.inference_p
 
 **ARCH-9.** The events of the jobs MUST reach every replica of `pixano-api` through PostgreSQL `LISTEN/NOTIFY`, or through a shared bus that does the same.
 
-_Why:_ the replica that holds a browser's connection is rarely the one where the event happened.
+_Why:_ the replica that holds a browser's connection is rarely the one where the event happened. A deployment on SQLite has one process of `pixano-api` (ARCH-5, target), and no other replica to reach.
 
-**ARCH-10 (target).** `pixano-api` MUST reach PostgreSQL through a pool of connections with a fixed maximum. It MUST NOT open a connection for each request.
+**ARCH-10 (target).** `pixano-api` MUST reach the production database through a pool of connections with a fixed maximum. It MUST NOT open a connection for each request.
 
 _Why:_ a team at work sends many requests at once, and one connection for each exhausts PostgreSQL.
 
@@ -118,7 +126,7 @@ _Why:_ media kept beside a dataset get out of step with it: files are orphaned, 
 
 _Today:_ a view holds its bytes in the dataset (`embed`, the default import mode), as an inline `large_binary` column that a compaction rewrites, not a blob column read by byte range (`src/pixano/datasets/dataset.py`). Or it holds a `uri`: an `http(s)://` or `s3://` URI, or a path that the import rewrote under its `uri_prefix` (`src/pixano/datasets/io/media.py`, `docs/specs/backend-processing.md` §13). In the Compose stack these files are one directory, `PIXANO_MEDIA_DIR`. The worker declares the root under which it sees them and the one under which the inference does (`PIXANO_MEDIA_ROOT`, `PIXANO_INFERENCE_MEDIA_ROOT`; §2: "the worker translates between them"), and the inference declares the roots it accepts (`PIXANO_INFERENCE_MEDIA_ROOTS`, `docker-compose.inference.yml`).
 
-**ARCH-13 (target).** Every published snapshot MUST have a manifest, written beside its Lance tables, that describes it whole. A training loader (PyTorch, JAX, Lance) MUST be able to read a snapshot from the storage without PostgreSQL.
+**ARCH-13 (target).** Every published snapshot MUST have a manifest, written beside its Lance tables, that describes it whole. A training loader (PyTorch, JAX, Lance) MUST be able to read a snapshot from the storage without the production database.
 
 _Why:_ training clusters read the storage directly, at full speed, and often cannot reach the control plane.
 
@@ -126,7 +134,7 @@ _Today:_ there is no snapshot and no such manifest. A dataset is one set of Lanc
 
 **ARCH-14 (target).** Every write to a dataset, from any process, MUST hold a write lease on that dataset, given by the control plane with a fencing token, and MUST be committed against that token. A file lock, or a lock that does nothing on S3, MUST NOT be what protects a dataset.
 
-_Why:_ a file lock fails on NFS and does not exist on S3, so two writers corrupt a dataset without a word. A lease in PostgreSQL works the same on a disk, on NFS and on S3, and frees itself when its holder dies.
+_Why:_ a file lock fails on NFS and does not exist on S3, so two writers corrupt a dataset without a word. A lease in the production database works the same on a disk, on NFS and on S3, and frees itself when its holder dies.
 
 _Today:_ a file lock beside the dataset, skipped for an S3 path (`dataset_mutation_lock`, `src/pixano/datasets/locking.py`). In a worker, one thread lock per dataset (`docs/specs/backend-processing.md` §12). The worker compacts tables and builds their indexes under its thread lock only, outside the file lock (`packages/pixano-worker/src/pixano_worker/writer.py`).
 
@@ -248,7 +256,7 @@ _Why:_ sorting data, mining failure cases and running labelling campaigns with a
 
 _Today:_ `pixano-mcp` does not exist.
 
-**ARCH-33 (target).** `pixano-mcp` MUST be a client of `pixano-api`, with a token scoped to a user or to a service. It gets the same rights, the same isolation of storage and the same audit log as a person. It MUST NOT reach PostgreSQL or Lance directly.
+**ARCH-33 (target).** `pixano-mcp` MUST be a client of `pixano-api`, with a token scoped to a user or to a service. It gets the same rights, the same isolation of storage and the same audit log as a person. It MUST NOT reach the production database or Lance directly.
 
 _Why:_ an agent that goes around the control plane goes around the rights, the leases and lineage.
 
@@ -354,7 +362,7 @@ _Today:_ `pixano-inference` is not in this repository (ARCH-43).
 
 **ARCH-50 (target).** `pixano-mcp` MUST import from `pixano` only its HTTP client and its wire schemas.
 
-_Why:_ it is a client of the API (ARCH-33), and must not carry the API's internals, PostgreSQL or Lance.
+_Why:_ it is a client of the API (ARCH-33), and must not carry the API's internals, the SQL layer or Lance.
 
 _Today:_ `pixano-mcp` does not exist.
 
@@ -465,9 +473,9 @@ flowchart TB
         subgraph Control["3. Control and queries"]
             API["pixano-api (src/pixano/api): several replicas, no state"]
             CACHE[("Read-through cache: can be lost")]
-            PG[("PostgreSQL: catalogue, snapshots, jobs, leases, workers, providers, rights, audit")]
+            PG[("Production database, PostgreSQL or SQLite: catalogue, snapshots, jobs, leases, workers, providers, rights, audit")]
             API <-->|"hit or miss"| CACHE
-            API <-->|"SQL, LISTEN/NOTIFY"| PG
+            API <-->|"SQL through one layer, LISTEN/NOTIFY on PostgreSQL"| PG
         end
 
         subgraph Execution["4. Execution"]
@@ -493,6 +501,7 @@ flowchart TB
     DESKTOP -->|"HTTPS, SSE, media by Range (bearer token, signed URL)"| API
     LEGACY -->|"HTTPS, SSE, media by Range"| API
     CLI -->|"HTTPS (bearer token or API key)"| API
+    CLI -.->|"SQL through the same layer: pixano init and pixano data, on the machine of pixano-api"| PG
     AGENTS --> MCP
     MCP -->|"HTTPS (scoped token)"| API
 
@@ -512,15 +521,15 @@ flowchart TB
     W_GPU -->|"batch calls (key)"| EXT
 ```
 
-| Plane                     | What is delivered                                | Where it lives                                                            | Talks to                                                       |
-| ------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| Presentation (target)     | The desktop application                          | Its own repository, rebuilt from `ui/apps/web`                            | `pixano-api`                                                   |
-| Presentation (until then) | The legacy app, inside the image of `pixano-api` | `ui/apps/pixano/`                                                         | `pixano-api`                                                   |
-| SDK and command line      | The package `pixano`, with no interface in it    | `src/pixano/{schemas,datasets,inference,cli,utils}/`                      | `pixano-api`; Lance, to read snapshots                         |
-| Agents                    | `pixano-mcp`: an image and a package             | `packages/pixano-mcp/` (does not exist yet)                               | `pixano-api`                                                   |
-| Control and queries       | `pixano-api`: an image, with its cache           | `src/pixano/api/`                                                         | PostgreSQL (it alone), the cache, Lance, the providers         |
-| Execution                 | `pixano-worker`: an image and a package          | `packages/pixano-worker/`                                                 | `pixano-api`, Lance, the providers                             |
-| Inference                 | `pixano-inference`: an image and packages        | `packages/pixano-inference/` (today in the repository `pixano-inference`) | Nothing: it receives bytes, signed URLs or references to blobs |
+| Plane                     | What is delivered                                | Where it lives                                                            | Talks to                                                                                                      |
+| ------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Presentation (target)     | The desktop application                          | Its own repository, rebuilt from `ui/apps/web`                            | `pixano-api`                                                                                                  |
+| Presentation (until then) | The legacy app, inside the image of `pixano-api` | `ui/apps/pixano/`                                                         | `pixano-api`                                                                                                  |
+| SDK and command line      | The package `pixano`, with no interface in it    | `src/pixano/{schemas,datasets,inference,cli,db,utils}/`                   | `pixano-api`; Lance, to read snapshots; the production database, for `pixano init` and `pixano data` (ARCH-6) |
+| Agents                    | `pixano-mcp`: an image and a package             | `packages/pixano-mcp/` (does not exist yet)                               | `pixano-api`                                                                                                  |
+| Control and queries       | `pixano-api`: an image, with its cache           | `src/pixano/api/`                                                         | The production database, through the SQL layer; the cache, Lance, the providers                               |
+| Execution                 | `pixano-worker`: an image and a package          | `packages/pixano-worker/`                                                 | `pixano-api`, Lance, the providers                                                                            |
+| Inference                 | `pixano-inference`: an image and packages        | `packages/pixano-inference/` (today in the repository `pixano-inference`) | Nothing: it receives bytes, signed URLs or references to blobs                                                |
 
 ## Open questions
 
@@ -532,7 +541,10 @@ About the target:
 - **Several tenants.** Do the first rights apply to projects and datasets inside one organization, or does Pixano isolate tenants from the start (PostgreSQL schemas or rows, S3 prefixes, queues of workers)?
 - **Lance Namespace.** Should the control plane also expose a `lance-namespace` REST catalogue, so that Spark, Ray and DuckDB open a Pixano dataset by its URI?
 - **Video codecs a browser cannot play.** The desktop application decodes more codecs. For the legacy app, are AV1, HEVC and the raw images of sensor bags transcoded by a job, which stores an H.264 copy beside the raw media in Lance? Or are they left to the desktop application?
-- **Starting everything on one machine.** Once the mode without PostgreSQL is gone (ARCH-2), what is the one command that starts a local Pixano: `docker compose up`, or a `pixano stack up`?
+- **Starting everything on one machine.** On SQLite, `pixano init` then `pixano server run` start the control plane with nothing else to install (ARCH-5, ARCH-60). Once the queue runs on SQLite (ARCH-2), what starts the worker and the inference beside them: `docker compose up`, a `pixano stack up`, or the server itself?
+- **A database ahead of its code.** ARCH-7 refuses a database that is missing or behind. What does a release do on a database that a later release migrated: refuse it too, or run when the later migrations keep it working, as [JOB-164](./jobs.md#the-history-of-the-runs) (target) lets a worker that was rolled back?
+- **The commands that connect themselves, and the audit log.** `pixano init` and `pixano data` call no route (ARCH-6), so nothing authenticates the person who runs them (ARCH-35). What does the audit log record of what they change?
+- **The SQL layer and the SDK.** The layer is part of the package `pixano` (ARCH-6). Does everyone who installs it for a training loader also install SQLAlchemy, Alembic and a PostgreSQL driver, or are they an extra that the API and the command line ask for?
 - **The air gap.** How is ARCH-4 checked: by a CI job that runs the stack with no way out to the internet?
 - **Parity.** What must the desktop application do before it replaces the legacy app (ARCH-52), and who says that it does?
 - **What is flattened today.** Which data does the code still flatten, at import or in storage (ARCH-16)? The answer is a measurement, to be made with the `DATA` spec.
@@ -556,3 +568,4 @@ Details that this spec leaves to the spec of a part:
 - 2026-12-02: the words of this spec define a Lance table, a PostgreSQL table and a SQLite table, for every spec, and the manifest, ARCH-15 and the `_Today:_` line of ARCH-26 say which kind of table they mean. No rule changes its meaning ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-07: the `_Today:_` lines of ARCH-2, ARCH-4 to ARCH-6, ARCH-8, ARCH-10, ARCH-12, ARCH-14 to ARCH-16, ARCH-18 to ARCH-21, ARCH-23, ARCH-29 to ARCH-31, ARCH-38, ARCH-40 to ARCH-42, ARCH-44, ARCH-46, ARCH-48, ARCH-51, ARCH-53 to ARCH-55 and ARCH-58, and the section "The repository today", describe the code as it is now. ARCH-17 carries the mark `(target)`: export does not find its formats through the registry yet. No rule changes what it requires ([#896](https://github.com/pixano/pixano/pull/896)).
 - 2026-12-07: once [JOB-163](./jobs.md#the-history-of-the-runs) to JOB-165 (targets) are reached, PostgreSQL also holds the history of the worker's runs, in a schema of its own, `pixano_history`, which changes only through migrations that are numbered and only go forward (ARCH-7). Until ARCH-6 is reached, the worker owns that schema and migrates it, as it owns the queue's: an interim that gives the worker more SQL to send before ARCH-6 takes it away. Then both schemas move to `pixano-api`, with their migrations. The definition of a PostgreSQL table, the `_Today:_` lines of ARCH-5, ARCH-6 and ARCH-7 and the diagram of [The repository today](#the-repository-today) say so; no rule changes its meaning. Decided by @vmulet-benzo, for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-21: the state of the control plane lives in one SQL database, the production database, whose engine is PostgreSQL or SQLite, reached through one SQL layer built on SQLAlchemy (ARCH-5 amended). This replaces "PostgreSQL only", of 2026-11-22: every deployment still runs every plane, and a deployment on SQLite runs no job of the queue until the queue runs on SQLite, after the worker gets its work from `pixano-api` (ARCH-2 amended). That layer, in the package `pixano`, is the only code that connects: in `pixano-api`, and in `pixano init` and `pixano data` on its machine (ARCH-6 amended). The schema changes through Alembic migrations that only `pixano init` applies, and a server refuses a database that is missing or behind (ARCH-7 amended). `pixano init` sets up the database, a SQLite file in the data directory by default, and lays out no folder (ARCH-60, new). ARCH-10, ARCH-13 and ARCH-33, the `_Why:_` lines of ARCH-9, ARCH-14 and ARCH-50, the words of this spec, and the diagram and the table of [The target](#the-target), name the production database where they named PostgreSQL. The words now define the product and the production database. Decided by @jrabary ([#925](https://github.com/pixano/pixano/pull/925)).
