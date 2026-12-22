@@ -1,4 +1,4 @@
-The inference integration depends on `pixano-inference >= 0.7.1, < 0.8.0`, which
+The inference integration depends on `pixano-inference >= 0.7.1, < 0.9.0`, which
 ships the client and the wire schemas itself; `pixano-inference-client` is no
 longer used. `/inference/models/list` carries each model's `interface` (how it is
 called: prompts, prompt-free, classes, thresholds, outputs) as the server publishes it. Video tracking results are grouped by frame:

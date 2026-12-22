@@ -45,7 +45,9 @@ models = [
 ```
 
 Requests must provide `classes` (the text prompt); `box_threshold` and `text_threshold`
-filter the detections.
+filter the detections. Grounding DINO is trained on photos: a value image (a depth map as a
+`.npy` file or a 16-bit PNG, say) reaches it as a gray image, on the `range` of the request, else
+on the image's automatic range.
 
 ## Development
 

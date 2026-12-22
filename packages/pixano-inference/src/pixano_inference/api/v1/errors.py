@@ -61,8 +61,11 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def _validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-        # jsonable_encoder makes validator error context (e.g. a raised ValueError) JSON-safe.
-        return _envelope(422, "validation_error", jsonable_encoder(exc.errors()), _request_id(request))
+        # Each error without the input that it refuses, as the /binary routes answer it: a JSON body
+        # may hold NaN, an infinity or 1e400, which JSON cannot write back. jsonable_encoder makes
+        # validator error context (e.g. a raised ValueError) JSON-safe.
+        errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
+        return _envelope(422, "validation_error", jsonable_encoder(errors), _request_id(request))
 
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:

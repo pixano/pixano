@@ -63,9 +63,10 @@ class ServerSettings(BaseSettings):
             The byte caps above do not bound this: a few-KB file can decode to gigapixels.
             0 disables the check.
         media_allowed_image_formats: Pillow format names (e.g. ``JPEG``, ``PNG``) accepted when
-            decoding. Restricting this keeps request bytes away from Pillow's rarely-used
-            decoders, which is where most of its memory-safety advisories land. Empty means
-            allow every format Pillow supports.
+            decoding, and ``NPY`` for a ``.npy`` array, which numpy reads without pickles.
+            Restricting this keeps request bytes away from Pillow's rarely-used decoders, which is
+            where most of its memory-safety advisories land. Empty means allow every format Pillow
+            supports, and ``.npy``.
         cors_allow_origins: Allowed CORS origins. Empty disables CORS.
         max_request_body_bytes: Maximum accepted request body size.
         log_level: Root log level applied at startup.
@@ -89,7 +90,7 @@ class ServerSettings(BaseSettings):
     media_max_video_bytes: int = Field(default=512 * _MB, ge=0)
     media_max_image_pixels: int = Field(default=100_000_000, ge=0)
     media_allowed_image_formats: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["JPEG", "JPEG2000", "PNG", "BMP", "GIF", "TIFF", "WEBP"]
+        default_factory=lambda: ["JPEG", "JPEG2000", "PNG", "BMP", "GIF", "TIFF", "WEBP", "NPY"]
     )
 
     cors_allow_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)

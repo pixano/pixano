@@ -31,6 +31,7 @@ from .tracking import (
     TrackingOutput,
     TrackingPointPrompt,
 )
+from .value_images import PixelValues, ValueRange
 
 
 class TrackingPrompts(_BaseModel):
@@ -56,6 +57,8 @@ class TrackingRequestV1(BaseRequest):
 
     A prompted request gives ``objects_ids`` and one keyframe per object. A prompt-free request
     (tracking by detection) gives only the video, and optionally ``classes`` and ``box_threshold``.
+    A video of value images may come with the ``pixel_values`` of its view and a ``range``, as
+    :class:`TrackingInput` says.
 
     Media is passed by value (URL/base64/frame list/path within an allowed media root);
     dataset-reference resolution belongs in the caller (the Pixano backend).
@@ -69,6 +72,8 @@ class TrackingRequestV1(BaseRequest):
     keyframes: list[TrackingKeyframeV1] | None = None
     classes: list[str] | str | None = None
     box_threshold: float | None = None
+    pixel_values: PixelValues | None = None
+    range: ValueRange | None = None
 
     @model_validator(mode="after")
     def _check_input(self) -> TrackingRequestV1:
@@ -99,6 +104,8 @@ class TrackingRequestV1(BaseRequest):
             keyframes=flat_keyframes,
             classes=self.classes,
             box_threshold=self.box_threshold,
+            pixel_values=self.pixel_values,
+            range=self.range,
         )
 
 

@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -22,7 +24,9 @@ from pixano_inference.ray.app import create_ray_serve_app
 from pixano_inference.ray.config import RayServeConfig
 from pixano_inference.schemas.nd_array import NDArrayFloat
 from pixano_inference.schemas.rle import CompressedRLE
-from tests.fakes import FakeHandle
+from pixano_inference.utils.media_security import MediaPolicy
+from tests.fakes import FakeHandle, ReadingHandle
+from tests.value_image_files import DEPTH_IMAGES, data_uri, jpeg_bytes, npy_bytes
 
 
 @pytest.fixture
@@ -253,6 +257,56 @@ def test_capability_mismatch_returns_400(client, monkeypatch):
     assert "does not support 'segmentation'" in resp.json()["error"]["message"]
 
 
+_N = "@number@"  # in the JSON text of a body, the place of the number
+_FLOATS = {"modality": "depth", "dtype": "float32"}
+# Bodies with a number that is not finite where a range or the pixel values take a finite one.
+_NOT_FINITE = {
+    "detection range": ("/v1/inference/detection", {"model": "m", "image": "x.npy", "range": [0, _N]}),
+    "segmentation scale": (
+        "/v1/inference/segmentation",
+        {"model": "m", "image": "x.npy", "pixelValues": {**_FLOATS, "scale": _N}},
+    ),
+    "embedding invalid value": (
+        "/v1/inference/embedding",
+        {"model": "m", "image": "x.npy", "pixelValues": {**_FLOATS, "invalidValues": [_N]}},
+    ),
+    "vlm range": (
+        "/v1/inference/vlm",
+        {"model": "m", "prompt": "hi", "maxNewTokens": 8, "images": ["x.npy"], "range": [[_N, 1]]},
+    ),
+    "vlm message range": (
+        "/v1/inference/vlm",
+        {
+            "model": "m",
+            "maxNewTokens": 8,
+            "prompt": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x.npy"}, "range": [0, _N]}]}
+            ],
+        },
+    ),
+    "tracking range": ("/v1/inference/tracking", {"model": "m", "video": ["x.npy"], "range": [0, _N]}),
+    "tracking job valid range": (
+        "/v1/inference/tracking/jobs",
+        {"model": "m", "video": ["x.npy"], "pixelValues": {**_FLOATS, "validRange": [0, _N]}},
+    ),
+}
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400"])
+@pytest.mark.parametrize("where", sorted(_NOT_FINITE))
+def test_a_number_that_is_not_finite_is_a_validation_error(client, where, number):
+    """JSON cannot write such a number back: the error leaves out the input that it refuses, as on /binary."""
+    route, body = _NOT_FINITE[where]
+    content = json.dumps(body).replace(json.dumps(_N), number)  # what Python's JSON reader takes
+
+    resp = client.post(route, content=content, headers={"Content-Type": "application/json"})
+
+    assert resp.status_code == 422, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["message"] and all("input" not in entry for entry in error["message"])
+
+
 # --- Jobs ---------------------------------------------------------------------------
 
 
@@ -308,7 +362,139 @@ def test_completed_tracking_job_returns_the_typed_payload(client, monkeypatch):
                     {"trackId": 1, "box": None, "score": None, "class": None, "mask": mask.model_dump(mode="json")}
                 ],
             }
-        ]
+        ],
+        "range": None,
+        "media": None,
     }
     assert body["processingTime"] >= 0.0
     assert JobStatus.model_validate(body).data == result
+
+
+# --- Value images: what the model gets, and the exact numbers of the answer (DATA-66) -------
+
+
+BIG = 2**64 - 1
+COUNT = {"modality": "count", "dtype": "uint64"}
+
+
+@pytest.fixture
+def default_media_policy(monkeypatch):
+    monkeypatch.setattr("pixano_inference.utils.media.get_media_policy", lambda: MediaPolicy())
+
+
+def _npy_uri(*rows, dtype=np.uint64) -> str:
+    return data_uri(npy_bytes(np.array(rows, dtype=dtype)), "application/x-npy")
+
+
+def test_a_value_image_reaches_the_model_exactly_and_its_answer_keeps_whole_numbers_exact(
+    client, monkeypatch, default_media_policy
+):
+    handle = ReadingHandle(DetectionOutput(boxes=[], scores=[], classes=[]))
+    _install(client, monkeypatch, handle=handle, capability="detection")
+
+    resp = client.post(
+        "/v1/inference/detection",
+        json={
+            "model": "m",
+            "image": _npy_uri([BIG - 1, BIG]),
+            "pixelValues": {**COUNT, "invalidValues": [str(BIG)]},
+            "range": [str(BIG - 1), str(BIG)],
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    sent = handle.last_input
+    assert sent.range == (BIG - 1, BIG) and sent.pixel_values.invalid_values == [BIG]
+    assert resp.json()["data"]["media"] == [{"range": [str(BIG - 1), str(BIG)], "width": 2, "height": 1}]
+
+
+def test_the_answer_gives_the_automatic_range_of_a_depth_map_as_json_numbers(
+    client, monkeypatch, default_media_policy
+):
+    result = SegmentationOutput(masks=[], scores=NDArrayFloat.from_numpy(np.array([0.9], dtype=np.float32)))
+    _install(client, monkeypatch, handle=ReadingHandle(result), capability="segmentation")
+    depth = data_uri((DEPTH_IMAGES / "000934.png").read_bytes(), "image/png")
+
+    resp = client.post(
+        "/v1/inference/segmentation",
+        json={"model": "m", "image": depth, "pixelValues": {"modality": "depth", "dtype": "uint16"}},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["media"] == [{"range": [1, 6], "width": 3, "height": 2}]
+
+
+def test_the_answer_says_nothing_of_an_ordinary_image(client, monkeypatch, default_media_policy):
+    result = EmbeddingOutput(embeddings=NDArrayFloat.from_numpy(np.zeros((1, 2), dtype=np.float32)), dim=2)
+    _install(client, monkeypatch, handle=ReadingHandle(result), capability="embedding")
+
+    resp = client.post("/v1/inference/embedding", json={"model": "m", "image": data_uri(jpeg_bytes(), "image/jpeg")})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["media"] == [{"range": None, "width": None, "height": None}]
+
+
+def test_a_vlm_answer_gives_the_range_of_each_image(client, monkeypatch, default_media_policy):
+    result = VLMOutput(generated_text="ok", usage=UsageInfo(prompt_tokens=1, completion_tokens=1, total_tokens=2))
+    _install(client, monkeypatch, handle=ReadingHandle(result), capability="vlm")
+
+    resp = client.post(
+        "/v1/inference/vlm",
+        json={
+            "model": "m",
+            "prompt": "describe",
+            "maxNewTokens": 8,
+            "images": [_npy_uri([1, 2], dtype=np.uint16), data_uri(jpeg_bytes(), "image/jpeg")],
+            "pixelValues": [{"modality": "depth", "dtype": "uint16"}, None],
+            "range": [[200, 10000], None],
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["media"] == [
+        {"range": [200, 10000], "width": 2, "height": 1},
+        {"range": None, "width": None, "height": None},
+    ]
+
+
+def test_a_tracking_answer_gives_the_range_of_the_video_and_of_each_frame(client, monkeypatch, default_media_policy):
+    _install(client, monkeypatch, handle=ReadingHandle(TrackingOutput(frames=[])), capability="tracking")
+    frames = [_npy_uri([3.0, 3.0], dtype=np.float32), _npy_uri([1.0, 2.5], dtype=np.float32)]
+    frames.append(_npy_uri([0.0, 9.0], dtype=np.float32))
+
+    resp = client.post("/v1/inference/tracking", json={"model": "m", "video": frames})
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["range"] == [1.0, 2.5]
+    assert [entry["range"] for entry in data["media"]] == [[3.0, 4.0], [1.0, 2.5], [1.0, 2.5]]
+
+
+@pytest.mark.parametrize("route", ["json", "binary"])
+def test_a_tracking_job_answer_keeps_whole_numbers_exact(client, monkeypatch, default_media_policy, route):
+    """The video's range, of whole numbers beyond 2⁵³ - 1, comes back from the job as the strings of its digits."""
+    _install(client, monkeypatch, handle=ReadingHandle(TrackingOutput(frames=[])), capability="tracking")
+    frames = [np.array([[BIG, BIG]], dtype=np.uint64), np.array([[BIG - 1, BIG]], dtype=np.uint64)]
+    request = {"model": "m", "pixelValues": COUNT}
+
+    if route == "json":
+        submit = client.post(
+            "/v1/inference/tracking/jobs", json={**request, "video": [_npy_uri(*frame) for frame in frames]}
+        )
+    else:
+        files = [("metadata", ("metadata.json", json.dumps(request), "application/json"))]
+        files += [("frames", (f"{i}.npy", npy_bytes(frame), "application/x-npy")) for i, frame in enumerate(frames)]
+        submit = client.post("/v1/inference/tracking/jobs/binary", files=files)
+    assert submit.status_code == 202, submit.text
+
+    body = None
+    for _ in range(50):
+        body = client.get(f"/v1/jobs/{submit.json()['jobId']}").json()
+        if body["status"] != "running":
+            break
+    assert body is not None and body["status"] == "completed", body
+    assert body["data"]["range"] == [str(BIG - 1), str(BIG)]
+    assert body["data"]["media"] == [
+        {"range": [str(BIG), str(BIG + 1)], "width": 2, "height": 1},
+        {"range": [str(BIG - 1), str(BIG)], "width": 2, "height": 1},
+    ]

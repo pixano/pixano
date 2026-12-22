@@ -14,11 +14,82 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+An additive release: no wire field is removed or renamed. A model package written against 0.7
+works unchanged once its pin admits 0.8, and gets every image as with 0.7.1. To take value
+images, it reads them with `read_image`, `VideoReader` and `list_frames` (§2.9 of the custom
+model specification) and pins `pixano-inference >= 0.8.0, < 0.9.0`, as the first-party packages
+now do.
+
+### Added
+
+- **Value images.** A call may send a value image wherever it sends an image: a `.npy` array, or
+  a PNG or a TIFF of one channel of whole numbers of more than 8 bits or of floating-point
+  numbers. Every input that takes images (`DetectionInput`, `SegmentationInput`,
+  `EmbeddingInput`, `VLMInput`, `TrackingInput` and `TrackingRequestV1`) takes beside them the
+  `pixel_values` that their view declares (`PixelValues`: `modality`, `dtype`, `unit`, `scale`,
+  `offset`, `valid_range`, `invalid_values`, `default_display_range`) and the `range` to read
+  them on. A VLM message carries them on the content part of its image. Every output takes
+  `media`, one `ImageRead` per image: the range that the model read it on and the size that the
+  server read. `TrackingOutput` also takes the `range` of the video, which a later call on the
+  same video sends back. An ordinary image is read as before. A `.npy`, refused until now, and a
+  PNG or a TIFF of more than 8 bits or of floating-point numbers are read on their automatic range
+  when the call carries no range, and the answer then gives that range and the size read in
+  `media`. A 0.7.1 client reads the answers.
+- **One helper reads every image for a model.** `pixano_inference.utils.media.read_image` reads
+  an ordinary image exactly as `convert_string_to_image` does, and a value image as the model
+  asks: its numbers as the file holds them, or a gray image on the range of the call, else on its
+  automatic range (from the 1st to the 99th percentile of its valid, finite values, each taken by
+  the nearest rank), the minimum and a pixel that holds no value black, the maximum white. The
+  type and the size come from the file, and are checked against the media policy before any
+  pixel is decoded; a value image of another type than the declared one is refused. A
+  `VideoReader` reads the frames of a video, from its first frame of two different values on one
+  range, and `list_frames` lists the frames of a folder, its value images only when it holds no
+  ordinary one. See §2.9 of the custom model specification.
+- **Exact numbers.** The numbers of the pixel values and of the ranges keep their exact value: a
+  whole number stays an `int`, and JSON writes one beyond ±9007199254740991 as the string of its
+  digits, which reads back as that whole number.
+- **The first-party models read value images.** `Sam2ImageModel` and `Sam2VideoModel`
+  (`pixano-inference-sam`), `OpenClipEmbeddingModel` (`pixano-inference-clip`),
+  `GroundingDINOModel` (`pixano-inference-grounding-dino`), `TransformersVLMModel`
+  (`pixano-inference-transformers-vlm`) and `VLLMVLMModel` (`pixano-inference-vllm`), and the
+  `YOLOModel`, `YOLOByteTrackModel` and `NumpyDetector` examples, are made for photos. Each gets a
+  value image in gray, on the `range` of the call, else on the image's automatic range, and the
+  frames of a video as a `VideoReader` reads them. An ordinary image reaches each of them with the
+  pixels that 0.7.1 gave it. Each answer gives `media` when the model reads its images itself, and
+  a tracker also gives the `range` of the video. A tracking call on a video file, which SAM 2 and
+  Ultralytics decode themselves, gives neither. In a folder given as a video, `YOLOByteTrackModel`
+  still takes its `.jpg`, `.jpeg`, `.png`, `.bmp` and `.webp` files as frames, and `Sam2VideoModel`
+  its `.jpg` files at any depth, or, in a folder that holds none, its PNGs that are value images. A
+  folder that holds no ordinary image has its `.npy`, `.tif` and `.tiff` files as frames, and one
+  that holds a `.npy` and a `.tif` of one name is refused.
+
+### Changed
+
+- **`NPY` joins the image formats allowed by default** (`PIXANO_INFERENCE_MEDIA_ALLOWED_IMAGE_FORMATS`).
+  A deployment that sets the list keeps it, and refuses a `.npy` unless the list names `NPY`.
+- **`VLLMVLMModel` reads the images of its messages under the media policy**
+  (`pixano-inference-vllm`). The server fetches each http(s) image once and hands vLLM a `data:`
+  URI of the bytes that it read, the PNG of the gray image for a value image, so vLLM fetches
+  nothing itself. It reads a `file:` URL too when its path is under `PIXANO_INFERENCE_MEDIA_ROOTS`.
+  A host that the policy refuses, such as a private address that
+  `PIXANO_INFERENCE_MEDIA_URL_HOST_ALLOWLIST` does not name, a format outside
+  `PIXANO_INFERENCE_MEDIA_ALLOWED_IMAGE_FORMATS`, or an image over the byte or the pixel cap now
+  fails the call, where 0.7.1 left the image to vLLM. Any other `file:` URL still goes to vLLM
+  unread, for its own `allowed_local_media_path`.
+
 ### Fixed
 
 - **The Docker image installs torch below 2.16,** from the torch index, and from PyPI too when
   `TORCH_INDEX_URL` is empty and the image bundles SAM 2. torch 2.16 removed `torch.jit.script`,
   which sam-2 calls: in an image built with it, `Sam2ImageModel` did not load.
+
+### Packaging / CI
+
+- **Contract 0.8.** The core is `0.8.0`. The model packages (`pixano-inference-sam`,
+  `pixano-inference-clip`, `pixano-inference-grounding-dino`, `pixano-inference-transformers-vlm`
+  and `pixano-inference-vllm`) are `0.3.0` and pin the core to `>= 0.8.0, < 0.9.0`, as do the two
+  examples, now `0.2.0`. The torch helpers and the deprecated `pixano-inference-client` alias
+  change only their pin, to `>= 0.7.0, < 0.9.0`, and are `0.2.1`.
 
 ## [0.7.1] - 2026-10-08
 
