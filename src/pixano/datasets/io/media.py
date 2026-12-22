@@ -35,6 +35,12 @@ from .spec import MediaPolicy
 
 _REMOTE_SCHEMES = ("http://", "https://", "s3://")
 
+# Why media mode `uri` refuses a local path, after the path itself (IO-23).
+LOCAL_PATH_IN_URI_MODE = (
+    "is a local path, which browsers cannot fetch in media mode 'uri'. "
+    "Use media mode 'embed' for local files, or provide uri_prefix / http(s) URIs."
+)
+
 
 @dataclass(frozen=True)
 class VideoProbe:
@@ -162,28 +168,37 @@ class MediaResolver:
         self.policy = policy
         self.base_dir = base_dir
 
-    def resolve(self, value: str, provenance: Provenance | None = None) -> ResolvedMedia:
-        """Resolve one media value per the active mode (spec §6)."""
-        is_remote = value.startswith(_REMOTE_SCHEMES)
+    def refuses(self, value: str) -> bool:
+        """Whether `resolve` refuses a media value: a local path in media mode `uri` without `uri_prefix` (IO-23).
 
-        if self.policy.mode == "embed":
-            if is_remote:
-                # Remote URIs pass through verbatim: mixed datasets (embedded local
-                # media + datalake URIs) are legal and stamped "mixed" (spec §6).
-                return ResolvedMedia(uri=value)
+        Analyze asks it of every path a source names for a view, to report the refusal before any
+        write (IO-129).
+        """
+        return self.policy.mode == "uri" and not self.policy.uri_prefix and not value.startswith(_REMOTE_SCHEMES)
+
+    def embeds(self, value: str) -> bool:
+        """Whether `resolve` reads a media value into the bytes of its row: a local path in media mode `embed`.
+
+        Analyze asks it of a video, which an embedded one is probed with ffprobe at ingest (IO-130).
+        """
+        return self.policy.mode == "embed" and not value.startswith(_REMOTE_SCHEMES)
+
+    def resolve(self, value: str, provenance: Provenance | None = None) -> ResolvedMedia:
+        """Resolve one media value per the active mode (spec §6).
+
+        It branches on `embeds` and `refuses`, so analyze, which asks them, and ingest take the same path.
+        """
+        if self.embeds(value):
             path = self._local_path(value, provenance)
             return ResolvedMedia(raw_bytes=path.read_bytes())
-
-        # uri mode
-        if is_remote:
-            return ResolvedMedia(uri=value)
-        if self.policy.uri_prefix:
+        if self.refuses(value):
+            raise MediaResolutionError(f"'{value}' {LOCAL_PATH_IN_URI_MODE}", provenance)
+        if self.policy.uri_prefix and not value.startswith(_REMOTE_SCHEMES):
+            # uri mode, a local path rewritten under uri_prefix
             return ResolvedMedia(uri=f"{self.policy.uri_prefix.rstrip('/')}/{value.lstrip('/')}")
-        raise MediaResolutionError(
-            f"'{value}' is a local path, which browsers cannot fetch in media mode 'uri'. "
-            "Use media mode 'embed' for local files, or provide uri_prefix / http(s) URIs.",
-            provenance,
-        )
+        # Remote URIs pass through verbatim in either mode: mixed datasets (embedded local
+        # media + datalake URIs) are legal and stamped "mixed" (spec §6).
+        return ResolvedMedia(uri=value)
 
     def local_path(self, value: str, provenance: Provenance | None = None) -> Path:
         """Resolve a local media path against base_dir (embed-mode file access, probing)."""

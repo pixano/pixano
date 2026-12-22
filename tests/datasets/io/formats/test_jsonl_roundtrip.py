@@ -197,6 +197,42 @@ class TestGoldenRoundTrips:
         assert rec.created_at == datetime(2020, 1, 2, 3, 4, 5)
         assert rec.status == "validated"
 
+    def test_a_schema_the_shorthand_cannot_declare_leaves_as_a_manifest(self, tmp_path: Path):
+        # A collection whose default is None: no spec shorthand may declare it (IO-115), so the
+        # export writes schema_manifest, which re-imports the field as it was.
+        split = tmp_path / "src" / "train"
+        split.mkdir(parents=True)
+        shutil.copy(IMAGE_JPG_ASSET_URL, split / "a.jpg")
+        split.joinpath("metadata.jsonl").write_text(
+            '{"id": "rec_1", "attrs": {"tags": ["a", "b"]}, "views": {"image": "a.jpg"}}\n', encoding="utf-8"
+        )
+        tags = {"type": "str", "collection": True, "required": False, "default": None}
+        manifest = {
+            "views": {"image": {"base": "Image", "fields": {}}},
+            "record": {"base": "Record", "name": "TaggedRecord", "fields": {"tags": tags}},
+        }
+        spec = ImportSpec.model_validate(
+            {
+                "format": "pixano_jsonl",
+                "dataset": {"name": "tagged", "workspace": "image"},
+                "schema_manifest": manifest,
+            }
+        )
+        imported = import_dataset(tmp_path / "src", tmp_path / "data1", spec, importer=PixanoJsonlImporter())
+        first = Dataset(imported.dataset_path)
+
+        exported = export_dataset(first, tmp_path / "exported")
+
+        written = yaml.safe_load((exported / "dataset.yaml").read_text(encoding="utf-8"))
+        assert "schema" not in written
+        assert written["schema_manifest"]["record"]["fields"]["tags"] == tags
+        reimport = ImportSpec.from_yaml(exported / "dataset.yaml")
+        reimported = import_dataset(exported, tmp_path / "data2", reimport, importer=PixanoJsonlImporter())
+        second = Dataset(reimported.dataset_path)
+        assert _sorted_ids(second) == _sorted_ids(first)
+        assert second.info.record.model_fields["tags"].default is None
+        assert second.get_data("records")[0].tags == ["a", "b"]
+
 
 REVIEWED = ["accepted"]
 

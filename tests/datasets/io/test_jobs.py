@@ -55,6 +55,19 @@ CREATE TABLE jobs (
 """
 
 
+# The plans table as the stores made before plans kept their import spec have it.
+STORE_BEFORE_PLAN_SPECS = """
+CREATE TABLE plans (
+    id TEXT PRIMARY KEY,
+    plan_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    source_fingerprint TEXT NOT NULL DEFAULT '',
+    expires_at REAL NOT NULL DEFAULT 0
+);
+"""
+PLAN_JSON = ImportPlan(format="coco").model_dump_json()
+
+
 @pytest.fixture()
 def store(tmp_path: Path) -> JobStore:
     return JobStore.for_data_dir(tmp_path)
@@ -115,11 +128,38 @@ class TestJobStore:
 
         stored = store.get_plan(plan_id)
         assert stored is not None
-        restored, source = stored
-        assert restored.totals.records == 7 and source == "/data/src"
+        assert stored.plan.totals.records == 7 and stored.source == "/data/src"
 
         expired_id = store.save_plan(plan, source="/x", ttl_s=-1)
         assert store.get_plan(expired_id) is None
+
+    def test_a_plan_keeps_the_import_spec_it_was_analyzed_with(self, store: JobStore):
+        """IO-117."""
+        spec = {"format": "pixano_jsonl", "dataset": {"name": "renamed"}, "mode": "add"}
+
+        stored = store.get_plan(store.save_plan(ImportPlan(format="pixano_jsonl"), source="/data/src", spec=spec))
+
+        assert stored is not None
+        assert (stored.source, stored.spec) == ("/data/src", spec)
+
+    def test_a_plan_saved_without_a_spec_has_none(self, store: JobStore):
+        stored = store.get_plan(store.save_plan(ImportPlan(format="pixano_jsonl"), source="/data/src"))
+
+        assert stored is not None and stored.spec is None
+
+    def test_a_store_made_before_plans_kept_their_spec_gets_the_column(self, tmp_path: Path):
+        db_path = tmp_path / "jobs.sqlite"
+        with sqlite3.connect(db_path) as db:
+            db.executescript(STORE_BEFORE_PLAN_SPECS)
+            db.execute("INSERT INTO plans (id, plan_json, source) VALUES ('old', ?, '/src')", (PLAN_JSON,))
+
+        store = JobStore(db_path)
+
+        old = store.get_plan("old")
+        assert old is not None and old.spec is None
+        assert store.get_plan(store.save_plan(ImportPlan(format="coco"), "/src", spec={"mode": "add"})).spec == {
+            "mode": "add"
+        }
 
     def test_cancel_semantics(self, store: JobStore):
         pending = store.create_job("import")
