@@ -163,6 +163,7 @@ def test_remote_dataset_does_not_use_local_stat_or_lock_paths(mocker):
     mocker.patch.object(S3Path, "stat", side_effect=AssertionError("local inode assumptions"))
     mocker.patch.object(S3Path, "resolve", side_effect=AssertionError("local path conversion"))
     mocker.patch.object(S3Path, "is_file", return_value=False)
+    mocker.patch.object(DatasetInfo, "read_spec_version", return_value=Dataset._CURRENT_SPEC_VERSION)
     mocker.patch.object(DatasetInfo, "from_json", return_value=DatasetInfo(id="remote", record=Record))
     mocker.patch.object(DatasetFeaturesValues, "from_json", return_value=DatasetFeaturesValues())
     mocker.patch.object(Dataset, "_connect")

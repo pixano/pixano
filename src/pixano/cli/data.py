@@ -26,6 +26,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
+from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.utils import to_snake_case
 
@@ -70,14 +71,35 @@ def _attr_summary(descriptor: dict) -> str:
     )
 
 
+def _pixel_values_summary(pixel_values: dict) -> str:
+    """One-line summary of the pixel values that a view declares (IO-144)."""
+    parts = [f"{pixel_values.get('modality')} {pixel_values.get('dtype')}"]
+    if pixel_values.get("unit"):
+        parts.append(f"unit {pixel_values['unit']}")
+    scale, offset = pixel_values.get("scale", 1), pixel_values.get("offset", 0)
+    if scale != 1 or offset != 0:
+        parts.append(f"value = number × {scale} + {offset}")
+    if pixel_values.get("valid_range"):
+        low, high = pixel_values["valid_range"]
+        parts.append(f"valid {low} to {high}")
+    if pixel_values.get("invalid_values"):
+        parts.append(f"invalid {', '.join(str(value) for value in pixel_values['invalid_values'])}")
+    if pixel_values.get("default_display_range"):
+        low, high = pixel_values["default_display_range"]
+        parts.append(f"shown on {low} to {high}")
+    return "; ".join(parts)
+
+
 def _render_inferred_schema(schema: Optional[dict]) -> None:
-    """Render the plan's resolved schema: views, custom attrs, annotation slots."""
+    """Render the plan's resolved schema: views with their pixel values, custom attrs, annotation slots."""
     if not schema:
         return
     typer.echo(f"Schema (workspace: {schema.get('workspace', 'undefined')}):")
     for view_name, descriptor in (schema.get("views") or {}).items():
         attrs = _attr_summary(descriptor)
-        typer.echo(f"- View '{view_name}': {descriptor.get('base', '?')}{f' ({attrs})' if attrs else ''}")
+        pixel_values = descriptor.get("pixel_values")
+        declared = f" — pixel values: {_pixel_values_summary(pixel_values)}" if pixel_values else ""
+        typer.echo(f"- View '{view_name}': {descriptor.get('base', '?')}{f' ({attrs})' if attrs else ''}{declared}")
     for slot in ("record", "entity", "entity_dynamic_state"):
         descriptor = schema.get(slot)
         if descriptor and descriptor.get("fields"):
@@ -325,7 +347,7 @@ def import_command(
         info = load_info(info_py)
 
     try:
-        plan = analyze(resolved_source, spec, importer=importer)
+        plan = analyze(resolved_source, spec, importer=importer, data_dir=data_dir)
     except PixanoDataError as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
@@ -436,7 +458,7 @@ def export_command(
         exported = export_dataset(
             resolved, destination, format=format, media=media, options=options, review_statuses=review_status
         )
-    except (PixanoDataError, FileNotFoundError) as error:
+    except (PixanoDataError, FileNotFoundError, DatasetSpecVersionError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' exported to '{exported}'.")
@@ -470,6 +492,8 @@ def optimize_dataset(
         typer.echo(f"Error: no dataset at '{target}'.", err=True)
         raise typer.Exit(code=1)
     try:
+        # Before the lock, whose file it writes (DATA-65).
+        Dataset.check_spec_version(target)
         with dataset_mutation_lock(target):
             ds = Dataset(target)
             mark_dataset_mutated(target)
@@ -477,7 +501,7 @@ def optimize_dataset(
             for name in ds.info.tables:
                 ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
-    except DatasetBusyError as error:
+    except (DatasetBusyError, DatasetSpecVersionError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")
@@ -552,7 +576,7 @@ def jobs_command(
 
         try:
             removed = JobRunner(store, data_dir).rollback(job_id)
-        except PixanoDataError as error:
+        except (PixanoDataError, DatasetSpecVersionError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
         summary = ", ".join(f"{name}: -{count}" for name, count in removed.items()) or "version restore"
@@ -583,6 +607,8 @@ def fix_creation_dates(
     for info_json in sorted(library_dir.glob("*/info.json")):
         dataset_name = info_json.parent.name
         try:
+            # Before the lock, whose file it writes (DATA-65): refused, the dataset is told as an error and skipped.
+            Dataset.check_spec_version(info_json.parent)
             with dataset_mutation_lock(info_json.parent):
                 raw_info = json.loads(info_json.read_text(encoding="utf-8"))
                 if raw_info.get("creation_date", ""):

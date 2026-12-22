@@ -374,7 +374,7 @@ def analyze_source(request: AnalyzeRequest, settings: Annotated[Settings, Depend
         raise HTTPException(status_code=400, detail="The REST API does not execute user Python (CLI-only options).")
     try:
         spec = ImportSpec.model_validate(_spec_payload_for_source(request.source, request.spec))
-        plan = analyze(request.source, spec)
+        plan = analyze(request.source, spec, data_dir=_data_dir(settings))
     except PixanoDataError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
     payload = plan.model_dump()

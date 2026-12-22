@@ -165,9 +165,8 @@ def acceptances_of_entity_edit(dataset: Dataset, entity_id: str) -> dict[str, li
     accepted row is already a person's work and is not rewritten.
 
     Every table of entity annotations is searched, whatever its kind. A table that lacks the
-    status column is skipped: a dataset whose migration to the review layout failed, a read-only
-    library for instance, has nowhere to store a decision in it. Nothing is written: the caller
-    stores the rows with the entity's edit.
+    status column is skipped: there is nowhere to store a decision in it. Nothing is written: the
+    caller stores the rows with the entity's edit.
 
     Args:
         dataset: The dataset holding the entity.
@@ -260,10 +259,8 @@ def _tables_under_review(dataset: Dataset) -> Iterator[LanceTable]:
         if not is_reviewable_annotation(schema):
             continue
         table = dataset.open_table(table_name)
-        # A dataset whose migration to the review layout failed, a read-only library for
-        # instance, has tables without the column. A decision could not be stored in them, so
-        # their rows are outside the review, like a kind no interface can review: the queue
-        # does not wait for them.
+        # A decision could not be stored in a table without the column, so its rows are outside
+        # the review, like a kind no interface can review: the queue does not wait for them.
         if _STATUS_COLUMN not in table.schema.names:
             continue
         yield table

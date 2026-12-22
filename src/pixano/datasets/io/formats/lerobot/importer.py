@@ -37,13 +37,13 @@ from pixano.schemas import (
 )
 from pixano.schemas.table_names import supported_slot_schema
 
-from ...errors import MetadataError, SpecValidationError
+from ...errors import InvalidPixelValuesError, MetadataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
 from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_video
 from ...plan import AnalyzeLimits, ImportPlan, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
-from ...spec import ImportSpec, resolve_dataset_info
+from ...spec import ImportSpec, refuse_unknown_schema_keys, resolve_dataset_info
 from .hub import materialize_files, materialize_meta
 from .layout import Episode, LeRobotLayout, camera_view_name, parse_episode_selection, parse_layout
 
@@ -164,6 +164,8 @@ class LeRobotImporter(DatasetImporter):
         }
         if spec.schema_ is not None:
             custom = spec.schema_.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+            # The record is rebuilt here, not compiled from the spec: check its keys as compile does (IO-133).
+            refuse_unknown_schema_keys("record", spec.schema_.record)
             record_attrs = _validate_custom_attrs(
                 "record", spec.schema_.record.get("attrs", {}), Record, set(payload["schema"]["record"]["attrs"])
             )
@@ -242,6 +244,7 @@ class LeRobotImporter(DatasetImporter):
                 description=info.description,
                 workspace=info.workspace,
                 views=info.views,
+                pixel_values=info.pixel_values,
                 timeseries=create_timeseries_schema(vector_fields),
                 **slots,
             )
@@ -280,7 +283,8 @@ class LeRobotImporter(DatasetImporter):
             try:
                 self._resolve_layout_info(spec, layout)
             except SpecValidationError as error:
-                plan.report.add("invalid_schema", Provenance(file=str(root)), suggestion=str(error))
+                code = "invalid_pixel_values" if isinstance(error, InvalidPixelValuesError) else "invalid_schema"
+                plan.report.add(code, Provenance(file=str(root)), suggestion=str(error))
                 return plan
 
         episodes = self._select_episodes(layout, spec)

@@ -12,11 +12,11 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 import PIL.Image
 from lancedb.pydantic import LanceModel
-from pydantic import BaseModel, Field, ValidationError, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_serializer, field_validator, model_validator
 from typing_extensions import Self
 
 # ---------------------------------------------------------------------------
@@ -26,6 +26,7 @@ from pixano.datasets.dataset_schema import (
     _deserialize_table_schema,
     _serialize_table_schema,
 )
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features.utils.image import get_image_thumbnail, image_to_base64
 from pixano.schemas import (
@@ -49,6 +50,8 @@ from pixano.schemas import (
     View,
     canonical_table_name_for_schema,
     canonical_table_name_for_slot,
+    is_image,
+    is_sequence_frame,
     is_supported_view_schema,
     supported_dataset_info_slots,
     validate_canonical_table_map,
@@ -103,7 +106,8 @@ class DatasetInfo(BaseModel):
         workspace: Workspace type.
         storage_mode: How media data is stored.
         spec_version: Version of the on-disk dataset layout this dataset conforms to
-            (datasets written before the field existed load as version 1).
+            (datasets written before the field existed load as version 1). A dataset of another
+            version than this release's is not opened (`Dataset.check_spec_version`, DATA-65).
         record: Main record schema.
         entity: Entity schema.
         entity_dynamic_state: Entity dynamic state schema.
@@ -123,6 +127,9 @@ class DatasetInfo(BaseModel):
         statistics: The statistics the dataset holds the values of, with the job that computed
             them last (backend-processing §22).
         views: Mapping of logical view names to view schema classes.
+        pixel_values: The pixel values that a logical view of images or frames declares, by the
+            view's logical name (DATA-62). `info.json` keeps them with their view, as
+            `views.<name>.pixel_values`.
     """
 
     id: str = ""
@@ -134,7 +141,7 @@ class DatasetInfo(BaseModel):
     bookmarks: list[str] = Field(default_factory=list)
     workspace: WorkspaceType = WorkspaceType.UNDEFINED
     storage_mode: Literal["filesystem", "embedded", "mixed"] = "filesystem"
-    spec_version: int = 4
+    spec_version: int = 5
     record: type[Record] | None = None
     entity: type[Entity] | None = None
     entity_dynamic_state: type[EntityDynamicState] | None = None
@@ -153,7 +160,11 @@ class DatasetInfo(BaseModel):
     entity_statistics: type[EntityStatistics] | None = None
     statistics: list[ComputedStatistic] = Field(default_factory=list)
     views: dict[str, type[View]] = Field(default_factory=dict)
+    pixel_values: dict[str, PixelValueSpec] = Field(default_factory=dict)
     tables: dict[str, type[LanceModel]] = Field(default_factory=dict, exclude=True)
+    # The pixel values in info.json that this release cannot read, as they are written there:
+    # `to_json` writes them back, so that no rewrite of the file changes them (DATA-62).
+    _unread_pixel_values: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -231,6 +242,15 @@ class DatasetInfo(BaseModel):
                 )
             derived_tables[table_name] = schema_cls
 
+        for logical_name in self.pixel_values:
+            view_cls = self.views.get(logical_name)
+            if view_cls is None:
+                raise ValueError(f"Pixel values are declared for '{logical_name}', which is no view of the dataset.")
+            if not (is_image(view_cls) or is_sequence_frame(view_cls)):
+                raise ValueError(
+                    f"View '{logical_name}' declares pixel values, but it holds neither images nor frames (DATA-62)."
+                )
+
         if derived_tables:
             if "records" not in derived_tables:
                 raise ValueError("A record schema is required when defining dataset tables.")
@@ -268,15 +288,16 @@ class DatasetInfo(BaseModel):
     # Serialization
     # ------------------------------------------------------------------
 
-    _SCHEMA_FIELDS: set[str] = {"tables", "views", *_DATASET_INFO_SLOT_TYPES.keys()}
+    _SCHEMA_FIELDS: set[str] = {"tables", "views", "pixel_values", *_DATASET_INFO_SLOT_TYPES.keys()}
 
     def json_info_dump(self) -> dict:
         """Return a JSON-serializable dict of the dataset metadata, as an export carries it.
 
         This excludes all schema-type fields (``tables``, ``views``, and schema
         slot fields like ``record``, ``entity``, etc.) that contain Python class
-        objects which cannot be serialized to JSON, and the statistics the dataset
-        computed: no export carries them (backend-processing §22.3).
+        objects which cannot be serialized to JSON, the ``pixel_values`` that belong
+        to the views, and the statistics the dataset computed: no export carries them
+        (backend-processing §22.3).
         """
         return self.model_dump(exclude={*self._SCHEMA_FIELDS, "statistics"})
 
@@ -294,7 +315,7 @@ class DatasetInfo(BaseModel):
         (`Path.write_text` truncates, then writes) let two of them interleave at
         the byte level and leave a document that is neither version: a shorter
         one followed by the tail of a longer one, which no longer parses. Same
-        technique as the spec-version migration in `dataset.py`.
+        technique as `Dataset._patch_info_json`.
 
         The rename removes torn files, not lost updates: concurrent writers
         still race and the last rename wins. That is tolerable here because they
@@ -305,13 +326,19 @@ class DatasetInfo(BaseModel):
             json_fp: The path to the file where the DatasetInfo object
                 will be written.
         """
-        model_dumped = self.model_dump(exclude={"tables", *supported_dataset_info_slots(), "views"})
+        model_dumped = self.model_dump(exclude={"tables", *supported_dataset_info_slots(), "views", "pixel_values"})
         for slot_name in supported_dataset_info_slots():
             schema_cls = getattr(self, slot_name)
             model_dumped[slot_name] = _serialize_table_schema(schema_cls) if schema_cls is not None else None
-        model_dumped["views"] = {
-            logical_name: _serialize_table_schema(schema_cls) for logical_name, schema_cls in self.views.items()
-        }
+        model_dumped["views"] = {}
+        for logical_name, schema_cls in self.views.items():
+            view_payload = _serialize_table_schema(schema_cls)
+            # Kept with the view, on every write of the file (DATA-62).
+            if logical_name in self.pixel_values:
+                view_payload["pixel_values"] = self.pixel_values[logical_name].to_json()
+            elif logical_name in self._unread_pixel_values:
+                view_payload["pixel_values"] = self._unread_pixel_values[logical_name]
+            model_dumped["views"][logical_name] = view_payload
 
         # A unique temporary name per writer: sharing one `.tmp` would just move
         # the race one file along. Same directory, so the rename stays within a
@@ -325,6 +352,54 @@ class DatasetInfo(BaseModel):
         except BaseException:
             tmp_fp.unlink(missing_ok=True)
             raise
+
+    @staticmethod
+    def _read_document(json_fp: Path) -> dict[str, Any]:
+        """Read an `info.json` as the JSON object that it holds, without reading the description in it.
+
+        Raises:
+            ValueError: If the file holds no JSON object.
+        """
+        document = json.loads(json_fp.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise ValueError(f"{json_fp} holds no JSON object")
+        return document
+
+    @staticmethod
+    def read_spec_version(json_fp: Path) -> int:
+        """Read the layout version from an `info.json`, and nothing else of it.
+
+        A layout of another version may hold what this release cannot read: its version is read
+        first, to say which it is (DATA-65).
+
+        Args:
+            json_fp: JSON file path.
+
+        Returns:
+            The version, 1 for a dataset written before the field existed.
+
+        Raises:
+            ValueError: If the file holds no JSON object.
+        """
+        return DatasetInfo._read_document(json_fp).get("spec_version", 1)
+
+    @staticmethod
+    def read_id(json_fp: Path) -> str:
+        """Read the dataset's ID from an `info.json`, and nothing else of it.
+
+        A dataset is found by its ID before its description is read: a layout of another version
+        may hold what this release cannot read, and is refused for its version (DATA-65).
+
+        Args:
+            json_fp: JSON file path.
+
+        Returns:
+            The ID, empty when the file holds none, as `from_json` reads it.
+
+        Raises:
+            ValueError: If the file holds no JSON object.
+        """
+        return DatasetInfo._read_document(json_fp).get("id", "")
 
     @staticmethod
     def from_json(
@@ -355,15 +430,38 @@ class DatasetInfo(BaseModel):
                 info_json[slot_name] = _deserialize_table_schema(schema_payload)
         views_json = info_json.get("views", {})
         deserialized_views: dict[str, type[LanceModel]] = {}
+        pixel_values: dict[str, PixelValueSpec] = {}
+        unread_pixel_values: dict[str, Any] = {}
         for logical_name, schema_payload in views_json.items():
             try:
-                deserialized_views[logical_name] = _deserialize_table_schema(schema_payload)
+                view_payload = dict(schema_payload)
+                declared = view_payload.pop("pixel_values", None)
+                deserialized_views[logical_name] = _deserialize_table_schema(view_payload)
             except Exception as e:
                 # Drop views whose schema cannot be deserialized (e.g. it references a base schema
                 # not registered in this build) so the rest of the dataset stays usable instead of
                 # making every endpoint that loads this dataset fail.
                 logger.warning("Dropping view '%s' from %s with unsupported schema: %s", logical_name, json_fp, e)
+                continue
+            if declared is None:
+                continue
+            view_cls = deserialized_views[logical_name]
+            try:
+                if not (is_image(view_cls) or is_sequence_frame(view_cls)):
+                    raise ValueError("the view holds neither images nor frames")
+                pixel_values[logical_name] = PixelValueSpec.model_validate(declared)
+            except (ValidationError, ValueError) as e:
+                # As for a view that no longer reads, the rest of the dataset stays usable: the view
+                # reads as declaring none, and info.json keeps them as they are.
+                logger.warning(
+                    "Leaving out the pixel values of view '%s' from %s, which do not read: %s",
+                    logical_name,
+                    json_fp,
+                    e,
+                )
+                unread_pixel_values[logical_name] = declared
         info_json["views"] = deserialized_views
+        info_json["pixel_values"] = pixel_values
 
         # Drop the computed statistics that no longer read — composed under a rule changed since —
         # rather than every endpoint that loads the dataset failing: their columns keep their
@@ -381,6 +479,7 @@ class DatasetInfo(BaseModel):
         info_json["statistics"] = readable_statistics
 
         info = DatasetInfo.model_validate(info_json)
+        info._unread_pixel_values = unread_pixel_values
         return info
 
     # ------------------------------------------------------------------
@@ -413,12 +512,24 @@ class DatasetInfo(BaseModel):
         Returns:
             The list of DatasetInfo and the paths of the datasets.
         """
+        from pixano.datasets.dataset import Dataset
+        from pixano.datasets.utils.errors import DatasetSpecVersionError
+
         library: list[DatasetInfo] | list[tuple[DatasetInfo, Path]] = []
 
         # Browse directory (dot-directories such as engine staging/trash are not datasets)
         for json_fp in sorted(directory.glob("*/info.json")):
             if json_fp.parent.name.startswith("."):
                 continue
+            try:
+                # Before its description, which this release may not read: a dataset of another layout
+                # version is left out, and the log says what to do with it (DATA-65).
+                Dataset.check_spec_version(json_fp.parent)
+            except DatasetSpecVersionError as error:
+                logger.warning("Leaving out %s from the list of datasets: %s", json_fp.parent, error)
+                continue
+            except (OSError, ValueError):
+                pass  # an info.json that does not read is told below
             try:
                 info: DatasetInfo = DatasetInfo.from_json(json_fp)
             except Exception as e:
@@ -430,8 +541,6 @@ class DatasetInfo(BaseModel):
             try:
                 preview_path = json_fp.parent.resolve() / "previews/dataset_preview.jpg"
                 if not preview_path.exists():
-                    from pixano.datasets.dataset import Dataset
-
                     dataset = Dataset(json_fp.parent)
                     info.preview = dataset.generate_preview()
                 else:
@@ -478,23 +587,31 @@ class DatasetInfo(BaseModel):
 
         Returns:
             The DatasetInfo.
+
+        Raises:
+            FileNotFoundError: If no dataset of the directory has this ID.
+            DatasetSpecVersionError: If the dataset of this ID is of another layout version than this release's.
         """
+        from pixano.datasets.dataset import Dataset
+
         for json_fp in directory.glob("*/info.json"):
             if json_fp.parent.name.startswith("."):
                 continue
+            # Found by its ID alone, then refused for its version before its description is read, which
+            # this release may not read (DATA-65).
+            if DatasetInfo.read_id(json_fp) != id:
+                continue
+            Dataset.check_spec_version(json_fp.parent)
             info = DatasetInfo.from_json(json_fp)
-            if info.id == id:
-                try:
-                    preview_path = json_fp.parent / "previews/dataset_preview.jpg"
-                    if not preview_path.exists():
-                        from pixano.datasets.dataset import Dataset
-
-                        dataset = Dataset(json_fp.parent)
-                        info.preview = dataset.generate_preview()
-                    else:
-                        thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
-                        info.preview = image_to_base64(thumb, "JPEG")
-                except Exception:
-                    info.preview = ""
-                return (info, json_fp.parent) if return_path else info
+            try:
+                preview_path = json_fp.parent / "previews/dataset_preview.jpg"
+                if not preview_path.exists():
+                    dataset = Dataset(json_fp.parent)
+                    info.preview = dataset.generate_preview()
+                else:
+                    thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
+                    info.preview = image_to_base64(thumb, "JPEG")
+            except Exception:
+                info.preview = ""
+            return (info, json_fp.parent) if return_path else info
         raise FileNotFoundError(f"No dataset found with ID {id}")

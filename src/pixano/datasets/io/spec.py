@@ -19,8 +19,10 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic_core import ErrorDetails
 
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import (
     STATISTICS_SLOTS,
@@ -40,9 +42,11 @@ from pixano.schemas import (
     Tracklet,
     Video,
     View,
+    is_image,
+    is_sequence_frame,
 )
 
-from .errors import SpecValidationError
+from .errors import InvalidPixelValuesError, SpecValidationError
 from .plan import Provenance, fingerprint
 
 
@@ -88,6 +92,67 @@ _VIEW_KINDS: dict[str, type[View]] = {
     "point_cloud": PointCloud,
 }
 _KIND_BY_VIEW: dict[type[View], str] = {cls: kind for kind, cls in _VIEW_KINDS.items()}
+# The kinds of view that hold images or frames, the only ones that may declare pixel values (DATA-62).
+_PIXEL_VALUE_KINDS = frozenset({"image", "sequence_frames"})
+
+# The keys that a view, a slot, the record, the entity and the entity's dynamic state may hold
+# inside `schema` (IO-133): a view may also declare its pixel values (IO-144).
+SCHEMA_ENTRY_KEYS = frozenset({"kind", "attrs"})
+VIEW_KEYS = SCHEMA_ENTRY_KEYS | {"pixel_values"}
+
+
+def refuse_unknown_schema_keys(where: str, entry: Any, allowed: frozenset[str] = SCHEMA_ENTRY_KEYS) -> None:
+    """Refuse a key of a `schema` entry that the import does not read (IO-133).
+
+    Args:
+        where: The entry, as the error names it, such as `record` or `View 'depth'`.
+        entry: The entry as the import spec gives it.
+        allowed: The keys it may hold.
+
+    Raises:
+        SpecValidationError: The entry holds another key.
+    """
+    if not isinstance(entry, dict):
+        return
+    unknown = sorted(str(key) for key in entry if key not in allowed)
+    if unknown:
+        raise SpecValidationError(
+            f"{where}: unknown key(s) {', '.join(unknown)} (allowed: {', '.join(sorted(allowed))})."
+        )
+
+
+def declared_pixel_values(logical_name: str, holds_images: bool, declared: Any) -> PixelValueSpec:
+    """Read the pixel values that a view declares in an import spec (DATA-62, IO-144).
+
+    Args:
+        logical_name: The view's logical name.
+        holds_images: Whether the view holds images or frames.
+        declared: The value of its `pixel_values` key.
+
+    Returns:
+        The pixel values.
+
+    Raises:
+        InvalidPixelValuesError: They are declared on a view that holds neither images nor frames, or
+            DATA-62 does not allow them.
+    """
+    if not holds_images:
+        raise InvalidPixelValuesError(
+            f"View '{logical_name}' declares pixel values, but it holds neither images nor frames."
+        )
+    try:
+        return PixelValueSpec.model_validate(declared)
+    except ValidationError as exc:
+        problems = "; ".join(_problem(error) for error in exc.errors())
+        raise InvalidPixelValuesError(f"View '{logical_name}': invalid pixel values: {problems}.") from None
+
+
+def _problem(error: ErrorDetails) -> str:
+    """One validation error as `field: message`, or as its message alone when it names no field."""
+    field = ".".join(str(part) for part in error["loc"])
+    message = error["msg"].removeprefix("Value error, ")
+    return f"{field}: {message}" if field else message
+
 
 # Zero-values used when an attr declares neither a default nor required=true.
 _ZERO_DEFAULTS: dict[str, Any] = {"str": "", "int": 0, "float": 0.0, "bool": False}
@@ -192,6 +257,10 @@ class SchemaSpec(BaseModel):
                 continue
             payload[slot] = getattr(info, slot)
 
+        refuse_unknown_schema_keys("record", self.record)
+        refuse_unknown_schema_keys("entity", self.entity)
+        refuse_unknown_schema_keys("entity_dynamic_state", self.entity_dynamic_state)
+
         # Attrs extend the preset's classes (e.g. MEL's MelEntity keeps its `name`), not the bare bases.
         if self.record.get("attrs"):
             payload["record"] = _synthesize(info.record or Record, self.record["attrs"])
@@ -215,19 +284,26 @@ class SchemaSpec(BaseModel):
                 if slot not in annotation_slots:
                     known = ", ".join(sorted(annotation_slots))
                     raise SpecValidationError(f"Unknown annotation slot '{slot}' (known: {known}).")
+                refuse_unknown_schema_keys(f"Annotation slot '{slot}'", slot_spec)
                 base = supported_slot_schema(slot)
                 attrs = (slot_spec or {}).get("attrs") if isinstance(slot_spec, dict) else None
                 payload[slot] = _synthesize(base, attrs) if attrs else base
 
         if self.views:
             views: dict[str, type[View]] = {}
+            pixel_values: dict[str, PixelValueSpec] = {}
             kind_classes: dict[str, type[View]] = {}
             for logical_name, view_spec in self.views.items():
                 view_payload = {"kind": view_spec} if isinstance(view_spec, str) else dict(view_spec or {})
+                refuse_unknown_schema_keys(f"View '{logical_name}'", view_payload, VIEW_KEYS)
                 kind = view_payload.get("kind")
                 if kind not in _VIEW_KINDS:
                     known = ", ".join(sorted(_VIEW_KINDS))
                     raise SpecValidationError(f"View '{logical_name}': unknown kind {kind!r} (known: {known}).")
+                if view_payload.get("pixel_values") is not None:
+                    pixel_values[logical_name] = declared_pixel_values(
+                        logical_name, kind in _PIXEL_VALUE_KINDS, view_payload["pixel_values"]
+                    )
                 raw_attrs = view_payload.get("attrs") or {}
                 if not isinstance(raw_attrs, dict):
                     raise SpecValidationError(f"View '{logical_name}': attrs must be a mapping.")
@@ -244,6 +320,7 @@ class SchemaSpec(BaseModel):
                     )
                 views[logical_name] = kind_classes[kind]
             payload["views"] = views
+            payload["pixel_values"] = pixel_values
 
         return DatasetInfo.model_validate(payload)
 
@@ -262,6 +339,8 @@ class SchemaSpec(BaseModel):
             view_payload: dict[str, Any] = {"kind": _KIND_BY_VIEW[base]}
             if view_cls is not base:
                 view_payload["attrs"] = _attrs_from_schema(view_cls)
+            if logical_name in info.pixel_values:
+                view_payload["pixel_values"] = info.pixel_values[logical_name].to_declaration()
             views[logical_name] = view_payload
 
         annotations: dict[str, Any] = {}
@@ -447,13 +526,24 @@ def resolve_dataset_info(spec: ImportSpec) -> DatasetInfo:
         try:
             for slot_name, manifest in spec.schema_manifest.items():
                 if slot_name == "views":
-                    payload["views"] = {
-                        logical_name: _deserialize_table_schema(view_manifest)
-                        for logical_name, view_manifest in manifest.items()
-                    }
+                    views: dict[str, type[View]] = {}
+                    pixel_values: dict[str, PixelValueSpec] = {}
+                    for logical_name, view_manifest in manifest.items():
+                        view_payload = dict(view_manifest)
+                        declared = view_payload.pop("pixel_values", None)
+                        views[logical_name] = _deserialize_table_schema(view_payload)
+                        if declared is not None:
+                            view_cls = views[logical_name]
+                            pixel_values[logical_name] = declared_pixel_values(
+                                logical_name, is_image(view_cls) or is_sequence_frame(view_cls), declared
+                            )
+                    payload["views"] = views
+                    payload["pixel_values"] = pixel_values
                 else:
                     payload[slot_name] = _deserialize_table_schema(manifest)
             return DatasetInfo.model_validate(payload)
+        except InvalidPixelValuesError:
+            raise
         except Exception as exc:
             raise SpecValidationError(f"Invalid schema_manifest: {exc}") from None
     if spec.schema_ is not None:

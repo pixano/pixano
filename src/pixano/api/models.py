@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model, field_serialize
 
 from pixano.datasets import Dataset, DatasetFeaturesValues, DatasetInfo
 from pixano.datasets.dataset_schema import _serialize_table_schema
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.schemas import (
     BBox,
     BBox3D,
@@ -528,6 +529,8 @@ class DatasetInfoResponse(DatasetInfo):
     """
 
     num_records: int
+    # Answered in each view instead (API-95).
+    pixel_values: dict[str, PixelValueSpec] = Field(default_factory=dict, exclude=True)
     record_statistics: type[RecordStatistics] | None = Field(default=None, exclude=True)
     entity_statistics: type[EntityStatistics] | None = Field(default=None, exclude=True)
     statistics: list[ComputedStatistic] = Field(default_factory=list, exclude=True)
@@ -555,8 +558,19 @@ class DatasetInfoResponse(DatasetInfo):
 
     @field_serializer("views", when_used="json")
     def serialize_views(self, views: dict[str, type[LanceModel]]) -> dict[str, dict[str, Any]]:
-        """Serialize logical views to JSON-friendly payloads."""
-        return {logical_name: _serialize_table_schema(schema_cls) for logical_name, schema_cls in views.items()}
+        """Serialize logical views to JSON-friendly payloads, each with the pixel values it declares.
+
+        A view answers every field of its pixel values, the defaults included, or `null` when it
+        declares none (API-95).
+        """
+        payload: dict[str, dict[str, Any]] = {}
+        for logical_name, schema_cls in views.items():
+            declared = self.pixel_values.get(logical_name)
+            payload[logical_name] = {
+                **_serialize_table_schema(schema_cls),
+                "pixel_values": declared.to_json() if declared is not None else None,
+            }
+        return payload
 
     @classmethod
     def from_dataset_info(cls, info: DatasetInfo, dataset_dir: Path) -> "DatasetInfoResponse":
