@@ -26,6 +26,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
+from pixano.datasets.utils.errors import LibraryMissingError
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.utils import to_snake_case
 
@@ -159,7 +160,7 @@ def _import_follow_ups(
         # An environment the server would refuse too: the import goes on, without its follow-ups.
         typer.echo(f"Follow-up jobs not considered: the deployment's settings are invalid: {error}", err=True)
         return []
-    probe = QueueProbe(deployment.database_url)
+    probe = QueueProbe(deployment.queue_url)
     return [
         *_embeddings_follow_ups(deployment, probe, embeddings, embeddings_model, plan),
         *_statistics_follow_ups(deployment, probe, statistics),
@@ -224,10 +225,41 @@ def _follow_up_starter(data_dir: Path) -> FollowUpStarter:
         from pixano.api.jobs.follow_ups import submit_follow_ups
         from pixano.api.settings import Settings
 
-        database_url = Settings(data_dir=data_dir).database_url
-        return submit_follow_ups(database_url, Path(data_dir) / "library", dataset_id, follow_ups)
+        queue_url = Settings(data_dir=data_dir).queue_url
+        return submit_follow_ups(queue_url, Path(data_dir) / "library", dataset_id, follow_ups)
 
     return submit
+
+
+def _open_library(data_dir: Path) -> None:
+    """Have the library that an import writes into ready, or stop the command and say why (ARCH-63).
+
+    The production database remembers that the library was set up. The first import of a new
+    deployment creates it, when no server did, and a library that is missing after that was lost. No
+    other setting of the deployment is read, and the queue is asked nothing (IO-82).
+    """
+    from pixano.db import (
+        Database,
+        ProductionDatabaseError,
+        check_schema,
+        deployment_database_url,
+        open_default_library,
+    )
+
+    library_dir = data_dir / "library"
+    try:
+        database = Database(deployment_database_url(data_dir))
+        try:
+            check_schema(database, data_dir)
+            open_default_library(database, library_dir)
+        finally:
+            database.close()
+    except LibraryMissingError as error:
+        typer.echo(f"Error: {error} ({library_dir}).", err=True)
+        raise typer.Exit(code=1) from None
+    except (ProductionDatabaseError, OSError) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _echo_follow_ups(follow_ups: list[FollowUp]) -> None:
@@ -245,7 +277,9 @@ def _echo_follow_ups(follow_ups: list[FollowUp]) -> None:
 
 @data_app.command(name="import")
 def import_command(
-    data_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="Pixano data directory."),
+    data_dir: Path = typer.Argument(
+        ..., file_okay=False, help="Pixano data directory, of a deployment that `pixano init` set up."
+    ),
     source: str = typer.Argument(..., help="Source directory, or a Hugging Face dataset id (org/name)."),
     format: str = typer.Option("auto", "--format", help="Data format (auto = detect)."),
     spec_file: Optional[Path] = typer.Option(
@@ -273,7 +307,7 @@ def import_command(
         "--embeddings/--no-embeddings",
         help="Queue the embeddings job of what is imported once the import is done, and one per model the "
         "dataset already holds. By default, per PIXANO_EMBEDDINGS_AFTER_IMPORT, where the job can run: a job "
-        "queue (PIXANO_DATABASE_URL) where pixano-worker runs it, and a model.",
+        "queue (a PostgreSQL PIXANO_DATABASE_URL) where pixano-worker runs it, and a model.",
     ),
     embeddings_model: Optional[str] = typer.Option(
         None,
@@ -343,6 +377,7 @@ def import_command(
     from pixano.datasets.io.engine import ImportEngine
     from pixano.datasets.io.jobs import JobSink, JobStore
 
+    _open_library(data_dir)
     follow_ups = _import_follow_ups(data_dir, embeddings, embeddings_model, statistics, plan)
     store = JobStore.for_data_dir(data_dir)
     job = store.create_job(
@@ -365,6 +400,7 @@ def import_command(
         data_dir,
         checkpoint=checkpoint,
         cancel_check=lambda: store.cancel_requested(job.id),
+        create_library=False,
     )
     try:
         result = import_dataset(
@@ -529,6 +565,7 @@ def jobs_command(
     if action == "resume":
         from pixano.datasets.io.jobs import JobRunner
 
+        _open_library(data_dir)
         runner = JobRunner(store, data_dir, follow_up_starter=_follow_up_starter(data_dir))
         try:
             job = runner.submit_resume(job_id)
@@ -552,7 +589,7 @@ def jobs_command(
 
         try:
             removed = JobRunner(store, data_dir).rollback(job_id)
-        except PixanoDataError as error:
+        except (PixanoDataError, LibraryMissingError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
         summary = ", ".join(f"{name}: -{count}" for name, count in removed.items()) or "version restore"

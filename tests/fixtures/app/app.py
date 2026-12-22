@@ -12,11 +12,11 @@ import pytest
 from fastapi.applications import FastAPI
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
 from pixano.inference.provider import InferenceProvider
 from tests.assets.sample_data.metadata import ASSETS_DIRECTORY
+from tests.fixtures.deployment import deploy
 
 
 LIBRARY_DIR = ASSETS_DIRECTORY / "library"
@@ -40,7 +40,7 @@ def app_and_settings(
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
 
     return app, settings
@@ -76,7 +76,7 @@ def app_and_settings_copy(
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
 
     return app, settings
@@ -98,7 +98,7 @@ def empty_app_and_settings() -> tuple[FastAPI, Settings]:
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
 
     return app, settings

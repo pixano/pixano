@@ -21,8 +21,8 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
+from tests.fixtures.deployment import deploy
 
 
 DATABASE_URL_VARIABLE = "PIXANO_DATABASE_URL"
@@ -64,13 +64,14 @@ def database_without_a_queue() -> Iterator[str]:
 def _client(tmp_path: Path) -> TestClient:
     """A client of an app configured from the environment, as a server started by hand is."""
     settings = Settings(data_dir=tmp_path)
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app)
 
 
 @pytest.mark.parametrize("path", PANEL_ENDPOINTS)
 class TestWithoutAJobQueue:
+    @pytest.mark.usefixtures("on_sqlite")
     def test_no_database_configured_says_what_to_set(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
     ) -> None:

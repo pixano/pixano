@@ -525,8 +525,8 @@ class TestTimeSeriesTable:
     def test_rest_timeseries_route(self, tmp_path: Path):
         from fastapi.testclient import TestClient
 
-        from pixano.api.main import create_app
         from pixano.api.settings import Settings, get_settings
+        from tests.fixtures.deployment import deploy
 
         source = make_v3_dataset(tmp_path / "ds")
         (tmp_path / "data" / "library").mkdir(parents=True)
@@ -534,7 +534,7 @@ class TestTimeSeriesTable:
             source, tmp_path / "data", _spec("lr_rest", max_frames_per_episode=4), importer=LeRobotImporter()
         )
         settings = Settings(library_dir=str(tmp_path / "data" / "library"))
-        app = create_app(settings)
+        app = deploy(settings)
         app.dependency_overrides[get_settings] = lambda: settings
         client = TestClient(app)
 

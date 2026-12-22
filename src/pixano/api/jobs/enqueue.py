@@ -38,6 +38,13 @@ host that drops packets — a firewall, a VPN gone down — then holds a server 
 panel's "Checking…", that long on every request."""
 
 
+NO_QUEUE = (
+    "no job queue is configured — it needs a PostgreSQL database: set PIXANO_DATABASE_URL to one, run `pixano init`, "
+    "and start pixano-worker"
+)
+"""What is said where the production database is a SQLite file, which holds no queue."""
+
+
 class QueueUnavailableError(RuntimeError):
     """The queue does not exist: the worker, which owns the schema, has never started."""
 
@@ -113,7 +120,7 @@ def connect(database_url: str | None) -> psycopg.Connection:
         QueueUnavailableError: No URL is configured, or the database is unreachable.
     """
     if not database_url:
-        raise QueueUnavailableError("no job queue is configured — set PIXANO_DATABASE_URL and start pixano-worker")
+        raise QueueUnavailableError(NO_QUEUE)
     try:
         timeout = {} if "connect_timeout" in conninfo_to_dict(database_url) else {"connect_timeout": CONNECT_TIMEOUT_S}
         return psycopg.connect(database_url, **timeout)

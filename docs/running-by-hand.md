@@ -15,13 +15,26 @@ All paths below are absolute; replace `/srv/pixano` with yours.
 
 ## 1. PostgreSQL
 
-Any PostgreSQL 14 or later, with a database and a role that may create a schema in it. The
-worker installs the queue schema itself on its first start, so nothing else is needed.
+Any PostgreSQL 14 or later, with a database and a role that may create a schema and tables in it.
 
 ```sh
 createdb pixano
 export PIXANO_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano
+uv run pixano init /srv/pixano/data
 ```
+
+`pixano init` creates the tables of the application, or brings them to the version of this release.
+Run it once at the install, and once at each upgrade, before the new application and the new worker
+start. Run again, it changes nothing. It comes before the worker's first start: a database where a
+worker already installed its queue is one that was in use, so its library is expected to be there
+and is not created.
+
+The worker installs the schema of the queue itself, on its first start. The application creates no
+table: it can run with a role that only reads and writes rows.
+
+Without `PIXANO_DATABASE_URL`, the application keeps its database in a SQLite file,
+`<data_dir>/.pixano/pixano.sqlite`, which `pixano init` creates. That is enough for everything but
+the background jobs. The file must be on a local disk, and serves one application at a time.
 
 ## 2. The inference server
 
@@ -123,9 +136,17 @@ export PIXANO_MEDIA_ROOT=/srv/pixano/data/media
 # The Jobs panel lives in the new UI, which the app serves only when this is true.
 export ACTIVATE_UI_V1_0=true
 
-uv run pixano init /srv/pixano/data   # once
 uv run pixano server run /srv/pixano/data --port 7492 --pixano-inference-url http://127.0.0.1:7463
 ```
+
+The application refuses to start on a database that `pixano init` did not set up, or that is behind
+this release, and says so. While the database does not answer, it stays alive and not ready, and
+goes on once it does.
+
+The first start creates the library, `/srv/pixano/data/library`, and records it in the database. If
+that folder is missing later, it was lost or is not mounted: the application is then not ready, and
+refuses to write rather than start an empty library. To start again with an empty one, make the
+folder. A library named by `LIBRARY_DIR` is never created.
 
 Open <http://localhost:7492> and switch to the new UI with the button in the header. Its Jobs
 panel shows the worker's kinds; a job submitted there is picked up by the worker started in
@@ -133,8 +154,8 @@ step 3.
 
 A probe has two routes to ask. `GET /health/live` answers 200 as long as the process is alive,
 and tests nothing else. `GET /health/ready` answers 200 when the app can serve, and 503 with the
-name of what is missing otherwise: the library directory, or PostgreSQL when `PIXANO_DATABASE_URL`
-is set. Each is given 2 s to answer, so a probe that reads the answer waits a little longer than
+name of what is missing otherwise: `storage`, the library directory, or `database`, on PostgreSQL as
+on SQLite. Each is given 2 s to answer, so a probe that reads the answer waits a little longer than
 that. The inference is asked too, and never makes the app not ready: the app serves everything
 that needs no model without it, and the answer names it under `degraded` when it does not answer.
 `GET /health` still answers without testing anything.

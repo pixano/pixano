@@ -36,7 +36,7 @@ from typing import Any, Callable, Sequence
 import shortuuid
 
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError
 
 from .errors import JobStateError, PixanoDataError
 from .plan import ImportPlan
@@ -613,6 +613,7 @@ class JobRunner:
                     self.data_dir,
                     checkpoint=lambda cursor, counts: self.store.update_job(job_id, cursor=dict(cursor)),
                     cancel_check=lambda: self.store.cancel_requested(job_id),
+                    create_library=False,
                 )
                 sink = JobSink(self.store, job_id)
                 result = import_dataset(
@@ -638,7 +639,7 @@ class JobRunner:
                     follow_ups=follow_ups,
                 )
                 self._discard_upload_source(source)
-            except PixanoDataError as error:
+            except (PixanoDataError, LibraryMissingError) as error:
                 cancelled = self.store.cancel_requested(job_id)
                 self.store.update_job(
                     job_id,
@@ -793,9 +794,11 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
 
     # Replay may skip a busy target or fail. Clean individual artifacts only
     # under their writer locks, then recheck journals and current job state.
+    # Without the library, they stay: they may be all that is left of a dataset.
     state = state_dir(data_dir)
+    library_is_there = (data_dir / "library").is_dir()
     trash_root = state / "trash"
-    if trash_root.is_dir():
+    if library_is_there and trash_root.is_dir():
         for trashed in trash_root.iterdir():
             target = data_dir / "library" / trashed.name.partition("-")[0]
             try:
@@ -814,7 +817,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
         if job.kind == "import" and (job.status != "error" or job.cursor)
     ]
     staging_root = state / "staging"
-    if staging_root.is_dir():
+    if library_is_there and staging_root.is_dir():
         for staged in staging_root.iterdir():
             dataset_name, _, job_id = staged.name.partition("-")
             target = data_dir / "library" / dataset_name

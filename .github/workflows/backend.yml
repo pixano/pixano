@@ -132,6 +132,15 @@ jobs:
         env:
           PIXANO_TEST_DATABASE_URL: postgresql://pixano:pixano@localhost:5432/pixano_test
         run: uv run pytest --cov=src/pixano/ -m "not slow and not hub" tests/
+
+      # Above, the apps under test run on SQLite, the default. Here, the same tests run on
+      # PostgreSQL. The tests of the database itself run on both engines in the step above.
+      - name: Test the application on PostgreSQL
+        if: matrix.python-version == '3.12'
+        env:
+          PIXANO_TEST_DATABASE_URL: postgresql://pixano:pixano@localhost:5432/pixano_test
+          PIXANO_TEST_ENGINE: postgresql
+        run: uv run pytest -m "not slow and not hub" tests/app
       - name: Upload coverage reports to Codecov with GitHub Action
         uses: codecov/codecov-action@v5
         env:

@@ -136,6 +136,10 @@ class App:
             host: App host.
             port: App port.
             pixano_inference_url: Pixano inference URL if any.
+
+        Raises:
+            ProductionDatabaseError: `pixano init` has not set up the production database, or has not
+                brought it to the version of this release.
         """
 
         # Override app settings
@@ -167,7 +171,8 @@ class App:
         settings = get_settings_override()
         templates = Jinja2Templates(directory=TEMPLATE_PATH)
         legacy_templates = Jinja2Templates(directory=LEGACY_TEMPLATE_PATH)
-        self.app = create_app(settings=settings)
+        # A production database that answers late, and is refused, stops the server that waited for it.
+        self.app = create_app(settings=settings, stop=lambda: setattr(self.server, "should_exit", True))
         self.app.dependency_overrides[get_settings] = get_settings_override
 
         @self.app.get("/", response_class=HTMLResponse)
@@ -228,6 +233,8 @@ class App:
 
         # Serve app
         task_functions[self.get_env()](self.server.serve())  # type: ignore[operator]
+        if self.app.state.database_startup.refusal is not None:
+            raise self.app.state.database_startup.refusal
 
     def display(self, height: int = 1000) -> None:
         """Display the Pixano app.

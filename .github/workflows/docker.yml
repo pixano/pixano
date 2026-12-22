@@ -54,10 +54,23 @@ jobs:
           echo "uid: $uid"
           test "$uid" -ne 0
 
-      # No volume here: the user of the image initializes its default data directory, then serves.
+      # The start command migrates nothing: without its database, the server ends and says what to run.
+      - name: A container whose database is not set up refuses to start
+        run: |
+          set +e
+          output=$(docker run --rm pixano/pixano:test 2>&1)
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -eq 1
+          echo "$output" | grep -q "pixano init"
+
+      # The user of the image writes to the default data directory, here a volume that `pixano init`
+      # and the server share.
       - name: Test container
         run: |
-          docker run -p 7492:7492 --name pixano -d pixano/pixano:test
+          docker run --rm -v pixano_data:/library pixano/pixano:test pixano init /library
+          docker run -p 7492:7492 --name pixano -v pixano_data:/library -d pixano/pixano:test
           for i in $(seq 1 30); do
             if curl -sf http://localhost:7492/health > /dev/null 2>&1; then
               echo "Server is up after ${i}s"
@@ -85,7 +98,7 @@ jobs:
           mkdir my_data
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/my_data:/library" pixano/pixano:test \
             sh -c 'pixano init "$DATA_DIR" && touch "$HOME/written"'
-          test "$(stat -c %u my_data/library)" -eq "$(id -u)"
+          test "$(stat -c %u my_data/.pixano/pixano.sqlite)" -eq "$(id -u)"
 
   worker:
     name: Worker image

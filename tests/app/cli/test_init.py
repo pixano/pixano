@@ -4,35 +4,70 @@
 # License: CECILL-C
 # =====================================
 
-import tempfile
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from pixano.cli import app
+from pixano.db import expected_version
 
 
 runner = CliRunner()
 
 
-class TestInit:
-    def test_creates_subdirectories(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            data_dir = Path(tmpdir) / "my_data"
-            result = runner.invoke(app, ["init", str(data_dir)])
-            assert result.exit_code == 0
-            assert (data_dir / "library").is_dir()
-            assert (data_dir / "media").is_dir()
-            assert (data_dir / "models").is_dir()
-            assert "Initialized" in result.stdout
+@pytest.fixture(autouse=True)
+def no_database_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
 
-    def test_idempotent(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            data_dir = Path(tmpdir) / "my_data"
-            result1 = runner.invoke(app, ["init", str(data_dir)])
-            assert result1.exit_code == 0
-            result2 = runner.invoke(app, ["init", str(data_dir)])
-            assert result2.exit_code == 0
-            assert (data_dir / "library").is_dir()
-            assert (data_dir / "media").is_dir()
-            assert (data_dir / "models").is_dir()
+
+class TestInit:
+    def test_it_makes_the_database_and_nothing_else(self, tmp_path: Path) -> None:
+        """The folders of the library and of the models are not its own to make (ARCH-60, ARCH-63)."""
+        result = runner.invoke(app, ["init", str(tmp_path / "data")])
+
+        assert result.exit_code == 0, result.output
+        assert "Initialized" in result.output and expected_version() in result.output
+        files = [path.relative_to(tmp_path) for path in tmp_path.rglob("*") if path.is_file()]
+        assert files == [Path("data/.pixano/pixano.sqlite")]
+        assert [path.name for path in (tmp_path / "data").iterdir()] == [".pixano"]
+
+    def test_run_again_it_changes_nothing(self, tmp_path: Path) -> None:
+        runner.invoke(app, ["init", str(tmp_path)])
+        file = tmp_path / ".pixano" / "pixano.sqlite"
+        before = file.read_bytes()
+
+        result = runner.invoke(app, ["init", str(tmp_path)])
+
+        assert result.exit_code == 0
+        assert "up to date" in result.output
+        assert file.read_bytes() == before
+
+    def test_postgresql_leaves_the_data_directory_alone(self, tmp_path: Path, monkeypatch, postgresql_url) -> None:
+        monkeypatch.setenv("PIXANO_DATABASE_URL", postgresql_url)
+
+        result = runner.invoke(app, ["init", str(tmp_path / "data")])
+
+        assert result.exit_code == 0, result.output
+        assert "PostgreSQL" in result.output and postgresql_url not in result.output
+        assert not (tmp_path / "data").exists()
+
+    @pytest.mark.parametrize(
+        ("data_dir", "url", "reason"),
+        [
+            ("data", "postgres//pixano:s3cret@db/pixano", "PIXANO_DATABASE_URL cannot be read"),
+            ("s3://bucket/data", "", "PIXANO_DATABASE_URL"),
+        ],
+    )
+    def test_a_database_that_cannot_be_is_an_error(
+        self, tmp_path: Path, monkeypatch, data_dir: str, url: str, reason: str
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PIXANO_DATABASE_URL", url)
+
+        result = runner.invoke(app, ["init", data_dir])
+
+        assert result.exit_code == 1
+        assert result.output.startswith("Error: ") and reason in result.output
+        assert "s3cret" not in result.output
+        assert list(tmp_path.iterdir()) == []

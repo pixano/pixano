@@ -22,6 +22,7 @@ classifiers = [
   "License :: CeCILL-C Free Software License Agreement (CECILL-C)",
 ]
 dependencies = [
+  "alembic >= 1.13, < 2.0",
   "boto3 >= 1.26.0, < 2.0.0",
   "duckdb >= 1.0.0, < 2.0.0",
   "httpx >= 0.25.0, < 1.0.0",
@@ -44,6 +45,7 @@ dependencies = [
   "pydantic-settings >= 2.14.2, < 3.0.0",
   "s3path >= 0.5.0, < 1.0.0",
   "shortuuid >= 1.0.0, < 2.0.0",
+  "sqlalchemy >= 2.0.30, < 2.2",
   "tqdm >= 4.64.0, < 5.0.0",
   "typer >= 0.9.0, < 1.0.0",
   "uvicorn >= 0.20.0, < 1.0.0",
@@ -160,6 +162,11 @@ showcontent = true
 directory = "fixed"
 name = "Fixed"
 showcontent = true
+
+[tool.alembic]
+# For `uv run alembic revision -m "..."`, which writes a new migration. `pixano init` alone applies them.
+script_location = "src/pixano/db/migrations"
+file_template = "%%(rev)s_%%(slug)s"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

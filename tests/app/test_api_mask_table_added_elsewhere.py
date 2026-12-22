@@ -21,10 +21,10 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.features import BBox, CompressedRLE, Entity, Image, Record
+from tests.fixtures.deployment import deploy
 
 
 DATASET_ID = "mask_table_added_elsewhere"
@@ -84,7 +84,7 @@ def client(dataset: Dataset) -> TestClient:
     def settings_override() -> Settings:
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = settings_override
     return TestClient(app)
 

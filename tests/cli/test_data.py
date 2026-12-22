@@ -32,14 +32,20 @@ from tests.fixtures.job_queue import queued_jobs
 runner = CliRunner()
 
 
+def _init(data_dir: Path) -> Path:
+    """Set up a deployment, on the database that the environment configures. Its library is empty."""
+    result = runner.invoke(app, ["init", str(data_dir)])
+    assert result.exit_code == 0, result.output
+    (data_dir / "library").mkdir(parents=True)
+    return data_dir
+
+
 def _prepare_source(tmp_path: Path, name: str = "voc_like") -> tuple[Path, Path]:
     """Materialize a golden corpus with its dataset.yaml and an empty data dir."""
     source = materialize_corpus(name, tmp_path / "src")
     spec_payload = {"pixano": 2, "format": "pixano_jsonl", **SPECS[name]}
     (source / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False))
-    data_dir = tmp_path / "data"
-    (data_dir / "library").mkdir(parents=True)
-    return data_dir, source
+    return _init(tmp_path / "data"), source
 
 
 class TestImportCommand:
@@ -67,7 +73,7 @@ class TestImportCommand:
 
         # The exported folder re-imports via its own dataset.yaml — no flags needed.
         data_dir_2 = tmp_path / "data2"
-        (data_dir_2 / "library").mkdir(parents=True)
+        _init(data_dir_2)
         reimported = runner.invoke(
             app, ["data", "import", str(data_dir_2), str(destination), "--yes", "--name", "voc_like"]
         )
@@ -464,8 +470,7 @@ def _interrupted_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags:
     source.mkdir()
     for name in ("a", "b", "c"):
         PIL.Image.new("RGB", (8, 8), "red").save(source / f"{name}.png")
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    data_dir = _init(tmp_path / "data")
     monkeypatch.chdir(tmp_path)
     original_batches = PixanoJsonlImporter.iter_batches
 
@@ -485,6 +490,75 @@ def _interrupted_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags:
         imported = runner.invoke(app, ["data", "import", str(data_dir), "source", "--name", "ds", "--yes", *flags])
     assert imported.exit_code == 1, imported.output
     return data_dir, source, JobStore.for_data_dir(data_dir)
+
+
+class TestTheDeploymentOfAnImport:
+    """An import writes into a deployment that `pixano init` set up, and into its library (ARCH-63, IO-82)."""
+
+    @staticmethod
+    def _import(data_dir: Path, source: Path, *flags: str):
+        return runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes", *flags])
+
+    @pytest.mark.parametrize("flags", [(), ("--no-embeddings", "--no-statistics")])
+    def test_the_first_import_makes_the_library(self, tmp_path: Path, flags: tuple[str, ...]):
+        data_dir, source = _prepare_source(tmp_path)
+        (data_dir / "library").rmdir()
+
+        result = self._import(data_dir, source, *flags)
+
+        assert result.exit_code == 0, result.output
+        assert (data_dir / "library" / "voc_like").is_dir()
+
+    @pytest.mark.parametrize("flags", [(), ("--no-embeddings", "--no-statistics")])
+    def test_a_library_that_was_lost_is_not_made_again(self, tmp_path: Path, flags: tuple[str, ...]):
+        data_dir, source = _prepare_source(tmp_path)
+        assert self._import(data_dir, source).exit_code == 0
+        lost = (data_dir / "library").rename(tmp_path / "lost")
+
+        result = self._import(data_dir, source, "--name", "again", *flags)
+
+        assert result.exit_code == 1
+        assert "lost or not mounted" in result.output
+        assert not (data_dir / "library").exists()
+        lost.rename(data_dir / "library")
+        assert self._import(data_dir, source, "--name", "again", *flags).exit_code == 0
+
+    def test_a_deployment_that_is_not_set_up_gets_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+        _, source = _prepare_source(tmp_path)
+        other = tmp_path / "other"
+
+        result = self._import(other, source)
+
+        assert result.exit_code == 1
+        assert f"pixano init {other}" in result.output
+        assert not (other / "library").exists()
+        assert self._import(other, source, "--dry-run").exit_code == 0
+
+    def test_the_first_import_makes_the_data_directory_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, postgresql_url: str
+    ):
+        """On PostgreSQL, `pixano init` writes nothing there."""
+        monkeypatch.setenv("PIXANO_DATABASE_URL", postgresql_url)
+        _, source = _prepare_source(tmp_path / "elsewhere")
+        data_dir = tmp_path / "data"
+        assert not data_dir.exists()
+
+        result = self._import(data_dir, source)
+
+        assert result.exit_code == 0, result.output
+        assert (data_dir / "library" / "voc_like").is_dir()
+
+    def test_a_resume_asks_the_same(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        data_dir, _, store = _interrupted_import(tmp_path, monkeypatch)
+        (data_dir / "library").rename(tmp_path / "lost")
+        job = store.list_jobs()[0]
+
+        result = runner.invoke(app, ["data", "jobs", str(data_dir), "resume", job.id])
+
+        assert result.exit_code == 1 and "lost or not mounted" in result.output
+        assert not (data_dir / "library").exists()
+        assert store.get_job(job.id).status == "error"
 
 
 class TestJobsCliRecovery:

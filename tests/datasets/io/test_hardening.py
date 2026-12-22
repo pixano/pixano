@@ -215,6 +215,12 @@ class TestBootGc:
         store.update_job(job.id, status=status)
         staged = state_dir(tmp_path) / "staging" / f"ds-{job.id}"
         staged.mkdir(parents=True)
+
+        # Without the library, this may be all that is left of a dataset.
+        boot_recover(tmp_path)
+        assert staged.exists()
+
+        (tmp_path / "library").mkdir()
         boot_recover(tmp_path)
         assert not staged.exists()
 

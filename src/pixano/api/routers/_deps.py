@@ -8,10 +8,11 @@
 
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
+from pixano.datasets.utils.errors import require_library
 
 
 # Dataset cache (reuses the same pattern as v1 utils.py)
@@ -61,6 +62,21 @@ def get_dataset_dep(
         )
     _dataset_cache[cache_key] = dataset
     return dataset
+
+
+def library_dep(settings: Annotated[Settings, Depends(get_settings)]) -> None:
+    """FastAPI dependency of a route that writes into the library: refuse while its folder is missing.
+
+    Answered 503. Without it, the library would hold no dataset, and the answer would be a 404 that
+    hides that its storage was lost.
+    """
+    require_library(settings.library_dir)
+
+
+def library_to_write_dep(request: Request, settings: Annotated[Settings, Depends(get_settings)]) -> None:
+    """`library_dep`, for a whole router: its routes that only read pass."""
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        library_dep(settings)
 
 
 # The largest offset the query engines take, 64-bit: past it, a query fails rather than skip.

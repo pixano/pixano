@@ -14,7 +14,7 @@ from uuid import uuid4
 from filelock import FileLock, Timeout
 from s3path import S3Path
 
-from .utils.errors import DatasetBusyError
+from .utils.errors import DatasetBusyError, require_library
 
 
 @contextmanager
@@ -24,6 +24,11 @@ def dataset_mutation_lock(path: Path, *, timeout: float = 0):
     The lock lives outside the dataset so replacing the directory cannot replace
     its lock inode. Staging locks live outside staging for the same reason.
     Storage upgrades may wait briefly for another opener via ``timeout``.
+
+    Raises:
+        DatasetBusyError: Another writer holds the lock.
+        LibraryMissingError: The folder that holds the dataset is gone. A lock never makes it again:
+            what is then written would hide that its storage was lost.
     """
     # Add/rollback jobs are local-only. Preserve existing remote Dataset access
     # without coercing an S3 bucket key into a local filesystem path. This lock
@@ -35,7 +40,9 @@ def dataset_mutation_lock(path: Path, *, timeout: float = 0):
     lock_path = path.parent / f".{path.name}.pixano-write.lock"
     if path.parent.name == "staging" and path.parent.parent.name == ".pixano":
         lock_path = path.parent.parent / "locks" / f"{path.name}.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        require_library(path.parent)
     lock = FileLock(str(lock_path), timeout=0, thread_local=True, is_singleton=True)
     try:
         lock.acquire(timeout=timeout)

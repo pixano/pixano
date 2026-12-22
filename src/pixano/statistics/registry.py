@@ -31,6 +31,8 @@ import pyarrow as pa
 from pydantic import ValidationError
 from s3path import S3Path
 
+from pixano.datasets.utils.errors import require_library
+
 from .definitions import MAX_COLUMN_NAME_LENGTH, StatisticChoices, StatisticDefinition, StatisticLevel
 
 
@@ -71,6 +73,7 @@ class StatisticRegistry:
             library_dir: The library's folder, local or on S3. On S3, LanceDB reaches the registry by
                 its URI, with the credentials of the environment.
         """
+        self._library_dir = library_dir
         self._store_dir = library_dir / LIBRARY_STORE_DIR
         self._db: lancedb.DBConnection | None = None
         # One request at a time adds a statistic: two adding the same one at once would both find
@@ -142,7 +145,11 @@ class StatisticRegistry:
 
         Returns:
             The library's statistic, and whether it was added now.
+
+        Raises:
+            LibraryMissingError: The library's folder is missing. LanceDB would make it again.
         """
+        require_library(self._library_dir)
         with self._adding:
             rows = self._rows()
             stored = self._read(rows)

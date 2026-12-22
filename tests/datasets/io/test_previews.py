@@ -10,9 +10,9 @@ from pathlib import Path
 import PIL.Image
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from tests.datasets.io.formats.test_jsonl_importer import _case
+from tests.fixtures.deployment import deploy
 
 
 def _import_corpus(name: str, tmp_path: Path):
@@ -69,7 +69,7 @@ class TestPreviewStamping:
 class TestPreviewApi:
     def _client(self, data_dir: Path) -> TestClient:
         settings = Settings(library_dir=str(data_dir / "library"))
-        app = create_app(settings)
+        app = deploy(settings)
         app.dependency_overrides[get_settings] = lambda: settings
         return TestClient(app)
 

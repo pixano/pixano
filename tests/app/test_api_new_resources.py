@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.schemas import Classification, Entity, Image, Record, Relation
+from tests.fixtures.deployment import deploy
 
 
 DATASET_ID = "classified_ds"
@@ -45,7 +45,7 @@ def client_with_classification_dataset() -> TestClient:
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app)
 

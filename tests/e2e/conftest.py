@@ -14,10 +14,10 @@ import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.inference.providers import PixanoInferenceProvider
 from pixano.inference.types import InferenceTask
+from tests.fixtures.deployment import deploy
 
 
 ASSETS_DIR = Path(__file__).parent.parent / "assets"
@@ -140,7 +140,7 @@ def e2e_app_client(inference_url: str) -> TestClient:
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
 
     return TestClient(app)

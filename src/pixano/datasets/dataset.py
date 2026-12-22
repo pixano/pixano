@@ -762,6 +762,8 @@ class Dataset:
             FileExistsError: If ``path`` already exists.
             ValueError: If ``info.tables`` is empty or invalid.
         """
+        if not isinstance(path, S3Path):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         with dataset_mutation_lock(path):
             return cls._create_locked(path, info)
 

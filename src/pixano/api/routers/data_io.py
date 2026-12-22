@@ -46,6 +46,7 @@ from pixano.api.jobs.follow_ups import (
     plan_has_still_images,
     submit_follow_ups,
 )
+from pixano.api.routers._deps import library_dep
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.io import FORMATS, ExportSpec, ImportSpec, PixanoDataError, analyze
 from pixano.datasets.io.errors import JobStateError, SpecValidationError
@@ -98,7 +99,7 @@ def _runner(settings: Settings) -> tuple[JobStore, JobRunner]:
     with _runners_lock:
         if key not in _runners:
             store = JobStore.for_data_dir(data_dir)
-            starter = partial(submit_follow_ups, settings.database_url, settings.library_dir)
+            starter = partial(submit_follow_ups, settings.queue_url, settings.library_dir)
             _runners[key] = (store, JobRunner(store, data_dir, follow_up_starter=starter))
         return _runners[key]
 
@@ -219,8 +220,8 @@ class ImportEmbeddingsOffer(BaseModel):
     """Whether an import can queue the embeddings job of what it imports, as the import form asks.
 
     Attributes:
-        queue_configured: A job queue is configured (PIXANO_DATABASE_URL). Without one, the import
-            form does not offer the embeddings at all.
+        queue_configured: A job queue is configured: the production database is a PostgreSQL one
+            (PIXANO_DATABASE_URL). Without one, the import form does not offer the embeddings at all.
         available: The job can run now: a job queue reachable, a worker that declared the job, and
             a model to name.
         reason: Why it cannot, when it cannot.
@@ -241,8 +242,8 @@ class ImportStatisticsOffer(BaseModel):
     """Whether an import can queue the statistics job of its default statistics, as the import form asks.
 
     Attributes:
-        queue_configured: A job queue is configured (PIXANO_DATABASE_URL). Without one, the import
-            form does not offer the statistics at all.
+        queue_configured: A job queue is configured: the production database is a PostgreSQL one
+            (PIXANO_DATABASE_URL). Without one, the import form does not offer the statistics at all.
         available: The job can run now: a job queue reachable, and a worker that declared the job.
         reason: Why it cannot, when it cannot.
         enabled_by_default: The server's default for an import (PIXANO_STATISTICS_AFTER_IMPORT).
@@ -390,7 +391,7 @@ async def import_embeddings_offer(settings: Annotated[Settings, Depends(get_sett
     The queue and the inference are asked at once: the import form waits for the slower of the two.
     """
     served, reason = await asyncio.gather(
-        _served_embedding_models(settings), run_in_threadpool(embeddings_unavailable, settings.database_url)
+        _served_embedding_models(settings), run_in_threadpool(embeddings_unavailable, settings.queue_url)
     )
     # The deployment's model first: it may be served by the worker's inference only.
     default_model = settings.embeddings_model or next(iter(served), None)
@@ -398,7 +399,7 @@ async def import_embeddings_offer(settings: Annotated[Settings, Depends(get_sett
     if reason is None and default_model is None:
         reason = NO_MODEL_SERVED
     return ImportEmbeddingsOffer(
-        queue_configured=bool(settings.database_url),
+        queue_configured=bool(settings.queue_url),
         available=reason is None,
         reason=reason,
         enabled_by_default=settings.embeddings_after_import,
@@ -410,16 +411,16 @@ async def import_embeddings_offer(settings: Annotated[Settings, Depends(get_sett
 @router.get("/imports/statistics", operation_id="get_import_statistics_offer")
 async def import_statistics_offer(settings: Annotated[Settings, Depends(get_settings)]) -> ImportStatisticsOffer:
     """Whether an import can queue the statistics job of its default statistics."""
-    reason = await run_in_threadpool(QueueProbe(settings.database_url).unavailable, STATISTICS_KIND)
+    reason = await run_in_threadpool(QueueProbe(settings.queue_url).unavailable, STATISTICS_KIND)
     return ImportStatisticsOffer(
-        queue_configured=bool(settings.database_url),
+        queue_configured=bool(settings.queue_url),
         available=reason is None,
         reason=reason,
         enabled_by_default=settings.statistics_after_import,
     )
 
 
-@router.post("/imports", status_code=202, operation_id="start_import_job")
+@router.post("/imports", status_code=202, operation_id="start_import_job", dependencies=[Depends(library_dep)])
 async def start_import(request: ImportRequestIO, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
     """Queue an import job (202): from a saved plan_id, or a spec+source pair.
 
@@ -466,7 +467,7 @@ async def _import_follow_ups(request: ImportRequestIO, settings: Settings, has_i
     """What the import queues once done: the embeddings job and the default statistics' job, each as asked
     or by the server's default. The queue is asked at most once whether their jobs can run.
     """
-    probe = QueueProbe(settings.database_url)
+    probe = QueueProbe(settings.queue_url)
     return [
         *await _embeddings_follow_ups(request, settings, has_images, probe),
         *await _statistics_follow_ups(request, settings, probe),
@@ -563,7 +564,9 @@ def cancel_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]
         raise HTTPException(status_code=409, detail=str(error)) from None
 
 
-@router.post("/jobs/{job_id}/resume", status_code=202, operation_id="resume_io_job")
+@router.post(
+    "/jobs/{job_id}/resume", status_code=202, operation_id="resume_io_job", dependencies=[Depends(library_dep)]
+)
 def resume_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
     """Resume an interrupted/errored import from its last committed checkpoint."""
     _, runner = _runner(settings)
@@ -573,7 +576,7 @@ def resume_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]
         raise HTTPException(status_code=409, detail=str(error)) from None
 
 
-@router.delete("/jobs/{job_id}", operation_id="rollback_io_job")
+@router.delete("/jobs/{job_id}", operation_id="rollback_io_job", dependencies=[Depends(library_dep)])
 def rollback_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
     """Roll back a completed add import only when the dataset has no later mutations."""
     store, runner = _runner(settings)
@@ -672,7 +675,13 @@ def _prepare_legacy_source(source_dir: Path, import_type: str, staging: Path) ->
     return staging, {"workspace": "video"}
 
 
-@legacy_router.post("/import", response_model=ImportJobResponse, operation_id="start_dataset_import", deprecated=True)
+@legacy_router.post(
+    "/import",
+    response_model=ImportJobResponse,
+    operation_id="start_dataset_import",
+    deprecated=True,
+    dependencies=[Depends(library_dep)],
+)
 def legacy_start_import(
     request: ImportRequest, settings: Annotated[Settings, Depends(get_settings)]
 ) -> ImportJobResponse:

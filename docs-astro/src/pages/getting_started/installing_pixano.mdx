@@ -74,7 +74,7 @@ pixano --help
 The list of commands that follows includes `init` and `server`, the two you need next.
 
 At this point you can start the Pixano server, by first initializing its data directory — the
-folder where Pixano keeps your datasets:
+folder where Pixano keeps your datasets, and its database:
 
 ```bash
 pixano init ./my_data
@@ -92,7 +92,11 @@ dataset.
 
 The server runs until you press `Ctrl-C` in the terminal. To start it again later, open a
 terminal in the same folder, activate the virtual environment and run
-`pixano server run ./my_data` — `pixano init` is only needed once.
+`pixano server run ./my_data`.
+
+After each upgrade of Pixano, run `pixano init ./my_data` again before you start the server: it
+brings the database to the new version, and keeps what it holds. The server refuses to start until
+then, and says so.
 
 ## Run with Docker
 
@@ -105,13 +109,15 @@ docker pull pixano/pixano:stable
 
 ```bash
 mkdir -p my_data
+docker run --rm -e DATA_DIR=/library -v "$(pwd)/my_data:/library" pixano/pixano:stable pixano init /library
 docker run -d --name pixano -e DATA_DIR=/library -p 7492:7492 -v "$(pwd)/my_data:/library" pixano/pixano:stable
 ```
 
 `my_data` is the folder where Pixano keeps your datasets, created here in the current folder.
 The container does not run as root: on Linux it writes there as user 1000, so if your own user
-has another number (`id -u`), add `--user "$(id -u):$(id -g)"` to `docker run`. Open
-**http://localhost:7492** in your browser: the Library.
+has another number (`id -u`), add `--user "$(id -u):$(id -g)"` to both `docker run` commands. The
+first one creates Pixano's database in that folder and ends: run it again after each upgrade of the
+image, before you start the new one. Open **http://localhost:7492** in your browser: the Library.
 
 Stop the container with `docker stop pixano` and start it again with `docker start pixano`.
 

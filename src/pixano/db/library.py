@@ -1,0 +1,64 @@
+# =====================================
+# Copyright: CEA-LIST/DIASI/SIALV/LVA
+# Author : pixano@cea.fr
+# License: CECILL-C
+# =====================================
+
+"""The default library of a deployment, made once (ARCH-63)."""
+
+import logging
+from pathlib import Path
+
+from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
+
+from pixano.datasets.utils.errors import require_library
+
+from .engine import Database
+from .tables import DefaultLibrary
+
+
+logger = logging.getLogger(__name__)
+
+
+def set_up_default_library(database: Database, library_dir: Path) -> None:
+    """Create the folder of the default library and record it, unless the database has the record.
+
+    With the record, nothing is created: a folder that is then missing is storage that was lost, and
+    a new one in its place would hide the loss.
+
+    Args:
+        database: The production database, at the current schema.
+        library_dir: `<data_dir>/library`.
+
+    Raises:
+        DatabaseUnreachableError: The database does not answer.
+        OSError: The folder cannot be created.
+    """
+    with database.read() as connection:
+        if connection.scalar(select(DefaultLibrary.id)) is not None:
+            return
+    # The folder first: a crash before the record leaves a folder that the next start records.
+    library_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with database.write() as connection:
+            connection.execute(insert(DefaultLibrary).values(id=1))
+    except IntegrityError:
+        return  # another process recorded it first
+    logger.info("the default library is set up: %s", library_dir)
+
+
+def open_default_library(database: Database, library_dir: Path) -> None:
+    """Have the default library ready to be written into: set up the first time, there afterwards.
+
+    Args:
+        database: The production database, at the current schema.
+        library_dir: `<data_dir>/library`.
+
+    Raises:
+        LibraryMissingError: The library was set up, and its folder is gone.
+        DatabaseUnreachableError: The database does not answer.
+        OSError: The folder cannot be created.
+    """
+    set_up_default_library(database, library_dir)
+    require_library(library_dir)

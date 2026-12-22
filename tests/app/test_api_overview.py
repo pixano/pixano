@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.routers import overview as overview_router
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset, DatasetInfo
@@ -21,6 +20,7 @@ from pixano.datasets.statistic_choices import default_statistics
 from pixano.schemas import Record
 from pixano.statistics.definitions import define_statistic
 from pixano.statistics.registry import StatisticRegistry
+from tests.fixtures.deployment import deploy
 from tests.fixtures.overview import OVERVIEW_DATASET_ID, ClassedEntity, build_overview_dataset
 
 
@@ -38,7 +38,7 @@ def _client(tmp_path: Path, raise_server_exceptions: bool = True) -> TestClient:
     def settings_override() -> Settings:
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = settings_override
     return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 

@@ -1,0 +1,324 @@
+# =====================================
+# Copyright: CEA-LIST/DIASI/SIALV/LVA
+# Author : pixano@cea.fr
+# License: CECILL-C
+# =====================================
+
+"""What `pixano init` does to a production database, on each engine, and what a server asks of it."""
+
+import shutil
+import sqlite3
+import textwrap
+import threading
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import psycopg
+import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from psycopg import sql
+from sqlalchemy import inspect, text
+
+from pixano.db import (
+    Database,
+    DatabaseNotReadyError,
+    DatabaseUnreachableError,
+    MigrationInterruptedError,
+    check_schema,
+    expected_version,
+    schema,
+    set_up_database,
+)
+from pixano.db.tables import Base
+
+
+UNREACHABLE_DATABASE_URL = "postgresql://pixano@127.0.0.1:1/pixano"
+
+HEADER = 'import sqlalchemy as sa\nfrom alembic import op\n\n\nrevision = "{version}"\ndown_revision = {after}\n\n\n'
+
+CREATE_ITEMS = """
+def upgrade():
+    op.create_table(
+        "items",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("name", sa.String(20)),
+        sa.Column("parent", sa.Integer(), sa.ForeignKey("items.id", name="fk_parent", ondelete="CASCADE")),
+    )
+    op.execute("INSERT INTO items (id, name, parent) VALUES (1, 'one', NULL), (2, 'two', 1)")
+"""
+
+# On SQLite, Alembic copies the table to change a column, then drops the old one.
+ALTER_ITEMS = """
+def upgrade():
+    with op.batch_alter_table("items") as items:
+        items.alter_column("name", existing_type=sa.String(20), nullable=False)
+        items.add_column(sa.Column("size", sa.Integer(), server_default="0", nullable=False))
+"""
+
+CREATE_LAST = """
+def upgrade():
+    op.create_table("last", sa.Column("id", sa.Integer(), primary_key=True))
+"""
+
+# Two statements of DDL, then an error: neither may stay.
+FAIL_HALFWAY = """
+def upgrade():
+    op.create_table("half", sa.Column("id", sa.Integer(), primary_key=True))
+    with op.batch_alter_table("items") as items:
+        items.drop_column("name")
+    raise RuntimeError("cut off")
+"""
+
+
+@pytest.fixture
+def migrations(tmp_path: Path) -> Callable[..., Path]:
+    """Write a folder of migrations: `migrations(CREATE_ITEMS, ALTER_ITEMS)` holds versions 0001 and 0002."""
+
+    def write(*bodies: str) -> Path:
+        folder = tmp_path / f"migrations_{len(list(tmp_path.iterdir()))}"
+        (folder / "versions").mkdir(parents=True)
+        shutil.copy(schema.MIGRATIONS / "env.py", folder / "env.py")
+        for number, body in enumerate(bodies, start=1):
+            after = f'"{number - 1:04}"' if number > 1 else "None"
+            content = HEADER.format(version=f"{number:04}", after=after) + textwrap.dedent(body).strip() + "\n"
+            (folder / "versions" / f"{number:04}.py").write_text(content)
+        return folder
+
+    return write
+
+
+@pytest.fixture
+def database(database_url: str) -> Iterator[Database]:
+    """The database, as `pixano init` opens it."""
+    opened = Database(database_url, create=True)
+    yield opened
+    opened.close()
+
+
+def _tables(database: Database) -> set[str]:
+    with database.read() as connection:
+        return set(inspect(connection).get_table_names())
+
+
+def _version(database: Database) -> str | None:
+    with database.read() as connection:
+        return MigrationContext.configure(connection).get_current_revision()
+
+
+class TestTheMigrations:
+    def test_they_make_the_tables_that_the_code_declares(self, database: Database) -> None:
+        """Nothing else holds the two together: no code creates a table from its class."""
+        set_up_database(database)
+
+        with database.read() as connection:
+            context = MigrationContext.configure(connection, opts={"compare_type": True})
+            assert compare_metadata(context, Base.metadata) == []
+
+    def test_they_are_one_line_of_versions(self) -> None:
+        """Alembic allows branches; `pixano init` applies one version after the other."""
+        scripts = ScriptDirectory(str(schema.MIGRATIONS))
+
+        assert scripts.get_heads() == [expected_version()]
+        assert all(not script.is_merge_point and not script.is_branch_point for script in scripts.walk_revisions())
+
+
+class TestSetUp:
+    def test_a_new_database_gets_the_current_schema(self, database: Database) -> None:
+        assert set_up_database(database)[-1] == expected_version()
+
+        check_schema(database)
+
+    def test_run_again_it_changes_nothing(self, database: Database) -> None:
+        set_up_database(database)
+        path = database.sqlite_path
+        before = path.read_bytes() if path else None
+
+        assert set_up_database(database) == []
+
+        assert before is None or path.read_bytes() == before
+
+    def test_it_applies_only_what_the_database_lacks(self, database: Database, migrations) -> None:
+        set_up_database(database, migrations=migrations(CREATE_ITEMS))
+
+        applied = set_up_database(database, migrations=migrations(CREATE_ITEMS, ALTER_ITEMS, CREATE_LAST))
+
+        assert applied == ["0002", "0003"]
+        assert _version(database) == "0003"
+
+    def test_a_table_that_is_altered_keeps_its_rows(self, database: Database, migrations) -> None:
+        """The rows that refer to others too: the copy that SQLite needs drops the table they refer to."""
+        set_up_database(database, migrations=migrations(CREATE_ITEMS, ALTER_ITEMS))
+
+        with database.read() as connection:
+            rows = connection.execute(text("SELECT id, name, parent, size FROM items ORDER BY id")).all()
+        assert [tuple(row) for row in rows] == [(1, "one", None, 0), (2, "two", 1, 0)]
+
+    def test_two_runs_at_once_apply_each_migration_once(self, database_url: str, migrations) -> None:
+        folder = migrations(CREATE_ITEMS, ALTER_ITEMS, CREATE_LAST)
+        start = threading.Barrier(4)
+
+        def run() -> list[str]:
+            opened = Database(database_url, create=True)
+            try:
+                start.wait(timeout=30)
+                return set_up_database(opened, migrations=folder)
+            finally:
+                opened.close()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            runs = [future.result(timeout=60) for future in [pool.submit(run) for _ in range(4)]]
+
+        assert sorted(version for applied in runs for version in applied) == ["0001", "0002", "0003"]
+
+
+class TestARunThatIsCutOff:
+    def test_a_migration_that_stops_leaves_nothing_of_it(self, database: Database, migrations) -> None:
+        """The driver of SQLite would commit each CREATE and each ALTER alone, if it were let to."""
+        with pytest.raises(MigrationInterruptedError, match="run `pixano init` again") as stopped:
+            set_up_database(database, migrations=migrations(CREATE_ITEMS, FAIL_HALFWAY))
+
+        assert "0002" in str(stopped.value) and "cut off" in str(stopped.value)
+        assert _version(database) == "0001"
+        assert "half" not in _tables(database)
+        with database.read() as connection:
+            assert connection.scalar(text("SELECT count(name) FROM items")) == 2
+
+        assert set_up_database(database, migrations=migrations(CREATE_ITEMS, ALTER_ITEMS)) == ["0002"]
+
+    @pytest.mark.parametrize("committed", [False, True], ids=["before the commit", "after the commit"])
+    def test_a_connection_lost_during_a_commit_is_run_again(
+        self, database: Database, migrations, monkeypatch: pytest.MonkeyPatch, committed: bool
+    ) -> None:
+        """The command cannot know whether the commit took place. The next run reads it in the database."""
+        folder = migrations(CREATE_ITEMS, CREATE_LAST)
+        dialect = database.engine.dialect
+        commit = dialect.do_commit
+        commits = []
+
+        def lose_the_second(connection) -> None:
+            commits.append(connection)
+            if len(commits) != 2:
+                return commit(connection)
+            if committed:
+                commit(connection)
+            lost = sqlite3.OperationalError if database.is_sqlite else psycopg.OperationalError
+            raise lost("the connection was lost")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dialect, "do_commit", lose_the_second)
+            with pytest.raises(MigrationInterruptedError, match="may not be finished"):
+                set_up_database(database, migrations=folder)
+        database.close()
+
+        assert set_up_database(database, migrations=folder) == ([] if committed else ["0002"])
+        assert _version(database) == "0002"
+        assert {"items", "last"} <= _tables(database)
+
+
+class TestADatabaseThatDoesNotAnswer:
+    def test_it_fails_after_a_bounded_time(self) -> None:
+        told: list[str] = []
+
+        with pytest.raises(DatabaseUnreachableError, match="Nothing was changed"):
+            set_up_database(Database(UNREACHABLE_DATABASE_URL), wait_s=0.2, on_wait=told.append)
+
+        assert len(told) == 1
+
+    def test_it_waits_for_a_database_that_has_just_started(
+        self, database: Database, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(schema, "RETRY_S", 0.01)
+        write = database.write
+        refused: list[bool] = []
+
+        def refuse_twice():
+            if len(refused) < 2:
+                refused.append(True)
+                raise DatabaseUnreachableError("the database system is starting up")
+            return write()
+
+        monkeypatch.setattr(database, "write", refuse_twice)
+
+        assert set_up_database(database)[-1] == expected_version()
+        assert len(refused) == 2
+
+
+class TestAVersionThatThisReleaseDoesNotKnow:
+    def test_nothing_is_changed_and_nothing_is_to_drop(self, database: Database, migrations) -> None:
+        newer = migrations(CREATE_ITEMS, ALTER_ITEMS, CREATE_LAST)
+        set_up_database(database, migrations=newer)
+        older = migrations(CREATE_ITEMS, ALTER_ITEMS)
+
+        with pytest.raises(DatabaseNotReadyError) as refused:
+            set_up_database(database, migrations=older)
+
+        message = str(refused.value)
+        assert "0003" in message and "0002" in message and "newer release" in message
+        assert "drop" not in message.lower()
+        assert _version(database) == "0003"
+        with pytest.raises(DatabaseNotReadyError, match="newer release"):
+            check_schema(database, migrations=older)
+
+
+class TestCheck:
+    def test_a_database_that_is_not_set_up(self, database_url: str, tmp_path: Path) -> None:
+        opened = Database(database_url)
+
+        with pytest.raises(DatabaseNotReadyError, match="not set up") as refused:
+            check_schema(opened, "./data")
+
+        assert "`pixano init ./data`" in str(refused.value) and expected_version() in str(refused.value)
+        assert not (tmp_path / "data").exists()
+
+    def test_an_empty_sqlite_file(self, tmp_path: Path) -> None:
+        """What `sqlite3.connect` leaves when it is given a path by mistake."""
+        file = tmp_path / "empty.sqlite"
+        file.touch()
+
+        with pytest.raises(DatabaseNotReadyError, match="not set up"):
+            check_schema(Database(f"sqlite:///{file}"))
+
+        assert file.stat().st_size == 0
+
+    def test_a_database_that_is_behind(self, database: Database, migrations) -> None:
+        set_up_database(database, migrations=migrations(CREATE_ITEMS))
+
+        with pytest.raises(DatabaseNotReadyError, match="behind") as refused:
+            check_schema(database, "./data", migrations=migrations(CREATE_ITEMS, ALTER_ITEMS))
+
+        assert all(part in str(refused.value) for part in ("`pixano init ./data`", "0001", "0002"))
+
+    def test_a_file_that_is_no_database(self, tmp_path: Path) -> None:
+        file = tmp_path / "notes.txt"
+        file.write_text("not a database, for longer than the header of one. " * 100)
+
+        with pytest.raises(DatabaseNotReadyError, match="cannot be used"):
+            check_schema(Database(f"sqlite:///{file}"))
+
+    def test_a_postgresql_role_that_can_create_nothing_is_enough(self, postgresql_url: str) -> None:
+        """What the server runs with (ARCH-7): it reads the version, and writes rows."""
+        owner = Database(postgresql_url, create=True)
+        set_up_database(owner)
+        owner.close()
+        role = f"server_{postgresql_url.rpartition('pixano_db_')[2][:12].strip()}"
+        with psycopg.connect(postgresql_url, autocommit=True) as admin:
+            admin.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM PUBLIC"))
+            admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
+            admin.execute(
+                sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}").format(
+                    sql.Identifier(role)
+                )
+            )
+        server = Database(psycopg.conninfo.make_conninfo(postgresql_url, options=f"-crole={role}"))
+        try:
+            check_schema(server)
+            with pytest.raises(DatabaseNotReadyError, match="permission denied"), server.write() as connection:
+                connection.execute(text("CREATE TABLE refused (id int)"))
+        finally:
+            server.close()
+            with psycopg.connect(postgresql_url, autocommit=True) as admin:
+                admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+                admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))

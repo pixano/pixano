@@ -27,11 +27,12 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.routers import health
 from pixano.api.settings import Settings, get_settings
+from pixano.db import Database, set_up_database
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.types import InferenceTask, ModelInfo, ServerInfo
+from tests.fixtures.deployment import deploy
 
 
 # Never PIXANO_DATABASE_URL: a developer running the stack has that one exported.
@@ -51,18 +52,20 @@ SHORT_CHECK_TIMEOUT_S = 0.2
 
 
 def _client(tmp_path: Path, *, library: bool = True, **deployment: object) -> TestClient:
-    """A client of an app whose library is a local directory, there unless `library` says not.
+    """A client of an app whose library is a local directory, lost unless `library` says not.
 
     `deployment` holds what the deployment configures beside the storage: PIXANO_DATABASE_URL, the
     inference providers.
     """
-    if library:
-        (tmp_path / "library").mkdir()
-    return _client_of(Settings(data_dir=tmp_path, **deployment))
+    (tmp_path / "library").mkdir()
+    client = _client_of(Settings(data_dir=tmp_path, **deployment))
+    if not library:
+        (tmp_path / "library").rmdir()
+    return client
 
 
 def _client_of(settings: Settings) -> TestClient:
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app)
 
@@ -115,7 +118,7 @@ class TestLiveness:
 
 
 class TestReadinessOfTheStorage:
-    def test_ready_with_the_storage_alone(self, tmp_path: Path) -> None:
+    def test_ready_with_the_storage_and_the_database(self, tmp_path: Path) -> None:
         """What is not configured is said so, and fails nothing."""
         response = _client(tmp_path).get("/health/ready")
 
@@ -124,7 +127,7 @@ class TestReadinessOfTheStorage:
             "status": "ok",
             "missing": [],
             "degraded": [],
-            "checks": {"storage": OK, "postgresql": NOT_CONFIGURED, "inference": NOT_CONFIGURED},
+            "checks": {"storage": OK, "database": OK, "inference": NOT_CONFIGURED},
         }
 
     def test_not_ready_without_the_library_directory(self, tmp_path: Path) -> None:
@@ -235,7 +238,7 @@ def live_database_url() -> str:
 
 
 class TestReadinessOfPostgreSQL:
-    def test_not_ready_names_postgresql_when_it_is_unreachable(
+    def test_not_ready_names_the_database_when_it_is_unreachable(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The app is alive and not ready. Why goes to the log: the error names the database's host."""
@@ -247,11 +250,11 @@ class TestReadinessOfPostgreSQL:
         assert response.status_code == 503
         assert response.json() == {
             "status": "unavailable",
-            "missing": ["postgresql"],
+            "missing": ["database"],
             "degraded": [],
             "checks": {
                 "storage": OK,
-                "postgresql": {"status": "unavailable", "detail": health.POSTGRESQL_UNREACHABLE},
+                "database": {"status": "unavailable", "detail": health.DATABASE_UNREACHABLE},
                 "inference": NOT_CONFIGURED,
             },
         }
@@ -267,7 +270,10 @@ class TestReadinessOfPostgreSQL:
         psycopg waits no less than 2 s for a connection: the answer comes well before that.
         """
         monkeypatch.setattr(health, "CHECK_TIMEOUT_S", SHORT_CHECK_TIMEOUT_S)
-        client = _client(tmp_path, PIXANO_DATABASE_URL=silent_database_url)
+        client = _client(tmp_path)
+        client.app.dependency_overrides[get_settings] = lambda: Settings(
+            data_dir=tmp_path, PIXANO_DATABASE_URL=silent_database_url
+        )
 
         started = time.monotonic()
         response = client.get("/health/ready")
@@ -275,8 +281,8 @@ class TestReadinessOfPostgreSQL:
 
         assert response.status_code == 503
         body = response.json()
-        assert body["missing"] == ["postgresql"]
-        assert body["checks"]["postgresql"]["detail"] == f"no answer within {SHORT_CHECK_TIMEOUT_S:g} s"
+        assert body["missing"] == ["database"]
+        assert body["checks"]["database"]["detail"] == f"no answer within {SHORT_CHECK_TIMEOUT_S:g} s"
         assert elapsed < 1.5
 
     def test_ready_again_once_postgresql_is_back_without_a_restart(
@@ -301,39 +307,60 @@ class TestReadinessOfPostgreSQL:
                 raise psycopg.OperationalError("connection refused")
             return _Connection()
 
-        monkeypatch.setattr(health.psycopg, "connect", connect)
+        client = _client(tmp_path)
         url = f"{UNREACHABLE_DATABASE_URL}?connect_timeout=60"
-        client = _client(tmp_path, PIXANO_DATABASE_URL=url)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=url)
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        monkeypatch.setattr(psycopg, "connect", connect)
 
-        assert client.get("/health/ready").json()["missing"] == ["postgresql"]
+        assert client.get("/health/ready").json()["missing"] == ["database"]
         down = False
         response = client.get("/health/ready")
 
         assert response.status_code == 200
-        assert response.json()["checks"]["postgresql"] == OK
+        assert response.json()["checks"]["database"] == OK
         assert asked == [{"url": url, "connect_timeout": health.CLIENT_TIMEOUT_S}] * 2
 
     def test_ready_with_a_postgresql_that_answers(self, tmp_path: Path, live_database_url: str) -> None:
-        """A connection is all that is asked of it: the tables of the queue are not read."""
-        client = _client(tmp_path, PIXANO_DATABASE_URL=live_database_url)
-
-        response = client.get("/health/ready")
+        """An answer is all that is asked of it: the tables of the queue are not read."""
+        response = _client(tmp_path, PIXANO_DATABASE_URL=live_database_url).get("/health/ready")
 
         assert response.status_code == 200
-        assert response.json()["checks"]["postgresql"] == OK
+        assert response.json()["checks"]["database"] == OK
 
-    def test_ready_again_once_the_database_url_reaches_a_postgresql(
-        self, tmp_path: Path, live_database_url: str
-    ) -> None:
-        """The same app, not restarted, first without its database, then with a real one."""
-        (tmp_path / "library").mkdir()
-        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=UNREACHABLE_DATABASE_URL)
-        client = _client_of(settings)
-        assert client.get("/health/ready").status_code == 503
 
-        settings.database_url = live_database_url
-
+class TestReadinessOfSQLite:
+    def test_a_file_that_is_missing_does_not_answer_and_is_not_made(self, tmp_path: Path) -> None:
+        """SQLite would make an empty file in its place, which would hide that it was lost."""
+        settings = Settings(data_dir=tmp_path)
+        client = _client(tmp_path)
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        file = Database(settings.database_url, create=True)
+        set_up_database(file)
+        file.close()
+        path = file.sqlite_path
         assert client.get("/health/ready").status_code == 200
+
+        kept = path.rename(tmp_path / "elsewhere")
+
+        response = client.get("/health/ready")
+        assert response.status_code == 503
+        assert response.json()["missing"] == ["database"]
+        assert str(tmp_path) not in response.text
+        assert not path.exists()
+
+        kept.rename(path)
+        assert client.get("/health/ready").status_code == 200
+
+    def test_a_file_that_is_no_database_does_not_answer(self, tmp_path: Path) -> None:
+        settings = Settings(data_dir=tmp_path)
+        client = _client(tmp_path)
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        path = Database(settings.database_url).sqlite_path
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"not a database, for longer than the header of one" * 100)
+
+        assert client.get("/health/ready").json()["missing"] == ["database"]
 
 
 class TestReadinessOfTheInference:
@@ -366,7 +393,7 @@ class TestReadinessOfTheInference:
             "degraded": ["inference"],
             "checks": {
                 "storage": OK,
-                "postgresql": NOT_CONFIGURED,
+                "database": OK,
                 "inference": {"status": "unavailable", "detail": health.INFERENCE_UNREACHABLE},
             },
         }
@@ -440,22 +467,18 @@ def test_a_dependency_that_hangs_holds_its_own_threads_and_no_more(
         hanging.append(library_dir)
         back.wait(timeout=30)
 
-    class _Connection:
-        def close(self) -> None:
-            pass
-
+    client = _client(tmp_path)
     monkeypatch.setattr(health, "CHECK_TIMEOUT_S", SHORT_CHECK_TIMEOUT_S)
     monkeypatch.setattr(health, "_STORAGE_THREADS", threads)
     monkeypatch.setattr(health, "_library_directory_exists", hang)
-    monkeypatch.setattr(health.psycopg, "connect", lambda url, **options: _Connection())
-    client = _client(tmp_path, PIXANO_DATABASE_URL=UNREACHABLE_DATABASE_URL)
+    monkeypatch.setattr(health, "ping", lambda url, timeout_s: None)
 
     try:
         for _ in range(4):
             response = client.get("/health/ready")
             assert response.status_code == 503
             assert response.json()["missing"] == ["storage"]
-            assert response.json()["checks"]["postgresql"] == OK
+            assert response.json()["checks"]["database"] == OK
         assert len(hanging) == 2
 
         # The storage is back: the threads it held end, and the next call is answered by one of them.
@@ -484,6 +507,6 @@ def test_every_dependency_that_does_not_answer_is_named(tmp_path: Path) -> None:
     body = response.json()
     assert (body["status"], body["missing"], body["degraded"]) == (
         "unavailable",
-        ["storage", "postgresql"],
+        ["storage", "database"],
         ["inference"],
     )

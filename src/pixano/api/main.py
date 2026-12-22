@@ -4,7 +4,9 @@
 # License: CECILL-C
 # =====================================
 
+import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -20,7 +22,8 @@ from pixano.__version__ import __version__
 from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.api.startup import DatabaseStartup, stop_process
+from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError
 
 
 # Media blobs are already compressed (JPEG/PNG/MP4); running them through gzip
@@ -49,8 +52,8 @@ class SelectiveGZipMiddleware(GZipMiddleware):
         await super().__call__(scope, receive, send)
 
 
-def _lifespan(settings: Settings):
-    """Build the app lifespan: a wider threadpool, and the job event listener."""
+def _lifespan(settings: Settings, startup: DatabaseStartup):
+    """Build the app lifespan: a wider threadpool, the job event listener, and the wait for the database."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -64,37 +67,55 @@ def _lifespan(settings: Settings):
         stream, instead of one per browser tab.
         """
         anyio.to_thread.current_default_thread_limiter().total_tokens = 100
-        broker = EventBroker(settings.database_url)
+        broker = EventBroker(settings.queue_url)
         broker.start()
         app.state.job_events = broker
+        waiting = None if startup.passed else asyncio.create_task(startup.wait(), name="pixano-database-wait")
         try:
             yield
         finally:
+            if waiting is not None:
+                waiting.cancel()
             await broker.stop()
+            startup.database.close()
 
     return lifespan
 
 
-def create_app(settings: Settings = Settings()) -> FastAPI:
+def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_process) -> FastAPI:
     """Create and configure the Pixano app.
 
     Args:
         settings: App settings.
+        stop: Stops the server, when a production database that answered late is refused.
 
     Returns:
         The Pixano app.
+
+    Raises:
+        DatabaseNotReadyError: `pixano init` has not set up the production database, or has not
+            brought it to the version of this release.
     """
+    # Before anything is written: a server that is refused changes nothing.
+    startup = DatabaseStartup(settings, stop)
+    startup.check()
+
     # Create app
     app = FastAPI(
         title="Pixano",
         version=__version__,
         default_response_class=JSONResponse,
-        lifespan=_lifespan(settings),
+        lifespan=_lifespan(settings, startup),
     )
+    app.state.database_startup = startup
 
     @app.exception_handler(DatasetBusyError)
     async def dataset_busy_handler(_request, error: DatasetBusyError):
         return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
+
+    @app.exception_handler(LibraryMissingError)
+    async def library_missing_handler(_request, error: LibraryMissingError):
+        return JSONResponse(status_code=503, content={"detail": str(error)})
 
     # Boot recovery: replay interrupted staging journals and mark orphaned
     # import jobs as interrupted (spec §8/§9).

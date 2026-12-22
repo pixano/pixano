@@ -92,6 +92,14 @@ def draw_images(target: Path, count: int, seed: int) -> list[Path]:
     return paths
 
 
+def pixano_init(data_dir: Path) -> None:
+    """Set the deployment up through Pixano's CLI. Run again, it changes nothing."""
+    cli = Path(sys.executable).parent / "pixano"
+    completed = subprocess.run([str(cli), "init", str(data_dir)], capture_output=True, text=True)
+    if completed.returncode:
+        raise SystemExit(f"pixano init failed:\n{completed.stdout}\n{completed.stderr}")
+
+
 def pixano_import(data_dir: Path, source: Path, extra: list[str]) -> str:
     """Import through the Pixano CLI, as a user would.
 
@@ -193,7 +201,7 @@ def main() -> None:
     args = parser.parse_args()
 
     data_dir, media_dir = args.data_dir.resolve(), args.media_dir.resolve()
-    (data_dir / "library").mkdir(parents=True, exist_ok=True)
+    pixano_init(data_dir)
 
     print(f"library: {data_dir / 'library'}", flush=True)
     print(f"'{SHAPES_NAME}': {SHAPES_COUNT} embedded images...", flush=True)

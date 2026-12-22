@@ -46,6 +46,7 @@ from s3path import S3Path
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
+from pixano.datasets.utils.errors import require_library
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -168,6 +169,7 @@ class ImportEngine:
         flush_bytes: int = DEFAULT_FLUSH_BYTES,
         checkpoint: Callable[[Cursor, dict[str, int]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        create_library: bool = True,
     ):
         """Initialize the engine for a data directory.
 
@@ -177,6 +179,10 @@ class ImportEngine:
             flush_bytes: Approximate byte threshold triggering a buffer flush.
             checkpoint: Called after each committed flush with (cursor, table_counts).
             cancel_check: Polled at flush boundaries; True aborts the job.
+            create_library: Create ``library/`` when it is missing, as an import called from Python
+                does. The server and the ``pixano data`` commands say no: they set the library up
+                once, with a record in the production database, and one that is missing after that
+                was lost (ARCH-63). The import is then refused.
         """
         if not isinstance(data_dir, Path) or isinstance(data_dir, S3Path):
             raise UnsupportedStorageError("Import jobs require a local filesystem data directory.")
@@ -186,6 +192,7 @@ class ImportEngine:
         self.flush_bytes = flush_bytes
         self.checkpoint = checkpoint
         self.cancel_check = cancel_check
+        self.create_library = create_library
         self._canaried_tables: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -211,6 +218,8 @@ class ImportEngine:
         ``deterministic_ids`` (boundary flushes upsert, so replays converge).
         """
         started_at = time.monotonic()
+        if not self.create_library:
+            require_library(self.library_dir)
         job_id = job_id or shortuuid.uuid()
         if resume_cursor is not None and not (importer.supports_resume and importer.deterministic_ids):
             raise ResumeError(
@@ -329,7 +338,8 @@ class ImportEngine:
 
         staging_dir = state_dir(self.data_dir) / "staging" / f"{dataset_name}-{job_id}"
         staging_dir.parent.mkdir(parents=True, exist_ok=True)
-        self.library_dir.mkdir(parents=True, exist_ok=True)
+        if self.create_library:
+            self.library_dir.mkdir(parents=True, exist_ok=True)
         self._assert_same_filesystem(staging_dir.parent, self.library_dir)
 
         resuming = resume_cursor is not None and staging_dir.exists()
@@ -435,6 +445,8 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
+        if self.create_library:
+            self.library_dir.mkdir(parents=True, exist_ok=True)
         with dataset_mutation_lock(target_dir):
             return self._run_add_locked(
                 importer, source, spec, plan, job_id, target_dir, sinks, started_at, resume_cursor
