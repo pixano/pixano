@@ -46,7 +46,8 @@ config. To serve both models from one server, put the two `ModelConfig` entries 
 ## The detector: `YOLOModel`
 
 A detector extends `DetectionModel`: it receives a `DetectionInput` (an image and a confidence
-threshold) and returns a `DetectionOutput` (boxes, scores and class names).
+threshold) and returns a `DetectionOutput` (boxes, scores, class names, and what it read of the
+image).
 
 ```python
 # src/pixano_yolo/model.py (simplified)
@@ -61,17 +62,24 @@ class YOLOModel(DetectionModel):
 
     def predict(self, input: DetectionInput) -> DetectionOutput:
         """Called for each request."""
-        from pixano_inference.utils.media import convert_string_to_image
+        from pixano_inference.utils.media import read_image
 
-        image = convert_string_to_image(input.image)  # URL, base64 or path -> PIL image
-        result = self._model.predict(image, conf=input.box_threshold)[0]
+        # URL, base64 or path -> RGB image, a value image in gray
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+        result = self._model.predict(read.image, conf=input.box_threshold)[0]
 
         return DetectionOutput(
             boxes=[[int(round(c)) for c in box] for box in result.boxes.xyxy.tolist()],  # [x1, y1, x2, y2]
             scores=result.boxes.conf.tolist(),
             classes=[result.names[int(c)] for c in result.boxes.cls.tolist()],
+            media=[read.read],  # the range the image was read on, and its size
         )
 ```
+
+YOLO is trained on photos. `read_image` hands it an ordinary image (a JPEG, an 8-bit color PNG) as
+it is, and a value image (a depth map as a `.npy` file or a 16-bit PNG, say) as a gray image: on
+the `range` of the request, else on the image's automatic range, from the 1st to the 99th
+percentile of its values.
 
 `test_yolo.py` sends one image and prints the detections:
 
@@ -129,10 +137,14 @@ Over HTTP, `POST /v1/inference/detection` (`image` is an http(s) URL or a base64
     ],
     "scores": [0.923, 0.923],
     "classes": ["bus", "person"],
-    "masks": null
+    "masks": null,
+    "media": [{ "range": null, "width": null, "height": null }]
   }
 }
 ```
+
+For a value image, `media` gives the range the image was read on and its size, as in
+`{"range": [0, 3000], "width": 640, "height": 480}`.
 
 ## The tracker: `YOLOByteTrackModel`
 
@@ -150,9 +162,10 @@ with one `TrackedFrame` per frame, each listing the `TrackedObject`s seen in tha
 class YOLOByteTrackModel(TrackingModel):
 
     def predict(self, input: TrackingInput) -> TrackingOutput:
+        reader = VideoReader(pixel_values=input.pixel_values, range=input.range)
         frames = []
         for index, frame in enumerate(input.video):
-            image = convert_string_to_image(frame)
+            image = reader.read(frame).image  # a value image in gray, on one range for the whole video
             # persist=False starts a fresh tracker for this request; persist=True continues it.
             result = self._model.track(image, persist=index > 0, tracker="bytetrack.yaml", verbose=False)[0]
 
@@ -169,11 +182,11 @@ class YOLOByteTrackModel(TrackingModel):
                     )
             frames.append(TrackedFrame(frame_index=index, objects=objects))
 
-        return TrackingOutput(frames=frames)
+        return TrackingOutput(frames=frames, range=reader.range, media=list(reader.media))
 ```
 
-The full file also accepts a single video file, filters by class name, and rejects a request that
-carries prompts.
+The full file also accepts a single video file or a folder of frames, filters by class name, and
+rejects a request that carries prompts.
 
 `test_tracking.py` sends the first frames of a sample clip (two children on a bed), prints the
 tracks and saves a few frames with the boxes drawn (`tracking_result.png`):
@@ -263,7 +276,9 @@ Over HTTP, `POST /v1/inference/tracking` (`video` is a list of frames, or a sing
           }
         ]
       }
-    ]
+    ],
+    "range": null,
+    "media": [{ "range": null, "width": null, "height": null }]
   }
 }
 ```
@@ -278,6 +293,12 @@ Good to know:
   boxes, which keeps a partly hidden object on its track. `boxThreshold` in the request raises
   that floor.
 - `model_params["tracker"]` selects the Ultralytics tracker config (`bytetrack.yaml` by default).
+- Frames that are value images (depth maps, say) reach YOLO in gray: on the `range` of the
+  request, else, from the first frame that holds two different values on, on that frame's
+  automatic range. The answer gives that `range`, to send back with the next frames of the same
+  video, and in `media` what was read of each frame. A folder given as `video` has its images as
+  frames (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.webp`), else its value images (`.npy`, `.tif`,
+  `.tiff`).
 
 ## How the package plugs into the server
 
@@ -290,7 +311,7 @@ every module listed in the `pixano_inference.models` group, which runs the decor
 
 ```toml
 [project]
-dependencies = ["pixano-inference[server] >= 0.7.1, < 0.8.0", "torch >= 2.3.0, < 3.0.0", "ultralytics", "lap >= 0.5.12"]
+dependencies = ["pixano-inference[server] >= 0.8.0, < 0.9.0", "torch >= 2.3.0, < 3.0.0", "ultralytics", "lap >= 0.5.12"]
 
 [project.entry-points."pixano_inference.models"]
 yolo_detector = "pixano_yolo.model"

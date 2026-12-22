@@ -43,8 +43,9 @@ print(det.data.boxes, det.data.scores, det.data.classes)
 
 ## What this version does
 
-`pixano-inference-client` 0.2 depends on `pixano-inference >= 0.7, < 0.8` and re-exports the same
-names as 0.1 (`pixano_inference_client` and its submodules), so existing imports keep working.
+`pixano-inference-client` 0.2.1 depends on `pixano-inference >= 0.7, < 0.9` (0.2.0 on `< 0.8`)
+and re-exports the same names as 0.1 (`pixano_inference_client` and its submodules), so existing
+imports keep working.
 Importing it emits a `DeprecationWarning`; a test suite that turns warnings into errors fails on
 that import until it is migrated.
 

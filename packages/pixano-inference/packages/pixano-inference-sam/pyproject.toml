@@ -1,12 +1,12 @@
 [project]
 name = "pixano-inference-sam"
-version = "0.2.1"
+version = "0.3.0"
 description = "SAM2 image segmentation and video tracking models, packaged as a Pixano Inference plugin."
 requires-python = ">=3.10,<3.14"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
-  "pixano-inference[server] >= 0.7.1, < 0.8.0",
+  "pixano-inference[server] >= 0.8.0, < 0.9.0",
   "pixano-inference-torch >= 0.2.0",
   # sam-2 downloads Hugging Face checkpoints with huggingface_hub but does not declare it.
   "huggingface_hub",

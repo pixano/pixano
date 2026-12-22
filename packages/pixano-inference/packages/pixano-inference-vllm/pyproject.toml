@@ -1,12 +1,12 @@
 [project]
 name = "pixano-inference-vllm"
-version = "0.2.1"
+version = "0.3.0"
 description = "vLLM-served vision-language models, packaged as a Pixano Inference plugin."
 requires-python = ">=3.10,<3.14"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
-  "pixano-inference[server] >= 0.7.1, < 0.8.0",
+  "pixano-inference[server] >= 0.8.0, < 0.9.0",
   "msgspec",
   "pydantic >= 2.0.0, < 3.0.0",
   "torch >= 2.3.0, < 3.0.0",

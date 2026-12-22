@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import io
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -22,6 +23,7 @@ from pixano_inference.configs import ModelDeploymentConfig, ModelParamsRegistry
 from pixano_inference.models.registry import ModelClassRegistry
 from pixano_inference.models.vlm import VLMInput
 from pixano_inference.plugins import load_plugin_models
+from pixano_inference.schemas import ImageRead
 
 
 def _data_uri() -> str:
@@ -153,3 +155,94 @@ def test_discovery_does_not_import_the_framework():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "", f"discovery imported: {result.stdout.strip()}"
+
+
+# --- The images that the VLM reads: value images in gray, ordinary images as with 0.7.1 ------------
+
+
+def _npy(array: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    np.save(buffer, array, allow_pickle=False)
+    return buffer.getvalue()
+
+
+def _photo(image_format: str) -> bytes:
+    rows, columns = np.mgrid[0:12, 0:16]
+    pixels = np.stack([rows * 9 % 256, columns * 13 % 256, (rows + columns) * 5 % 256], axis=-1)
+    buffer = io.BytesIO()
+    Image.fromarray(pixels.astype(np.uint8)).save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+def _gray(levels: list[list[int]]) -> np.ndarray:
+    """The pixels of the RGB image of gray levels that a model made for photos reads."""
+    return np.repeat(np.array(levels, dtype=np.uint8)[..., None], 3, axis=-1)
+
+
+def _as_0_7_1(payload: bytes) -> bytes:
+    """The pixels that 0.7.1 gave the model for an ordinary image."""
+    return Image.open(io.BytesIO(payload)).convert("RGB").tobytes()
+
+
+DEPTH = np.array([[0, 1000], [2000, 3000]], dtype=np.uint16)
+DEPTH_VALUES = {"modality": "depth", "dtype": "uint16", "unit": "mm"}
+
+
+def test_a_value_image_of_a_message_reaches_the_vlm_in_gray_on_the_range_of_its_part():
+    model = _model()
+    prompt = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:application/x-npy;base64," + base64.b64encode(_npy(DEPTH)).decode()},
+                    "pixel_values": DEPTH_VALUES,
+                    "range": ["1000", "3000"],
+                },
+                {"type": "text", "text": "How far is the wall?"},
+            ],
+        }
+    ]
+
+    out = model.predict(VLMInput(prompt=prompt, max_new_tokens=8))
+
+    calls = model._processor.calls
+    assert calls["template"][0]["content"] == [{"type": "image"}, {"type": "text", "text": "How far is the wall?"}]
+    (image,) = calls["call"]["images"]
+    assert image.mode == "RGB"
+    np.testing.assert_array_equal(np.asarray(image), _gray([[0, 0], [128, 255]]))
+    assert out.model_dump(mode="json")["media"] == [{"range": [1000, 3000], "width": 2, "height": 2}]
+
+
+def test_each_image_of_images_is_read_with_its_own_pixel_values_and_range():
+    model = _model()
+    photo = _photo("PNG")
+
+    out = model.predict(
+        VLMInput(
+            prompt="describe",
+            images=[_npy(DEPTH), photo],
+            pixel_values=[DEPTH_VALUES, None],
+            range=[None, [0, 10]],
+            max_new_tokens=8,
+        )
+    )
+
+    depth, ordinary = model._processor.calls["call"]["images"]
+    np.testing.assert_array_equal(np.asarray(depth), _gray([[0, 85], [170, 255]]))
+    assert ordinary.tobytes() == _as_0_7_1(photo)
+    assert out.media == [ImageRead(range=(0, 3000), width=2, height=2), ImageRead()]
+
+
+@pytest.mark.parametrize("payload", [_photo("JPEG"), _photo("PNG")], ids=["jpeg", "8-bit color png"])
+def test_an_ordinary_image_of_a_message_reaches_the_vlm_as_with_0_7_1_whatever_its_part_carries(payload):
+    model = _model()
+    url = "data:image/png;base64," + base64.b64encode(payload).decode()
+    part = {"type": "image_url", "image_url": {"url": url}, "pixel_values": DEPTH_VALUES, "range": [0, 10]}
+
+    out = model.predict(VLMInput(prompt=[{"role": "user", "content": [part]}], max_new_tokens=8))
+
+    (image,) = model._processor.calls["call"]["images"]
+    assert image.mode == "RGB" and image.tobytes() == _as_0_7_1(payload)
+    assert out.media == [ImageRead()]

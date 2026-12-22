@@ -1,12 +1,12 @@
 [project]
 name = "pixano-inference-clip"
-version = "0.2.1"
+version = "0.3.0"
 description = "CLIP-style image/text embedding models (default MobileCLIP2), packaged as a Pixano Inference plugin."
 requires-python = ">=3.10,<3.14"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
-  "pixano-inference[server] >= 0.7.1, < 0.8.0",
+  "pixano-inference[server] >= 0.8.0, < 0.9.0",
   "pixano-inference-torch >= 0.2.0",
   "torch >= 2.3.0, < 3.0.0",
   # open_clip provides a unified API over CLIP-family models (MobileCLIP, OpenCLIP, MetaCLIP,

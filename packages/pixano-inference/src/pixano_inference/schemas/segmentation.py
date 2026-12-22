@@ -13,6 +13,7 @@ from pydantic import field_validator
 from .base import _BaseModel
 from .nd_array import NDArrayFloat
 from .rle import CompressedRLE
+from .value_images import ImageRead, PixelValues, ValueRange
 
 
 class SegmentationInput(_BaseModel):
@@ -31,6 +32,8 @@ class SegmentationInput(_BaseModel):
         multimask_output: Whether to generate multiple masks per prediction.
         return_image_embedding: Whether to return the image embeddings.
         return_logits: Whether to return low-resolution logits for iterative refinement.
+        pixel_values: The pixel values that the view of the image declares, for a value image.
+        range: The range to read a value image on. Without it, the server takes its automatic range.
     """
 
     image: str | Path | bytes
@@ -45,6 +48,8 @@ class SegmentationInput(_BaseModel):
     multimask_output: bool = True
     return_image_embedding: bool = False
     return_logits: bool = False
+    pixel_values: PixelValues | None = None
+    range: ValueRange | None = None
 
     @field_validator("points")
     @classmethod
@@ -75,6 +80,8 @@ class SegmentationOutput(_BaseModel):
         image_embedding: Image embeddings (optional).
         high_resolution_features: High resolution features (optional).
         mask_logits: Low-resolution logits for iterative refinement (optional).
+        media: What the server read of the image: the range taken and the size read of a value image.
+            ``None`` from a model that does not say it.
     """
 
     masks: list[list[CompressedRLE]]
@@ -82,3 +89,4 @@ class SegmentationOutput(_BaseModel):
     image_embedding: NDArrayFloat | None = None
     high_resolution_features: list[NDArrayFloat] | None = None
     mask_logits: NDArrayFloat | None = None
+    media: list[ImageRead] | None = None
