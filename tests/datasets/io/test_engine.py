@@ -5,16 +5,35 @@
 # =====================================
 
 import json
+import threading
+from dataclasses import replace
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io import ImportEngine, ImportSpec, JobStateError, SpecValidationError, import_dataset
+from pixano.datasets.io import (
+    BatchBundle,
+    ImportEngine,
+    ImportSpec,
+    JobStateError,
+    PixanoDataError,
+    SpecValidationError,
+    import_dataset,
+)
 from pixano.datasets.io.engine import replay_journals, state_dir
-from pixano.datasets.utils.errors import DatasetIntegrityError
+from pixano.datasets.io.errors import ImportBusyError, ImportIntegrityError, ImportReplacedError
+from pixano.datasets.io.plan import Provenance
+from pixano.datasets.locking import dataset_mutation_lock
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetIntegrityError, DatasetReplacedError
 from pixano.datasets.workspaces import WorkspaceType
+from pixano.schemas import Entity, Record
 from tests.datasets.io._toy_importer import ToyImporter
+
+
+# How long a test waits for a thread to take or give back a lock before it fails.
+THREAD_TIMEOUT_SECONDS = 30
 
 
 def _spec(name: str = "toy_ds", mode: str = "create", namespace: str = "toy") -> ImportSpec:
@@ -215,3 +234,124 @@ class TestConcurrencyOptimizations:
         _stamp_image_previews(dataset, "sequence_frames", rows)
         assert rows[0].preview  # the grid's poster frame
         assert all(not row.preview for row in rows[1:])  # no per-frame GIL burn
+
+
+class _LocatedToyImporter(ToyImporter):
+    """The toy importer, each bundle saying where it comes from: the line of its first record."""
+
+    def iter_batches(self, source, spec, plan, cursor=None):
+        for bundle in super().iter_batches(source, spec, plan, cursor):
+            first_line = bundle.cursor["ordinal"] - len(bundle.tables["records"])
+            yield replace(bundle, provenance=Provenance(file="metadata.jsonl", line=first_line))
+
+
+class _DanglingArrowImporter(ToyImporter):
+    """Two records as rows, then their entities as Arrow, one of them naming a record that is not there."""
+
+    def iter_batches(self, source, spec, plan, cursor=None):
+        records = [Record(id=f"record-{ordinal}", split="train") for ordinal in range(2)]
+        yield BatchBundle(tables={"records": records}, cursor={"ordinal": 1})
+        entities = [
+            Entity(id="entity-0", record_id="record-0"),
+            Entity(id="entity-1", record_id="record-missing"),
+        ]
+        yield BatchBundle(
+            tables={"entities": pa.Table.from_pylist([entity.model_dump() for entity in entities])},
+            cursor={"ordinal": 2},
+            provenance=Provenance(file="entities.parquet"),
+        )
+
+
+class _RepeatingArrowImporter(ToyImporter):
+    """A record as rows, then the same entity in two Arrow batches, each written as its own flush."""
+
+    def iter_batches(self, source, spec, plan, cursor=None):
+        yield BatchBundle(tables={"records": [Record(id="record-0", split="train")]}, cursor={"ordinal": 1})
+        entity = Entity(id="entity-0", record_id="record-0")
+        for ordinal, file in ((2, "entities-0.parquet"), (3, "entities-1.parquet")):
+            yield BatchBundle(
+                tables={"entities": pa.Table.from_pylist([entity.model_dump()])},
+                cursor={"ordinal": ordinal},
+                provenance=Provenance(file=file),
+            )
+
+
+class TestAnImportEndsWithATypedError:
+    """IO-116: an error that ends an import is a PixanoDataError, located when it can be."""
+
+    def test_a_duplicate_id_is_located_at_the_bundle_that_repeats_it(self, tmp_path: Path):
+        # Four bundles of three records in one flush: the last record repeats the first one's id.
+        importer = _LocatedToyImporter(num_records=12, batch_size=3, duplicate_record_ordinal=0)
+
+        with pytest.raises(ImportIntegrityError, match="Duplicate id") as raised:
+            _import(tmp_path, importer, _spec())
+
+        assert isinstance(raised.value, PixanoDataError)
+        assert raised.value.provenance == Provenance(file="metadata.jsonl", line=9)
+        assert "[metadata.jsonl:9]" in str(raised.value)
+        assert "records" in {table for table, _ in raised.value.rows}, "the rows of the error it wraps"
+
+    def test_a_duplicate_id_across_flushes_is_located_too(self, tmp_path: Path):
+        importer = _LocatedToyImporter(num_records=12, batch_size=3, duplicate_record_ordinal=0)
+
+        with pytest.raises(ImportIntegrityError) as raised:
+            _import(tmp_path, importer, _spec(), flush_rows=6)
+
+        assert raised.value.provenance == Provenance(file="metadata.jsonl", line=9)
+        assert "records" in {table for table, _ in raised.value.rows}, "the rows of the error it wraps"
+
+    def test_an_importer_that_says_nowhere_still_gets_a_typed_error(self, tmp_path: Path):
+        importer = ToyImporter(num_records=12, batch_size=3, duplicate_record_ordinal=0)
+
+        with pytest.raises(ImportIntegrityError) as raised:
+            _import(tmp_path, importer, _spec())
+
+        assert raised.value.provenance is None
+
+    def test_a_dangling_reference_in_an_arrow_batch_is_located_at_its_bundle(self, tmp_path: Path):
+        with pytest.raises(ImportIntegrityError, match="record-missing") as raised:
+            _import(tmp_path, _DanglingArrowImporter(), _spec())
+
+        assert raised.value.provenance == Provenance(file="entities.parquet")
+
+    def test_a_duplicate_id_across_arrow_batches_is_located_at_the_batch_that_repeats_it(self, tmp_path: Path):
+        with pytest.raises(JobStateError, match="Duplicate ids across flushes") as raised:
+            _import(tmp_path, _RepeatingArrowImporter(), _spec())
+
+        assert raised.value.provenance == Provenance(file="entities-1.parquet")
+
+    def test_a_dataset_whose_write_lock_is_held_ends_the_import_with_a_typed_error(self, tmp_path: Path):
+        result = _import(tmp_path, ToyImporter(num_records=2), _spec())
+        holding, release = threading.Event(), threading.Event()
+
+        def hold_the_lock() -> None:
+            with dataset_mutation_lock(result.dataset_path):
+                holding.set()
+                release.wait(timeout=THREAD_TIMEOUT_SECONDS)
+
+        holder = threading.Thread(target=hold_the_lock)
+        holder.start()
+        holding.wait(timeout=THREAD_TIMEOUT_SECONDS)
+        try:
+            with pytest.raises(ImportBusyError) as raised:
+                _import(tmp_path, ToyImporter(num_records=2), _spec(mode="add"))
+        finally:
+            release.set()
+            holder.join()
+
+        assert isinstance(raised.value, PixanoDataError)
+        assert isinstance(raised.value, DatasetBusyError), "who caught the lock's error still catches it"
+        assert raised.value.code == "dataset_busy"
+
+    def test_a_dataset_replaced_under_the_import_keeps_its_code(self, tmp_path: Path, monkeypatch):
+        def replaced(*args, **kwargs):
+            raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
+
+        monkeypatch.setattr(ImportEngine, "_run", replaced)
+
+        with pytest.raises(ImportReplacedError) as raised:
+            _import(tmp_path, ToyImporter(num_records=2), _spec())
+
+        assert isinstance(raised.value, ImportBusyError)
+        assert isinstance(raised.value, DatasetReplacedError), "who fails on a replaced dataset still tells it apart"
+        assert raised.value.code == "dataset_replaced"

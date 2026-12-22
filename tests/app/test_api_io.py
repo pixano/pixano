@@ -628,6 +628,25 @@ class TestIoRoutes:
         assert client.post(f"/io/jobs/{job_id}/cancel").status_code == 409  # already terminal
         assert client.get("/io/jobs/ghost").status_code == 404
 
+    def test_cancelling_an_interrupted_import_deletes_its_staging_and_upload_session(self, client_and_dirs):
+        """IO-134: the route deletes them at the cancel, in the data directory it serves."""
+        client, data_dir, _ = client_and_dirs
+        from pixano.datasets.io.jobs import JobStore
+
+        store = JobStore.for_data_dir(data_dir)
+        session = data_dir / ".pixano" / "uploads" / "session"
+        session.mkdir(parents=True)
+        job = store.create_job("import", dataset="io_ds", spec={"__source": str(session)})
+        store.update_job(job.id, status="interrupted", cursor={"ordinal": 1})
+        staging = data_dir / ".pixano" / "staging" / f"io_ds-{job.id}"
+        staging.mkdir(parents=True)
+
+        response = client.post(f"/io/jobs/{job.id}/cancel")
+
+        assert response.status_code == 200 and response.json()["status"] == "cancelled"
+        assert not staging.exists()
+        assert not session.exists()
+
     def test_interrupted_after_restart(self, client_and_dirs, tmp_path: Path):
         client, data_dir, _ = client_and_dirs
         from pixano.datasets.io.jobs import JobStore
