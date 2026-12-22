@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-07
+**Last agreed change:** 2026-12-22
 **Covers:** `docker-compose*.yml`, `.env.example`, `dockerfiles/`, `hatch_build.py`, `src/pixano/cli/`, `src/pixano/utils/`, and the list of packages under `packages/`
 
 ## Purpose and concepts
@@ -304,9 +304,9 @@ _Why:_ a container that runs as root breaks the rules of most clusters, and leav
 
 _Today:_ the three Dockerfiles of this repository run as a dedicated user, `pixano`. Its uid and gid are build arguments, 1000 by default (`dockerfiles/Dockerfile`, `dockerfiles/Dockerfile.source`, `packages/pixano-worker/Dockerfile`). The Compose file runs the app and the worker as `PIXANO_UID:PIXANO_GID`, 1000:1000 by default (`docker-compose.yml`). The image of the inference is built from a checkout of `pixano-inference` (`docker-compose.inference.yml`). Its Dockerfile, at the tag `v0.7.1` that `docker-compose.inference.yml` names but does not pin, runs as a user `pixano` too, with uid 1000. `pixano-mcp` does not exist, so it has no image.
 
-**ARCH-42 (target).** A secret MUST NOT be written in an image, in the arguments of a process, in a URL or in a log line.
+**ARCH-42 (target).** A secret MUST NOT be written in an image, in the arguments of a process, in a URL or in a log line. The key of a collection link is the one exception: it MUST travel in the link's fragment, and nowhere else in a URL, and the link MUST be one that a person copies and pastes, never one that the interface follows or offers to follow ([ING-31](./episode-ingest.md#datasets-that-collect-episodes)).
 
-_Why:_ each of these is read by more people than the secret is meant for.
+_Why:_ each of these is read by more people than the secret is meant for. A fragment is read by fewer: no request carries it, so no server, no proxy and no `Referer` header sees it. A browser that opens the link may still keep it in its history. The exception is accepted because what such a leak gives is bounded: the key reaches one incarnation of one dataset, a person can revoke it ([ING-3](./episode-ingest.md#versions-and-access)), and the page that the link opens tells them to ([UI-110](./legacy-app.md#library)).
 
 _Today:_ `pixano server run` takes the S3 secret key as an option, which puts it in the arguments of the process when it is given that way (`--aws-secret-key`, `src/pixano/cli/server.py`). The app and the worker write the errors of their PostgreSQL client to the log as they are (`src/pixano/api/routers/health.py`, `src/pixano/api/jobs/`, `packages/pixano-worker/src/pixano_worker/__main__.py`); [API-92](./rest-api.md#health) says what such an error can name. `POST /inference/connect` no longer takes a key in its URL (ARCH-31), but not every adapter of an external provider keeps its key out of the URLs it calls (`src/pixano/inference/providers/`).
 
@@ -556,3 +556,4 @@ Details that this spec leaves to the spec of a part:
 - 2026-12-02: the words of this spec define a Lance table, a PostgreSQL table and a SQLite table, for every spec, and the manifest, ARCH-15 and the `_Today:_` line of ARCH-26 say which kind of table they mean. No rule changes its meaning ([#878](https://github.com/pixano/pixano/pull/878)).
 - 2026-12-07: the `_Today:_` lines of ARCH-2, ARCH-4 to ARCH-6, ARCH-8, ARCH-10, ARCH-12, ARCH-14 to ARCH-16, ARCH-18 to ARCH-21, ARCH-23, ARCH-29 to ARCH-31, ARCH-38, ARCH-40 to ARCH-42, ARCH-44, ARCH-46, ARCH-48, ARCH-51, ARCH-53 to ARCH-55 and ARCH-58, and the section "The repository today", describe the code as it is now. ARCH-17 carries the mark `(target)`: export does not find its formats through the registry yet. No rule changes what it requires ([#896](https://github.com/pixano/pixano/pull/896)).
 - 2026-12-07: once [JOB-163](./jobs.md#the-history-of-the-runs) to JOB-165 (targets) are reached, PostgreSQL also holds the history of the worker's runs, in a schema of its own, `pixano_history`, which changes only through migrations that are numbered and only go forward (ARCH-7). Until ARCH-6 is reached, the worker owns that schema and migrates it, as it owns the queue's: an interim that gives the worker more SQL to send before ARCH-6 takes it away. Then both schemas move to `pixano-api`, with their migrations. The definition of a PostgreSQL table, the `_Today:_` lines of ARCH-5, ARCH-6 and ARCH-7 and the diagram of [The repository today](#the-repository-today) say so; no rule changes its meaning. Decided by @vmulet-benzo, for @jrabary to approve ([#878](https://github.com/pixano/pixano/pull/878)).
+- 2026-12-22: the key of a collection link travels in the link's fragment, which no request carries, in a link that is pasted and never followed: the one secret that a URL may hold (ARCH-42 amended; [ING-31](./episode-ingest.md#datasets-that-collect-episodes), target) ([#924](https://github.com/pixano/pixano/pull/924)).
