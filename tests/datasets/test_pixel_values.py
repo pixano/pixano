@@ -276,11 +276,23 @@ class TestExactNumbers:
         assert in_json["invalid_values"] == [written]
         assert PixelValueSpec.model_validate(json.loads(json.dumps(in_json))) == spec
 
-    def test_a_view_of_a_floating_type_keeps_every_number_a_json_number(self):
-        spec = PixelValueSpec(modality="intensity", dtype="float64", valid_range=[-1e20, 1e20], invalid_values=[2**60])
+    def test_a_view_of_a_floating_type_writes_its_whole_numbers_as_digits_and_keeps_its_floats(self):
+        spec = PixelValueSpec(
+            modality="intensity",
+            dtype="float64",
+            valid_range=[9007199254740993, 1e20],
+            invalid_values=[2**60, 5],
+            default_display_range=[-1e20, 9007199254740995],
+        )
 
-        assert spec.to_json()["valid_range"] == [-1e20, 1e20]
-        assert spec.to_json()["invalid_values"] == [2**60]
+        in_json = spec.to_json()
+
+        # A number given as a whole number stays one: no 64-bit float equals 9007199254740993.
+        assert in_json["valid_range"] == ["9007199254740993", 1e20]
+        assert in_json["invalid_values"] == ["1152921504606846976", 5]
+        assert in_json["default_display_range"] == [-1e20, "9007199254740995"]
+        assert spec.to_declaration()["valid_range"] == ["9007199254740993", 1e20]
+        assert PixelValueSpec.model_validate(json.loads(json.dumps(in_json))) == spec
         # A string of digits still reads as the whole number it writes.
         assert PixelValueSpec(modality="intensity", dtype="float32", invalid_values=["-5"]).invalid_values == (-5,)
 

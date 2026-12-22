@@ -106,12 +106,15 @@ def _finite_number(value: Any) -> Any:
 Number = Annotated[int | float, BeforeValidator(_finite_number)]
 
 
-def _exact_json_number(number: Any) -> Any:
-    """Write a number beyond ±(2⁵³ − 1) as the string of its decimal digits, and leave any other as it is.
+def _exact_json_number(number: Any, whole_view: bool) -> Any:
+    """Write a whole number beyond ±(2⁵³ − 1) as the string of its decimal digits, and leave any other as it is.
 
-    A floating-point number that large is a whole number, so the digits are exact.
+    In a view of an integer type, every number is a whole number: a floating-point number that large
+    is one, so its digits are exact. In a view of a floating-point type, a number given as a whole
+    number stays one, and a floating-point number stays a JSON number.
     """
-    if isinstance(number, (int, float)) and abs(number) > MAX_EXACT_JSON_INTEGER:
+    whole = isinstance(number, int) and not isinstance(number, bool)
+    if (whole or (whole_view and isinstance(number, float))) and abs(number) > MAX_EXACT_JSON_INTEGER:
         return str(int(number))
     return number
 
@@ -121,8 +124,9 @@ class PixelValueSpec(BaseModel):
 
     `valid_range`, `invalid_values` and `default_display_range` are numbers as the files hold them,
     before the conversion `number × scale + offset`. Each number keeps its exact value: in JSON, a
-    number of a view of an integer type beyond ±(2⁵³ − 1) is the string of its decimal digits, and
-    such a string reads as the number (DATA-66).
+    whole number beyond ±(2⁵³ − 1) is the string of its decimal digits, and such a string reads as
+    the number (DATA-66). Every number of a view of an integer type is a whole number; in a view of a
+    floating-point type, a number given as a whole number is one.
 
     Attributes:
         modality: What the numbers measure, such as `depth`, `thermal` or `intensity`. Pixano shows
@@ -179,20 +183,21 @@ class PixelValueSpec(BaseModel):
     # when the field has a serializer of its own, and `to_declaration` excludes them.
     @model_serializer(mode="wrap", when_used="json")
     def _exact_in_json(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Write a number of a view of an integer type beyond ±(2⁵³ − 1) as the string of its digits (DATA-66).
+        """Write a whole number beyond ±(2⁵³ − 1) as the string of its digits (DATA-66).
 
-        Such a view holds whole numbers, and so do its ranges. A view of a floating-point type keeps
-        every number, however large, a JSON number.
+        A view of an integer type holds whole numbers, and so do its ranges. In a view of a
+        floating-point type, a number given as a whole number stays one, such as a bound of a valid
+        range that no 64-bit float equals, and a reader of JSON numbers as 64-bit floats would round
+        it.
         """
         serialized = handler(self)
-        if np.dtype(self.dtype).kind not in "iu":
-            return serialized
+        whole_view = np.dtype(self.dtype).kind in "iu"
         for field in _NUMBER_FIELDS:
             value = serialized.get(field)
             if isinstance(value, list):
-                serialized[field] = [_exact_json_number(number) for number in value]
+                serialized[field] = [_exact_json_number(number, whole_view) for number in value]
             elif value is not None:
-                serialized[field] = _exact_json_number(value)
+                serialized[field] = _exact_json_number(value, whole_view)
         return serialized
 
     @model_validator(mode="after")

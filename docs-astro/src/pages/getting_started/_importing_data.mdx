@@ -391,7 +391,7 @@ schema:
 
 `modality` and `dtype` are required. `dtype` is numpy's name of an integer or floating-point type of 8 to 64 bits. The ranges and the invalid values are numbers as the files hold them, before the conversion: here, 1500 reads as 1.5 m. The import that creates the dataset gives them; an `add` import declares the same, or nothing.
 
-Every number keeps its exact value. In a view of an integer type, write a whole number above 9007199254740991 (2⁵³ − 1), or below −9007199254740991, as the string of its digits, in quotes, as a `uint64` view needs for its largest numbers:
+Every number keeps its exact value. Write a whole number above 9007199254740991 (2⁵³ − 1), or below −9007199254740991, as the string of its digits, in quotes, as a `uint64` view needs for its largest numbers:
 
 ```yaml
 schema:
