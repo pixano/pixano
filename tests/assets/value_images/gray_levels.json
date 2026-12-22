@@ -1,0 +1,441 @@
+{
+  "rule": "DATA-61",
+  "about": "The gray levels of a value image painted on a range, for every Pixano component that paints one: the server, for the small pictures of DATA-61, and the model server, for a model that takes an image of the numbers (INF-38). A number v takes the level j, from 0 to 255, that is the count of the 255 thresholds lo + (k - 1/2) (hi - lo) / 255, k = 1 to 255, that it reaches, every comparison exact: the nearest of the 256 levels, half up. The minimum and a number below it are black, the maximum and a number above it white. A pixel that holds no value is black: NaN, one of the invalid values that its view declares, or a number outside its valid range. Without a valid range, an infinity holds a value: +inf is white and -inf black; with one, both lie outside it and are black. Each case gives the type of an image, the pixel values that its view declares, the range, the pixels and their grays, in rows of the shape of the pixels. Each gray was computed from this rule with exact fractions, from the number that the pixel holds, and by no painter.",
+  "numbers": "As DATA-66 writes them. A whole number of an integer type above 9007199254740991 (2^53 - 1), or below -9007199254740991, is the string of its decimal digits; every other whole number is a JSON number. A floating-point number is a JSON number that reads back as the same 64-bit float; NaN and the infinities, which JSON has no number for, are the strings \"NaN\", \"Infinity\" and \"-Infinity\". A pixel of float16 or float32 is the number of that type nearest to the one written. The range of an image of whole numbers is two whole numbers; that of an image of floating-point numbers is two 64-bit floats. The pixel values are those that info.json writes, where a whole number beyond those bounds is the string of its digits in a view of any type.",
+  "cases": [
+    {
+      "name": "the ends of the range",
+      "about": "The minimum is black and the maximum white.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "range": [100, 500],
+      "pixels": [
+        [100, 500],
+        [500, 100]
+      ],
+      "grays": [
+        [0, 255],
+        [255, 0]
+      ]
+    },
+    {
+      "name": "below and above the range",
+      "about": "A number below the minimum is black, one above the maximum white. On 100 to 500, 101 lies at 255/400 = 0.6375 of a level and takes 1; 499 at 254.3625 and takes 254.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "range": [100, 500],
+      "pixels": [
+        [0, 99, 101],
+        [499, 501, 65535]
+      ],
+      "grays": [
+        [0, 0, 1],
+        [254, 255, 255]
+      ]
+    },
+    {
+      "name": "a midpoint between two levels goes up: whole numbers",
+      "about": "On 0 to 510, a number v lies at v / 2 levels: an odd number falls halfway between two levels and takes the upper one. 5 lies at 2.5 and takes 3, 255 at 127.5 and takes 128. Rounded half to even, 5 would take 2.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "range": [0, 510],
+      "pixels": [
+        [1, 3, 5, 7],
+        [253, 255, 257, 509]
+      ],
+      "grays": [
+        [1, 2, 3, 4],
+        [127, 128, 129, 255]
+      ]
+    },
+    {
+      "name": "a midpoint between two levels goes up: floating-point numbers",
+      "about": "On 0 to 255, a number lies at its own value in levels: 2.5 falls halfway between 2 and 3 and takes 3. Rounded half to even, it would take 2.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "range": [0.0, 255.0],
+      "pixels": [
+        [0.5, 1.5, 2.5, 3.5],
+        [126.5, 127.5, 253.5, 254.5]
+      ],
+      "grays": [
+        [1, 2, 3, 4],
+        [127, 128, 254, 255]
+      ]
+    },
+    {
+      "name": "thresholds that no 64-bit float equals",
+      "about": "On 0 to 1, a number takes the level 1 from 1/510 on, and the level 255 from 509/510 on, which no 64-bit float equals: the float just below each threshold stays below, the one just above takes the level. The threshold of the level 128 is 1/2, which 0.5 reaches.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "range": [0.0, 1.0],
+      "pixels": [
+        [0.00196078431372549, 0.0019607843137254906],
+        [0.49999999999999994, 0.5],
+        [0.9980392156862744, 0.9980392156862745]
+      ],
+      "grays": [
+        [0, 1],
+        [127, 128],
+        [254, 255]
+      ]
+    },
+    {
+      "name": "uint64 numbers near 2^64",
+      "about": "On 2^64 - 511 to 2^64 - 1, given as the strings of their digits, two numbers one apart lie half a level apart, where 64-bit floats, 4096 apart there, would make them one. 2^64 - 256 lies at 127.5 levels and takes 128; 2^64 - 2 at 254.5 and takes 255.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "range": ["18446744073709551105", "18446744073709551615"],
+      "pixels": [
+        ["18446744073709551104", "18446744073709551105", "18446744073709551106", "18446744073709551107"],
+        ["18446744073709551360", "18446744073709551361", "18446744073709551614", "18446744073709551615"]
+      ],
+      "grays": [
+        [0, 0, 1, 1],
+        [128, 128, 255, 255]
+      ]
+    },
+    {
+      "name": "int64 numbers below -(2^53 - 1)",
+      "about": "On -(2^53) - 510 to -(2^53), numbers that JSON writes as the strings of their digits, two numbers one apart lie half a level apart. -(2^53) - 255 lies at 127.5 levels and takes 128.",
+      "dtype": "int64",
+      "pixel_values": null,
+      "range": ["-9007199254741502", "-9007199254740992"],
+      "pixels": [
+        ["-9007199254741503", "-9007199254741502", "-9007199254741501", "-9007199254741497"],
+        ["-9007199254741247", "-9007199254741246", "-9007199254740993", "-9007199254740992"]
+      ],
+      "grays": [
+        [0, 0, 1, 3],
+        [128, 128, 255, 255]
+      ]
+    },
+    {
+      "name": "the whole range of int64",
+      "about": "From -2^63 to 2^63 - 1: a width of 2^64 - 1, which a 64-bit float rounds to 2^64. The threshold of the level 128 lies at -1/2: -1 stays at 127 and 0 takes 128.",
+      "dtype": "int64",
+      "pixel_values": null,
+      "range": ["-9223372036854775808", "9223372036854775807"],
+      "pixels": [
+        ["-9223372036854775808", -2, -1, 0],
+        [1, "4611686018427387904", "9223372036854775806", "9223372036854775807"]
+      ],
+      "grays": [
+        [0, 127, 127, 128],
+        [128, 191, 255, 255]
+      ]
+    },
+    {
+      "name": "the whole range of int32",
+      "about": "From -2^31 to 2^31 - 1. The threshold of the level 128 lies at -1/2: -1 stays at 127 and 0 takes 128.",
+      "dtype": "int32",
+      "pixel_values": null,
+      "range": [-2147483648, 2147483647],
+      "pixels": [
+        [-2147483648, -1, 0, 2147483647]
+      ],
+      "grays": [
+        [0, 127, 128, 255]
+      ]
+    },
+    {
+      "name": "a range wider than the largest 64-bit float",
+      "about": "From the most negative finite 64-bit float to the largest, a width that no 64-bit float holds. A quarter of the way lies at 63.75 levels and takes 64; 0 lies halfway, at 127.5, and takes 128.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "range": [-1.7976931348623157e+308, 1.7976931348623157e+308],
+      "pixels": [
+        [-1.7976931348623157e+308, -8.988465674311579e+307, 0.0, 8.988465674311579e+307, 1.7976931348623157e+308]
+      ],
+      "grays": [
+        [0, 64, 128, 191, 255]
+      ]
+    },
+    {
+      "name": "signed 8-bit numbers",
+      "about": "On -128 to 127, a number v takes the level v + 128.",
+      "dtype": "int8",
+      "pixel_values": null,
+      "range": [-128, 127],
+      "pixels": [
+        [-128, -127, -100, -1],
+        [0, 1, 100, 127]
+      ],
+      "grays": [
+        [0, 1, 28, 127],
+        [128, 129, 228, 255]
+      ]
+    },
+    {
+      "name": "signed 16-bit numbers",
+      "about": "On -1000 to -490, two numbers one apart lie half a level apart: -745 lies at 127.5 levels and takes 128.",
+      "dtype": "int16",
+      "pixel_values": null,
+      "range": [-1000, -490],
+      "pixels": [
+        [-32768, -1000, -999, -995],
+        [-745, -744, -490, 0]
+      ],
+      "grays": [
+        [0, 0, 1, 3],
+        [128, 128, 255, 255]
+      ]
+    },
+    {
+      "name": "unsigned 32-bit numbers above 2^31 - 1",
+      "about": "3500000000 lies halfway on 3000000000 to 4000000000 and takes 128.",
+      "dtype": "uint32",
+      "pixel_values": null,
+      "range": [3000000000, 4000000000],
+      "pixels": [
+        [2999999999, 3000000000, 3500000000],
+        [3999999999, 4000000000, 4294967295]
+      ],
+      "grays": [
+        [0, 0, 128],
+        [255, 255, 255]
+      ]
+    },
+    {
+      "name": "float16 numbers",
+      "about": "A float16 pixel is the float16 nearest to the number written: written 0.1, it holds 0.0999755859375, at 25.49 levels on 0 to 1, and takes 25, where 0.1 would take 26.",
+      "dtype": "float16",
+      "pixel_values": null,
+      "range": [0.0, 1.0],
+      "pixels": [
+        [0.1, 0.2, 0.3],
+        [0.7, 0.9, 1.0]
+      ],
+      "grays": [
+        [25, 51, 77],
+        [179, 229, 255]
+      ]
+    },
+    {
+      "name": "float32 numbers",
+      "about": "A float32 pixel is the float32 nearest to the number written: written 0.7, it holds 0.69999998807907..., just below 0.7, the threshold of the level 179 on 0 to 1, and takes 178. Written 0.1, it holds 0.10000000149011612, just above the threshold of the level 26, and takes 26.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "range": [0.0, 1.0],
+      "pixels": [
+        [0.1, 0.3, 0.7],
+        [0.5, 0.9, 1.0]
+      ],
+      "grays": [
+        [26, 77, 178],
+        [128, 229, 255]
+      ]
+    },
+    {
+      "name": "NaN",
+      "about": "NaN holds no value: it is black.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "range": [0.0, 1.0],
+      "pixels": [
+        ["NaN", 0.0],
+        [0.5, 1.0]
+      ],
+      "grays": [
+        [0, 0],
+        [128, 255]
+      ]
+    },
+    {
+      "name": "infinities",
+      "about": "Without a valid range, an infinity holds a value: +inf lies above the maximum and is white, -inf below the minimum and black.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "range": [0.0, 1.0],
+      "pixels": [
+        ["-Infinity", 0.25],
+        [0.75, "Infinity"]
+      ],
+      "grays": [
+        [0, 64],
+        [191, 255]
+      ]
+    },
+    {
+      "name": "infinities outside the valid range",
+      "about": "With a valid range, both infinities lie outside it: they hold no value and are black.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "thermal", "dtype": "float32", "valid_range": [-1000.0, 1000.0]},
+      "range": [-1000.0, 1000.0],
+      "pixels": [
+        ["-Infinity", -1000.0, 0.0],
+        [1000.0, "Infinity", "NaN"]
+      ],
+      "grays": [
+        [0, 0, 128],
+        [255, 0, 0]
+      ]
+    },
+    {
+      "name": "invalid values",
+      "about": "A pixel that holds one of the invalid values is black: 355, which lies halfway on 100 to 610, and 65535, above it.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "invalid_values": [0, 355, 65535]},
+      "range": [100, 610],
+      "pixels": [
+        [0, 100, 354, 355],
+        [356, 610, 65534, 65535]
+      ],
+      "grays": [
+        [0, 0, 127, 0],
+        [128, 255, 255, 0]
+      ]
+    },
+    {
+      "name": "a float32 invalid value compared as a float32",
+      "about": "The invalid value 0.1 of a float32 view is the float32 nearest to it, which the pixel written 0.1 holds.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "thermal", "dtype": "float32", "invalid_values": [0.1]},
+      "range": [0.0, 1.0],
+      "pixels": [
+        [0.1, 0.2, 0.3]
+      ],
+      "grays": [
+        [0, 51, 77]
+      ]
+    },
+    {
+      "name": "uint64 invalid values compared exactly",
+      "about": "2^64 - 1 is invalid and black; 2^64 - 2, which a 64-bit float makes the same number, holds a value and is white.",
+      "dtype": "uint64",
+      "pixel_values": {"modality": "depth", "dtype": "uint64", "invalid_values": ["18446744073709551615"]},
+      "range": ["18446744073709551612", "18446744073709551614"],
+      "pixels": [
+        ["18446744073709551612", "18446744073709551613", "18446744073709551614", "18446744073709551615"]
+      ],
+      "grays": [
+        [0, 128, 255, 0]
+      ]
+    },
+    {
+      "name": "valid range",
+      "about": "A number outside the valid range holds no value and is black: 199, which would take 50, and 10001, which would be white.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "valid_range": [200, 10000]},
+      "range": [100, 610],
+      "pixels": [
+        [150, 199, 200, 355],
+        [610, 10000, 10001, 65535]
+      ],
+      "grays": [
+        [0, 0, 50, 128],
+        [255, 255, 0, 0]
+      ]
+    },
+    {
+      "name": "a float64 valid range of whole numbers beyond 2^53",
+      "about": "The valid range from 2^53 + 1 to 2^53 + 7 compares exactly with the pixels: 2^53 lies below it and 2^53 + 8 above it, though as 64-bit floats its ends would be these two numbers. 2^53 + 4 lies halfway on the range and takes 128.",
+      "dtype": "float64",
+      "pixel_values": {"modality": "depth", "dtype": "float64", "valid_range": ["9007199254740993", "9007199254740999"]},
+      "range": [9007199254740994.0, 9007199254740998.0],
+      "pixels": [
+        [9007199254740992.0, 9007199254740994.0, 9007199254740996.0],
+        [9007199254740998.0, 9007199254741000.0, 9007199254741002.0]
+      ],
+      "grays": [
+        [0, 0, 128],
+        [255, 0, 0]
+      ]
+    },
+    {
+      "name": "a range beyond the type",
+      "about": "On -255 to 765, the numbers of uint8 lie in the second quarter of the range: 0 lies at 63.75 levels and takes 64, 255 at 127.5 and takes 128.",
+      "dtype": "uint8",
+      "pixel_values": null,
+      "range": [-255, 765],
+      "pixels": [
+        [0, 128, 255]
+      ],
+      "grays": [
+        [64, 96, 128]
+      ]
+    },
+    {
+      "name": "a range beyond the type, below its smallest number",
+      "about": "On -765 to 255, every number of uint8 lies in the upper quarter of the range: 0 lies at 191.25 levels and takes 191.",
+      "dtype": "uint8",
+      "pixel_values": null,
+      "range": [-765, 255],
+      "pixels": [
+        [0, 128, 255]
+      ],
+      "grays": [
+        [191, 223, 255]
+      ]
+    },
+    {
+      "name": "a range beyond a signed type on both sides",
+      "about": "On -1000 to 1000, the numbers of int8 lie in the middle of the range: 0 lies halfway and takes 128.",
+      "dtype": "int8",
+      "pixel_values": null,
+      "range": [-1000, 1000],
+      "pixels": [
+        [-128, -1, 0, 127]
+      ],
+      "grays": [
+        [111, 127, 128, 144]
+      ]
+    },
+    {
+      "name": "a range of two whole numbers one apart",
+      "about": "On 1000 to 1001, the range of an image whose valid values all equal 1000, a number is black up to 1000 and white from 1001.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "range": [1000, 1001],
+      "pixels": [
+        [999, 1000],
+        [1001, 1002]
+      ],
+      "grays": [
+        [0, 0],
+        [255, 255]
+      ]
+    },
+    {
+      "name": "a range of two floating-point numbers one apart",
+      "about": "On 5 to 6, a quarter of a unit is 63.75 levels: 5.25 takes 64 and 5.75 takes 191.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "range": [5.0, 6.0],
+      "pixels": [
+        [5.0, 5.25, 5.5],
+        [5.75, 6.0, 4.0]
+      ],
+      "grays": [
+        [0, 64, 128],
+        [191, 255, 0]
+      ]
+    },
+    {
+      "name": "the range of a constant uint64 image at 2^64 - 1",
+      "about": "The automatic range of an image whose values all equal 2^64 - 1 goes from it to 2^64, which uint64 does not hold: the image is black.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "range": ["18446744073709551615", "18446744073709551616"],
+      "pixels": [
+        ["18446744073709551614", "18446744073709551615"]
+      ],
+      "grays": [
+        [0, 0]
+      ]
+    },
+    {
+      "name": "another type than the declared one",
+      "about": "The pixel values of a uint16 view apply to no float32 file (DATA-64): each of its pixels holds a value, though the declaration would make 0 invalid and every number outside its valid range.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "valid_range": [5, 10], "invalid_values": [0]},
+      "range": [-1.0, 2.0],
+      "pixels": [
+        [0.0, 1.0, 2.0]
+      ],
+      "grays": [
+        [85, 170, 255]
+      ]
+    }
+  ]
+}

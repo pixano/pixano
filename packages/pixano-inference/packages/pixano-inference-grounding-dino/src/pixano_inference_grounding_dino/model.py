@@ -32,6 +32,9 @@ class GroundingDINOModel(DetectionModel):
     - ``processor_config`` (dict, optional): Kwargs for ``AutoProcessor.from_pretrained``.
     - ``config`` (dict, optional): Kwargs for ``AutoModelForZeroShotObjectDetection.from_pretrained``.
     - ``compile`` (bool, optional): ``torch.compile`` the model. Default auto (GPU only).
+
+    Grounding DINO is trained on photos: it reads a value image in gray, on the range of the call,
+    else on the image's automatic range, as ``read_image`` paints it.
     """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
@@ -85,19 +88,21 @@ class GroundingDINOModel(DetectionModel):
             input: Detection input with image, classes, and thresholds.
 
         Returns:
-            Detection output with boxes, scores, and classes.
+            Detection output with boxes, scores, classes, and what the server read of the image.
 
         Raises:
             ValueError: If ``classes`` is not provided (GroundingDINO is open-vocab only).
         """
         import torch
 
-        from pixano_inference.utils.media import convert_string_to_image
+        from pixano_inference.utils.media import read_image
 
         if input.classes is None:
             raise ValueError("GroundingDINOModel requires 'classes' (open-vocabulary model).")
 
-        pil_image = convert_string_to_image(input.image)
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+        pil_image = read.image
+        assert pil_image is not None  # read for a model made for photos, never as numbers
         classes = input.classes
 
         if isinstance(classes, list):
@@ -126,6 +131,7 @@ class GroundingDINOModel(DetectionModel):
                 boxes=[[int(round(x, 0)) for x in box.tolist()] for box in result["boxes"]],
                 scores=result["scores"].tolist() if hasattr(result["scores"], "tolist") else result["scores"],
                 classes=result["text_labels"],
+                media=[read.read],
             )
 
     def unload(self) -> None:

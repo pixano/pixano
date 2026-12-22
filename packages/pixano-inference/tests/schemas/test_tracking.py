@@ -51,7 +51,9 @@ def test_output_serializes_by_frame_in_camel_case():
                     {"trackId": 2, "box": [200.0, 41.0, 260.0, 180.0], "score": 0.84, "class": "person", "mask": None},
                 ],
             }
-        ]
+        ],
+        "range": None,
+        "media": None,
     }
     assert TrackingOutput.model_validate(wire) == output
 

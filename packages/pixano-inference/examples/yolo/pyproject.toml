@@ -1,12 +1,12 @@
 [project]
 name = "pixano-yolo-detector"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ultralytics YOLO detection and YOLO + ByteTrack tracking as a Pixano Inference custom-model plugin."
 requires-python = ">=3.10,<3.14"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
-  "pixano-inference[server] >= 0.7.1, < 0.8.0",
+  "pixano-inference[server] >= 0.8.0, < 0.9.0",
   # NOTE: ultralytics is AGPL-3.0. Deploying it as a network service carries source-disclosure
   # obligations (AGPL section 13). Review the licence before using it in production.
   "torch >= 2.3.0, < 3.0.0",

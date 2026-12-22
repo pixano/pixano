@@ -40,7 +40,11 @@ def class_names_of(model: Any) -> list[str] | None:
 
 @register_model("YOLOModel")
 class YOLOModel(DetectionModel):
-    """YOLO Detection model."""
+    """YOLO Detection model.
+
+    YOLO is trained on photos: it reads a value image in gray, on the range of the call, else on the
+    image's automatic range, as ``read_image`` paints it.
+    """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
         """Initialize the model.
@@ -100,13 +104,13 @@ class YOLOModel(DetectionModel):
             input: Detection input with image and optional classes.
 
         Returns:
-            Detection output with boxes, scores, classes, and optional masks.
+            Detection output with boxes, scores, classes, and what the server read of the image.
         """
-        from pixano_inference.utils.media import convert_string_to_image
+        from pixano_inference.utils.media import read_image
 
-        pil_image = convert_string_to_image(input.image)
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
 
-        results = self._model.predict(pil_image, conf=input.box_threshold)
+        results = self._model.predict(read.image, conf=input.box_threshold)
         result = results[0]
 
         # --- boxes, scores, class names ---
@@ -128,6 +132,7 @@ class YOLOModel(DetectionModel):
             boxes=boxes,
             scores=scores,
             classes=class_names,
+            media=[read.read],
         )
 
     def unload(self) -> None:

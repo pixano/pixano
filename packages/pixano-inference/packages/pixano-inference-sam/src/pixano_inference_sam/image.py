@@ -43,6 +43,9 @@ class Sam2ImageModel(SegmentationModel):
     - ``compile`` (bool, default ``True``): Whether to ``torch.compile`` the model.
 
     Any remaining keys are forwarded to ``build_sam2`` / ``build_sam2_hf``.
+
+    SAM2 is trained on photos: it reads a value image in gray, on the range of the call, else on
+    the image's automatic range, as ``read_image`` paints it.
     """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
@@ -110,15 +113,17 @@ class Sam2ImageModel(SegmentationModel):
             input: Segmentation input with image, prompts, and options.
 
         Returns:
-            Segmentation output with masks, scores, and optionally embeddings.
+            Segmentation output with masks, scores, optionally embeddings, and what the server read
+            of the image.
         """
         import torch
 
         from pixano_inference.schemas.nd_array import NDArrayFloat
         from pixano_inference.schemas.rle import CompressedRLE
-        from pixano_inference.utils.media import convert_string_to_image
+        from pixano_inference.utils.media import read_image
 
-        pil_image = convert_string_to_image(input.image)
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+        pil_image = read.image
         validate_prompts(input.points, input.labels, input.boxes)
 
         if input.multimask_output and input.num_multimask_outputs != 3:
@@ -200,6 +205,7 @@ class Sam2ImageModel(SegmentationModel):
             image_embedding=out_image_embedding,
             high_resolution_features=out_high_resolution_features,
             mask_logits=out_mask_logits,
+            media=[read.read],
         )
 
     def _set_image_embeddings(

@@ -37,6 +37,16 @@ uv pip install "pixano-inference-sam @ git+https://github.com/pixano/pixano#subd
 | `Sam2ImageModel` | `segmentation` | `Sam2ImageParams` | `facebook/sam2-hiera-base-plus`   |
 | `Sam2VideoModel` | `tracking`     | `Sam2VideoParams` | `facebook/sam2-hiera-large`       |
 
+Both models are trained on photos. A value image (a depth map as a `.npy` file or a 16-bit PNG,
+say) reaches them as a gray image, on the `range` of the request, else on the image's automatic
+range. Without a range, the frames of a video are read, from its first frame that holds two
+different values on, on that frame's automatic range, which the answer gives as the `range` of
+the video. Given a folder as its video, `Sam2VideoModel` takes its `.jpg` files as frames, at any
+depth. A folder that holds none has as frames its PNGs that are value images, at any depth: a
+16-bit PNG, say, or a gray 8-bit one when the request declares `uint8` in its `pixelValues`. Its
+ordinary PNGs give no frame, as before, and its `.npy`, `.tif` and `.tiff` files are left out
+beside them. A folder that holds no image has those files as its frames.
+
 ## Use
 
 Reference the model by name in a config file (no import needed once installed):
