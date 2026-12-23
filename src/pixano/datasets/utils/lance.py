@@ -51,16 +51,17 @@ class _Links:
             return link
 
     def _made_folder(self) -> Path:
-        if self._folder is None:
+        # A fork makes its own: its parent goes on, and would give the same names to other links.
+        if self._folder is None or self._owner != os.getpid():
             self._folder = Path(tempfile.mkdtemp(prefix="pixano-library-")).absolute()
             self._owner = os.getpid()
-            atexit.register(self._remove)
+            atexit.register(_remove, self._folder, self._owner)
         return self._folder
 
-    def _remove(self) -> None:
-        # Not at the end of a fork, whose parent goes on.
-        if self._folder is not None and os.getpid() == self._owner:
-            shutil.rmtree(self._folder, ignore_errors=True)
+
+def _remove(folder: Path, owner: int) -> None:
+    if os.getpid() == owner:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 _links = _Links()

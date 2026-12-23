@@ -156,3 +156,30 @@ def test_a_process_leaves_no_link_behind(tmp_path: Path, library: Path) -> None:
 
     assert list(temporary.iterdir()) == []
     assert lancedb.connect(library / "ds" / "db").open_table("rows").count_rows() == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this system")
+def test_a_fork_has_links_of_its_own(tmp_path: Path) -> None:
+    """It goes on beside its parent, and both open other datasets."""
+    script = (
+        "import os, sys; from pathlib import Path\n"
+        "from pixano.datasets.utils.lance import linked\n"
+        "root = Path(sys.argv[1]); shared = linked(root / 'shared')\n"
+        "child = os.fork()\n"
+        "if child == 0:\n"
+        "    assert linked(root / 'shared') == shared\n"
+        "    assert os.readlink(linked(root / 'of the child')) == str(root / 'of the child')\n"
+        "    os._exit(0)\n"  # as a child of `multiprocessing`: LanceDB's thread is not there to end
+        "assert os.waitpid(child, 0)[1] == 0\n"
+        "assert os.readlink(shared) == str(root / 'shared')\n"
+        "assert os.readlink(linked(root / 'of the parent')) == str(root / 'of the parent')\n"
+    )
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
+
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=True,
+        timeout=60,
+        env={**os.environ, "TMPDIR": str(temporary)},
+    )
