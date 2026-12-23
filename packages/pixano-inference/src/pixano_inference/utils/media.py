@@ -291,25 +291,40 @@ def _image_source(image: Any, policy: Any) -> bytes | Path:
 
 
 def _check_value_image(header: ValueImageHeader, pixel_values: PixelValues | None, policy: Any) -> None:
-    """Refuse a value image that the media policy or the pixel values of the call refuse, before decoding it."""
+    """Refuse a value image that the media policy or the pixel values of the call refuse, before decoding it.
+
+    The pixel limit of the policy counts the pixels of the image, as its header gives them, and those of each tile of
+    a compressed TIFF, which is decoded whole: nothing is allocated for a larger image. It is the only limit on the
+    pixels of a value image, which Pillow's own decompression-bomb check never refuses. Each refusal says how to
+    save the file, or what to declare, so that the server reads it.
+    """
     allowed: frozenset[str] = getattr(policy, "allowed_image_formats", frozenset())
     if allowed and header.format not in allowed:
         raise ValueError(
-            f"Image format {header.format} is not allowed. Allowed formats: {', '.join(sorted(allowed))}."
+            f"Image format {header.format} is not allowed. Allowed formats: {', '.join(sorted(allowed))}: save the "
+            "image in one of them."
         )
     width, height = header.width, header.height
     if width == 0 or height == 0:
-        raise ValueError(f"The {header.format} file holds no pixel: {width}x{height}.")
+        raise ValueError(
+            f"The {header.format} file holds no pixel: {width}x{height}: save it with one row and one column at least."
+        )
     max_pixels = getattr(policy, "max_image_pixels", 0)
     if max_pixels and width * height > max_pixels:
         raise ValueError(
             f"Image is too large to decode: {width}x{height} = {width * height} pixels "
-            f"exceeds the {max_pixels}-pixel limit."
+            f"exceeds the {max_pixels}-pixel limit: save it as smaller images."
+        )
+    if max_pixels and header.tile_pixels > max_pixels:
+        raise ValueError(
+            f"Image is too large to decode: its tiles of {header.tile_pixels} pixels each, each decoded whole, "
+            f"exceed the {max_pixels}-pixel limit: save it in smaller tiles, or in strips."
         )
     if pixel_values is not None and header.dtype.name != pixel_values.dtype:
         raise ValueError(
             f"The image holds {header.dtype.name} numbers, and the pixel values of the call declare "
-            f"{pixel_values.dtype}: the server does not read it with them."
+            f"{pixel_values.dtype}: the server does not read it with them. Save it as {pixel_values.dtype} numbers, "
+            f"or declare {header.dtype.name}."
         )
 
 
