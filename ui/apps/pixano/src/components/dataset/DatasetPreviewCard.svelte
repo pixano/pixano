@@ -12,6 +12,7 @@ License: CECILL-C
   import { pixanoLogo } from "$lib/assets";
   import { updateDatasetInStore } from "$lib/stores/appStores.svelte";
   import { WorkspaceType, type DatasetInfo, type SplitStatusCount } from "$lib/ui";
+  import { largestAnnotationKinds } from "$lib/utils/annotationCounts";
 
   /**
    * DatasetPreviewCard Component
@@ -211,7 +212,7 @@ License: CECILL-C
                 <span class="text-xs font-black leading-none">{stats.entities}</span>
               </div>
             </div>
-            {#each Object.entries(stats.annotations).slice(0, 2) as [key, val]}
+            {#each largestAnnotationKinds(stats.annotations) as [key, val]}
               <div class="flex items-center gap-2 text-white/90">
                 <Stack weight="regular" size={18} class="text-primary-light" />
                 <div class="flex flex-col">

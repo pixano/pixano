@@ -64,7 +64,7 @@ schema:
   annotations: [bbox]
 ```
 
-The `workspace` selects the UI layout and provides default views. The `annotations` list determines which annotation tables are created in the database.
+The `workspace` selects the UI layout and provides default views. The `annotations` list says which kinds of annotations the import reads. Whatever it lists, the database gets a table for every kind, ready for what you or a model add later.
 
 ### Custom fields
 

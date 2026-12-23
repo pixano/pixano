@@ -152,11 +152,15 @@ class DatasetReadSource(Protocol):
     accesses one day remains a change to a single file.
     """
 
-    #: What the dataset holds: its tables and their schemas.
+    #: What the dataset holds: its tables and their schemas, and the statistics it recorded as computed.
     info: Any
 
     def count_rows_where(self, table_name: str, where: str | None = None) -> int:
         """Count the rows of a table, without materialising it."""
+        ...
+
+    def open_latest_table(self, name: str) -> Any:
+        """The LanceDB table itself as it is now, through a handle that serves no later read."""
         ...
 
     # The parameters mirror those of `Dataset` one to one, names included. A `**kwargs` here

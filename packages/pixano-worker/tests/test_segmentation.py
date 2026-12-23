@@ -131,7 +131,7 @@ def _bounds(mask: Any) -> list[int]:
 
 @dataclass
 class _Scene:
-    """A library holding one dataset of images on disk, with boxes and objects but no masks table."""
+    """A library holding one older dataset of images on disk, with boxes and objects but no masks table."""
 
     library: Path
     media: MediaResolver
@@ -173,7 +173,7 @@ IMAGES = {
 def _make_scene(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, images: dict[str, tuple[str, str, tuple[int, int]]]
 ) -> tuple[Path, Path]:
-    """A dataset of these images, created without a masks table; its library and media root."""
+    """A dataset of these images; its library and media root."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
@@ -205,8 +205,9 @@ def _make_scene(
 
 
 @pytest.fixture
-def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
     library, media_root = _make_scene(tmp_path, monkeypatch, IMAGES)
+    drop_tables(library / DATASET_ID, "mask")
     inference = _Inference({f"{INFERENCE_MEDIA_ROOT}/{file_name}": size for _, file_name, size in IMAGES.values()})
     monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", inference.client)
     media = MediaResolver(str(media_root), INFERENCE_MEDIA_ROOT)
@@ -382,7 +383,7 @@ class _Tables:
 
 class TestPlanning:
     def test_a_dataset_without_a_masks_table_is_planned_on_every_image(self, scene: _Scene) -> None:
-        """A dataset imported with boxes only has none: the job gives it one rather than refusing."""
+        """An older dataset imported with boxes only has none: the job gives it one rather than refusing."""
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
 
         chunks = list(scene.kind.plan(scene.reader(fresh=True), _params(scene)))

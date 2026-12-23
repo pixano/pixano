@@ -6,7 +6,7 @@
 
 """A job gives a dataset the annotation table it writes into.
 
-A dataset built with boxes and keypoints only gets no mask table: a job that writes masks adds its `masks` table
+An older dataset imported with boxes only has no mask table: a job that writes masks adds its `masks` table
 the way `ensure_entity_text_field` adds a class field to the entities, without re-serializing `info.json`.
 """
 
@@ -23,6 +23,7 @@ from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
+from tests.fixtures.datasets.older import create_older_dataset
 
 
 MASK_SLOT = "mask"
@@ -38,9 +39,9 @@ SHARED_PERMISSIONS = 0o644
 
 
 def _dataset() -> Dataset:
-    """A dataset of boxes on one image, with no mask slot: a dataset imported with boxes only."""
+    """A dataset of boxes on one image, with no mask slot: an older dataset imported with boxes only."""
     target = Path(tempfile.mkdtemp()) / "ds"
-    dataset = Dataset.create(
+    dataset = create_older_dataset(
         target, DatasetInfo(name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
     )
     dataset.add_records(

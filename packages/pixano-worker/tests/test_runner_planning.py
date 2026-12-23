@@ -206,7 +206,6 @@ class _SplitTimesOut(FakeKind):
 
 
 def _boxes_dataset(library: Path, dataset_id: str) -> None:
-    """A dataset of boxes, with no masks table, as a dataset imported with boxes only has."""
     Dataset.create(
         library / dataset_id,
         DatasetInfo(id=dataset_id, name="Boxes only", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
@@ -214,13 +213,14 @@ def _boxes_dataset(library: Path, dataset_id: str) -> None:
 
 
 @pytest.fixture
-def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A library holding a dataset of boxes, with no masks table, as one imported with boxes only."""
+def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> Path:
+    """A library holding a dataset of boxes, with no masks table, as an older one imported with boxes only."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     library = tmp_path / "library"
     _boxes_dataset(library, DATASET_ID)
+    drop_tables(library / DATASET_ID, "mask")
     return library
 
 

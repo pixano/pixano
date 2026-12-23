@@ -39,7 +39,9 @@ def _payload() -> dict:
 
 
 def _table_counts(dataset: Dataset) -> dict[str, int]:
-    return {name: dataset.open_table(name).count_rows() for name in dataset.info.tables}
+    """How many rows each table holds, the empty ones left out."""
+    counts = {name: dataset.open_table(name).count_rows() for name in dataset.info.tables}
+    return {name: count for name, count in counts.items() if count}
 
 
 class TestMergeRecords:
