@@ -7,12 +7,14 @@
 """The library's registry of statistics: composed once, kept for every dataset."""
 
 import hashlib
+import itertools
 import logging
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
+from types import ModuleType
 
 import lancedb
 import pyarrow as pa
@@ -20,9 +22,11 @@ import pytest
 from lancedb.table import LanceTable
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.utils import lance
 from pixano.datasets.utils.errors import LibraryMissingError
 from pixano.schemas import Record
 from pixano.statistics import definitions as definitions_module
+from pixano.statistics import registry as registry_module
 from pixano.statistics.definitions import (
     AttributeFilter,
     StatisticAggregation,
@@ -32,10 +36,15 @@ from pixano.statistics.definitions import (
     define_statistic,
 )
 from pixano.statistics.registry import _SCHEMA, DEFINITIONS_TABLE, LIBRARY_STORE_DIR, StatisticRegistry, _row_of
+from tests.fixtures.steps import run_until
 
 
 def _count(level: StatisticLevel = StatisticLevel.RECORD, **changes) -> StatisticChoices:
     return StatisticChoices(level=level, element="bbox", measure=StatisticMeasure.COUNT, **changes)
+
+
+#: A statistic of the name that `_count` gives.
+BOXES = define_statistic(_count(), label="Boxes")
 
 
 def _store(library: Path) -> lancedb.table.Table:
@@ -63,22 +72,46 @@ class TestRegistry:
                 waiting.result(timeout=10)
         assert not library.exists()
 
-    def test_nor_one_lost_as_it_is_opened(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        library = tmp_path / "library"
-        library.mkdir()
-        registry = StatisticRegistry(library)
-        table = registry._table
+    @pytest.mark.parametrize("module", [registry_module, lance], ids=["registry", "connection"])
+    def test_nor_one_that_goes_before_any_line(self, tmp_path: Path, module: ModuleType) -> None:
+        steps = 0
+        for steps in itertools.count(1):
+            library = tmp_path / str(steps) / "library"
+            library.mkdir(parents=True)
+            registry = StatisticRegistry(library)
+            if not run_until(module, steps, lambda library=library: shutil.rmtree(library), registry.add, BOXES):
+                break
+            assert not library.exists(), f"made again when it goes before line {steps}"
+        assert steps > 5
 
-        def then_lost() -> LanceTable | None:
-            found = table()
-            library.rename(tmp_path / "lost")
-            return found
+    @pytest.mark.parametrize("module", [registry_module, lance], ids=["registry", "connection"])
+    @pytest.mark.parametrize("empty", [True, False], ids=["the first one", "another one"])
+    def test_a_library_that_takes_its_place_keeps_one_statistic_of_each_name(
+        self, tmp_path: Path, module: ModuleType, empty: bool
+    ) -> None:
+        """The name was checked in the library that was there before (JOB-131)."""
+        ready = tmp_path / "ready"
+        ready.mkdir()
+        StatisticRegistry(ready).add(define_statistic(_count(), label="Theirs"))
+        steps = 0
+        for steps in itertools.count(1):
+            folder = tmp_path / str(steps)
+            library = folder / "library"
+            library.mkdir(parents=True)
+            registry = StatisticRegistry(library)
+            if not empty:
+                registry.add(define_statistic(_count().model_copy(update={"element": "mask"}), label="Masks"))
+            shutil.copytree(ready, folder / "other")
 
-        monkeypatch.setattr(registry, "_table", then_lost)
+            def replace(folder: Path = folder) -> None:
+                (folder / "library").rename(folder / "moved")
+                (folder / "other").rename(folder / "library")
 
-        with pytest.raises(LibraryMissingError):
-            registry.add(define_statistic(_count(), label="Boxes"))
-        assert not library.exists()
+            if not run_until(module, steps, replace, registry.add, BOXES):
+                break
+            labels = _store(library).to_arrow().column("label").to_pylist()
+            assert labels == ["Theirs"], f"when it is replaced before line {steps}"
+        assert steps > 5
 
     @pytest.mark.parametrize("first", [True, False], ids=["the first one", "another one"])
     @pytest.mark.parametrize("moved", [True, False], ids=["moved", "deleted"])

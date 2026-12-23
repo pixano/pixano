@@ -92,12 +92,10 @@ class StatisticRegistry:
         Returns:
             The statistics per record first, then per object, each level by label.
         """
-        return self._read(self._rows(self._table()))
-
-    @staticmethod
-    def _rows(table: lancedb.table.Table | None) -> list[dict[str, object]]:
-        """The registry's rows as they are stored, whether they read as statistics or not."""
-        return [] if table is None else table.to_arrow().to_pylist()
+        if not self._store_dir.exists():
+            return []
+        table = self._table(self._connection())
+        return [] if table is None else self._read(table.to_arrow().to_pylist())
 
     def _read(self, rows: list[dict[str, object]]) -> list[StatisticDefinition]:
         """The statistics of the registry's rows, each once, the unreadable ones left out."""
@@ -152,9 +150,13 @@ class StatisticRegistry:
         """
         # The library is required in the lock, not before: it may go while another request adds.
         with self._adding, unless_library_lost(self._library_dir, required=True):
-            # The rows are read and written through one table: another library may take the place of this one.
-            table = self._table()
-            rows = self._rows(table)
+            # One connection for all of it, and a table that is there before its rows are read: another library
+            # may take the place of this one, and hold a statistic of the same name.
+            connection = self._connection()
+            table = self._table(connection)
+            if table is None:
+                table = connection.create_table(DEFINITIONS_TABLE, schema=_SCHEMA, exist_ok=True)
+            rows = table.to_arrow().to_pylist()
             stored = self._read(rows)
             same = next(
                 (
@@ -169,8 +171,6 @@ class StatisticRegistry:
             taken = {str(row["name"]) for row in rows if row.get("level") == definition.level.value}
             if definition.name in taken:
                 definition = definition.model_copy(update={"name": _distinct_name(definition, taken)})
-            if table is None:
-                table = self._connection().create_table(DEFINITIONS_TABLE, schema=_SCHEMA, exist_ok=True)
             table.add(pa.Table.from_pylist([_row_of(definition)], schema=_SCHEMA))
             return definition, True
 
@@ -178,16 +178,14 @@ class StatisticRegistry:
         """A connection to the registry's folder, which is made if it is missing, in the library that is there."""
         if not isinstance(self._store_dir, S3Path):
             # Not kept: it would stay with a library that was replaced since.
-            return connect_in_library(self._store_dir)
+            return connect_in_library(self._library_dir, LIBRARY_STORE_DIR)
         if self._db is None:
             self._db = lancedb.connect(self._store_dir.as_uri())
         return self._db
 
-    def _table(self) -> lancedb.table.Table | None:
+    @staticmethod
+    def _table(connection: lancedb.DBConnection) -> lancedb.table.Table | None:
         """The registry's table, or None while nobody has added a statistic to the library."""
-        if not self._store_dir.exists():
-            return None
-        connection = self._connection()
         if DEFINITIONS_TABLE not in connection.list_tables().tables:
             return None
         return connection.open_table(DEFINITIONS_TABLE)

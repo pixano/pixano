@@ -802,8 +802,7 @@ class Dataset:
         DatasetFeaturesValues().to_json(features_values_file)
 
         # Create LanceDB database and tables
-        db_path = path / cls._DB_PATH
-        db = connect_in_library(db_path)
+        db = cls._connect_to(path)
 
         for table_name, schema in info.tables.items():
             # Override blob/raw_bytes columns to large_binary
@@ -943,7 +942,14 @@ class Dataset:
         Returns:
             Dataset LanceDB connection.
         """
-        return connect_in_library(self._db_path)
+        return self._connect_to(self.path)
+
+    @classmethod
+    def _connect_to(cls, path: Path) -> lancedb.db.DBConnection:
+        """Connect to the database of the dataset of this folder, in the folder that holds it: its library."""
+        if not isinstance(path, S3Path):
+            path = Path(path).resolve()
+        return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}")
 
     @dataset_write
     def create_table(

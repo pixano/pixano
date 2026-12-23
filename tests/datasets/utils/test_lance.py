@@ -6,7 +6,9 @@
 
 """A library that goes between a check and the write of LanceDB, which makes every folder that it misses (ARCH-63)."""
 
+import errno
 import gc
+import itertools
 import os
 import shutil
 import sys
@@ -23,6 +25,7 @@ from pixano.datasets.utils import lance
 from pixano.datasets.utils.errors import DatasetReplacedError
 from pixano.datasets.utils.lance import connect_in_library
 from pixano.schemas import Record
+from tests.fixtures.steps import run_until
 
 
 ROWS = pa.table({"id": ["b"], "v": [2]})
@@ -68,7 +71,7 @@ def library(tmp_path: Path) -> Path:
 
 
 def _open(library: Path) -> tuple[lancedb.DBConnection, LanceTable]:
-    db = connect_in_library(library / "ds" / "db")
+    db = connect_in_library(library, "ds/db")
     table = db.create_table("rows", data=pa.table({"id": ["a"], "v": [1]}))
     table.add(pa.table({"id": ["c"], "v": [7]}))
     return db, table
@@ -127,31 +130,32 @@ def test_another_library_in_its_place_is_left_alone(
 
 def test_a_library_that_is_missing_is_not_made(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
-        connect_in_library(tmp_path / "library" / "ds" / "db")
+        connect_in_library(tmp_path / "library", "ds/db")
 
     assert list(tmp_path.iterdir()) == []
 
 
-def test_nor_is_one_that_goes_as_it_is_opened(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    connect = lancedb.connect
+def test_nor_is_one_that_goes_as_it_is_opened(tmp_path: Path) -> None:
+    """Before each line: a library that is gone must not look like a system that has no path for it."""
 
-    def lost(*args: object, **options: object) -> object:
-        shutil.rmtree(library.parent)
-        return connect(*args, **options)
+    def write(library: Path) -> None:
+        connect_in_library(library, "ds/db").create_table("rows", data=ROWS)
 
-    monkeypatch.setattr(lancedb, "connect", lost)
-
-    with pytest.raises(Exception):  # noqa: B017 - now, or at the first write
-        connect_in_library(library / "ds" / "db").create_table("rows", data=ROWS)
-
-    assert not library.parent.exists()
+    steps = 0
+    for steps in itertools.count(1):
+        library = tmp_path / str(steps) / "library"
+        (library / "ds").mkdir(parents=True)
+        if not run_until(lance, steps, lambda library=library: shutil.rmtree(library.parent), write, library):
+            break
+        assert not library.parent.exists(), f"made again when it goes before line {steps}"
+    assert steps > 5
 
 
 def test_a_folder_named_from_the_current_one_stays_the_same(
     tmp_path: Path, library: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(library)
-    db = connect_in_library(Path("ds/db"))
+    db = connect_in_library(Path("."), "ds/db")
     monkeypatch.chdir(tmp_path)
 
     db.create_table("rows", data=ROWS)
@@ -169,35 +173,67 @@ def test_a_table_goes_on_without_the_connection_that_opened_it(library: Path) ->
     assert _rows(library / "ds" / "db") == [A, B, C]
 
 
-def test_so_does_a_stream_without_the_table(library: Path) -> None:
+def test_so_does_a_stream_whatever_is_opened_meanwhile(tmp_path: Path, library: Path) -> None:
     """`for batch in Dataset(path).open_table(name).search().to_batches()` keeps nothing else."""
-    db, table = _open(library)
-    batches = table.search().to_batches()
+    db = connect_in_library(library, "ds/db")
+    table = db.create_table("rows", data=_noise(0))
+    for part in range(1, 20):
+        table.add(_noise(part))
+    batches = table.search().to_batches(500)
+    read = next(batches).num_rows
     del db, table
+
+    for number in range(100):
+        other = tmp_path / f"library{number}"
+        for near in (library, other):
+            (near / str(number)).mkdir(parents=True)
+            connect_in_library(near, f"{number}/db")
     gc.collect()
 
-    assert sum(batch.num_rows for batch in batches) == 2
+    assert read + sum(batch.num_rows for batch in batches) == 20 * 1500
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="the folder is held open on Linux only")
-def test_the_folders_are_let_go_in_the_end(library: Path) -> None:
-    """A server opens many datasets in its life, and a process may only have so many files open."""
+def _noise(part: int) -> pa.Table:
+    """Rows that do not compress: LanceDB does not read them all ahead."""
+    return pa.table({"id": [f"{part}_{row}" for row in range(1500)], "v": [os.urandom(4000) for _ in range(1500)]})
 
-    def held(name: str) -> int:
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
+def test_one_file_is_open_for_each_library_and_none_for_its_datasets(tmp_path: Path, library: Path) -> None:
+    def held() -> int:
         links = [Path("/proc/self/fd") / number for number in os.listdir("/proc/self/fd")]
-        return sum(link.is_symlink() and os.readlink(link) == str(library / name / "db") for link in links)
+        return sum(link.is_symlink() and os.readlink(link).startswith(str(tmp_path)) for link in links)
 
-    db, table = _open(library)
-    for number in range(2 * lance._KEPT_OPEN):
+    kept = []
+    for number in range(50):
         (library / str(number)).mkdir()
-        connect_in_library(library / str(number) / "db")
-    gc.collect()
+        kept.append(connect_in_library(library, f"{number}/db"))
+    assert held() == 1
 
-    assert sum(held(str(number)) for number in range(2 * lance._KEPT_OPEN)) <= lance._KEPT_OPEN
-    del db
-    gc.collect()
-    assert held("ds") == 1
-    assert table.count_rows() == 2
+    other = tmp_path / "other"
+    (other / "ds").mkdir(parents=True)
+    kept.append(connect_in_library(other, "ds/db"))
+    assert held() == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
+def test_a_storage_that_was_cut_is_opened_again(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folder that is held no longer answers, and the one that is there now has the same identity."""
+    first, _ = _open(library)
+    held = lance._hold(library)
+    identity = lance._identity
+
+    def cut(folder: int) -> tuple[int, int]:
+        if folder == held:
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return identity(folder)
+
+    monkeypatch.setattr(lance, "_identity", cut)
+    second = connect_in_library(library, "ds/db")
+
+    assert second.uri != first.uri
+    second.open_table("rows").add(ROWS)
+    assert _rows(library / "ds" / "db") == [A, B, C]
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
@@ -205,16 +241,18 @@ def test_a_system_without_such_a_path_gets_the_folder(
     library: Path, monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
     """Windows, a container without `/proc`, a network volume on macOS."""
-    monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setattr(lance, "_PATHS", {"linux": "/nowhere/{fd}", "darwin": "/nowhere/{ino}"})
-    monkeypatch.setattr(os, "O_PATH", 0, raising=False)
-
-    db = connect_in_library(library / "ds" / "db")
+    isdir = os.path.isdir
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "platform", platform)
+        patched.setattr(os.path, "isdir", lambda path: not str(path).startswith(("/proc", "/.vol")) and isdir(path))
+        db = connect_in_library(library, "ds/db")
 
     assert db.uri == str(library / "ds" / "db")
+    db.create_table("rows", data=ROWS)
+    assert _rows(library / "ds" / "db") == [B]
 
 
-@pytest.mark.parametrize("replaced", ["library", "library/ds", "library/ds/db"])
+@pytest.mark.parametrize("replaced", ["library", "library/ds"])
 def test_a_dataset_that_is_kept_open_knows_that_its_folder_was_replaced(tmp_path: Path, replaced: str) -> None:
     """By a copy that was restored, say: the folder it holds is not the one that is there."""
     (tmp_path / "library").mkdir()

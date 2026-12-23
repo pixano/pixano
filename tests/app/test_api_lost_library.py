@@ -7,7 +7,10 @@
 """A library whose storage is lost while a request writes: refused, and never made again (ARCH-63)."""
 
 import itertools
+import json
+import os
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +26,7 @@ from lancedb.table import LanceTable
 from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.utils import lance
 from pixano.features import BBox, Entity, Image, Record
 from tests.fixtures.deployment import deploy
 
@@ -204,3 +208,48 @@ def test_a_write_to_a_dataset_that_never_was_is_still_a_404(client: TestClient) 
     answer = client.post("/datasets/none/entities", json={"id": "e2", "record_id": "r1", "parent_id": ""})
 
     assert answer.status_code == 404
+
+
+def test_a_library_that_goes_as_it_is_opened_is_not_made_again(
+    library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is gone right after its folder was looked at, before LanceDB opens anything in it."""
+    lost = []
+
+    def then_lost(look: Callable) -> Callable:
+        def looking(path: object, *args: object, **options: object) -> object:
+            found = look(path, *args, **options)
+            by = sys._getframe(1).f_globals["__name__"]
+            if not lost and by == lance.__name__ and Path(str(path)).is_relative_to(library):
+                lost.append(path)
+                shutil.rmtree(library)
+            return found
+
+        return looking
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "stat", then_lost(os.stat))
+        patched.setattr(os, "open", then_lost(os.open))
+        answer = REQUESTS["a statistic"].ask(client)
+
+    assert lost
+    assert answer.status_code == 503, answer.text
+    assert not library.exists()
+    assert client.get("/health/ready").status_code == 503
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
+def test_the_datasets_that_are_visited_leave_no_file_open(library: Path, client: TestClient) -> None:
+    """The app keeps every dataset that it opened."""
+    for number in range(100):
+        shutil.copytree(library / "ds", library / f"ds{number}")
+        info = library / f"ds{number}" / "info.json"
+        info.write_text(json.dumps({**json.loads(info.read_text()), "id": f"ds{number}"}))
+    assert client.get("/datasets/ds/stats").is_success
+    before = len(os.listdir("/proc/self/fd"))
+
+    for number in range(100):
+        assert client.get(f"/datasets/ds{number}/stats").is_success
+
+    # Not one for each: the pool of threads may open a few of its own.
+    assert len(os.listdir("/proc/self/fd")) - before < 20
