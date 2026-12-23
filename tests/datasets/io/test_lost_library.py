@@ -10,6 +10,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from lancedb.merge import LanceMergeInsertBuilder
+from lancedb.table import LanceTable
 from typer.testing import CliRunner
 
 from pixano.cli import app as cli
@@ -34,6 +36,9 @@ STEPS: dict[str, tuple[object, str, int]] = {
     "before the first manifest": (ImportManifest, "save", 1),
     "before the indexes": (Dataset, "create_scalar_indexes", 1),
     "before the rows": (ImportEngine, "_flush_rows", 1),
+    "as the first rows are written": (LanceMergeInsertBuilder, "execute", 1),
+    "as the last rows are written": (LanceMergeInsertBuilder, "execute", 3),
+    "as the tables are compacted": (LanceTable, "optimize", 1),
     "before the end": (ImportEngine, "_finalize", 1),
     "before the last manifest": (ImportManifest, "save", 2),
 }
@@ -100,6 +105,7 @@ def test_an_add_import_says_so_and_makes_nothing(data_dir: Path, tmp_path: Path,
         (engine, "verify_import_source"),
         (engine, "replay_journals"),
         (ImportEngine, "_flush_rows"),
+        (LanceTable, "add"),
         (ImportEngine, "_finalize"),
     ],
     ids=lambda step: step[1],
@@ -142,6 +148,7 @@ def test_so_does_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         (ImportManifest, "load"),
         (engine, "Dataset"),
         (engine, "mark_dataset_mutated"),
+        (LanceTable, "restore"),
         (ImportEngine, "_restamp_storage_mode"),
     ],
     ids=lambda step: step[1],

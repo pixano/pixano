@@ -70,12 +70,16 @@ def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterato
     Each step fails in its own way without its files: a dataset that does not exist, an error of LanceDB.
 
     Args:
-        library_dir: The library's folder, local. One that is missing from the start was not lost.
+        library_dir: The library's folder. One that is missing from the start was not lost, and one on S3
+            is not a folder.
         required: Refuse to begin without the folder.
 
     Raises:
         LibraryMissingError: The block failed, and the folder is gone. Or it was required, and is missing.
     """
+    if isinstance(library_dir, S3Path):
+        yield
+        return
     if required:
         require_library(library_dir)
     was_there = required or library_dir.is_dir()

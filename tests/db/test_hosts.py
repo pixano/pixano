@@ -247,3 +247,57 @@ def test_the_schema_is_the_one_that_psycopg_finds(
 def test_lists_that_do_not_match_are_an_error() -> None:
     with pytest.raises(psycopg.Error, match="could not match 2 port numbers"):
         Connecting("postgresql:///pixano?host=127.0.0.1,127.0.0.1,127.0.0.1&port=1,2", 2).result()
+
+
+@pytest.mark.parametrize("given", ["the URL", "the environment"])
+def test_the_load_is_shared_between_the_addresses_of_a_name(
+    network: _Hosts, monkeypatch: pytest.MonkeyPatch, given: str
+) -> None:
+    found = [(None, None, None, "", (address, 0)) for address in ("10.0.0.1", "10.0.0.2")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+    network.does = {"10.0.0.1": Mock, "10.0.0.2": Mock}
+    url = "postgresql://db.example/pixano?sslmode=verify-full"
+    if given == "the URL":
+        url += "&load_balance_hosts=random"
+    else:
+        monkeypatch.setenv("PGLOADBALANCEHOSTS", "random")
+
+    for _ in range(64):
+        Connecting(url, 2).result()
+
+    assert set(network.addresses()) == {"10.0.0.1", "10.0.0.2"}
+    assert {asked["host"] for asked in network.asked} == {"db.example"}
+
+
+@pytest.mark.parametrize("policy", ["", "&load_balance_hosts=", "&load_balance_hosts=disable"])
+def test_nor_is_it_when_nobody_asks(network: _Hosts, monkeypatch: pytest.MonkeyPatch, policy: str) -> None:
+    found = [(None, None, None, "", (address, 0)) for address in ("10.0.0.1", "10.0.0.2")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+    network.does = {"10.0.0.1": Mock, "10.0.0.2": Mock}
+    if policy:
+        monkeypatch.setenv("PGLOADBALANCEHOSTS", "random")
+
+    for _ in range(32):
+        Connecting(f"postgresql://db.example/pixano?user=pixano{policy}", 2).result()
+
+    assert set(network.addresses()) == {"10.0.0.1"}
+
+
+def test_the_load_is_shared_between_hosts_and_their_addresses(
+    network: _Hosts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The addresses of a host stay together, as PostgreSQL's own client has it."""
+    addresses = {"one.example": ("10.0.0.1", "10.0.0.2"), "two.example": ("10.0.0.3", "10.0.0.4")}
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda host, *_, **__: [(None, None, None, "", (a, 0)) for a in addresses[host]]
+    )
+    network.does = dict.fromkeys([a for each in addresses.values() for a in each], network.refuses)
+    orders = set()
+    for _ in range(200):
+        network.asked.clear()
+        with pytest.raises(psycopg.OperationalError):
+            Connecting("postgresql://one.example,two.example/pixano?load_balance_hosts=random", 2).result()
+        orders.add(tuple(network.addresses()))
+
+    assert len(orders) == 8
+    assert all({order[0], order[1]} in ({"10.0.0.1", "10.0.0.2"}, {"10.0.0.3", "10.0.0.4"}) for order in orders)

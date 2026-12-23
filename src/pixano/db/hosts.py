@@ -158,9 +158,7 @@ def _each_host(url: str) -> list[str]:
     if count <= 1 or any(len(values) != count for values in lists.values()):
         return [url]  # psycopg says which list has too few
     each = [make_conninfo(url, **dict(zip(lists, values))) for values in zip(*lists.values())]
-    if params.get("load_balance_hosts", os.environ.get("PGLOADBALANCEHOSTS")) == "random":
-        random.shuffle(each)
-    return each
+    return _balanced(params, each)
 
 
 def _each_address(conninfo: str) -> list[str]:
@@ -175,7 +173,17 @@ def _each_address(conninfo: str) -> list[str]:
         raise psycopg.OperationalError(f"failed to resolve host {host!r}: {error}") from None
     addresses = dict.fromkeys(str(address[0]) for *_, address in found)
     # The name stays: it is what the certificate of the server is checked against.
-    return [make_conninfo(conninfo, hostaddr=address) for address in addresses]
+    return _balanced(params, [make_conninfo(conninfo, hostaddr=address) for address in addresses])
+
+
+def _balanced(params: dict[str, object], each: list[str]) -> list[str]:
+    """In a random order when the load is to be shared.
+
+    The hosts are drawn, then the addresses of each: libpq has it so, where psycopg draws them all at once.
+    """
+    if params.get("load_balance_hosts", os.environ.get("PGLOADBALANCEHOSTS")) == "random":
+        random.shuffle(each)
+    return each
 
 
 def _is_address(host: str) -> bool:

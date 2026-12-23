@@ -32,7 +32,12 @@ from pydantic import create_model
 from s3path import S3Path
 
 from pixano.datasets.queries import TableQueryBuilder
-from pixano.datasets.utils.errors import DatasetAccessError, DatasetPaginationError, DatasetReplacedError
+from pixano.datasets.utils.errors import (
+    DatasetAccessError,
+    DatasetPaginationError,
+    DatasetReplacedError,
+    unless_library_lost,
+)
 from pixano.datasets.utils.integrity import (
     IntegrityCheck,
     check_table_integrity,
@@ -40,7 +45,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library
+from pixano.datasets.utils.lance import connect_in_library, linked
 from pixano.features.utils.image import create_mosaic, image_to_base64
 from pixano.schemas import (
     Conversation,
@@ -251,7 +256,7 @@ class Dataset:
         self.thumbnail = self._thumb_file
         self.previews_path = self.path / self._PREVIEWS_PATH
 
-        self._db_connection = self._connect()
+        self._connection = self._connect()
         if self.info.spec_version < self._CURRENT_SPEC_VERSION:
             try:
                 # Concurrent openers should observe the finished upgrade, not
@@ -309,7 +314,7 @@ class Dataset:
             # existing semantics; a filesystem lock cannot protect S3 writers.
             yield
             return
-        with dataset_mutation_lock(self.path):
+        with unless_library_lost(self.path.parent), dataset_mutation_lock(self.path):
             if self._write_depth == 0:
                 path_stat = self.path.stat()
                 identity = (path_stat.st_dev, path_stat.st_ino)
@@ -939,6 +944,13 @@ class Dataset:
         """
         return connect_in_library(self._db_path)
 
+    @property
+    def _db_connection(self) -> lancedb.db.DBConnection:
+        """The connection, whose link to the dataset is there (`linked`)."""
+        if not isinstance(self._db_path, S3Path):
+            linked(self._db_path)
+        return self._connection
+
     @dataset_write
     def create_table(
         self,
@@ -1056,10 +1068,12 @@ class Dataset:
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
 
+        # Asked for even when the handle is kept: that one reads through the same link.
+        connection = self._db_connection
         cached = self._table_handles.get(name)
         if cached is not None:
             return cached
-        table = self._db_connection.open_table(name)
+        table = connection.open_table(name)
 
         schema_table = self.info.tables[name]
         if is_view_embedding(schema_table):

@@ -31,8 +31,8 @@ import pyarrow as pa
 from pydantic import ValidationError
 from s3path import S3Path
 
-from pixano.datasets.utils.errors import LIBRARY_MISSING, LibraryMissingError, require_library
-from pixano.datasets.utils.lance import connect_in_library
+from pixano.datasets.utils.errors import LIBRARY_MISSING, LibraryMissingError, unless_library_lost
+from pixano.datasets.utils.lance import connect_in_library, linked
 
 from .definitions import MAX_COLUMN_NAME_LENGTH, StatisticChoices, StatisticDefinition, StatisticLevel
 
@@ -148,11 +148,10 @@ class StatisticRegistry:
             The library's statistic, and whether it was added now.
 
         Raises:
-            LibraryMissingError: The library's folder is missing. LanceDB would make it again.
+            LibraryMissingError: The library's folder is missing, or was lost before the statistic was added.
         """
-        with self._adding:
-            # Not before: the library may go while another request adds.
-            require_library(self._library_dir)
+        # The library is required in the lock, not before: it may go while another request adds.
+        with self._adding, unless_library_lost(self._library_dir, required=True):
             rows = self._rows()
             stored = self._read(rows)
             same = next(
@@ -188,6 +187,8 @@ class StatisticRegistry:
         if self._db is None:
             on_s3 = isinstance(self._store_dir, S3Path)
             self._db = lancedb.connect(self._store_dir.as_uri()) if on_s3 else connect_in_library(self._store_dir)
+        elif not isinstance(self._store_dir, S3Path):
+            linked(self._store_dir)
         return self._db
 
     def _table(self) -> lancedb.table.Table | None:

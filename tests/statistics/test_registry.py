@@ -16,6 +16,7 @@ from pathlib import Path
 import lancedb
 import pyarrow as pa
 import pytest
+from lancedb.table import LanceTable
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils.errors import LibraryMissingError
@@ -76,6 +77,28 @@ class TestRegistry:
 
         with pytest.raises(LibraryMissingError):
             registry.add(define_statistic(_count(), label="Boxes"))
+        assert not library.exists()
+
+    @pytest.mark.parametrize("first", [True, False], ids=["the first one", "another one"])
+    def test_nor_one_lost_once_the_table_is_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool
+    ) -> None:
+        """LanceDB makes every folder that it misses when it writes, and the statistic would count as added."""
+        library = tmp_path / "library"
+        library.mkdir()
+        registry = StatisticRegistry(library)
+        if not first:
+            registry.add(define_statistic(_count(), label="Boxes"))
+        add = LanceTable.add
+
+        def lost(table: LanceTable, *args: object, **options: object) -> object:
+            library.rename(tmp_path / "lost")
+            return add(table, *args, **options)
+
+        monkeypatch.setattr(LanceTable, "add", lost)
+
+        with pytest.raises(LibraryMissingError):
+            registry.add(define_statistic(_count().model_copy(update={"element": "mask"}), label="Others"))
         assert not library.exists()
 
     def test_a_statistic_added_is_kept_for_the_library(self, tmp_path: Path) -> None:

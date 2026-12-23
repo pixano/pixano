@@ -515,21 +515,21 @@ def optimize_dataset(
     """Index the standard filter columns and compact a dataset (fast filtered pagination)."""
     from pixano.datasets import Dataset
     from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-    from pixano.datasets.utils.errors import DatasetBusyError
+    from pixano.datasets.utils.errors import DatasetBusyError, unless_library_lost
 
     target = data_dir / "library" / dataset
     if not target.is_dir():
         typer.echo(f"Error: no dataset at '{target}'.", err=True)
         raise typer.Exit(code=1)
     try:
-        with dataset_mutation_lock(target):
+        with unless_library_lost(target.parent), dataset_mutation_lock(target):
             ds = Dataset(target)
             mark_dataset_mutated(target)
             ds.create_scalar_indexes()
             for name in ds.info.tables:
                 ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
-    except DatasetBusyError as error:
+    except (DatasetBusyError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")
