@@ -1,6 +1,6 @@
 # status: ready
 # card: PM-227
-# specs: [DATA-32, DATA-67, DATA-69, IO-4, IO-18, IO-37, IO-53, IO-59, IO-72, IO-74, IO-101, IO-102, API-6, API-10, API-18, API-24]
+# specs: [DATA-32, DATA-67, DATA-69, IO-4, IO-18, IO-37, IO-53, IO-59, IO-72, IO-74, IO-101, IO-102, API-6, API-10, API-12, API-18, API-24]
 # allowed_paths: [src/pixano/api/**, src/pixano/cli/**, src/pixano/datasets/**, src/pixano/db/**]
 # replaces: []
 @US-5
@@ -19,9 +19,11 @@ Feature: Work in a dataset while it fills
     And I have chosen not to compute embeddings or statistics after an import
 
   @AC-1
-  Scenario: My dataset is in the library while its import runs
+  Scenario: My dataset is in the library before its first image arrives
     When I start to import "holidays" into a new dataset "trip"
-    Then "trip" is in my library while the import job is still running
+    And I watch "trip" until the import job reaches its final status
+    Then I saw "trip" in my library while it held no image and the job was running
+    And I could open "trip" while it held no image and the job was running
 
   @AC-2
   Scenario: Images appear as they arrive

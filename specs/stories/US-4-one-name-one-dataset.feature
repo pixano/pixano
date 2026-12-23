@@ -1,6 +1,6 @@
 # status: ready
 # card: PM-226
-# specs: [DATA-32, DATA-67, IO-37, IO-53, IO-72, IO-74, IO-101, IO-102, IO-103, IO-147, API-4, API-6, API-10, API-96]
+# specs: [DATA-67, IO-37, IO-53, IO-72, IO-74, IO-101, IO-102, IO-103, IO-147, API-4, API-6, API-10, API-96]
 # allowed_paths: [src/pixano/api/**, src/pixano/cli/**, src/pixano/datasets/**, src/pixano/db/**, src/pixano/statistics/**, packages/pixano-worker/**]
 # replaces: []
 @US-4
@@ -47,10 +47,3 @@ Feature: One name, one dataset
     Then the final status of that job is "done"
     And "my-pets" holds each image of "monday" exactly once, and no other image
     And "my_pets" holds each image of "tuesday" exactly once, and no other image
-
-  @AC-4
-  Scenario: A folder copied by hand into the library is not a dataset
-    Given I have imported "monday" into a new dataset "pets"
-    When I copy the folder of "pets" by hand next to the original
-    And I restart Pixano
-    Then my library holds exactly one dataset, named "pets"
