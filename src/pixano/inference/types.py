@@ -9,13 +9,25 @@
 This module defines Pixano's own types for inference operations, independent of any specific
 inference backend. Task names use Pixano's vocabulary (``image_mask_generation`` etc.); the
 `CAPABILITY_TO_TASK` map bridges the pixano-inference server's capability strings.
+
+A call that sends a value image carries the pixel values that its view declares (`PixelValueSpec`,
+DATA-62) and the range to read it on (INF-37). A range is two numbers, the first below the second,
+and every number keeps its exact value: a whole number stays an ``int`` (DATA-66). An answer says what
+the server read of each image (`MediaRead`).
 """
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    # Not imported at run time: `import pixano.inference` loads nothing of `pixano.datasets`.
+    from pixano.datasets.pixel_values import PixelValueSpec
 
 
 @dataclass
@@ -133,6 +145,28 @@ class NDArrayData:
         return {"values": self.values, "shape": self.shape}
 
 
+# --- Value images ---
+
+
+@dataclass
+class MediaRead:
+    """What the model server read of one image of a call (INF-39, INF-41).
+
+    Every field stays None for an ordinary image.
+
+    Attributes:
+        range: The range on which the model read the image, its numbers exact (DATA-66): the range of
+            the call, else the automatic range of the image, or for a frame of a video the range of the
+            video. None for a value image that the model read as numbers.
+        width: The width that the server read, the number of columns of a ``.npy``.
+        height: The height that the server read, the number of rows of a ``.npy``.
+    """
+
+    range: tuple[int | float, int | float] | None = None
+    width: int | None = None
+    height: int | None = None
+
+
 # --- Image mask generation (SAM-style) ---
 
 
@@ -154,6 +188,10 @@ class ImageMaskGenerationInput:
         multimask_output: Whether to return multiple masks per prompt.
         return_image_embedding: Whether to return computed embeddings.
         return_logits: Whether to return low-resolution mask logits.
+        pixel_values: The pixel values that the view of the image declares, None when it declares none.
+        range: The range to read a value image on, chosen by the caller. Without it the call carries the
+            ``default_display_range`` of ``pixel_values``, else none, and the server takes the automatic
+            range (INF-37, INF-39).
     """
 
     image: str | bytes
@@ -169,6 +207,8 @@ class ImageMaskGenerationInput:
     multimask_output: bool = True
     return_image_embedding: bool = False
     return_logits: bool = False
+    pixel_values: PixelValueSpec | None = None
+    range: tuple[int | float, int | float] | None = None
 
 
 @dataclass
@@ -181,6 +221,7 @@ class ImageMaskGenerationOutput:
         image_embedding: Computed image embedding (if requested).
         high_resolution_features: Computed features (if requested).
         mask_logits: Low-resolution logits for iterative refinement (if requested).
+        media: What the server read of the image (`MediaRead`). None from a server that does not say it.
     """
 
     masks: list[list[CompressedRLEData]]
@@ -188,6 +229,7 @@ class ImageMaskGenerationOutput:
     image_embedding: NDArrayData | None = None
     high_resolution_features: list[NDArrayData] | None = None
     mask_logits: NDArrayData | None = None
+    media: list[MediaRead] | None = None
 
 
 @dataclass
@@ -235,6 +277,10 @@ class VideoMaskGenerationInput:
         keyframes: Optional structured prompt payloads.
         classes: Class names a tracking-by-detection model follows (``None``: the model's own set).
         box_threshold: Minimum detection confidence for tracking by detection (``None``: model default).
+        pixel_values: The pixel values that the view of the frames declares, None when it declares none.
+        range: The range to read every frame of value images on, chosen by the caller. Without it the call
+            carries the ``default_display_range`` of ``pixel_values``, else none, and the server takes the
+            range of the video (INF-37, INF-39).
     """
 
     video: list[str | bytes] | str | bytes
@@ -249,6 +295,8 @@ class VideoMaskGenerationInput:
     keyframes: list[dict[str, Any]] | None = None
     classes: list[str] | str | None = None
     box_threshold: float | None = None
+    pixel_values: PixelValueSpec | None = None
+    range: tuple[int | float, int | float] | None = None
 
 
 @dataclass
@@ -303,9 +351,17 @@ class VideoMaskGenerationOutput:
 
     Attributes:
         frames: Tracked frames, in the order the model processed them.
+        range: The range of the video, its numbers exact (DATA-66): the range of the call, else the
+            automatic range of its first frame that holds two different valid, finite values (INF-39).
+            None when no frame holds two such values, and from a server that does not say it. A later
+            call on the same video sends it back as its range, so that every frame is read alike.
+        media: What the server read of each frame, in order (`MediaRead`). None from a server that does
+            not say it.
     """
 
     frames: list[TrackedFrameData]
+    range: tuple[int | float, int | float] | None = None
+    media: list[MediaRead] | None = None
 
 
 @dataclass
@@ -355,6 +411,10 @@ class DetectionInput:
         classes: List of class names to detect.
         box_threshold: Confidence threshold for boxes.
         text_threshold: Confidence threshold for text matching.
+        pixel_values: The pixel values that the view of the image declares, None when it declares none.
+        range: The range to read a value image on, chosen by the caller. Without it the call carries the
+            ``default_display_range`` of ``pixel_values``, else none, and the server takes the automatic
+            range (INF-37, INF-39).
     """
 
     image: str
@@ -362,6 +422,8 @@ class DetectionInput:
     classes: list[str] | str
     box_threshold: float = 0.5
     text_threshold: float = 0.5
+    pixel_values: PixelValueSpec | None = None
+    range: tuple[int | float, int | float] | None = None
 
 
 @dataclass
@@ -372,11 +434,13 @@ class DetectionOutput:
         boxes: Detected bounding boxes as [x1, y1, x2, y2].
         scores: Confidence scores for each detection.
         classes: Class names for each detection.
+        media: What the server read of the image (`MediaRead`). None from a server that does not say it.
     """
 
     boxes: list[list[int]]
     scores: list[float]
     classes: list[str]
+    media: list[MediaRead] | None = None
 
 
 @dataclass
@@ -409,17 +473,25 @@ class EmbeddingInput:
 
     Exactly one of ``image`` or ``text`` must be provided (single value or a batch list).
 
+    ``pixel_values`` and ``range`` go with each image, as the wire has them: one value for one image,
+    and for a list of images a list as long, None for an image that has none.
+
     Attributes:
         model: Model name to use.
         image: Image(s) to embed (path, URL, or base64).
         text: Text(s) to embed.
         normalize: Whether to L2-normalize the output vectors.
+        pixel_values: The pixel values that the view of each image declares.
+        range: The range to read each value image on, chosen by the caller. Without it each image goes
+            with the ``default_display_range`` of its pixel values, else none (INF-37).
     """
 
     model: str
     image: list[str] | str | None = None
     text: list[str] | str | None = None
     normalize: bool = True
+    pixel_values: list[PixelValueSpec | None] | PixelValueSpec | None = None
+    range: list[tuple[int | float, int | float] | None] | tuple[int | float, int | float] | None = None
 
 
 @dataclass
@@ -429,10 +501,13 @@ class EmbeddingOutput:
     Attributes:
         embedding: Embedding vectors as an ``[num_inputs, dim]`` array.
         dim: Dimensionality of each embedding vector.
+        media: What the server read of each image, in order (`MediaRead`). None for a text call, and from
+            a server that does not say it.
     """
 
     embedding: NDArrayData
     dim: int
+    media: list[MediaRead] | None = None
 
 
 @dataclass
@@ -478,12 +553,19 @@ class UsageInfo:
 class VLMInput:
     """Input for VLM (vision-language model) inference.
 
+    ``pixel_values`` and ``range`` go with each image of ``images``: lists as long, None for an image
+    that has none. An image in a message of the prompt carries its own, as the keys ``pixel_values`` and
+    ``range`` of its content part.
+
     Attributes:
         model: Model name to use.
         prompt: Prompt as string or list of message dicts.
         images: Optional list of image paths/base64 strings.
         max_new_tokens: Maximum tokens to generate.
         temperature: Sampling temperature.
+        pixel_values: The pixel values that the view of each image declares.
+        range: The range to read each value image on, chosen by the caller. Without it each image goes
+            with the ``default_display_range`` of its pixel values, else none (INF-37).
     """
 
     model: str
@@ -491,6 +573,8 @@ class VLMInput:
     images: list[str | Path] | None = None
     max_new_tokens: int | None = None
     temperature: float = 1.0
+    pixel_values: list[PixelValueSpec | None] | None = None
+    range: list[tuple[int | float, int | float] | None] | None = None
 
 
 @dataclass
@@ -501,11 +585,14 @@ class VLMOutput:
         generated_text: The generated text response.
         usage: Token usage information.
         generation_config: Generation configuration used.
+        media: What the server read of each image, those of ``images`` and then those of the messages, in
+            order (`MediaRead`). None from a provider that does not say it.
     """
 
     generated_text: str
     usage: UsageInfo
     generation_config: dict[str, Any] = field(default_factory=dict)
+    media: list[MediaRead] | None = None
 
 
 @dataclass

@@ -15,6 +15,7 @@ License: CECILL-C
 
 import type { BBox, Entity, Tracklet } from "$lib/types/dataset";
 import type { VideoTrackedFrame, VideoTrackingTaskInput } from "$lib/types/inference";
+import { rangeToWire, type ValueRange } from "$lib/valueImages/exactNumbers";
 import type { WorkspaceManifest } from "$lib/workspace/manifest";
 
 export interface TrackingFrameSource {
@@ -137,9 +138,11 @@ export function buildTrackingByDetectionRequest(input: {
   window: TrackingWindow;
   classes: string[];
   boxThreshold: number;
+  /** The range of the view, which its value frames are read on (UI-105); none for ordinary frames. */
+  range?: ValueRange | null;
 }): VideoTrackingTaskInput {
   // A prompt-free request names no object: the model decides what to follow.
-  return {
+  const request: VideoTrackingTaskInput = {
     model: input.model,
     provider_name: input.providerName,
     dataset_id: input.datasetId,
@@ -153,6 +156,8 @@ export function buildTrackingByDetectionRequest(input: {
     classes: input.classes.length > 0 ? input.classes : null,
     box_threshold: input.boxThreshold,
   };
+  // A call on ordinary frames, or on a view with no range yet, stays as it was.
+  return input.range ? { ...request, range: rangeToWire(input.range) } : request;
 }
 
 /** Class names typed by hand: one per comma or line, trimmed, without duplicates. */

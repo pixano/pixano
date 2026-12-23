@@ -1450,6 +1450,7 @@ export const setBufferSpecs = (spec: VideoFramesSpec): void => {
     viewNames.map((view) => ({
       view,
       largestRecorded: largestRecordedSizeOf(spec.views[view] ?? []),
+      declared: pixelValuesOfView(framesPixelValues, view),
     })),
     notices,
   );

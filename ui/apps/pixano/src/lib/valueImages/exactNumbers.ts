@@ -113,6 +113,33 @@ export function exactToJson(value: ExactNumber): number | string {
   return value;
 }
 
+/**
+ * A number as the JSON of a model call carries it (DATA-66): a JSON number, or the string of the
+ * decimal digits of a whole number beyond ±(2^53 − 1).
+ */
+export type WireNumber = number | string;
+
+/** A range as the JSON of a model call carries it: its minimum, then its maximum (UI-105). */
+export type WireRange = readonly [WireNumber, WireNumber];
+
+/**
+ * Write a number for the JSON of a model call, which a server reads as an exact number (DATA-66):
+ * a whole number beyond ±(2^53 − 1) as the string of its decimal digits, a `number` as much as a
+ * `bigint`, and any other number as a JSON number. `JSON.stringify` writes a `number` beyond these
+ * bounds as its shortest decimal, 2^64 as 18446744073709552000, which a reader of exact whole
+ * numbers takes for another one; and it throws on a `bigint`. `exactToJson`, which writes the
+ * numbers that the browser reads back itself, keeps a `number` as it is.
+ */
+export function exactToWire(value: ExactNumber): WireNumber {
+  if (typeof value === "bigint") return exactToJson(value);
+  return Number.isInteger(value) && !Number.isSafeInteger(value) ? BigInt(value).toString() : value;
+}
+
+/** Write a range for the JSON of a model call, each end exact (`exactToWire`). */
+export function rangeToWire(range: ValueRange): WireRange {
+  return [exactToWire(range.min), exactToWire(range.max)];
+}
+
 /** Compare two exact numbers: negative when `a` is below `b`, 0 when they are equal, positive above. */
 export function compareExact(a: ExactNumber, b: ExactNumber): number {
   if (a < b) return -1;

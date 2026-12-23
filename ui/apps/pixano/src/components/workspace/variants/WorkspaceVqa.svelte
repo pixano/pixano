@@ -33,7 +33,11 @@ License: CECILL-C
     selectedStaticSegmentationModel,
     vqaModels,
   } from "$lib/stores/inferenceStores.svelte";
-  import { clearRecordImages, showRecordImages } from "$lib/stores/valueImageStores.svelte";
+  import {
+    clearRecordImages,
+    modelCallRangeOf,
+    showRecordImages,
+  } from "$lib/stores/valueImageStores.svelte";
   import {
     completionModelsStore,
     type PixanoInferenceCompletionModel,
@@ -64,7 +68,7 @@ License: CECILL-C
     smartSegmentationUiState,
   } from "$lib/stores/workspaceStores.svelte";
   import { ToolType, type InteractiveSegmenterAIInput, type SelectionTool } from "$lib/tools";
-  import type { InferenceModelSelection } from "$lib/types/inference";
+  import type { InferenceModelSelection, WireRange } from "$lib/types/inference";
   import {
     ShapeType,
     type ImageFilters,
@@ -84,6 +88,7 @@ License: CECILL-C
   import { applyNewShapeEditing } from "$lib/utils/entityAnnotationEditing";
   import { loadImagesFromViews } from "$lib/utils/imageLoadUtils";
   import { clickBesideShapesKeepsFocus, clickEditsBoxes } from "$lib/utils/reviewKeyboard";
+  import { rangeToWire } from "$lib/valueImages/exactNumbers";
 
   interface Props {
     // Attributes
@@ -212,6 +217,8 @@ License: CECILL-C
         image,
         model: modelSelection.name,
         providerName: modelSelection.provider_name,
+        // The model reads a value image on the range on which it shows (UI-105).
+        range: modelCallRangeOf(request.viewRef.name),
         prompt: {
           points: request.prompt.points.map((point) => ({
             x: point.x,
@@ -328,16 +335,20 @@ License: CECILL-C
 
   const getImageViewContext = (): Pick<
     VqaMessageContext,
-    "recordId" | "viewId" | "entityIds" | "datasetId" | "imageIds"
+    "recordId" | "viewId" | "entityIds" | "datasetId" | "imageIds" | "imageRanges"
   > | null => {
     const recordId = selectedItem.item.id;
     const datasetId = selectedItem.ui.datasetId;
     const imageIds: string[] = [];
+    // The range on which each image shows, which the model reads it on (UI-105).
+    const imageRanges: Array<WireRange | null> = [];
     let firstViewId = "";
 
-    for (const view of Object.values(selectedItem.views)) {
+    for (const [viewName, view] of Object.entries(selectedItem.views)) {
       if (!Array.isArray(view) && typeof view.data.url === "string" && view.data.url !== "") {
         imageIds.push(view.id);
+        const range = modelCallRangeOf(viewName);
+        imageRanges.push(range === null ? null : rangeToWire(range));
         if (!firstViewId) firstViewId = view.id;
       }
     }
@@ -350,6 +361,7 @@ License: CECILL-C
       entityIds: [],
       datasetId,
       imageIds,
+      imageRanges,
     };
   };
 
@@ -391,6 +403,7 @@ License: CECILL-C
       question,
       imageContext?.datasetId ?? "",
       imageContext?.imageIds ?? [],
+      imageContext?.imageRanges,
     );
   };
 

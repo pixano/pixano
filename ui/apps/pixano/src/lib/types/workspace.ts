@@ -92,6 +92,11 @@ export type Feature =
 export interface InteractiveSegmentationEmbeddingCache {
   image_embedding: NDArrayPayload;
   high_resolution_features?: NDArrayPayload[];
+  /**
+   * The range on which the model read the value image of the view, as the JSON of its wire range
+   * (UI-105). An entry without one was computed with no range, as on an ordinary image.
+   */
+  range_key?: string;
 }
 
 export interface SmartSegmentationUiState {

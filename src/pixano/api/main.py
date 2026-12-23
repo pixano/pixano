@@ -5,13 +5,17 @@
 # =====================================
 
 import asyncio
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import anyio.to_thread
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -59,6 +63,39 @@ class SelectiveGZipMiddleware(GZipMiddleware):
                 await self.app(scope, receive, send)
                 return
         await super().__call__(scope, receive, send)
+
+
+def _writes_as_json(value: Any) -> bool:
+    """Whether a value can be written as the answers are: `JSONResponse` writes no NaN and no infinity."""
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _writable_validation_errors(errors: Sequence[Any]) -> list[Any]:
+    """The errors that FastAPI answers to an invalid request, without the parts that JSON cannot write.
+
+    Python reads NaN, Infinity and 1e400 in a body as numbers that JSON cannot write back. An error keeps
+    its ``input``, then its ``ctx``, unless it holds such a number; its ``type``, ``loc`` and ``msg`` still
+    say what is wrong (API-4, API-5).
+
+    Args:
+        errors: The errors of the request, as `RequestValidationError.errors` gives them.
+
+    Returns:
+        The errors as FastAPI's own handler answers them; one that JSON cannot write loses its ``input``,
+        then its ``ctx``, until JSON writes it.
+    """
+    written = []
+    for error in jsonable_encoder(errors):
+        for part in ("input", "ctx"):
+            if not isinstance(error, dict) or _writes_as_json(error):
+                break
+            error = {key: value for key, value in error.items() if key != part}
+        written.append(error)
+    return written
 
 
 def _lifespan(settings: Settings, startup: DatabaseStartup):
@@ -198,6 +235,12 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
     @app.exception_handler(DatasetSpecVersionError)
     async def dataset_spec_version_handler(_request, error: DatasetSpecVersionError):
         return JSONResponse(status_code=409, content={"detail": str(error)})
+
+    # FastAPI's own answer, but one that JSON can write: its default handler fails, and answers 500, on a
+    # body that holds a number such as NaN or 1e400 (API-5).
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_handler(_request, error: RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": _writable_validation_errors(error.errors())})
 
     @app.exception_handler(ProductionDatabaseError)
     async def database_handler(_request, error: ProductionDatabaseError):

@@ -22,6 +22,7 @@ import {
   valueImageNotices,
   valuePaintRevision,
   valueViewDisplays,
+  viewCallRangeOf,
   type ValueImageNotice,
   type ValueViewDisplay,
   type VideoFramesView,
@@ -36,7 +37,7 @@ import type { LoadedImage } from "$lib/types/dataset";
 import type { FrameSize } from "$lib/utils/videoFrameBudget";
 import { shownOf } from "$lib/valueImages/__tests__/shownImages";
 import type { ValueRange } from "$lib/valueImages/exactNumbers";
-import type { PixelValuesJson } from "$lib/valueImages/pixelValues";
+import { readPixelValues, type PixelValuesJson } from "$lib/valueImages/pixelValues";
 import { otherSizeNotice, type ShownValueImage } from "$lib/valueImages/shownValueImage";
 import { paintValueImage } from "$lib/valueImages/valuePainting";
 
@@ -428,6 +429,80 @@ describe("the range on which a view of frames opens (UI-97, DATA-60, DATA-66)", 
     const images = showVideoFrames([valueFrame(next, 2)]);
     expect(displayOf("depth")).toMatchObject({ range: { min: 1, max: 6 }, source: "opened" });
     expect(canvasOf(images, "depth").paintings.at(-1)).toEqual(painted(next, { min: 1, max: 6 }));
+  });
+});
+
+describe("the range that a model call on the frames of a view sends (UI-105)", () => {
+  const DEPTH_WITH_DEFAULT: PixelValuesJson = { ...DEPTH, default_display_range: [2, 5] };
+  const declaring = (view: string, declared: PixelValuesJson): VideoFramesView => ({
+    view,
+    largestRecorded: null,
+    declared: readPixelValues(declared),
+  });
+
+  it("is none until the view has a range, then the range on which it opened, whatever frame shows", () => {
+    startVideoFrames("ds-call-opened", viewsOf("depth"));
+    expect(viewCallRangeOf("depth")).toBeNull();
+    // Constant frames show on their own range, and give the view none (UI-97).
+    showVideoFrames([valueFrame(shownOf("depth", "uint16", [7, 7, 7], DEPTH), 0)]);
+    expect(displayOf("depth").source).toBe("own");
+    expect(viewCallRangeOf("depth")).toBeNull();
+
+    const first = ramp("depth", 0, 1000);
+    showVideoFrames([valueFrame(first, 1)]);
+    const opening = first.statistics.automaticRange;
+    expect(viewCallRangeOf("depth")).toEqual(opening);
+
+    // A frame of another type shows on its own range, and leaves the view its range (UI-108).
+    const other = shownOf("depth", "float32", [0.5, 1.5, 2.5], DEPTH);
+    showVideoFrames([valueFrame(other, 2)]);
+    expect(displayOf("depth")).toMatchObject({ range: { min: 0.5, max: 2.5 }, source: "own" });
+    expect(viewCallRangeOf("depth")).toEqual(opening);
+    // So does a frame that cannot show.
+    showVideoFrames([unshowableFrame("depth", 3, null)]);
+    expect(viewCallRangeOf("depth")).toEqual(opening);
+  });
+
+  it("is the range that the person set, remembered from video to video and after the Workspace closes", () => {
+    startVideoFrames("ds-call-set", viewsOf("depth"));
+    showVideoFrames([valueFrame(ramp("depth", 0, 1000), 0)]);
+    expect(setValueRange("depth", { min: 9007199254740991, max: 18446744073709551615n })).toBe(
+      true,
+    );
+    browser.flushFrames();
+    const set = viewCallRangeOf("depth");
+    expect(set?.min).toBe(9007199254740991);
+    expect(set?.max).toBe(18446744073709551615n);
+
+    startVideoFrames("ds-call-set", viewsOf("depth"));
+    expect(viewCallRangeOf("depth")).toEqual(set);
+    resetValueImages();
+    startVideoFrames("ds-call-set", viewsOf("depth"));
+    expect(viewCallRangeOf("depth")).toEqual(set);
+  });
+
+  it("is the default display range that the view declares, before any frame shows", () => {
+    startVideoFrames("ds-call-default", [declaring("depth", DEPTH_WITH_DEFAULT)]);
+    expect(viewCallRangeOf("depth")).toEqual({ min: 2, max: 5 });
+    showVideoFrames([valueFrame(shownOf("depth", "float32", [0.5, 1.5], DEPTH_WITH_DEFAULT), 0)]);
+    expect(viewCallRangeOf("depth")).toEqual({ min: 2, max: 5 });
+    showVideoFrames([valueFrame(ramp("depth", 0, 1000, DEPTH_WITH_DEFAULT), 1)]);
+    expect(displayOf("depth").source).toBe("default");
+    expect(setValueRange("depth", { min: 3, max: 4 })).toBe(true);
+    browser.flushFrames();
+    expect(viewCallRangeOf("depth")).toEqual({ min: 3, max: 4 });
+  });
+
+  it("is the default display range read by the frames shown, for a view that the video did not name", () => {
+    startVideoFrames("ds-call-unnamed", viewsOf("depth"));
+    showVideoFrames([valueFrame(shownOf("extra", "float32", [0.5, 1.5], DEPTH_WITH_DEFAULT), 0)]);
+    expect(viewCallRangeOf("extra")).toEqual({ min: 2, max: 5 });
+  });
+
+  it("is none for a view of ordinary frames", () => {
+    startVideoFrames("ds-call-ordinary", viewsOf("rgb"));
+    showVideoFrames([ordinaryFrame("rgb", 0)]);
+    expect(viewCallRangeOf("rgb")).toBeNull();
   });
 });
 

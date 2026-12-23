@@ -31,6 +31,7 @@ import {
   resetValueImages,
   valueImageNotices,
   valueViewDisplays,
+  viewCallRangeOf,
   type ValueViewDisplay,
 } from "$lib/stores/valueImageStores.svelte";
 import {
@@ -894,6 +895,23 @@ describe("the views show their value frames (UI-93, UI-97, UI-103)", () => {
       expect(await play(frame)).toBe(true);
       expect(displayOf("depth")).toMatchObject(onDefault);
     }
+  });
+
+  it("gives a model call the default display range that a view declares as soon as its record opens (UI-105)", async () => {
+    const loading = startRecord(
+      { depth: valueView("depth", 4, { dtype: "uint16" }), rgb: ordinaryView("rgb", 4) },
+      {
+        pixelValues: {
+          depth: { modality: "depth", dtype: "uint16", default_display_range: [100, 900] },
+        },
+      },
+    );
+    // No frame shows yet.
+    expect(valueViewDisplays.value).toEqual([]);
+    expect(viewCallRangeOf("depth")).toEqual({ min: 100, max: 900 });
+    expect(viewCallRangeOf("rgb")).toBeNull();
+    await loading;
+    expect(viewCallRangeOf("depth")).toEqual({ min: 100, max: 900 });
   });
 });
 

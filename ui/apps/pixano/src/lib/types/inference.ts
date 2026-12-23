@@ -5,6 +5,9 @@ License: CECILL-C
 -------------------------------------*/
 
 import { QuestionTypeEnum } from "./dataset";
+import type { WireRange } from "$lib/valueImages/exactNumbers";
+
+export type { WireNumber, WireRange } from "$lib/valueImages/exactNumbers";
 
 export interface ConversationPromptContext {
   conversation_id: string;
@@ -126,6 +129,11 @@ export interface CondititionalGenerationTextImageInput {
   prompt: string | Array<{ role: string; content: string }>;
   dataset_id?: string | null;
   image_ids?: string[] | null;
+  /**
+   * The range on which each image of `image_ids` is read, in the same order: null for an image
+   * shown without one, such as an ordinary image (UI-105). None when no image has one.
+   */
+  range?: Array<WireRange | null> | null;
   max_new_tokens?: number;
   temperature?: number;
 }
@@ -175,6 +183,8 @@ export interface ImageSegmentationTaskInput {
   multimask_output?: boolean;
   return_image_embedding?: boolean;
   return_logits?: boolean;
+  /** The range on which the value image of the view shows (UI-105); none for an ordinary image. */
+  range?: WireRange | null;
 }
 
 export interface ImageSegmentationTaskOutput {
@@ -222,6 +232,11 @@ export interface VideoTrackingTaskInput {
   /** Tracking by detection: the classes to follow (null: the model's own set) and the detection floor. */
   classes?: string[] | null;
   box_threshold?: number | null;
+  /**
+   * The range of the view, on which its value frames are read (UI-105); none for a view of
+   * ordinary frames, or one that has no range yet.
+   */
+  range?: WireRange | null;
 }
 
 export interface VideoTrackedObject {

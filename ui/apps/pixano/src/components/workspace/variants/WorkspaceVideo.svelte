@@ -62,6 +62,7 @@ License: CECILL-C
     vosSession,
     vosTrackedMasks,
   } from "$lib/stores/trackingStore.svelte";
+  import { viewCallRangeOf } from "$lib/stores/valueImageStores.svelte";
   import {
     currentFrameIndex,
     currentItemId,
@@ -288,10 +289,18 @@ License: CECILL-C
       return null;
     }
 
+    // Its calls read the value frames of the view on the view's range (UI-105).
     const tracker =
       sam2Tracker && sam2Tracker.viewName === viewName
         ? sam2Tracker
-        : new Sam2VideoTracker(selectedItem.ui.datasetId, selectedItem.item.id, viewName);
+        : new Sam2VideoTracker(
+            selectedItem.ui.datasetId,
+            selectedItem.item.id,
+            viewName,
+            undefined,
+            undefined,
+            () => viewCallRangeOf(viewName),
+          );
     tracker.setFrameSources(frameSources);
     sam2Tracker = tracker;
     return tracker;

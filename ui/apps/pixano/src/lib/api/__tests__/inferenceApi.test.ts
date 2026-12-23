@@ -16,6 +16,7 @@ import {
   submitTrackingJob,
   trackVideo,
 } from "../inferenceApi";
+import { rangeToWire } from "$lib/valueImages/exactNumbers";
 
 const requestPayload = {
   model: "sam2-image",
@@ -59,6 +60,28 @@ describe("segmentImage", () => {
       id: "seg-1",
       status: "SUCCESS",
     });
+  });
+
+  it("posts the range of a value image with every digit, a whole number beyond 2^53 as a string", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: { masks: [], scores: { values: [], shape: [0] } } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await segmentImage({
+      ...requestPayload,
+      range: rangeToWire({ min: 9007199254740991, max: 2n ** 64n - 1n }),
+    });
+
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/inference/image_mask_generation");
+    expect(init.body).toBe(
+      '{"model":"sam2-image","provider_name":"pixano-inference@127.0.0.1:7463",' +
+        '"dataset_id":"dataset-1","view_id":"view-1",' +
+        '"range":[9007199254740991,"18446744073709551615"]}',
+    );
   });
 
   it("throws ApiError and preserves backend detail on failure", async () => {

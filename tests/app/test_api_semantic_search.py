@@ -10,8 +10,10 @@ The inference provider is a mock returning deterministic vectors, so no server o
 required. Record embeddings are seeded directly (bring-your-own vectors).
 """
 
+import base64
 import io
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -20,19 +22,24 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
+from pixano_inference.client import SyncPixanoInferenceClient
+from pixano_inference.schemas import PixelValues
 
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.features import Image, Record
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.types import EmbeddingInput, EmbeddingOutput, EmbeddingResult, ModelInfo, NDArrayData
+from tests.datasets._value_image_files import pixels_of, save_npy
 from tests.fixtures.datasets.embeddings import give_dimension
 from tests.fixtures.deployment import deploy
 
@@ -231,10 +238,11 @@ class TestRecordSearch:
         assert resp.status_code == 400
 
 
-def _fake_sync_client_factory(model: str = "mock-clip", served: str | None = None):
+def _fake_sync_client_factory(model: str = "mock-clip", served: str | None = None, requests: list | None = None):
     """A stand-in for SyncPixanoInferenceClient: embeds each image batch to zero vectors.
 
-    It lists the model with the checkpoint `served`, none when None.
+    It lists the model with the checkpoint `served`, none when None, and keeps each `EmbeddingRequest` that it
+    gets in `requests`, when given.
     """
 
     def make(url, api_key=None):  # noqa: ANN001, ARG001
@@ -242,6 +250,8 @@ def _fake_sync_client_factory(model: str = "mock-clip", served: str | None = Non
         instance.list_models.return_value = [SimpleNamespace(name=model, model_path=served)]
 
         def embedding(request):  # noqa: ANN001
+            if requests is not None:
+                requests.append(request)
             images = request.image if isinstance(request.image, list) else [request.image]
             arr = np.zeros((len(images), DIM), dtype=np.float32)
             response = MagicMock()
@@ -261,7 +271,14 @@ JOB_DEADLINE_S = 15
 JOB_POLL_S = 0.1
 
 
-def _computed(client: TestClient, model: str, force: bool = False, served: str | None = None) -> dict:
+def _computed(
+    client: TestClient,
+    model: str,
+    force: bool = False,
+    served: str | None = None,
+    requests: list | None = None,
+    inference=None,  # noqa: ANN001
+) -> dict:
     """Run the application's own computation of a model's embeddings to its end; the job.
 
     Args:
@@ -269,10 +286,11 @@ def _computed(client: TestClient, model: str, force: bool = False, served: str |
         model: The model to compute.
         force: Whether to compute it again from nothing.
         served: The checkpoint the inference tells it serves the model with; none told when None.
+        requests: Where the stand-in of the inference keeps each `EmbeddingRequest` that it gets, when given.
+        inference: What makes the client of the inference, in place of the stand-in, when given.
     """
-    with patch(
-        "pixano.api.embeddings.SyncPixanoInferenceClient", side_effect=_fake_sync_client_factory(model, served)
-    ):
+    make = inference or _fake_sync_client_factory(model, served, requests)
+    with patch("pixano.api.embeddings.SyncPixanoInferenceClient", side_effect=make):
         resp = client.post(f"{BASE}/embeddings/compute", json={"model": model, "force": force})
         assert resp.status_code == 202, resp.text
         job_id = resp.json()["job_id"]
@@ -403,6 +421,181 @@ class TestComputeJob:
 
         assert job["status"] == "error"
         assert "restarting" in job["error"]["message"]
+
+
+# A whole number beyond ±(2⁵³ − 1) goes in JSON as the string of its digits (DATA-66): 2⁵³ − 1 is the last that
+# stays a JSON number, 2⁵³ the first that does not, and 2⁶⁴ − 1 the largest uint64.
+_LAST_EXACT = 2**53 - 1
+_FIRST_ROUNDED = 2**53
+_UINT64_MAX = 2**64 - 1
+_WIDE = PixelValueSpec(
+    modality="intensity",
+    dtype="uint64",
+    invalid_values=(_UINT64_MAX,),
+    default_display_range=(_LAST_EXACT, _FIRST_ROUNDED),
+)
+_DEPTH = PixelValueSpec(modality="depth", dtype="uint16", unit="m", scale=0.001)
+_DEPTH_PNG = Path(__file__).resolve().parents[1] / "assets" / "depth_images" / "000934.png"
+
+
+def _build_value_dataset(other_types: tuple[str, ...] = ()) -> tuple[Dataset, dict[str, bytes]]:
+    """Records whose image is a value image of a declared view, beside records whose image is ordinary.
+
+    r00's image is a uint64 `.npy` of the view `wide`, read by default from 2⁵³ − 1 to 2⁵³; r01's a 16-bit PNG of
+    the view `depth`, declared uint16 with no default range; r02's and r03's ordinary PNGs of the view `image`,
+    which declares nothing. The records after them, r04 on, each hold a `.npy` of a type of `other_types` in the
+    view `depth`: another type than the view declares (DATA-64).
+
+    Returns:
+        The dataset, and the file of the image of each record, by record.
+    """
+    work = Path(tempfile.mkdtemp())
+    images = {
+        "r00": ("wide", save_npy(work / "wide.npy", pixels_of("uint64")).read_bytes()),
+        "r01": ("depth", _DEPTH_PNG.read_bytes()),
+        "r02": ("image", _png_bytes(2)),
+        "r03": ("image", _png_bytes(3)),
+    }
+    for index, dtype in enumerate(other_types, start=4):
+        images[f"r{index:02d}"] = ("depth", save_npy(work / f"r{index:02d}.npy", pixels_of(dtype)).read_bytes())
+    dataset = create_dataset(
+        work / "library" / DATASET_ID,
+        DatasetInfo(
+            id=DATASET_ID,
+            name=DATASET_ID,
+            description="d",
+            record=Record,
+            views={"image": Image, "wide": Image, "depth": Image},
+            pixel_values={"wide": _WIDE, "depth": _DEPTH},
+        ),
+    )
+    dataset.add_records(
+        {
+            "records": [Record(id=record_id) for record_id in images],
+            "images": [
+                Image.from_bytes(record_id=record_id, logical_name=view, raw_bytes=data, id=f"img-{record_id}")
+                for record_id, (view, data) in images.items()
+            ],
+        }
+    )
+    return dataset, {record_id: data for record_id, (_, data) in images.items()}
+
+
+def _records_of(images: list[str], files: dict[str, bytes]) -> list[str]:
+    """The record of each image that a call sends, a data URI, by the bytes that it carries."""
+    by_payload = {base64.b64encode(data).decode("ascii"): record_id for record_id, data in files.items()}
+    return [by_payload[image.split(",", 1)[1]] for image in images]
+
+
+def _wire(spec: PixelValueSpec) -> PixelValues:
+    return PixelValues.model_validate(spec.to_json())
+
+
+class TestComputedValueImages:
+    """The computation sends each image with the pixel values of its view and its default range (INF-37)."""
+
+    def test_each_image_goes_with_the_pixel_values_and_range_of_its_view(self):
+        dataset, files = _build_value_dataset()
+        client = _make_client(dataset, _make_provider())
+        requests: list = []
+
+        job = _computed(client, "mock-clip", requests=requests)
+
+        assert job["status"] == "done", job
+        (request,) = requests
+        records = _records_of(request.image, files)
+        assert sorted(records) == ["r00", "r01", "r02", "r03"]
+        pixel_values = {"r00": _wire(_WIDE), "r01": _wire(_DEPTH), "r02": None, "r03": None}
+        # The default display range of the view: nobody chooses one for a computation (DATA-63).
+        ranges = {"r00": (_LAST_EXACT, _FIRST_ROUNDED), "r01": None, "r02": None, "r03": None}
+        assert request.pixel_values == [pixel_values[record_id] for record_id in records]
+        assert request.range == [ranges[record_id] for record_id in records]
+
+    def test_its_numbers_reach_the_server_exact(self):
+        dataset, _ = _build_value_dataset()
+        client = _make_client(dataset, _make_provider())
+        bodies: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/v1/models":
+                return httpx.Response(
+                    200, json=[{"name": "mock-clip", "capability": "embedding", "status": "RUNNING"}]
+                )
+            bodies.append(request.content.decode())
+            vectors = np.zeros((len(json.loads(request.content)["image"]), DIM), dtype=np.float32)
+            embeddings = {
+                "shape": list(vectors.shape),
+                "dtype": "float32",
+                "data": base64.b64encode(vectors.tobytes()).decode(),
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "id": "embed-1",
+                    "status": "success",
+                    "timestamp": "2026-07-25T00:00:00",
+                    "processingTime": 0.1,
+                    "metadata": {},
+                    "data": {"embeddings": embeddings, "dim": DIM},
+                },
+            )
+
+        def inference(url, api_key=None):  # noqa: ANN001
+            return SyncPixanoInferenceClient(url, api_key=api_key, transport=httpx.MockTransport(handler))
+
+        job = _computed(client, "mock-clip", inference=inference)
+
+        assert job["status"] == "done", job
+        (body,) = bodies
+        # 2⁵³ − 1 stays a number; 2⁵³ and 2⁶⁴ − 1 go as the strings of their digits.
+        assert re.search(r'\[9007199254740991,\s*"9007199254740992"\]', body)
+        assert re.search(r'"invalidValues":\s*\["18446744073709551615"\]', body)
+        assert [9007199254740991, "9007199254740992"] in json.loads(body)["range"]
+
+    def test_a_record_whose_image_holds_another_type_is_left_out_and_counted(self):
+        dataset, files = _build_value_dataset(other_types=("float32",))
+        client = _make_client(dataset, _make_provider())
+        requests: list = []
+
+        job = _computed(client, "mock-clip", requests=requests)
+
+        # The server would refuse the image with the pixel values of its view (INF-41), and the whole call with it.
+        assert job["status"] == "done", job
+        sent = [record_id for request in requests for record_id in _records_of(request.image, files)]
+        assert sorted(sent) == ["r00", "r01", "r02", "r03"]
+        assert job["progress"]["message"] == (
+            "1 record left out: its image holds float32 numbers where its view 'depth' declares uint16."
+        )
+
+    def test_the_message_counts_the_records_left_out_by_type(self):
+        dataset, files = _build_value_dataset(other_types=("float32", "float64", "float32"))
+        client = _make_client(dataset, _make_provider())
+        requests: list = []
+
+        job = _computed(client, "mock-clip", requests=requests)
+
+        assert job["status"] == "done", job
+        sent = [record_id for request in requests for record_id in _records_of(request.image, files)]
+        assert sorted(sent) == ["r00", "r01", "r02", "r03"]
+        assert job["progress"]["message"] == (
+            "3 records left out: their images hold other numbers than their views declare, float32 where 'depth' "
+            "declares uint16 (2 records); float64 where 'depth' declares uint16 (1 record)."
+        )
+
+    def test_ordinary_images_are_sent_as_before(self):
+        """Guard: images whose views declare nothing go without pixel values or range, and nothing is left out."""
+        client = _make_client(_build_dataset(with_embeddings=False), _make_provider())
+        requests: list = []
+
+        job = _computed(client, "mock-clip", requests=requests)
+
+        assert job["status"] == "done", job
+        assert sum(len(request.image) for request in requests) == 12
+        for request in requests:
+            assert getattr(request, "pixel_values", None) is None
+            assert getattr(request, "range", None) is None
+            assert all(image.startswith("data:image/png;base64,") for image in request.image)
+        assert job["progress"]["message"] == ""
 
 
 # The second model's vectors: each record where the first model puts its mirror, 11 - i.

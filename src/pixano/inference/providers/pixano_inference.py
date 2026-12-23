@@ -8,8 +8,15 @@
 
 Translates between Pixano's inference types and the wire schemas (`pixano_inference.schemas`). The
 ML models run on the pixano-inference server; this process only speaks HTTP through the client.
+
+A call that sends an image or a video carries the pixel values of its view and its effective range,
+every number exact, and its answer what the server read of each image (`wire_values`, INF-37, DATA-66).
+Each wire request is built before anything is sent, and one that cannot be built is refused with 422
+(`_wire_request`, INF-30).
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -63,6 +70,7 @@ from ..types import (
     VLMOutput,
     VLMResult,
 )
+from ..wire_values import aligned_pixel_values, aligned_ranges, call_range, media_reads, wire_pixel_values
 
 
 # --- Boundary converters -----------------------------------------------------
@@ -90,10 +98,12 @@ def _rle_to_data(rle: CompressedRLE) -> CompressedRLEData:
 
 
 def _frame_to_str(frame: str | bytes) -> str:
+    """Send bytes as a ``data:`` URI named by their own type, a TIFF and a ``.npy`` included (INF-36)."""
     return bytes_to_data_uri(frame) if isinstance(frame, bytes) else frame
 
 
 def _output_from_tracking(output: TrackingOutput) -> VideoMaskGenerationOutput:
+    """Convert a tracking answer, with the range of the video and what the server read of each frame."""
     return VideoMaskGenerationOutput(
         frames=[
             TrackedFrameData(
@@ -110,7 +120,9 @@ def _output_from_tracking(output: TrackingOutput) -> VideoMaskGenerationOutput:
                 ],
             )
             for frame in output.frames
-        ]
+        ],
+        range=tuple(output.range) if output.range is not None else None,
+        media=media_reads(output.media),
     )
 
 
@@ -122,6 +134,22 @@ def _validation_message(exc: ValidationError) -> str:
         message = str(error.get("msg", ""))
         parts.append(f"{location}: {message}" if location else message)
     return "; ".join(parts)
+
+
+@contextmanager
+def _wire_request() -> Iterator[None]:
+    """Build a wire request from Pixano's input; nothing is sent when it fails.
+
+    Raises:
+        InferenceRequestError: 422 ``invalid_request`` when the wire schema refuses the request, or when Pixano
+            cannot convert the input to it: the caller sent a request that cannot be valid (INF-30).
+    """
+    try:
+        yield
+    except ValidationError as exc:
+        raise InferenceRequestError(status_code=422, code="invalid_request", message=_validation_message(exc)) from exc
+    except ValueError as exc:
+        raise InferenceRequestError(status_code=422, code="invalid_request", message=str(exc)) from exc
 
 
 # --- Provider ----------------------------------------------------------------
@@ -230,28 +258,35 @@ class PixanoInferenceProvider(InferenceProvider):
         input_data: ImageMaskGenerationInput,
         timeout: float = 60.0,
     ) -> ImageMaskGenerationResult:
-        """Generate masks for an image."""
-        request = SegmentationRequest(
-            model=input_data.model,
-            image=_frame_to_str(input_data.image),
-            image_embedding=(
-                _data_to_ndarray(input_data.image_embedding) if input_data.image_embedding is not None else None
-            ),
-            high_resolution_features=(
-                [_data_to_ndarray(f) for f in input_data.high_resolution_features]
-                if input_data.high_resolution_features is not None
-                else None
-            ),
-            mask_input=_data_to_ndarray(input_data.mask_input) if input_data.mask_input is not None else None,
-            reset_predictor=input_data.reset_predictor,
-            points=input_data.points,
-            labels=input_data.labels,
-            boxes=input_data.boxes,
-            num_multimask_outputs=input_data.num_multimask_outputs,
-            multimask_output=input_data.multimask_output,
-            return_image_embedding=input_data.return_image_embedding,
-            return_logits=input_data.return_logits,
-        )
+        """Generate masks for an image.
+
+        Raises:
+            InferenceRequestError: 422 when the request cannot become a valid wire request (`_wire_request`).
+        """
+        with _wire_request():
+            request = SegmentationRequest(
+                model=input_data.model,
+                image=_frame_to_str(input_data.image),
+                image_embedding=(
+                    _data_to_ndarray(input_data.image_embedding) if input_data.image_embedding is not None else None
+                ),
+                high_resolution_features=(
+                    [_data_to_ndarray(f) for f in input_data.high_resolution_features]
+                    if input_data.high_resolution_features is not None
+                    else None
+                ),
+                mask_input=_data_to_ndarray(input_data.mask_input) if input_data.mask_input is not None else None,
+                reset_predictor=input_data.reset_predictor,
+                points=input_data.points,
+                labels=input_data.labels,
+                boxes=input_data.boxes,
+                num_multimask_outputs=input_data.num_multimask_outputs,
+                multimask_output=input_data.multimask_output,
+                return_image_embedding=input_data.return_image_embedding,
+                return_logits=input_data.return_logits,
+                pixel_values=wire_pixel_values(input_data.pixel_values),
+                range=call_range(input_data.range, input_data.pixel_values),
+            )
         try:
             response = await self._client.segmentation(request, timeout=timeout)
         except PixanoInferenceError as exc:
@@ -268,6 +303,7 @@ class PixanoInferenceProvider(InferenceProvider):
                 else None
             ),
             mask_logits=_ndarray_to_data(data.mask_logits) if data.mask_logits is not None else None,
+            media=media_reads(data.media),
         )
         return ImageMaskGenerationResult(
             data=output,
@@ -287,21 +323,23 @@ class PixanoInferenceProvider(InferenceProvider):
         pass through; otherwise flat points/boxes become one keyframe per object (keyframe i ↔
         ``objects_ids[i]``/``frame_indexes[i]``, boxes xyxy→x,y,width,height). With no object ID the
         request is prompt-free (tracking by detection): ``keyframes`` is omitted and ``classes`` /
-        ``box_threshold`` tell the model what to follow.
+        ``box_threshold`` tell the model what to follow. The video carries the pixel values of its view
+        and its effective range (`call_range`).
 
         Raises:
-            InferenceRequestError: 422 when the prompts are inconsistent. The request validates them
-                before anything is sent: prompts without object IDs, not one keyframe per object, a
-                keyframe carrying no prompt.
+            InferenceRequestError: 422 when the request cannot become a valid wire request
+                (`_wire_request`). The request validates it before anything is sent: prompts without
+                object IDs, not one keyframe per object, a keyframe carrying no prompt, pixel values or a
+                range that the wire refuses.
         """
         video = (
             [_frame_to_str(f) for f in input_data.video]
             if isinstance(input_data.video, list)
             else _frame_to_str(input_data.video)
         )
-        interval = TrackingInterval(**input_data.interval) if input_data.interval is not None else None
 
-        try:
+        with _wire_request():
+            interval = TrackingInterval(**input_data.interval) if input_data.interval is not None else None
             keyframes: list[TrackingKeyframeV1] | None
             if input_data.keyframes:
                 keyframes = [self._keyframe_from_dict(kf) for kf in input_data.keyframes]
@@ -320,11 +358,9 @@ class PixanoInferenceProvider(InferenceProvider):
                 keyframes=keyframes,
                 classes=input_data.classes,
                 box_threshold=input_data.box_threshold,
+                pixel_values=wire_pixel_values(input_data.pixel_values),
+                range=call_range(input_data.range, input_data.pixel_values),
             )
-        except ValidationError as exc:
-            raise InferenceRequestError(
-                status_code=422, code="invalid_request", message=_validation_message(exc)
-            ) from exc
 
     @staticmethod
     def _keyframes_from_flat_prompts(input_data: VideoMaskGenerationInput) -> list[TrackingKeyframeV1]:
@@ -474,20 +510,29 @@ class PixanoInferenceProvider(InferenceProvider):
         input_data: DetectionInput,
         timeout: float = 60.0,
     ) -> DetectionResult:
-        """Detect objects in an image using zero-shot detection."""
-        request = DetectionRequest(
-            model=input_data.model,
-            image=_frame_to_str(input_data.image),
-            classes=input_data.classes,
-            box_threshold=input_data.box_threshold,
-            text_threshold=input_data.text_threshold,
-        )
+        """Detect objects in an image using zero-shot detection.
+
+        Raises:
+            InferenceRequestError: 422 when the request cannot become a valid wire request (`_wire_request`).
+        """
+        with _wire_request():
+            request = DetectionRequest(
+                model=input_data.model,
+                image=_frame_to_str(input_data.image),
+                classes=input_data.classes,
+                box_threshold=input_data.box_threshold,
+                text_threshold=input_data.text_threshold,
+                pixel_values=wire_pixel_values(input_data.pixel_values),
+                range=call_range(input_data.range, input_data.pixel_values),
+            )
         try:
             response = await self._client.detection(request, timeout=timeout)
         except PixanoInferenceError as exc:
             raise self._request_error(exc) from exc
         data = response.data
-        output = DetectionOutput(boxes=data.boxes, scores=data.scores, classes=data.classes)
+        output = DetectionOutput(
+            boxes=data.boxes, scores=data.scores, classes=data.classes, media=media_reads(data.media)
+        )
         return DetectionResult(
             data=output,
             timestamp=response.timestamp,
@@ -504,14 +549,24 @@ class PixanoInferenceProvider(InferenceProvider):
         input_data: VLMInput,
         timeout: float = 60.0,
     ) -> VLMResult:
-        """Generate text conditioned on images."""
-        request = VLMRequest(
-            model=input_data.model,
-            prompt=input_data.prompt,
-            images=input_data.images,
-            max_new_tokens=input_data.max_new_tokens if input_data.max_new_tokens is not None else 512,
-            temperature=input_data.temperature,
-        )
+        """Generate text conditioned on images.
+
+        Each image of ``images`` carries the pixel values and the range of its own view, in lists aligned
+        with the images (`aligned_pixel_values`, `aligned_ranges`).
+
+        Raises:
+            InferenceRequestError: 422 when the request cannot become a valid wire request (`_wire_request`).
+        """
+        with _wire_request():
+            request = VLMRequest(
+                model=input_data.model,
+                prompt=input_data.prompt,
+                images=input_data.images,
+                max_new_tokens=input_data.max_new_tokens if input_data.max_new_tokens is not None else 512,
+                temperature=input_data.temperature,
+                pixel_values=aligned_pixel_values(input_data.pixel_values),
+                range=aligned_ranges(input_data.range, input_data.pixel_values),
+            )
         try:
             response = await self._client.vlm(request, timeout=timeout)
         except PixanoInferenceError as exc:
@@ -526,6 +581,7 @@ class PixanoInferenceProvider(InferenceProvider):
                 total_tokens=usage.total_tokens,
             ),
             generation_config=data.generation_config,
+            media=media_reads(data.media),
         )
         return VLMResult(
             data=output,
@@ -543,20 +599,32 @@ class PixanoInferenceProvider(InferenceProvider):
         input_data: EmbeddingInput,
         timeout: float = 60.0,
     ) -> EmbeddingResult:
-        """Embed an image or text into a shared vector space (CLIP-style)."""
-        request = EmbeddingRequest(
-            model=input_data.model,
-            image=input_data.image,
-            text=input_data.text,
-            normalize=input_data.normalize,
-        )
+        """Embed an image or text into a shared vector space (CLIP-style).
+
+        Each image carries the pixel values and the range of its own view: one value for one image, and
+        for a list of images lists as long (`aligned_pixel_values`, `aligned_ranges`).
+
+        Raises:
+            InferenceRequestError: 422 when the request cannot become a valid wire request (`_wire_request`).
+        """
+        with _wire_request():
+            request = EmbeddingRequest(
+                model=input_data.model,
+                image=input_data.image,
+                text=input_data.text,
+                normalize=input_data.normalize,
+                pixel_values=aligned_pixel_values(input_data.pixel_values),
+                range=aligned_ranges(input_data.range, input_data.pixel_values),
+            )
         try:
             response = await self._client.embedding(request, timeout=timeout)
         except PixanoInferenceError as exc:
             raise self._request_error(exc) from exc
         data = response.data
         return EmbeddingResult(
-            data=EmbeddingOutput(embedding=_ndarray_to_data(data.embeddings), dim=data.dim),
+            data=EmbeddingOutput(
+                embedding=_ndarray_to_data(data.embeddings), dim=data.dim, media=media_reads(data.media)
+            ),
             timestamp=response.timestamp,
             processing_time=response.processing_time,
             metadata=response.metadata,

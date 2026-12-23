@@ -8,14 +8,21 @@
 
 Uses the Google Generative AI REST API directly via httpx.
 Authentication is via API key passed as a query parameter.
+
+A value image of the call goes as a gray picture of it on its effective range, and
+one of another type than its pixel values declare is refused before anything is
+sent (`gray_pictures`, INF-40, INF-41). The pictures are painted in a worker thread:
+the event loop of the app goes on answering meanwhile (API-89).
 """
 
+import asyncio
 import base64
 import mimetypes
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote_to_bytes
 
 import httpx
 
@@ -30,6 +37,7 @@ from ..types import (
     VLMResult,
 )
 from .base import HTTPProvider
+from .gray_pictures import provider_images
 
 
 @register_provider("gemini")
@@ -82,11 +90,23 @@ class GeminiProvider(HTTPProvider):
         )
 
     async def vlm(self, input_data: VLMInput, timeout: float = 60.0) -> VLMResult:
-        """Run VLM inference."""
+        """Run VLM inference.
+
+        A value image of ``images`` goes as a gray picture of it on its effective range, with the
+        pixel values and the range of its view (`provider_images`, INF-40), painted in a worker thread
+        so that the event loop of the app does not wait for it (API-89). A prompt given as messages
+        goes as their text, its images included.
+
+        Raises:
+            InferenceRequestError: 422, before anything is sent, for a value image whose file holds
+                another type than its pixel values declare or that cannot be decoded (INF-41), and for
+                pixel values or ranges that cannot be valid (INF-30).
+        """
         parts: list[dict[str, Any]] = []
 
-        if input_data.images:
-            for image in input_data.images:
+        images = await asyncio.to_thread(provider_images, input_data)
+        if images:
+            for image in images:
                 parts.append(self._format_image(image))
 
         prompt_text = input_data.prompt if isinstance(input_data.prompt, str) else str(input_data.prompt)
@@ -129,8 +149,15 @@ class GeminiProvider(HTTPProvider):
 
     @staticmethod
     def _format_image(image: str | Path) -> dict[str, Any]:
-        """Format an image as a Gemini inlineData part."""
+        """Format an image as a Gemini inlineData part.
+
+        A ``data:`` URI, as the images of a dataset come, goes as its type and its data in base64.
+        """
         image_str = str(image)
+
+        if image_str.startswith("data:"):
+            mime_type, data = _inline_data(image_str)
+            return {"inlineData": {"mimeType": mime_type, "data": data}}
 
         path = Path(image_str)
         if path.is_file():
@@ -147,3 +174,16 @@ class GeminiProvider(HTTPProvider):
 
         # Assume base64-encoded data
         return {"inlineData": {"mimeType": "image/jpeg", "data": image_str}}
+
+
+def _inline_data(uri: str) -> tuple[str, str]:
+    """The type and the base64 data of a ``data:`` URI (RFC 2397), as Gemini's ``inlineData`` takes them.
+
+    The data of a URI in base64 goes as it is; percent-encoded data goes in base64. A URI that names
+    no type goes as a JPEG, as an image of unknown type does here.
+    """
+    header, _, data = uri.partition(",")
+    if not header.lower().endswith(";base64"):
+        data = base64.b64encode(unquote_to_bytes(data)).decode("ascii")
+    mime_type = header.removeprefix("data:").split(";")[0]
+    return mime_type or "image/jpeg", data

@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   clearRecordImages,
+  modelCallRangeOf,
   recordShowsOrdinaryImages,
   resetValueImages,
   setValuePalette,
@@ -459,6 +460,52 @@ describe("the image that each view shows, which its crops are drawn from (UI-93)
     clearRecordImages();
     expect(shownViewImageOf("rgb")).toBeUndefined();
     expect(shownViewImageOf("depth")).toBeUndefined();
+  });
+});
+
+describe("the range that a model call on a still image sends (UI-105)", () => {
+  it("is the range on which its value image shows, whether the person set it or not", () => {
+    showRecordImages("ds-call", record(ordinary("rgb"), value(ramp("depth", 1, 6))));
+    expect(displayOf("depth").source).toBe("opened");
+    expect(modelCallRangeOf("depth")).toEqual({ min: 1, max: 6 });
+
+    setValueRange("depth", { min: 2, max: 4 });
+    expect(displayOf("depth").source).toBe("set");
+    expect(modelCallRangeOf("depth")).toEqual({ min: 2, max: 4 });
+
+    showRecordImages("ds-call-default", record(value(ramp("depth", 1, 100, DEPTH_WITH_DEFAULT))));
+    expect(displayOf("depth").source).toBe("default");
+    expect(modelCallRangeOf("depth")).toEqual({ min: 2, max: 5 });
+    useAutomaticRange("depth");
+    useDefaultDisplayRange("depth");
+    expect(modelCallRangeOf("depth")).toEqual({ min: 2, max: 5 });
+  });
+
+  it("is the image's own range before its view opens, and for a file of another type (UI-108)", () => {
+    // A constant image opens nothing: it shows on its own automatic range, which is widened.
+    showRecordImages("ds-call-own", record(value(shownOf("depth", "uint16", [7, 7, 7], DEPTH))));
+    expect(displayOf("depth").source).toBe("own");
+    expect(modelCallRangeOf("depth")).toEqual({ min: 7, max: 8 });
+
+    const other = shownOf("depth", "float32", [0.5, 1.5, 2.5], DEPTH_WITH_DEFAULT);
+    showRecordImages("ds-call-other", record(value(other)));
+    expect(displayOf("depth").source).toBe("own");
+    expect(modelCallRangeOf("depth")).toEqual({ min: 0.5, max: 2.5 });
+  });
+
+  it("is exact, a whole number beyond 2^53 included (DATA-66)", () => {
+    const declared: PixelValuesJson = { modality: "counts", dtype: "uint64" };
+    showRecordImages("ds-call-exact", record(value(shownOf("deep", "uint64", [1n, 2n], declared))));
+    setValueRange("deep", { min: 9007199254740991, max: 18446744073709551615n });
+    expect(modelCallRangeOf("deep")?.max).toBe(18446744073709551615n);
+  });
+
+  it("is none for a view that shows an ordinary image, or no image", () => {
+    showRecordImages("ds-call-none", record(ordinary("rgb"), value(ramp("depth", 1, 6))));
+    expect(modelCallRangeOf("rgb")).toBeNull();
+    expect(modelCallRangeOf("thermal")).toBeNull();
+    clearRecordImages();
+    expect(modelCallRangeOf("depth")).toBeNull();
   });
 });
 

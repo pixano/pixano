@@ -21,7 +21,11 @@ License: CECILL-C
     createPendingSmartSegmentationUiState,
   } from "$lib/segmentation/smartInferenceStatus";
   import { selectedStaticSegmentationModel } from "$lib/stores/inferenceStores.svelte";
-  import { clearRecordImages, showRecordImages } from "$lib/stores/valueImageStores.svelte";
+  import {
+    clearRecordImages,
+    modelCallRangeOf,
+    showRecordImages,
+  } from "$lib/stores/valueImageStores.svelte";
   import {
     annotationColors,
     brushSettings,
@@ -175,6 +179,8 @@ License: CECILL-C
         image,
         model: modelSelection.name,
         providerName: modelSelection.provider_name,
+        // The model reads a value image on the range on which it shows (UI-105).
+        range: modelCallRangeOf(request.viewRef.name),
         prompt: {
           points: request.prompt.points.map((point) => ({
             x: point.x,

@@ -11,12 +11,14 @@ import {
   compareExact,
   compareRationals,
   exactToJson,
+  exactToWire,
   exactWhole,
   floorDivide,
   isValueRange,
   multiplyAdd,
   nearestFloat64,
   parseTypedNumber,
+  rangeToWire,
   readExactNumber,
   sameNumber,
   sameRange,
@@ -69,6 +71,41 @@ describe("the numbers of the routes (DATA-66)", () => {
       18446744073709551614n,
       18446744073709551615n,
       1e21,
+    ]);
+  });
+
+  it("write a whole number beyond 2^53 for a model call as its digits, a number as much as a bigint", () => {
+    expect(exactToWire(2n ** 64n - 1n)).toBe("18446744073709551615");
+    // JSON.stringify writes 2^64 as 18446744073709552000, another whole number.
+    expect(exactToWire(2 ** 64)).toBe("18446744073709551616");
+    expect(exactToWire(2 ** 53)).toBe("9007199254740992");
+    expect(exactToWire(-(2 ** 60))).toBe("-1152921504606846976");
+    expect(exactToWire(-9007199254740993n)).toBe("-9007199254740993");
+    expect(exactToWire(9007199254740991)).toBe(9007199254740991);
+    expect(exactToWire(-9007199254740991)).toBe(-9007199254740991);
+    expect(exactToWire(9007199254740991n)).toBe(9007199254740991);
+    expect(exactToWire(0.5)).toBe(0.5);
+    expect(Object.is(exactToWire(-0), -0)).toBe(true);
+    expect(exactToWire(1e21)).toBe("1000000000000000000000");
+  });
+
+  it("write a range for a model call with the same writer, which JSON writes with every digit", () => {
+    expect(rangeToWire({ min: 9007199254740991, max: 9007199254740992n })).toEqual([
+      9007199254740991,
+      "9007199254740992",
+    ]);
+    expect(rangeToWire({ min: -0.25, max: 2 ** 64 })).toEqual([-0.25, "18446744073709551616"]);
+    const request = {
+      view_id: "depth",
+      range: rangeToWire({ min: 18446744073709551614n, max: 18446744073709551615n }),
+    };
+    const written = JSON.stringify(request);
+    expect(written).toBe(
+      '{"view_id":"depth","range":["18446744073709551614","18446744073709551615"]}',
+    );
+    expect((JSON.parse(written) as { range: unknown[] }).range.map(readExactNumber)).toEqual([
+      18446744073709551614n,
+      18446744073709551615n,
     ]);
   });
 

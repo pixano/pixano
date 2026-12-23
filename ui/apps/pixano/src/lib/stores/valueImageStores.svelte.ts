@@ -19,6 +19,9 @@ License: CECILL-C
  * its view on a range (UI-97). The range and the palette of a view stay from frame to frame and
  * from video to video of a dataset (UI-98).
  *
+ * The range that a model call sends for a view comes from here too (UI-105): the range on which a
+ * still image shows (`modelCallRangeOf`), and the range of a view of frames (`viewCallRangeOf`).
+ *
  * Its readers compute from its state when they are read, and no `$derived` holds them: the
  * painting reads them outside any effect, and a `$derived` that is not read in an effect is
  * computed once on the server, where the tests run the store.
@@ -35,10 +38,12 @@ import type {
 import { blankFrameSizeOf, type FrameSize } from "$lib/utils/videoFrameBudget";
 import { isValueRange, sameRange, type ValueRange } from "$lib/valueImages/exactNumbers";
 import { isPaletteName, type PaletteName } from "$lib/valueImages/palettes";
+import type { ViewPixelValues } from "$lib/valueImages/pixelValues";
 import { sliderSpanOf, type ShownValueImage } from "$lib/valueImages/shownValueImage";
 import {
   createValueDisplaySession,
   paletteOfView,
+  rememberedRangeOf,
   shownRangeOf,
   type OpenedRanges,
   type RangeSource,
@@ -93,6 +98,11 @@ export interface VideoFramesView {
    * (`largestRecordedSizeOf`): the size of a frame that cannot show, when nothing else gives one.
    */
   readonly largestRecorded: FrameSize | null;
+  /**
+   * The pixel values that it declares, or null when it declares none, or none that can be read
+   * (`pixelValuesOfView`): its default display range gives it a range before any frame shows.
+   */
+  readonly declared?: ViewPixelValues | null;
 }
 
 /** A frame that a view of a video shows on the canvas, as the frame worker decoded it. */
@@ -223,6 +233,8 @@ type ShownFrame =
 interface VideoViewState {
   /** The largest size that the rows of its frames record, or null when they record none. */
   readonly largestRecorded: FrameSize | null;
+  /** The pixel values that it declares, or null when it declares none, or none that can be read. */
+  readonly declared: ViewPixelValues | null;
   /** The frame that it shows, or null before its first. */
   shown: ShownFrame | null;
   /** The size of the last frame that it showed, or null before its first. */
@@ -243,8 +255,11 @@ interface VideoFrames {
   record: ShownRecord;
 }
 
-function videoViewState(largestRecorded: FrameSize | null): VideoViewState {
-  return { largestRecorded, shown: null, lastSize: null, canvas: null, blank: null };
+function videoViewState(
+  largestRecorded: FrameSize | null,
+  declared: ViewPixelValues | null = null,
+): VideoViewState {
+  return { largestRecorded, declared, shown: null, lastSize: null, canvas: null, blank: null };
 }
 
 // ─── State ──────────────────────────────────────────────────────────────────────
@@ -399,6 +414,48 @@ export function frameDisplayOf(shown: ShownValueImage): FrameDisplay {
   return { range, source, palette: paletteOfView(settings.value, shown.view) };
 }
 
+// ─── The range of a model call (UI-105) ─────────────────────────────────────────
+
+/**
+ * The range that a model call on the image of a view of the record shown sends (UI-105): the range
+ * on which its value image shows now, whether the person set it or not, the image's own automatic
+ * range included, as for a file of another type (DATA-63, UI-97, UI-108). None for a view that
+ * shows an ordinary image, or no image: the call on it stays as it was.
+ *
+ * @param view - The logical name of the view.
+ */
+export function modelCallRangeOf(view: string): ValueRange | null {
+  return displayOfView(view)?.range ?? null;
+}
+
+/**
+ * The range of a view that a model call on its frames sends (UI-105): the range that the person set,
+ * remembered in this browser, else the default display range that the view declares, else the range
+ * on which it opened by itself (UI-97); none while it has none yet, as while the frames that it
+ * showed were constant. It is the view's, whatever frame shows now: a call covers frames that are not
+ * shown, and a frame of another type, which shows on its own range (UI-108), leaves its view the
+ * view's range.
+ *
+ * @param view - The logical name of the view.
+ */
+export function viewCallRangeOf(view: string): ValueRange | null {
+  const set = rememberedRangeOf(settings.value, view);
+  if (set) return set;
+  const declared = declaredOfView(view)?.defaultDisplayRange;
+  if (declared) return declared;
+  return Object.hasOwn(opened.value, view) ? opened.value[view] : null;
+}
+
+/**
+ * The pixel values that a view declares, as the video shown gives them, else as the value image
+ * that the view shows read them, a file of another type's included; null when it declares none.
+ */
+function declaredOfView(view: string): ViewPixelValues | null {
+  const declared = video?.views.get(view)?.declared;
+  if (declared) return declared;
+  return record.value.values.find((shown) => shown.view === view)?.declared ?? null;
+}
+
 // ─── The images of a record ─────────────────────────────────────────────────────
 
 /**
@@ -497,7 +554,10 @@ export function startVideoFrames(
     notices.length === 0 ? EMPTY_RECORD : { ...EMPTY_RECORD, notices: Object.freeze([...notices]) };
   video = {
     views: new Map(
-      views.map(({ view, largestRecorded }) => [view, videoViewState(largestRecorded)]),
+      views.map(({ view, largestRecorded, declared }) => [
+        view,
+        videoViewState(largestRecorded, declared ?? null),
+      ]),
     ),
     notices: started.notices,
     record: started,

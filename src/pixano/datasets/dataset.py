@@ -191,6 +191,22 @@ def _is_nested(query: Sequence[float] | Sequence[Sequence[float]]) -> bool:
     return len(query) > 0 and isinstance(query[0], (list, tuple, np.ndarray))
 
 
+@dataclasses.dataclass(frozen=True)
+class ViewMedia:
+    """The file that one view row embeds, and the logical view it belongs to (`Dataset.get_view_media`).
+
+    Attributes:
+        raw_bytes: The bytes of the file, never empty.
+        format: The format that the row records, such as `PNG` or `NPY`.
+        logical_name: The logical view of the row: the name under which `DatasetInfo.pixel_values`
+            holds the pixel values that it declares (DATA-62).
+    """
+
+    raw_bytes: bytes
+    format: str
+    logical_name: str
+
+
 class Dataset:
     """The Pixano Dataset.
 
@@ -1211,9 +1227,28 @@ class Dataset:
         Returns:
             Tuple of (blob_bytes, format_string) or None if not found.
         """
+        media = self.get_view_media(table_name, row_id)
+        if media is None:
+            return None
+        return media.raw_bytes, media.format
+
+    def get_view_media(self, table_name: str, row_id: str) -> ViewMedia | None:
+        """Load the file that a single view row embeds, with the logical view of the row, in one query.
+
+        The logical view finds the pixel values that the view declares, in `DatasetInfo.pixel_values`
+        (DATA-62): a call to a model carries them with the file (INF-37).
+
+        Args:
+            table_name: View table name.
+            row_id: The row ID.
+
+        Returns:
+            The file, its format and the logical view of the row; None when no row has this ID, or when the
+            row embeds no bytes, as for a view that holds a URI.
+        """
         table = self.open_table(table_name)
         columns = ["id"]
-        for column_name in ("raw_bytes", "format"):
+        for column_name in ("raw_bytes", "format", "logical_name"):
             if column_name in table.schema.names:
                 columns.append(column_name)
 
@@ -1227,8 +1262,7 @@ class Dataset:
         blob = row.get("raw_bytes", b"")
         if not blob:
             return None
-        fmt = row.get("format", "")
-        return blob, fmt
+        return ViewMedia(raw_bytes=blob, format=row.get("format", ""), logical_name=row.get("logical_name") or "")
 
     def get_temporal_view_batch(
         self,

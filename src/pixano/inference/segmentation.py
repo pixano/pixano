@@ -4,7 +4,9 @@
 # License: CECILL-C
 # =====================================
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import shortuuid
 
@@ -12,6 +14,7 @@ from pixano.features.types.nd_array_float import NDArrayFloat
 from pixano.schemas import BBox, CompressedRLE, Image, SequenceFrame, ViewEmbedding
 from pixano.schemas.entities.entity import Entity
 
+from .media import designate_view
 from .provider import InferenceProvider
 from .types import (
     CompressedRLEData,
@@ -21,9 +24,9 @@ from .types import (
 )
 
 
-def _is_url(value: str) -> bool:
-    """Check if a string is a URL."""
-    return value.startswith(("http://", "https://", "s3://"))
+if TYPE_CHECKING:
+    # Not imported at run time: `import pixano.inference` loads nothing of `pixano.datasets`.
+    from pixano.datasets.pixel_values import PixelValueSpec
 
 
 def _resolved_view_id(image: Image | SequenceFrame) -> str:
@@ -42,9 +45,16 @@ async def segmentation(
     bbox: BBox | None = None,
     points: list[list[int]] | None = None,
     labels: list[int] | None = None,
+    *,
+    pixel_values: PixelValueSpec | None = None,
+    value_range: tuple[int | float, int | float] | None = None,
     **provider_kwargs: Any,
 ) -> tuple[CompressedRLE, float, NDArrayFloat | None, list[NDArrayFloat] | None]:
     """Image segmentation task.
+
+    The image goes as its URI when it is at an ``http(s)://`` or an ``s3://`` one. A value image goes as the file
+    that the dataset holds, a ``.npy`` included (INF-36), and any other image as Pillow writes it again
+    (`designate_view`). The call carries the pixel values and the range that the caller gives (INF-37).
 
     Args:
         provider: Inference provider.
@@ -58,13 +68,18 @@ async def segmentation(
         bbox: Bounding box of the object in the original image.
         points: Points to generate mask for.
         labels: Labels of the points. If 0, the point is background else the point is foreground.
+        pixel_values: The pixel values that the view of the image declares, as the dataset gives them
+            (``dataset.info.pixel_values.get(image.logical_name)``). None when it declares none.
+        value_range: The range to read a value image on, its numbers exact. Without it, the call carries the
+            ``default_display_range`` of ``pixel_values``, else none, and the model server reads a value image on its
+            automatic range (INF-39).
         provider_kwargs: Additional kwargs for the provider.
 
     Returns:
         tuple of the compressed RLE mask, its score, the image embeddings and the high
         resolution features. The features are returned if not provided in the arguments otherwise None is returned.
     """
-    image_request = image.uri if _is_url(image.uri) else image.open(as_base64=True)
+    image_request = designate_view(image, pixel_values)
 
     # Convert image embedding to NDArrayData
     image_embedding_request: NDArrayData | None = None
@@ -122,6 +137,8 @@ async def segmentation(
         num_multimask_outputs=1,
         multimask_output=False,
         return_image_embedding=return_image_embedding,
+        pixel_values=pixel_values,
+        range=value_range,
     )
 
     result = await provider.image_mask_generation(input_data, **provider_kwargs)
@@ -167,12 +184,20 @@ async def tracking(
     bbox: BBox | None = None,
     points: list[list[int]] | None = None,
     labels: list[int] | None = None,
+    *,
+    pixel_values: PixelValueSpec | None = None,
+    value_range: tuple[int | float, int | float] | None = None,
     **provider_kwargs: Any,
 ) -> tuple[list[CompressedRLE], list[int], list[int]]:
     """Video tracking task.
 
     One object is prompted on the first frame of ``video`` (with ``bbox`` and/or ``points``); the
     model follows it through the other frames.
+
+    Each frame goes as its URI when it is at an ``http(s)://`` or an ``s3://`` one. A frame of value images goes as
+    the file that the dataset holds, a ``.npy`` included (INF-36), and any other frame as Pillow writes it again
+    (`designate_view`). The call carries the pixel values and the range that the caller gives for the video
+    (INF-37).
 
     Args:
         provider: Inference provider.
@@ -183,6 +208,11 @@ async def tracking(
         bbox: Bounding box of the object in the first frame.
         points: Points to generate mask for, in the first frame.
         labels: Labels of the points. If 0, the point is background else the point is foreground.
+        pixel_values: The pixel values that the view of the frames declares, as the dataset gives them
+            (``dataset.info.pixel_values.get(video[0].logical_name)``). None when it declares none.
+        value_range: The range to read every frame of value images on, its numbers exact. Without it, the call
+            carries the ``default_display_range`` of ``pixel_values``, else none, and the model server takes the range
+            of the video (INF-39).
         provider_kwargs: Additional kwargs for the provider.
 
     Returns:
@@ -191,7 +221,7 @@ async def tracking(
     if not isinstance(video, list):
         raise ValueError("Video format not currently supported, please use sequence frames.")
 
-    video_request = [sf.uri if _is_url(sf.uri) else sf.open(as_base64=True) for sf in video]
+    video_request: list[str | bytes] = [designate_view(frame, pixel_values) for frame in video]
 
     # Format points and labels
     points_request: list[list[list[int]]] | None = None
@@ -217,6 +247,8 @@ async def tracking(
         points=points_request,
         labels=labels_request,
         boxes=boxes_request,
+        pixel_values=pixel_values,
+        range=value_range,
     )
 
     result = await provider.video_mask_generation(input_data, **provider_kwargs)
