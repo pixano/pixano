@@ -6,14 +6,11 @@
 
 """The database a deployment configures, and what a connection to it does."""
 
-import socket
 import sqlite3
-import struct
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -139,11 +136,33 @@ class TestAFileThatIsReplaced:
         other.touch()
         other.replace(database.sqlite_path)
 
-    def test_the_next_transaction_reads_the_new_one(self, database: Database) -> None:
+    def test_a_command_that_makes_the_database_goes_on_with_the_new_one(self, database: Database) -> None:
+        """`pixano init` reads the version of the database again in each transaction."""
         self._replace(database)
 
         with database.read() as connection:
             assert inspect(connection).get_table_names() == []
+
+    def test_no_other_goes_on_with_it(self, database: Database) -> None:
+        """What was read in the first one, its version above all, says nothing of the second."""
+        opened = Database(database.url)
+        with opened.read() as connection:
+            assert inspect(connection).get_table_names() == ["t"]
+        kept = database.sqlite_path.with_name("kept")
+        database.sqlite_path.rename(kept)
+        kept.with_name("other").touch()
+        kept.with_name("other").replace(database.sqlite_path)
+
+        for _ in range(2):
+            with pytest.raises(DatabaseUnreachableError, match="took the place"), opened.write():
+                pass
+        assert not opened.is_same_file()
+
+        # Nor with the first one, once it was let go: the system may give its number to another file.
+        kept.replace(database.sqlite_path)
+        with pytest.raises(DatabaseUnreachableError, match="took the place"), opened.read():
+            pass
+        opened.close()
 
     @pytest.mark.parametrize("kind", ["read", "write"])
     def test_a_transaction_that_it_cuts_across_is_refused(self, database: Database, kind: str) -> None:
@@ -152,35 +171,8 @@ class TestAFileThatIsReplaced:
             self._replace(database)
 
 
-@pytest.fixture
-def stalled_url() -> Iterator[str]:
-    """A PostgreSQL that opens the connection, then answers no query: a pooler whose own database is gone."""
-
-    def message(kind: bytes, body: bytes) -> bytes:
-        return kind + struct.pack("!I", len(body) + 4) + body
-
-    def serve() -> None:
-        with suppress(OSError):
-            while True:
-                client, _ = listener.accept()
-                clients.append(client)
-                client.recv(4096)
-                settings = {b"server_version": b"16.0", b"client_encoding": b"UTF8"}
-                opened = message(b"R", struct.pack("!I", 0))
-                opened += b"".join(message(b"S", name + b"\0" + value + b"\0") for name, value in settings.items())
-                client.sendall(opened + message(b"Z", b"I"))
-
-    clients: list[socket.socket] = []
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        threading.Thread(target=serve, daemon=True).start()
-        port = listener.getsockname()[1]
-        yield f"postgresql://pixano@127.0.0.1:{port}/pixano?sslmode=disable&gssencmode=disable"
-        for client in clients:
-            client.close()
-
-
 def test_a_connection_that_stalls_is_ended_from_another_thread(stalled_url: str) -> None:
-    database = Database(stalled_url, interruptible=True)
+    database = Database(stalled_url)
 
     def read() -> None:
         with database.read(wait_s=0.1) as connection:

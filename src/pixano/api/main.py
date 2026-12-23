@@ -70,7 +70,7 @@ def _lifespan(settings: Settings, startup: DatabaseStartup):
         broker = EventBroker(settings.queue_url)
         broker.start()
         app.state.job_events = broker
-        waiting = None if startup.passed else asyncio.create_task(startup.wait(), name="pixano-database-wait")
+        waiting = None if startup.serve() else asyncio.create_task(startup.wait(), name="pixano-database-wait")
         try:
             yield
         finally:

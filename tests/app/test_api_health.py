@@ -18,7 +18,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -296,6 +296,7 @@ class TestReadinessOfPostgreSQL:
         """
         down = True
         asked: list[dict] = []
+        opened = socket.socket()
 
         class _Connection:
             def execute(self, query: str) -> "_Connection":
@@ -303,6 +304,9 @@ class TestReadinessOfPostgreSQL:
 
             def fetchone(self) -> tuple[str]:
                 return (expected_version(),)
+
+            def fileno(self) -> int:
+                return opened.fileno()
 
             def close(self) -> None:
                 pass
@@ -328,6 +332,27 @@ class TestReadinessOfPostgreSQL:
         assert response.status_code == 200
         assert response.json()["checks"]["database"] == OK
         assert asked == [{"url": url, "connect_timeout": limit, "tcp_user_timeout": limit * 1000}] * 2
+        opened.close()
+
+    def test_ready_again_while_the_connections_made_before_stay_stalled(
+        self, tmp_path: Path, stalled_at_first_url: Callable[[int], str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failover that nobody told of: what was asked before never ends by itself, and holds no thread."""
+        monkeypatch.setattr(health, "_DATABASE_THREADS", ThreadPoolExecutor(max_workers=health.PROBE_THREADS))
+        monkeypatch.setattr(health, "CHECK_TIMEOUT_S", SHORT_CHECK_TIMEOUT_S)
+        client = _client(tmp_path)
+        url = stalled_at_first_url(0)
+        database = Database(url, create=True)
+        set_up_database(database)
+        database.close()
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=stalled_at_first_url(health.PROBE_THREADS))
+        client.app.dependency_overrides[get_settings] = lambda: settings
+
+        for _ in range(health.PROBE_THREADS):
+            assert client.get("/health/ready").json()["missing"] == ["database"]
+        monkeypatch.setattr(health, "CHECK_TIMEOUT_S", health.CLIENT_TIMEOUT_S + 3.0)
+
+        assert client.get("/health/ready").status_code == 200
 
     def test_ready_with_a_postgresql_that_answers(self, tmp_path: Path, live_database_url: str) -> None:
         """An answer is all that is asked of it: the tables of the queue are not read."""

@@ -9,8 +9,8 @@
 import socket
 import sqlite3
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, suppress
 from functools import cached_property
 from pathlib import Path
 from typing import cast
@@ -85,32 +85,103 @@ def default_database_url(data_dir: Path | S3Path) -> str:
     return _SQLITE_PREFIX + quote((Path(data_dir).absolute() / ".pixano" / "pixano.sqlite").as_posix(), safe="/:")
 
 
+class _Connections:
+    """Connections to PostgreSQL that another thread can end, since one can stall for good.
+
+    A connection cannot be closed while a thread waits on it, but its socket can be shut down. That is
+    done through a second descriptor: the connection's own may be closed, and be another file by then.
+
+    Attributes:
+        ended: Whether they were ended. A new one is refused then, until `clear`.
+    """
+
+    def __init__(self) -> None:
+        self.ended = False
+        self._sockets: dict[psycopg.Connection, socket.socket] = {}
+        self._limit: object | None = None
+        self._lock = threading.Lock()
+
+    def add(self, connection: psycopg.Connection) -> None:
+        with self._lock:
+            if self.ended:
+                connection.close()
+                raise psycopg.OperationalError("its time is up")
+            self._sockets[connection] = socket.fromfd(connection.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+
+    def forget(self, connection: psycopg.Connection) -> None:
+        """Let go of a connection that is being closed."""
+        with self._lock:
+            if connection in self._sockets:
+                self._sockets.pop(connection).close()
+
+    def end(self, limit: object | None = None) -> None:
+        """End them all. With a time limit, only if that one still runs."""
+        with self._lock:
+            if limit is not None and limit is not self._limit:
+                return
+            self.ended = True
+            for twin in self._sockets.values():
+                with suppress(OSError):
+                    twin.shutdown(socket.SHUT_RDWR)
+
+    @contextmanager
+    def time_limit(self, seconds: float) -> Iterator[Callable[[], bool]]:
+        """End them all after a time, unless the block ends first, or lifts the limit.
+
+        The block is given what lifts it, which returns False when the time was up already.
+        """
+
+        def lift() -> bool:
+            with self._lock:
+                self._limit = None
+                return not self.ended
+
+        self._limit = limit = object()
+        timer = threading.Timer(seconds, self.end, (limit,))
+        timer.daemon = True
+        timer.start()
+        try:
+            yield lift
+        finally:
+            timer.cancel()
+            lift()
+
+    def clear(self) -> None:
+        """Close those that are left, and accept new ones."""
+        with self._lock:
+            while self._sockets:
+                connection, twin = self._sockets.popitem()
+                connection.close()
+                twin.close()
+            self.ended = False
+
+
 class Database:
     """The production database of a deployment.
 
     Nothing connects before the first transaction. A SQLite file that is missing is never created,
     except by `pixano init` (`create`): opened like any other, it would hide that it was lost.
+
+    The SQLite file that is opened first is the only one: what was read in it, the version of its schema
+    above all, says nothing of a file that takes its place. `pixano init` goes on with the new one, since
+    it reads the version again in each transaction.
     """
 
-    def __init__(self, url: str, *, create: bool = False, interruptible: bool = False) -> None:
+    def __init__(self, url: str, *, create: bool = False) -> None:
         """Name a database.
 
         Args:
             url: `postgresql://…`, given to psycopg as it is, or `sqlite:///<path>`.
             create: Create the SQLite file, and its directory, when they are missing.
-            interruptible: Whether `interrupt` ends what the database is asked. It takes a second
-                descriptor for each connection.
 
         Raises:
             DatabaseNotReadyError: The URL cannot be read.
         """
         self.url = url
         self._create = create
-        self._interruptible = interruptible
-        self._interrupted = False
-        self._sockets: list[socket.socket] = []
-        self._sockets_lock = threading.Lock()
+        self._connections = _Connections()
         self._file: tuple[int, int] | None = None
+        self._was_replaced = False
         if self.is_sqlite and not url.startswith(_SQLITE_PREFIX):
             raise DatabaseNotReadyError(f"{DATABASE_URL_VARIABLE} names no SQLite file: expected sqlite:///<path>")
         if not self.is_sqlite:
@@ -148,6 +219,8 @@ class Database:
         if self.is_sqlite:
             event.listen(engine, "begin", _begin_sqlite)
             event.listen(engine, "checkout", self._refuse_another_file)
+        else:
+            event.listen(engine, "close", lambda connection, _: self._connections.forget(connection))
         return engine
 
     def _connect_sqlite(self) -> sqlite3.Connection:
@@ -166,8 +239,10 @@ class Database:
             check_same_thread=False,
             factory=_SqliteConnection,
         )
-        connection.file = self._file = _identity(path)
-        if before not in (None, connection.file):
+        connection.file = _identity(path)
+        if self._file is None or self._create:
+            self._file = connection.file
+        if self._was_replaced or connection.file != self._file or before not in (None, connection.file):
             connection.close()
             raise sqlite3.OperationalError(_REPLACED)
         # A migration that rebuilds a table drops the old one, which would delete the rows that refer to
@@ -181,20 +256,16 @@ class Database:
         connection = psycopg.connect(
             self.url, connect_timeout=CONNECT_TIMEOUT_S, tcp_user_timeout=CONNECT_TIMEOUT_S * 1000
         )
-        if self._interruptible:
-            with self._sockets_lock:
-                if self._interrupted:
-                    connection.close()
-                    raise psycopg.OperationalError("interrupted")
-                # A descriptor of its own: that of the connection may be closed, and be another file by then.
-                self._sockets.append(socket.fromfd(connection.fileno(), socket.AF_INET, socket.SOCK_STREAM))
+        self._connections.add(connection)
         return connection
 
     def _refuse_another_file(self, connection: "_SqliteConnection", *_: object) -> None:
-        """Have the pool open the file again when another one took its place."""
+        """Have the pool let go of a file that is no longer at the path, and connect again."""
         path = self.sqlite_path
         assert path is not None
         if not _is_at(connection.file, path):
+            # For good: the system may give the number of a file that nobody holds to another.
+            self._was_replaced = not self._create
             raise DisconnectionError(_REPLACED)
 
     def _require_same_file(self, connection: Connection) -> None:
@@ -205,12 +276,12 @@ class Database:
                 raise DatabaseUnreachableError(_REPLACED)
 
     def is_same_file(self) -> bool:
-        """Whether the file that was opened last is still the one at the path. Always, on PostgreSQL.
+        """Whether the file that was opened is still the one at the path. Always, on PostgreSQL.
 
         Asked before `close`: the system may give the number of a file that nobody holds to another.
         """
         path = self.sqlite_path
-        return path is None or _is_at(self._file, path)
+        return path is None or (not self._was_replaced and _is_at(self._file, path))
 
     @contextmanager
     def read(self, *, wait_s: float | None = None) -> Iterator[Connection]:
@@ -267,19 +338,46 @@ class Database:
         The transaction in progress fails with `DatabaseUnreachableError`, and so does the next one. On
         SQLite nothing stalls: a transaction waits for its lock no longer than it is told.
         """
-        with self._sockets_lock:
-            self._interrupted = True
-            for twin in self._sockets:
-                with suppress(OSError):
-                    twin.shutdown(socket.SHUT_RDWR)
+        self._connections.end()
+
+    @contextmanager
+    def time_limit(self, seconds: float) -> Iterator[Callable[[], None]]:
+        """Give what the block asks PostgreSQL a time, connections that stall included.
+
+        The block is given what lifts the limit: what follows takes the time it needs. The limit is
+        lifted, or the block fails, never both. On SQLite there is no limit: see `interrupt`.
+
+        Args:
+            seconds: The time, for all that the block asks.
+
+        Raises:
+            DatabaseUnreachableError: The time is up. The next transaction opens a new connection.
+        """
+        if self.is_sqlite:
+            yield lambda: None
+            return
+        too_late = f"the production database does not answer: nothing within {seconds:.3g} s"
+
+        def lift() -> None:
+            if not lift_limit():
+                raise DatabaseUnreachableError(too_late)
+
+        try:
+            with self._connections.time_limit(seconds) as lift_limit:
+                yield lift
+        except ProductionDatabaseError as error:
+            if self._connections.ended:
+                raise DatabaseUnreachableError(too_late) from error
+            raise
+        finally:
+            if self._connections.ended:
+                self.close()
 
     def close(self) -> None:
         """Close the pooled connections."""
         if "engine" in self.__dict__:
             self.engine.dispose()
-        with self._sockets_lock:
-            while self._sockets:
-                self._sockets.pop().close()
+        self._connections.clear()
 
 
 class _SqliteConnection(sqlite3.Connection):
@@ -346,8 +444,8 @@ def fetch_value(url: str, query: str, timeout_s: int) -> object:
     Args:
         url: The database.
         query: What to ask, in the SQL that both engines read.
-        timeout_s: How long the connection may take, and a host that vanished once connected.
-            psycopg takes no less than 2 s.
+        timeout_s: How long PostgreSQL may take in all: a connection that stalls is ended. psycopg
+            takes no less than 2 s to connect. On SQLite, how long to wait for a lock.
 
     Returns:
         The first column of the first row. None without a row.
@@ -355,17 +453,22 @@ def fetch_value(url: str, query: str, timeout_s: int) -> object:
     Raises:
         Exception: Whatever the database fails with.
     """
-    connection: psycopg.Connection | sqlite3.Connection
     if is_sqlite(url):
         path = unquote(url[len(_SQLITE_PREFIX) :])
-        connection = sqlite3.connect(f"file:{quote(path, safe='/:')}?mode=rw", uri=True, timeout=timeout_s)
+        with closing(
+            sqlite3.connect(f"file:{quote(path, safe='/:')}?mode=rw", uri=True, timeout=timeout_s)
+        ) as connection:
+            row = connection.execute(query).fetchone()
     else:
-        connection = psycopg.connect(url, connect_timeout=timeout_s, tcp_user_timeout=timeout_s * 1000)
-    try:
-        row = connection.execute(query).fetchone()
-        return None if row is None else row[0]
-    finally:
-        connection.close()
+        connections = _Connections()
+        try:
+            with connections.time_limit(timeout_s):
+                opened = psycopg.connect(url, connect_timeout=timeout_s, tcp_user_timeout=timeout_s * 1000)
+                connections.add(opened)
+                row = opened.execute(query).fetchone()
+        finally:
+            connections.clear()
+    return None if row is None else row[0]
 
 
 _MIGRATIONS_LOCK = 7_492_209

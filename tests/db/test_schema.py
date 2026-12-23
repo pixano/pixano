@@ -7,6 +7,7 @@
 """What `pixano init` does to a production database, on each engine, and what a server asks of it."""
 
 import shutil
+import signal
 import sqlite3
 import textwrap
 import threading
@@ -280,6 +281,86 @@ class TestARunThatIsCutOff:
 
         with pytest.raises(KeyboardInterrupt):
             set_up_database(database)
+
+
+class TestAConnectionThatStalls:
+    """PostgreSQL opened the connection, and answers nothing on it (ARCH-60)."""
+
+    @pytest.fixture(autouse=True)
+    def short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(schema, "ATTEMPT_S", 0.5)
+        monkeypatch.setattr(schema, "LEAST_ATTEMPT_S", 0.5)
+
+    def test_the_command_ends_and_says_that_nothing_was_changed(self, stalled_url: str) -> None:
+        database = Database(stalled_url, create=True)
+        reasons: list[str] = []
+
+        def run() -> None:
+            set_up_database(database, wait_s=1.5, on_wait=reasons.append)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            started = time.monotonic()
+            with pytest.raises(DatabaseUnreachableError, match="nothing within .* Nothing was changed"):
+                pool.submit(run).result(timeout=10)
+        assert time.monotonic() - started < 5
+        assert len(reasons) == 1
+        database.close()
+
+    def test_ctrl_c_is_not_lost(self, stalled_url: str) -> None:
+        """psycopg catches it, then waits for the server again: only an error of the connection comes out."""
+        database = Database(stalled_url, create=True)
+        ctrl_c = threading.Timer(0.2, signal.raise_signal, (signal.SIGINT,))
+        ctrl_c.start()
+
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            set_up_database(database, wait_s=8)
+
+        assert time.monotonic() - started < 4
+        ctrl_c.join()
+        database.close()
+
+    def test_the_next_connection_is_tried(self, stalled_at_first_url: Callable[[int], str], migrations) -> None:
+        database = Database(stalled_at_first_url(1), create=True)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(set_up_database, database, wait_s=20, migrations=migrations(CREATE_ITEMS))
+            assert running.result(timeout=20) == ["0001"]
+        database.close()
+
+    def test_a_migration_takes_the_time_that_it_needs(self, postgresql_url: str, migrations) -> None:
+        """Once it has begun, nothing cuts it."""
+        database = Database(postgresql_url, create=True)
+        slow = CREATE_ITEMS + '    op.execute("SELECT pg_sleep(1.5)")\n'
+
+        assert set_up_database(database, wait_s=1, migrations=migrations(slow, CREATE_LAST)) == ["0001", "0002"]
+        database.close()
+
+    def test_one_that_is_cut_as_the_migration_would_begin_is_not_migrated(
+        self, postgresql_url: str, migrations, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The time is up between the last answer of the database and the migration."""
+        stop_bounding, slow = schema.stop_bounding, [True]
+        applied: list[str] = []
+        apply = schema._apply
+
+        def stop_late(connection) -> None:
+            stop_bounding(connection)
+            if slow:
+                time.sleep(1)
+                slow.clear()
+
+        def record(connection, version: str, folder: Path) -> None:
+            applied.append(version)
+            apply(connection, version, folder)
+
+        monkeypatch.setattr(schema, "stop_bounding", stop_late)
+        monkeypatch.setattr(schema, "_apply", record)
+        database = Database(postgresql_url, create=True)
+
+        assert set_up_database(database, wait_s=20, migrations=migrations(CREATE_ITEMS)) == ["0001"]
+        assert applied == ["0001"]
+        database.close()
 
 
 class TestADatabaseThatDoesNotAnswer:

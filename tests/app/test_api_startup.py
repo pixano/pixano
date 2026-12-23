@@ -7,11 +7,12 @@
 """What a server does with its production database when it starts, and with a library that was lost."""
 
 import json
+import shutil
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import psycopg
@@ -358,6 +359,66 @@ class TestADatabaseThatIsReplaced:
         self._replace(settings)
 
         self._is_refused(client, stopped)
+
+    def test_between_the_schema_and_the_library(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+        """By one that has the tables, at a version that is not that of the release."""
+        stopped: list[bool] = []
+        check_schema, replaced = startup.check_schema, []
+
+        def check_then_replace(*args: object, **options: object) -> None:
+            check_schema(*args, **options)
+            if not replaced:
+                replaced.append(True)
+                file = Database(settings.database_url).sqlite_path
+                other = file.with_name("other")
+                shutil.copy(file, other)
+                with closing(sqlite3.connect(other)) as connection:
+                    connection.execute("DELETE FROM alembic_version")
+                    connection.commit()
+                other.replace(file)
+
+        monkeypatch.setattr(startup, "check_schema", check_then_replace)
+        client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        assert not client.app.state.database_startup.passed
+
+        self._is_refused(client, stopped)
+        assert not settings.library_dir.exists()
+
+    def test_before_the_app_is_started(self, settings: Settings) -> None:
+        stopped: list[bool] = []
+        client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        assert client.app.state.database_startup.passed
+        self._replace(settings)
+
+        self._is_refused(client, stopped)
+
+    def test_removed_before_the_app_is_started(self, settings: Settings) -> None:
+        stopped: list[bool] = []
+        client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        Database(settings.database_url).sqlite_path.unlink()
+
+        with client:
+            _until(lambda: bool(stopped))
+            assert "pixano init" in str(client.app.state.database_startup.refusal)
+            assert client.get("/datasets").status_code == 503
+
+    def test_by_a_sound_one_before_the_app_is_started(self, settings: Settings) -> None:
+        """A backup that was restored: it is checked like any other, then served."""
+        client = _client_of(settings, create_app)
+        file = Database(settings.database_url).sqlite_path
+        shutil.copy(file, file.with_name("backup"))
+        file.with_name("backup").replace(file)
+
+        with client:
+            _until(lambda: client.get("/health/ready").status_code == 200)
+            assert client.get("/datasets").status_code == 200
+
+    def test_an_app_that_is_started_again_is_ready_at_once(self, settings: Settings) -> None:
+        client = _client_of(settings, create_app)
+
+        for _ in range(2):
+            with client:
+                assert client.get("/health/ready").status_code == 200
 
 
 class TestTheSettingsOfTheApp:

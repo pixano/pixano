@@ -58,6 +58,9 @@ DATABASE_NOT_CHECKED_YET = (
 )
 
 
+_REPLACED = "another file took its place, and is still to be checked"
+
+
 def stop_process() -> None:
     """Stop this server the way its supervisor would: Uvicorn ends its requests, then the process."""
     signal.raise_signal(signal.SIGTERM)
@@ -77,7 +80,7 @@ class _Check:
 
     def __init__(self, settings: Settings) -> None:
         """Begin the check."""
-        self.database = Database(settings.database_url, interruptible=True)
+        self.database = Database(settings.database_url)
         self.result: Future[None] = Future()
         self.result.set_running_or_notify_cancel()  # it has begun, and cannot be cancelled
         self.given_up = False
@@ -108,7 +111,7 @@ class _Check:
             self.database.close()
             self.result.set_exception(error)
         else:
-            # Left open: the file of the database stays known until the server serves (`is_same_file`).
+            # Left open: the file of the database stays known until the server serves (`DatabaseStartup.serve`).
             self.result.set_result(None)
             if self.given_up:
                 self.database.close()
@@ -161,10 +164,11 @@ class DatabaseStartup:
         self._on_passed = on_passed
         self._waiting = False
         self._check: _Check | None = None
+        self._checked: Database | None = None
         self._stuck: list[_Check] = []
 
     def start(self) -> None:
-        """Check the database, for a bounded time: `wait` takes over a check that is not done by then.
+        """Check the database, for a bounded time: `serve` and `wait` take over from there.
 
         A database can take the connection and answer nothing: a table or a file that another process
         locks, a pooler whose own database is down. The server must be live all the same (API-89).
@@ -184,6 +188,19 @@ class DatabaseStartup:
         else:
             self._pass(self._check)
             self._check = None
+
+    def serve(self) -> bool:
+        """Tell whether the server that now begins to serve is ready. If not, it is to `wait`.
+
+        Any time may have passed since `start`: on SQLite, a file that is no longer the one that was
+        checked counts for nothing.
+        """
+        if self.passed and self._checked is not None:
+            if not self._checked.is_same_file():
+                self.passed = False
+                self._tell_waiting(_REPLACED)
+            self._checked.close()
+        return self.passed
 
     async def wait(self) -> None:
         """Check again until the database answers, and stop the server if it is then refused.
@@ -236,19 +253,24 @@ class DatabaseStartup:
         """End the check in progress, which changes nothing any more: the server has stopped."""
         if self._check is not None:
             self._check.give_up()
+        if self._checked is not None:
+            self._checked.close()
 
     def _pass(self, check: _Check) -> None:
         """Do what the storage needs, then serve, if the database is still the one that was checked."""
+        self._checked = check.database
         try:
-            for step in (self._on_passed, self._serve):
+            for step in (self._on_passed, self._say_passed):
                 if not check.database.is_same_file():
-                    self._tell_waiting("another file took its place, and is still to be checked")
+                    self._tell_waiting(_REPLACED)
                     return
                 step()
         finally:
-            check.database.close()
+            # On SQLite the file stays open until `serve`: nobody else then has its number.
+            if not (self.passed and check.database.is_sqlite):
+                check.database.close()
 
-    def _serve(self) -> None:
+    def _say_passed(self) -> None:
         self.passed = True
         if self._waiting:
             logger.info("the production database answers, and is up to date")

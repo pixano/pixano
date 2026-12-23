@@ -42,6 +42,13 @@ take a few seconds."""
 
 RETRY_S = 1.0
 
+ATTEMPT_S = 10.0
+"""How long an attempt may take before its migration begins: a connection can stall for good while a new
+one is answered."""
+
+LEAST_ATTEMPT_S = 5.0
+"""How long the first attempt may take, however short the wait: the time that a connection is given."""
+
 
 class MigrationInterruptedError(ProductionDatabaseError):
     """The migrations began and may not be finished."""
@@ -165,7 +172,7 @@ def set_up_database(
     Args:
         database: The production database, opened with `create`.
         wait_s: How long to wait, before each migration, for a database that does not answer or that
-            another process migrates. A connection that is being made may take its own time beyond it.
+            another process migrates. The last attempt may end a second later.
         migrations: The folder of the migrations.
         on_wait: Told once why the database does not answer, when the wait begins.
 
@@ -179,6 +186,7 @@ def set_up_database(
     """
     applied: list[str] = []
     applying: str | None = None
+    least_s = LEAST_ATTEMPT_S
     deadline = time.monotonic() + wait_s
     waiting = False
     # Around the waits too: once a migration is applied, whatever cuts the run off leaves the rest to do.
@@ -187,13 +195,19 @@ def set_up_database(
             applying = None
             started = time.monotonic()
             try:
+                remaining_s = max(0.0, deadline - started)
                 # In short steps, so that a lock that another holds is told of like a database that is down.
-                with database.write(wait_s=min(RETRY_S, max(0.0, deadline - started))) as connection:
+                with (
+                    database.time_limit(max(least_s, min(ATTEMPT_S, remaining_s))) as lift_limit,
+                    database.write(wait_s=min(RETRY_S, remaining_s)) as connection,
+                ):
                     lock_migrations(connection)
                     _, missing = _missing_versions(connection, migrations)
                     if not missing:
                         return applied
                     stop_bounding(connection)
+                    # From here on nothing ends the connection: whether a commit took place would not be known.
+                    lift_limit()
                     applying = missing[0]
                     _apply(connection, applying, migrations)
                 applied.append(applying)
@@ -201,6 +215,8 @@ def set_up_database(
             except Exception as error:
                 if applying:
                     raise _interrupted(applying, error) from error
+                if _hides_ctrl_c(error):
+                    raise KeyboardInterrupt from error
                 now = time.monotonic()
                 if not isinstance(error, DatabaseUnreachableError) or now >= deadline:
                     if applied:
@@ -211,11 +227,25 @@ def set_up_database(
                 if not waiting:
                     waiting = True
                     on_wait(str(error))
+                least_s = min(least_s, RETRY_S)
                 time.sleep(max(0.0, min(started + RETRY_S, deadline) - now))
     except KeyboardInterrupt:
         if applying or applied:
             raise _interrupted(applying, "it was cut off") from None
         raise
+
+
+def _hides_ctrl_c(error: BaseException | None) -> bool:
+    """Whether an error took the place of a Ctrl-C.
+
+    psycopg catches the Ctrl-C that comes during a query, asks the server to cancel it, then waits for the
+    answer. From a connection that stalls comes an error instead, once its time is up.
+    """
+    while error is not None:
+        if isinstance(error, KeyboardInterrupt):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def _interrupted(applying: str | None, reason: object) -> MigrationInterruptedError:
