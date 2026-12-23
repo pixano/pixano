@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toRawAnnotation } from "$lib/api/adapters";
 import type { ResourceMutation } from "$lib/api/resourcePayloads";
+import { stubValueImageBrowser } from "$lib/stores/__tests__/valueImageBrowser";
 import { createSaveQueue } from "$lib/stores/saveQueue";
 import {
   Annotation,
@@ -17,10 +18,14 @@ import {
   Keypoints,
   Tracklet,
   WorkspaceType,
+  type ShownViewImage,
   type View,
 } from "$lib/types/dataset";
 import { ShapeType, type EditShape } from "$lib/types/shapeTypes";
-import { boxLinearInterpolation } from "$lib/utils/interpolation";
+import type { MView } from "$lib/types/workspace";
+import type { ShownImageOf } from "$lib/utils/annotationMapping";
+import { boxLinearInterpolation, keypointsLinearInterpolation } from "$lib/utils/interpolation";
+import { shownOf } from "$lib/valueImages/__tests__/shownImages";
 
 const NOW = "2026-03-31T00:00:00+00:00";
 
@@ -478,10 +483,10 @@ describe("videoTrackMutations", () => {
   });
 });
 
-function frames(viewName: string, indexes: number[]) {
+function frames(viewName: string, indexes: number[], { width = 100, height = 100 } = {}) {
   return indexes.map((frameIndex) => ({
     id: `${viewName}-frame-${frameIndex}`,
-    data: { frame_index: frameIndex, width: 100, height: 100, timestamp: frameIndex / 25 },
+    data: { frame_index: frameIndex, width, height, timestamp: frameIndex / 25 },
   }));
 }
 
@@ -524,11 +529,34 @@ function trackOf(id: string, entity: Entity, childs: Annotation[], view = "camer
   return tracklet;
 }
 
-function boxIn(view: string, id: string, entity: Entity, frameIndex: number, trackletId: string) {
-  const bbox = makeBBox(id, entity, frameIndex, trackletId, [0.1, 0.2, 0.2, 0.2]);
+function boxIn(
+  view: string,
+  id: string,
+  entity: Entity,
+  frameIndex: number,
+  trackletId: string,
+  coords = [0.1, 0.2, 0.2, 0.2],
+) {
+  const bbox = makeBBox(id, entity, frameIndex, trackletId, coords);
   bbox.data.view_name = view;
   bbox.data.frame_id = `${view}-frame-${frameIndex}`;
   return bbox;
+}
+
+function keypointsIn(
+  view: string,
+  id: string,
+  entity: Entity,
+  frameIndex: number,
+  trackletId: string,
+  coords: number[],
+) {
+  const keypoints = makeKeypoints(id, entity, frameIndex, trackletId);
+  keypoints.data.view_name = view;
+  keypoints.data.view_id = `${view}-frame-${frameIndex}`;
+  keypoints.data.frame_id = `${view}-frame-${frameIndex}`;
+  keypoints.data.coords = coords;
+  return keypoints;
 }
 
 function load(entity: Entity, annotations: Annotation[]) {
@@ -781,5 +809,247 @@ describe("retimeKeyframe", () => {
     for (const mutation of staged) {
       expect(mutation.body).not.toHaveProperty("review_status");
     }
+  });
+});
+
+// A keyframe added on a frame of a video is saved from its ghost, the shape that its track
+// interpolates on that frame, in the pixels by which the canvas placed it. On a value image those
+// are the pixels of the file shown, whatever size the rows of the frames record (DATA-64, UI-108).
+
+/** The rows of the frames of the view `depth` record 640 × 480. */
+const VGA = { width: 640, height: 480 };
+const DEPTH_FRAMES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+/** A value image of 3 × 2 pixels that the Workspace shows for the view `depth`. */
+const DEPTH_FILE: ShownViewImage = {
+  kind: "value",
+  view: "depth",
+  width: 3,
+  height: 2,
+  rgba: new Uint8ClampedArray(3 * 2 * 4),
+};
+
+/** An ordinary image of 400 × 200 pixels that the Workspace shows for the view `depth`. */
+const DEPTH_PHOTO: ShownViewImage = {
+  kind: "ordinary",
+  view: "depth",
+  element: { width: 400, height: 200 } as ImageBitmap,
+  width: 400,
+  height: 200,
+};
+
+/** The Workspace shows `file` for the view `depth`, and nothing for another view. */
+const showing =
+  (file: ShownViewImage | undefined): ShownImageOf =>
+  (view) =>
+    view === "depth" ? file : undefined;
+
+/** A track of the view `depth` from frame 0 to frame 8, with a box and keypoints on both. */
+function depthTrack(): { entity: Entity; track: Tracklet } {
+  const entity = makeEntity();
+  const boxes = [
+    boxIn("depth", "box-0", entity, 0, "track-1", [0.25, 0.25, 0.5, 0.5]),
+    boxIn("depth", "box-8", entity, 8, "track-1", [0.75, 0.25, 0.25, 0.5]),
+  ];
+  const points = [
+    keypointsIn("depth", "points-0", entity, 0, "track-1", [0.25, 0.25, 0.75, 0.5]),
+    keypointsIn("depth", "points-8", entity, 8, "track-1", [0.75, 0.5, 0.25, 0.5]),
+  ];
+  const track = trackOf("track-1", entity, [boxes[0], points[0], boxes[1], points[1]], "depth");
+  load(entity, [track, ...boxes, ...points]);
+  return { entity, track };
+}
+
+/** The views of the record, as the canvas and the keyframes read them. */
+const depthViews = () => mockViewsStore.value as Record<string, View | View[]>;
+
+/**
+ * The ghosts that `track` shows on `frame`, as the canvas places them (`interpolatedShapesAt`): its
+ * keyframes in the pixels by which `imageOf` places them, interpolated.
+ */
+async function ghostsOn(track: Tracklet, frame: number, imageOf: ShownImageOf) {
+  const { mapBBoxForDisplay, mapKeypointsForDisplay } =
+    await import("$lib/utils/annotationMapping");
+  const views = depthViews() as unknown as MView;
+  const frameId = `depth-frame-${frame}`;
+  const boxes = (track.ui.childs.filter((child) => child.is_type(BaseSchema.BBox)) as BBox[])
+    .map((box) => mapBBoxForDisplay(box, views, undefined, imageOf))
+    .filter((box) => box !== undefined);
+  const points = (
+    track.ui.childs.filter((child) => child.is_type(BaseSchema.Keypoints)) as Keypoints[]
+  )
+    .map((keypoints) => mapKeypointsForDisplay(keypoints, views, undefined, imageOf))
+    .filter((keypoints) => keypoints !== undefined);
+  return {
+    bboxes: [boxLinearInterpolation(boxes, frame, frameId)],
+    keypoints: [keypointsLinearInterpolation(points, frame, frameId)],
+  };
+}
+
+/** The coordinates of the annotation of this schema that the track holds on `frame`. */
+function keyframeCoordsOn(frame: number, schema: BaseSchema.BBox | BaseSchema.Keypoints) {
+  const found = mockAnnotationsStore.value.filter(
+    (annotation) => annotation.is_type(schema) && annotation.ui.frame_index === frame,
+  );
+  expect(found).toHaveLength(1);
+  return (found[0] as BBox | Keypoints).data.coords;
+}
+
+describe("a keyframe added on a frame of a value view (UI-108, DATA-64)", () => {
+  const defaultViews = mockViewsStore.value;
+
+  beforeEach(() => {
+    mockViewsStore.value = { depth: frames("depth", DEPTH_FRAMES, VGA) };
+    mockAnnotationsStore.value = [];
+    mockEntitiesStore.value = [];
+    mockSaveDataStore.value = [];
+    mockSaveQueue.reset();
+  });
+
+  afterEach(async () => {
+    const { resetValueImages } = await import("$lib/stores/valueImageStores.svelte");
+    resetValueImages();
+    vi.unstubAllGlobals();
+    mockViewsStore.value = defaultViews;
+  });
+
+  it("is saved by the size of the file shown, so that it keeps its ghost's coordinates", async () => {
+    const { addKeyItemToTracklet } = await import("$lib/utils/trackletOperations");
+    const { entity, track } = depthTrack();
+    const imageOf = showing(DEPTH_FILE);
+    const ghosts = await ghostsOn(track, 4, imageOf);
+    // The canvas places the ghost by the file: 1.5 of its 3 pixels, not 320 of the 640 recorded.
+    expect(ghosts.bboxes[0].data.coords).toEqual([1.5, 0.5, 1.125, 1]);
+
+    const added = addKeyItemToTracklet(
+      track,
+      entity,
+      depthViews(),
+      ghosts.bboxes,
+      ghosts.keypoints,
+      4,
+      imageOf,
+    );
+
+    expect(added).toBe(true);
+    // Saved by the same size: 1.5 pixels of 3 are 0.5, not 1.5 / 640.
+    expect(keyframeCoordsOn(4, BaseSchema.BBox)).toEqual([0.5, 0.25, 0.375, 0.5]);
+    expect(keyframeCoordsOn(4, BaseSchema.Keypoints)).toEqual([0.5, 0.375, 0.5, 0.5]);
+  });
+
+  it.each([
+    ["shows no image there, as for an ordinary frame of a video", undefined],
+    ["shows an ordinary image of another size", DEPTH_PHOTO],
+  ])(
+    "is saved by the size that the row of its frame records where the view %s, as before",
+    async (_, shown) => {
+      const { addKeyItemToTracklet } = await import("$lib/utils/trackletOperations");
+      const { entity, track } = depthTrack();
+      const imageOf = showing(shown);
+      const ghosts = await ghostsOn(track, 4, imageOf);
+      expect(ghosts.bboxes[0].data.coords).toEqual([320, 120, 240, 240]);
+
+      addKeyItemToTracklet(
+        track,
+        entity,
+        depthViews(),
+        ghosts.bboxes,
+        ghosts.keypoints,
+        4,
+        imageOf,
+      );
+
+      expect(keyframeCoordsOn(4, BaseSchema.BBox)).toEqual([0.5, 0.25, 0.375, 0.5]);
+      expect(keyframeCoordsOn(4, BaseSchema.Keypoints)).toEqual([0.5, 0.375, 0.5, 0.5]);
+    },
+  );
+
+  it("is saved by the size that placed its ghost where the row of its frame records none", async () => {
+    const { addKeyItemToTracklet } = await import("$lib/utils/trackletOperations");
+    mockViewsStore.value = { depth: frames("depth", DEPTH_FRAMES, { width: 0, height: 0 }) };
+    const { entity, track } = depthTrack();
+    const imageOf = showing(undefined);
+    // No row records a size and the view shows no image: the canvas places the ghost by 1 × 1.
+    const ghosts = await ghostsOn(track, 4, imageOf);
+
+    addKeyItemToTracklet(track, entity, depthViews(), ghosts.bboxes, ghosts.keypoints, 4, imageOf);
+
+    // Not divided by 0.
+    expect(keyframeCoordsOn(4, BaseSchema.BBox)).toEqual([0.5, 0.25, 0.375, 0.5]);
+    expect(keyframeCoordsOn(4, BaseSchema.Keypoints)).toEqual([0.5, 0.375, 0.5, 0.5]);
+  });
+
+  it("is placed by the file shown on a value view, else by the row of its frame", async () => {
+    const { keyframePlacementSizeOf } = await import("$lib/utils/annotationMapping");
+    const rows = frames("depth", [0, 1, 2, 3, 4], VGA);
+    rows[2].data = { ...rows[2].data, width: 0, height: 0 };
+    rows[4].data = { ...rows[4].data, width: 320, height: 240 };
+    const views = { depth: rows } as unknown as MView;
+
+    for (const frame of [0, 2, 4, 7]) {
+      expect(keyframePlacementSizeOf("depth", views, frame, showing(DEPTH_FILE))).toEqual({
+        width: 3,
+        height: 2,
+      });
+    }
+    // The row of the frame, as before, whatever an ordinary image shown holds.
+    for (const shown of [undefined, DEPTH_PHOTO]) {
+      expect(keyframePlacementSizeOf("depth", views, 4, showing(shown))).toEqual({
+        width: 320,
+        height: 240,
+      });
+      expect(keyframePlacementSizeOf("depth", views, 0, showing(shown))).toEqual(VGA);
+    }
+    // A row that records no size, or no row: the size by which the canvas placed the ghost.
+    expect(keyframePlacementSizeOf("depth", views, 2, showing(undefined))).toEqual(VGA);
+    expect(keyframePlacementSizeOf("depth", views, 7, showing(undefined))).toEqual(VGA);
+    expect(keyframePlacementSizeOf("depth", views, 2, showing(DEPTH_PHOTO))).toEqual(VGA);
+    // A view that the record does not hold has no size to save a keyframe by.
+    expect(keyframePlacementSizeOf("thermal", views, 4, showing(DEPTH_FILE))).toBeUndefined();
+  });
+
+  describe("on the frame that the video shows", () => {
+    beforeEach(async () => {
+      stubValueImageBrowser();
+      const { showVideoFrames, shownViewImageOf, startVideoFrames } =
+        await import("$lib/stores/valueImageStores.svelte");
+      // Frame 4 of the view shows a file of 3 × 2 numbers, while its row records 640 × 480.
+      startVideoFrames("ds-keyframes", [{ view: "depth", largestRecorded: VGA }]);
+      const shown = shownOf("depth", "uint16", [1, 2, 3, 4, 5, 6], null, {
+        width: 3,
+        recorded: VGA,
+      });
+      showVideoFrames([
+        { view: "depth", frameIndex: 4, recorded: VGA, decoded: { kind: "value", shown } },
+      ]);
+      expect(shownViewImageOf("depth")).toMatchObject({ kind: "value", width: 3, height: 2 });
+    });
+
+    it("keeps its ghost's coordinates when the timeline's menu adds it", async () => {
+      const { addKeyItemToTracklet, interpolatedShapesAt } =
+        await import("$lib/utils/trackletOperations");
+      const { entity, track } = depthTrack();
+      const ghosts = interpolatedShapesAt(track, 4, depthViews());
+      expect(ghosts.bboxes[0].data.coords).toEqual([1.5, 0.5, 1.125, 1]);
+
+      expect(
+        addKeyItemToTracklet(track, entity, depthViews(), ghosts.bboxes, ghosts.keypoints, 4),
+      ).toBe(true);
+
+      expect(keyframeCoordsOn(4, BaseSchema.BBox)).toEqual([0.5, 0.25, 0.375, 0.5]);
+      expect(keyframeCoordsOn(4, BaseSchema.Keypoints)).toEqual([0.5, 0.375, 0.5, 0.5]);
+    });
+
+    it("keeps their ghosts' coordinates on both sides of a split", async () => {
+      const { splitTrackletAfter } = await import("$lib/utils/trackletOperations");
+      const { entity, track } = depthTrack();
+
+      expect(splitTrackletAfter(track, entity, 4, depthViews())).toBe(true);
+
+      expect(keyframeCoordsOn(4, BaseSchema.BBox)).toEqual([0.5, 0.25, 0.375, 0.5]);
+      expect(keyframeCoordsOn(4, BaseSchema.Keypoints)).toEqual([0.5, 0.375, 0.5, 0.5]);
+      expect(keyframeCoordsOn(5, BaseSchema.BBox)).toEqual([0.5625, 0.25, 0.34375, 0.5]);
+      expect(keyframeCoordsOn(5, BaseSchema.Keypoints)).toEqual([0.5625, 0.40625, 0.4375, 0.5]);
+    });
   });
 });

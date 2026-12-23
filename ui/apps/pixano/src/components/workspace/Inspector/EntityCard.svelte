@@ -25,6 +25,7 @@ License: CECILL-C
   import { cubicOut } from "svelte/easing";
   import { slide } from "svelte/transition";
 
+  import FrameCrop from "../canvas2d/FrameCrop.svelte";
   import ImageCrop from "../canvas2d/ImageCrop.svelte";
   import UpdateFeatureInputs from "../Features/UpdateFeatureInputs.svelte";
   import ReviewStatusStrip from "../Review/ReviewStatusStrip.svelte";
@@ -434,6 +435,8 @@ License: CECILL-C
                   width={fit.width}
                   height={fit.height}
                 />
+              {:else if thumb.kind === "frame"}
+                <FrameCrop {thumb} fit={{ area: "shape", side: innerSize }} />
               {:else}
                 {@const cropW = thumb.coords[2] * thumb.baseImageDimensions.width}
                 {@const cropH = thumb.coords[3] * thumb.baseImageDimensions.height}

@@ -18,12 +18,9 @@ import { NO_VALUE_DARK_RGB, NO_VALUE_LIGHT_RGB } from "./konvaConstants";
 import { checkerSquareOf } from "./valueImageDrawing";
 import type { OrdinaryViewImage, PaintedViewImage, ShownViewImage } from "$lib/types/dataset";
 import type { BoundingBox, Size2D } from "$lib/types/geometry";
-import { imageBoundsOf, overlapOf } from "$lib/utils/imageCrops";
+import { cropCanvasSizeOf, imageBoundsOf, overlapOf } from "$lib/utils/imageCrops";
 import { packRgba } from "$lib/valueImages/palettes";
-import { OPAQUE_ALPHA, RGBA_CHANNELS } from "$lib/valueImages/valueImageConstants";
-
-/** Where the center of a pixel lies, from its corner. */
-const PIXEL_CENTER = 0.5;
+import { OPAQUE_ALPHA, PIXEL_CENTER, RGBA_CHANNELS } from "$lib/valueImages/valueImageConstants";
 
 /** The column of a canvas that no pixel of the image lies under. */
 const BEYOND_IMAGE = -1;
@@ -49,17 +46,8 @@ export interface CropCanvas {
   getContext(kind: "2d"): CanvasRenderingContext2D | null;
 }
 
-/**
- * The size, in the pixels of the device, of the canvas of a crop of `size` CSS pixels on a screen
- * of `pixelRatio` device pixels to the CSS pixel: one device pixel at least on each side.
- */
-export function cropCanvasSizeOf(size: Size2D, pixelRatio: number): Size2D {
-  const ratio = pixelRatio > 0 ? pixelRatio : 1;
-  return {
-    width: Math.max(1, Math.round(size.width * ratio)),
-    height: Math.max(1, Math.round(size.height * ratio)),
-  };
-}
+// The size of the canvas of a crop, which the crops of frames are kept at too (`frameCropOf`).
+export { cropCanvasSizeOf };
 
 /**
  * The colors of the canvas of a crop of a value image, row by row, four bytes per pixel (UI-93).

@@ -8,7 +8,12 @@ import { describe, expect, it } from "vitest";
 
 import { decodePng, isPng, readPngHeader } from "../png";
 import { ValueImageError } from "../valueImage";
-import { isValueImageType, readValueImage, type ValueImageReading } from "../valueImageFiles";
+import {
+  isValueImageType,
+  pngReadingKindOf,
+  readValueImage,
+  type ValueImageReading,
+} from "../valueImageFiles";
 import {
   FILE_FIXTURES,
   fixtureBytes,
@@ -696,5 +701,71 @@ describe("PNG", () => {
     expect(isValueImageType("int8", "uint8")).toBe(false);
     expect(isValueImageType("uint16", null)).toBe(true);
     expect(isValueImageType("float16", undefined)).toBe(true);
+  });
+});
+
+describe("pngReadingKindOf", () => {
+  /** Every PNG of the fixtures of this file, and PNGs of each color type and depth, by name. */
+  function everyPng(): Array<[string, Uint8Array]> {
+    const fixtures = {
+      ...PNG_FIXTURES,
+      ...PLAIN_PNG_FIXTURES,
+      ...PAETH_PNG_FIXTURES,
+      ...WRONG_ADLER_FIXTURES,
+      ...PAST_END_PNG_FIXTURES,
+      ...FILE_FIXTURES,
+    };
+    const pngs = Object.entries(fixtures)
+      .map(([name, fixture]): [string, Uint8Array] => [name, fixtureBytes(fixture)])
+      .filter(([, bytes]) => isPng(bytes));
+    return [
+      ...pngs,
+      ["gray8", pngOf([0, 1, 254, 255], 2, 2, { bitDepth: 8 })],
+      ["gray16", pngOf([0, 1, 65534, 65535], 2, 2)],
+      ["interlacedGray16", pngOf([0, 1, 2, 65535, 4, 5], 3, 2, { interlaced: true })],
+      ["grayAlpha8", pngOf([1, 255, 2, 255], 2, 1, { bitDepth: 8, colorType: 4 })],
+      ["rgb8", pngOf(new Array(12).fill(128), 2, 2, { bitDepth: 8, colorType: 2 })],
+      ["rgb16", pngOf(new Array(12).fill(4096), 2, 2, { colorType: 2 })],
+      ["palette", pngOf([0, 1, 2, 3], 2, 2, { bitDepth: 8, colorType: 3 })],
+      ["rgba8", pngOf(new Array(16).fill(200), 2, 2, { bitDepth: 8, colorType: 6 })],
+      ["depth", repositoryFile("tests/assets/depth_images/000067.png")],
+    ];
+  }
+
+  it("calls a PNG ordinary exactly where readValueImage reads it as an ordinary image", async () => {
+    const kinds = new Set<string>();
+    for (const [name, bytes] of everyPng()) {
+      const header = readPngHeader(bytes, `${name}.png`);
+      for (const declared of [null, "uint8", "uint16", "float32"]) {
+        const reading = await readValueImage(bytes, `${name}.png`, declared);
+        const kind = pngReadingKindOf(header, declared);
+        kinds.add(kind);
+        expect(kind, `${name}, declared ${declared}`).toBe(
+          reading.kind === "ordinary" ? "ordinary" : "value",
+        );
+      }
+    }
+    expect([...kinds].sort()).toEqual(["ordinary", "value"]);
+  });
+
+  it("calls an 8-bit gray PNG a value image only where its view declares uint8", () => {
+    const header = readPngHeader(pngOf([0, 1, 254, 255], 2, 2, { bitDepth: 8 }), "gray8.png");
+    expect(pngReadingKindOf(header, null)).toBe("ordinary");
+    expect(pngReadingKindOf(header, undefined)).toBe("ordinary");
+    expect(pngReadingKindOf(header, "uint8")).toBe("value");
+    expect(pngReadingKindOf(header, "int8")).toBe("ordinary");
+    expect(pngReadingKindOf(header, "uint16")).toBe("ordinary");
+  });
+
+  it("calls a 16-bit gray PNG a value image, and a color PNG ordinary, whatever the view declares", () => {
+    const gray = readPngHeader(
+      repositoryFile("tests/assets/depth_images/000067.png"),
+      "000067.png",
+    );
+    const color = readPngHeader(fixtureBytes(FILE_FIXTURES.png16bitColor), "color.png");
+    for (const declared of [null, "uint8", "uint16"]) {
+      expect(pngReadingKindOf(gray, declared)).toBe("value");
+      expect(pngReadingKindOf(color, declared)).toBe("ordinary");
+    }
   });
 });

@@ -4,6 +4,8 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
+import { MIN_KEPT_TAIL_BYTES, PART_END_BYTES } from "./viewsApiConstants";
+
 const BOUNDARY = "frame_boundary";
 const HEADER_SEPARATOR = "\r\n\r\n";
 const CR = 0x0d;
@@ -13,12 +15,54 @@ const DASH = 0x2d;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 type AnyBytes = Uint8Array<ArrayBufferLike>;
+const NO_BYTES: AnyBytes = new Uint8Array(0);
 
 export type StreamedFramePart = {
   frameIndex: number;
   contentType: string;
   blob: Blob;
 };
+
+/**
+ * The body of a part whose bytes are still coming: each read gives it its bytes as they are, with
+ * no copy, and they are joined once, into the frame's blob, when the body is whole. Joining the
+ * bytes so far at each read would copy a frame of 8 MiB read 64 KiB at a time some 512 MiB over.
+ */
+interface PartBody {
+  readonly frameIndex: number;
+  readonly contentType: string;
+  /** Whether the part gives a frame: it holds bytes and names its frame. */
+  readonly kept: boolean;
+  /** Its bytes so far, each a view of the read that brought it. */
+  readonly pieces: AnyBytes[];
+  /** The bytes of the body still to come. */
+  bodyLeft: number;
+  /** The bytes still to come of the line break after it. */
+  endLeft: number;
+}
+
+/** Give a body what it still lacks of `bytes`, and the bytes after it back. */
+function feedBody(body: PartBody, bytes: AnyBytes): AnyBytes {
+  const toBody = Math.min(body.bodyLeft, bytes.length);
+  if (toBody > 0 && body.kept) body.pieces.push(bytes.subarray(0, toBody));
+  body.bodyLeft -= toBody;
+  const toEnd = Math.min(body.endLeft, bytes.length - toBody);
+  body.endLeft -= toEnd;
+  return bytes.subarray(toBody + toEnd);
+}
+
+function isWholeBody(body: PartBody): boolean {
+  return body.bodyLeft === 0 && body.endLeft === 0;
+}
+
+/** The frame of a part, its bytes joined once into its blob. */
+function framePartOf(
+  frameIndex: number,
+  contentType: string,
+  pieces: AnyBytes[],
+): StreamedFramePart {
+  return { frameIndex, contentType, blob: new Blob(pieces, { type: contentType }) };
+}
 
 function parseBoundary(contentType: string | null): string {
   if (!contentType) return BOUNDARY;
@@ -61,7 +105,10 @@ function parseHeaders(headersBlock: string): Map<string, string> {
  * Stream multipart frame parts progressively.
  *
  * The parser is content-length driven, so we can extract each frame as soon as
- * its bytes arrive without buffering the whole response in memory.
+ * its bytes arrive without buffering the whole response in memory. Once the
+ * headers of a part give its length, the reads of its body are kept as they
+ * come and joined once, when the body is whole: each byte of a frame is copied
+ * once into its blob, however many reads bring it.
  */
 export async function* streamViewFrameBatch(
   datasetId: string,
@@ -98,21 +145,30 @@ export async function* streamViewFrameBatch(
   const headerSeparatorBytes = textEncoder.encode(HEADER_SEPARATOR);
   const reader = response.body.getReader();
 
-  let buffer: AnyBytes = new Uint8Array(0);
+  // The bytes not parsed yet, up to the body of a part; then that body, as its reads bring it.
+  let buffer: AnyBytes = NO_BYTES;
+  let body: PartBody | null = null;
   let done = false;
 
   while (!done) {
     const read = await reader.read();
     done = read.done;
-    if (read.value?.length) {
-      buffer = concatBytes(buffer, read.value);
+    let bytes: AnyBytes = read.value ?? NO_BYTES;
+    if (body !== null) {
+      bytes = feedBody(body, bytes);
+      if (!isWholeBody(body)) continue;
+      if (body.kept) yield framePartOf(body.frameIndex, body.contentType, body.pieces);
+      body = null;
+    }
+    if (bytes.length > 0) {
+      buffer = concatBytes(buffer, bytes);
     }
 
     while (true) {
       const boundaryPos = indexOfBytes(buffer, boundaryBytes);
       if (boundaryPos === -1) {
         // Keep only a small tail to preserve partial boundary splits across chunks.
-        const keep = Math.max(boundaryBytes.length * 2, 128);
+        const keep = Math.max(boundaryBytes.length * 2, MIN_KEPT_TAIL_BYTES);
         if (buffer.length > keep) {
           buffer = buffer.slice(buffer.length - keep);
         }
@@ -120,7 +176,7 @@ export async function* streamViewFrameBatch(
       }
 
       if (boundaryPos > 0) {
-        buffer = buffer.slice(boundaryPos);
+        buffer = buffer.subarray(boundaryPos);
       }
 
       if (buffer.length < boundaryBytes.length + 2) break;
@@ -140,7 +196,7 @@ export async function* streamViewFrameBatch(
       const headersEnd = indexOfBytes(buffer, headerSeparatorBytes, cursor);
       if (headersEnd === -1) break;
 
-      const headers = parseHeaders(textDecoder.decode(buffer.slice(cursor, headersEnd)));
+      const headers = parseHeaders(textDecoder.decode(buffer.subarray(cursor, headersEnd)));
       const contentLength = Number.parseInt(headers.get("content-length") || "0", 10);
       const frameIndex = Number.parseInt(headers.get("x-frame-index") || "-1", 10);
       const contentType = headers.get("content-type") || "application/octet-stream";
@@ -149,22 +205,32 @@ export async function* streamViewFrameBatch(
 
       if (!Number.isFinite(contentLength) || contentLength < 0) {
         // Malformed part; skip the current boundary marker and continue parsing.
-        buffer = buffer.slice(boundaryBytes.length);
+        buffer = buffer.subarray(boundaryBytes.length);
         continue;
       }
 
-      // Need body bytes + trailing CRLF.
-      if (buffer.length < bodyEnd + 2) break;
+      const kept = contentLength > 0 && frameIndex >= 0;
 
-      if (contentLength > 0 && frameIndex >= 0) {
-        yield {
+      // Need body bytes + trailing CRLF: the next reads bring the rest of them.
+      if (buffer.length < bodyEnd + PART_END_BYTES) {
+        body = {
           frameIndex,
           contentType,
-          blob: new Blob([buffer.slice(bodyStart, bodyEnd)], { type: contentType }),
+          kept,
+          pieces: [],
+          bodyLeft: contentLength,
+          endLeft: PART_END_BYTES,
         };
+        feedBody(body, buffer.subarray(bodyStart));
+        buffer = NO_BYTES;
+        break;
       }
 
-      buffer = buffer.slice(bodyEnd + 2);
+      if (kept) {
+        yield framePartOf(frameIndex, contentType, [buffer.subarray(bodyStart, bodyEnd)]);
+      }
+
+      buffer = buffer.subarray(bodyEnd + PART_END_BYTES);
     }
   }
 }

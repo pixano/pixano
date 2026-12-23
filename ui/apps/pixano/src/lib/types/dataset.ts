@@ -10,6 +10,7 @@ import {
   createTypedEntity,
   createTypedView,
 } from "$lib/utils/domainFactories";
+import type { ShapeRegion } from "$lib/utils/imageCrops";
 import type { ViewsPixelValues } from "$lib/valueImages/pixelValues";
 import type { ShownValueImage } from "$lib/valueImages/shownValueImage";
 
@@ -233,11 +234,12 @@ export const initDisplayControl: Readonly<DisplayControl> = Object.freeze({
  * A crop of the image of a view around a shape, as the inspector's preview, the entity cards and
  * the relink menu show it.
  */
-export type AnnotationThumbnail = FileThumbnail | StillThumbnail;
+export type AnnotationThumbnail = FileThumbnail | StillThumbnail | FrameThumbnail;
 
 /**
- * The crop of an image that the browser decodes from its file: a frame of a video, or an image in
- * the 3D workspace, whose viewers do not show their images through the Workspace's store.
+ * The crop of an image that the browser decodes from its file: a frame of a video that it shows
+ * itself, as a JPEG, or an image in the 3D workspace, whose viewers do not show their images
+ * through the Workspace's store.
  */
 export interface FileThumbnail {
   kind: "file";
@@ -265,6 +267,24 @@ export interface StillThumbnail {
    * it (DATA-64). It may reach past the image, where the crop shows nothing.
    */
   rect: BoundingBox;
+}
+
+/**
+ * The crop of a frame of a video that the app decodes itself (UI-93): a `.npy` or a TIFF, which no
+ * `<img>` shows in every browser, or a frame of a view that holds value images. It is drawn from
+ * the frame decoded, whichever frame the video shows, a value frame painted on the range and the
+ * palette of its view, and placed in the pixels of its file, whatever size the dataset records
+ * (DATA-64), which the app knows once it has decoded the frame.
+ */
+export interface FrameThumbnail {
+  kind: "frame";
+  view: string;
+  /** The index of the frame in the video. */
+  frameIndex: number;
+  /** The id of the frame's row: a frame of another record at that index is not this one. */
+  frameId: string;
+  /** The rectangle of the shape, as its annotation holds it. */
+  region: ShapeRegion;
 }
 
 // ─── Item Data Types ───────────────────────────────────────────────────────────

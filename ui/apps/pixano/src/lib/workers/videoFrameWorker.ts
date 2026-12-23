@@ -4,11 +4,45 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
+/**
+ * The frame worker of the video workspace: it fetches the frames of a record's views, keeps them
+ * still encoded, in the origin's private file system (OPFS) or else in its memory, and decodes
+ * each one that the page asks for by what its file holds (DATA-64, `videoFrameDecoding.ts`). Its
+ * messages are those of `videoFrameProtocol.ts`. It imports no store: a store imported here would
+ * be a copy of its own, not the page's.
+ */
+
+import { nanoid } from "nanoid";
+
 import { streamViewFrameBatch } from "../api/viewsApi";
+import {
+  FRAME_HEAD_BYTES,
+  MEMORY_FALLBACK_MAX_BYTES,
+  MEMORY_FALLBACK_MAX_ITEMS,
+  SESSION_FOLDER_ID_LENGTH,
+} from "../constants/videoFrameConstants";
+import type { FrameFormatClass } from "../utils/videoFrameBudget";
+import {
+  frameFileFormatOf,
+  frameReadingOf,
+  readFrame,
+  transferListOf,
+  undecodableReasonOf,
+} from "./videoFrameDecoding";
+import type {
+  DecodedFrame,
+  DecodeFrameRequest,
+  EndSessionRequest,
+  FetchChunkFrameResult,
+  FetchChunkRequest,
+  FrameDecodeContext,
+  FrameWorkerRequest,
+  FrameWorkerResponse,
+  InitSessionRequest,
+  WithRequestId,
+} from "./videoFrameProtocol";
 
 const CACHE_ROOT_DIR_NAME = "pixano-video-cache";
-const MEMORY_FALLBACK_MAX_ITEMS = 768;
-const MEMORY_FALLBACK_MAX_BYTES = 256 * 1024 * 1024;
 
 function getErrorMessage(error: unknown): string {
   if (typeof error === "string") return error;
@@ -27,51 +61,14 @@ function isStorageQuotaLikeError(error: unknown): boolean {
   return /storage quota|exceed(?:ed|s|ing)?.*quota|insufficient.*storage/i.test(message);
 }
 
-type InitSessionRequest = {
-  requestId: number;
-  type: "initSession";
-  datasetId: string;
-  itemId: string;
-  sessionToken: number;
-};
-
-type FetchChunkRequest = {
-  requestId: number;
-  type: "fetchChunk";
-  viewName: string;
-  startFrame: number;
-  batchSize: number;
-};
-
-type DecodeFrameRequest = {
-  requestId: number;
-  type: "decodeFrame";
-  viewName: string;
-  frameIndex: number;
-  mimeType?: string;
-};
-
-type ClearSessionRequest = {
-  requestId: number;
-  type: "clearSession";
-};
-
-type WorkerRequest =
-  InitSessionRequest | FetchChunkRequest | DecodeFrameRequest | ClearSessionRequest;
-
-type FetchChunkFrameResult = {
-  frameIndex: number;
-  mimeType: string;
-  persisted: boolean;
-};
-
-type WorkerResponse =
-  | { requestId: number; ok: true; type: "initSession" }
-  | { requestId: number; ok: true; type: "clearSession" }
-  | { requestId: number; ok: true; type: "fetchChunk"; frames: FetchChunkFrameResult[] }
-  | { requestId: number; ok: true; type: "decodeFrame"; missing: true }
-  | { requestId: number; ok: true; type: "decodeFrame"; missing: false; bitmap: ImageBitmap }
-  | { requestId: number; ok: false; type: WorkerRequest["type"]; error: string };
+function isDirectoryHandle(value: unknown): value is FileSystemDirectoryHandle {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "getDirectoryHandle" in value &&
+    typeof value.getDirectoryHandle === "function"
+  );
+}
 
 type SessionState = {
   datasetId: string;
@@ -114,15 +111,24 @@ class FrameDiskCache {
     }
 
     const value = await this.rootPromise;
-    if (
-      value &&
-      typeof value === "object" &&
-      "getDirectoryHandle" in value &&
-      typeof value.getDirectoryHandle === "function"
-    ) {
-      return value as FileSystemDirectoryHandle;
+    return isDirectoryHandle(value) ? value : null;
+  }
+
+  /**
+   * The folder of the frames of every session, to remove one from it: even once a used-up quota
+   * stopped the writes (`disableDiskCache`), since the frames that it holds are what used it up.
+   */
+  private async getCacheRootToRemoveFrom(): Promise<FileSystemDirectoryHandle | null> {
+    const storage = typeof navigator === "undefined" ? undefined : navigator.storage;
+    if (!storage || typeof storage.getDirectory !== "function") return null;
+    try {
+      const root: unknown = await storage.getDirectory();
+      if (!isDirectoryHandle(root)) return null;
+      return await root.getDirectoryHandle(CACHE_ROOT_DIR_NAME);
+    } catch {
+      // No folder of frames: nothing to remove.
+      return null;
     }
-    return null;
   }
 
   private async getCacheRoot(create: boolean): Promise<FileSystemDirectoryHandle | null> {
@@ -158,7 +164,7 @@ class FrameDiskCache {
     this.cleanupQueue = this.cleanupQueue
       .then(async () => {
         await this.waitForSessionWrites(sessionDir);
-        const cacheRoot = await this.getCacheRoot(false);
+        const cacheRoot = await this.getCacheRootToRemoveFrom();
         if (!cacheRoot) return;
         try {
           await cacheRoot.removeEntry(sessionDir, { recursive: true });
@@ -171,9 +177,17 @@ class FrameDiskCache {
       });
   }
 
+  /**
+   * Start the session of a record in a folder of its own: named after its dataset, its record and
+   * its session, and a random name besides, since every tab of the site shares the origin's private
+   * file system, and counts its sessions from the same numbers. So the folder that a worker removes
+   * (`endSession`) never holds the frames of a video that another tab shows. `nanoid` draws it with
+   * `crypto.getRandomValues`, which a worker has in a context that is not secure too.
+   */
   async resetSession(datasetId: string, itemId: string, sessionToken: number): Promise<void> {
     const previousSessionDir = this.sessionDir;
-    this.sessionDir = `${this.sanitizeSegment(datasetId)}__${this.sanitizeSegment(itemId)}__s${sessionToken}`;
+    const ownName = nanoid(SESSION_FOLDER_ID_LENGTH);
+    this.sessionDir = `${this.sanitizeSegment(datasetId)}__${this.sanitizeSegment(itemId)}__s${sessionToken}__${ownName}`;
 
     const cacheRoot = await this.getCacheRoot(true);
     if (!cacheRoot) return;
@@ -193,16 +207,31 @@ class FrameDiskCache {
     }
   }
 
+  /**
+   * End the session, before the worker is stopped: no write makes its folder again, since there
+   * is no session any more (`writeFrame`), and its folder is removed from disk once the writes
+   * under way are done. It resolves then.
+   */
+  async endSession(): Promise<void> {
+    const sessionDir = this.sessionDir;
+    this.sessionDir = "";
+    this.enqueueSessionCleanup(sessionDir);
+    await this.cleanupQueue;
+  }
+
   private async getViewDir(
     viewName: string,
     create: boolean,
   ): Promise<FileSystemDirectoryHandle | null> {
-    if (!this.sessionDir) return null;
+    const sessionDir = this.sessionDir;
+    if (!sessionDir) return null;
     const cacheRoot = await this.getCacheRoot(create);
-    if (!cacheRoot) return null;
+    // A session that ended meanwhile is not made again (`endSession`).
+    if (!cacheRoot || this.sessionDir !== sessionDir) return null;
 
     try {
-      const session = await cacheRoot.getDirectoryHandle(this.sessionDir, { create });
+      const session = await cacheRoot.getDirectoryHandle(sessionDir, { create });
+      if (this.sessionDir !== sessionDir) return null;
       return await session.getDirectoryHandle(this.sanitizeSegment(viewName), { create });
     } catch (error) {
       if (create && isStorageQuotaLikeError(error)) {
@@ -297,8 +326,8 @@ class FrameDiskCache {
 }
 
 const worker = self as unknown as {
-  postMessage: (message: WorkerResponse, transfer?: Transferable[]) => void;
-  onmessage: ((event: MessageEvent<WorkerRequest>) => void) | null;
+  postMessage: (message: FrameWorkerResponse, transfer?: Transferable[]) => void;
+  onmessage: ((event: MessageEvent<FrameWorkerRequest>) => void) | null;
 };
 const frameDiskCache = new FrameDiskCache();
 let session: SessionState | null = null;
@@ -337,7 +366,7 @@ function pushMemoryFallback(viewName: string, frameIndex: number, blob: Blob): v
   }
 }
 
-function postResponse(response: WorkerResponse, transfer: Transferable[] = []): void {
+function postResponse(response: FrameWorkerResponse, transfer: Transferable[] = []): void {
   worker.postMessage(response, transfer);
 }
 
@@ -349,7 +378,7 @@ function clearState(): void {
   memoryFallbackBytes = 0;
 }
 
-async function handleInitSession(request: InitSessionRequest): Promise<void> {
+async function handleInitSession(request: WithRequestId<InitSessionRequest>): Promise<void> {
   clearState();
   session = {
     datasetId: request.datasetId,
@@ -359,7 +388,7 @@ async function handleInitSession(request: InitSessionRequest): Promise<void> {
   postResponse({ requestId: request.requestId, ok: true, type: "initSession" });
 }
 
-async function handleFetchChunk(request: FetchChunkRequest): Promise<void> {
+async function handleFetchChunk(request: WithRequestId<FetchChunkRequest>): Promise<void> {
   if (!session) {
     throw new Error("Video frame session is not initialized.");
   }
@@ -372,15 +401,17 @@ async function handleFetchChunk(request: FetchChunkRequest): Promise<void> {
     return;
   }
 
+  const { datasetId, itemId } = session;
+  const { signal } = sessionAbortController;
   const run = (async () => {
     const frames = new Map<number, FetchChunkFrameResult>();
     for await (const part of streamViewFrameBatch(
-      session.datasetId,
+      datasetId,
       request.viewName,
-      session.itemId,
+      itemId,
       request.startFrame,
       request.batchSize,
-      sessionAbortController.signal,
+      signal,
     )) {
       let persisted = false;
       try {
@@ -390,6 +421,8 @@ async function handleFetchChunk(request: FetchChunkRequest): Promise<void> {
           throw error;
         }
       }
+      // A frame whose session ended meanwhile is kept nowhere: it belongs to no session any more.
+      signal.throwIfAborted();
 
       if (!persisted) {
         pushMemoryFallback(request.viewName, part.frameIndex, part.blob);
@@ -427,8 +460,66 @@ async function decodeFrameBlob(
   return frameDiskCache.readFrame(viewName, frameIndex, mimeType);
 }
 
-async function handleDecodeFrame(request: DecodeFrameRequest): Promise<void> {
-  const blob = await decodeFrameBlob(request.viewName, request.frameIndex, request.mimeType);
+function ensureBitmaps(): void {
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("createImageBitmap is not available in worker scope.");
+  }
+}
+
+function bitmapOf(source: ImageBitmapSource): Promise<ImageBitmap> {
+  ensureBitmaps();
+  return createImageBitmap(source);
+}
+
+/**
+ * An ordinary frame, decoded by the browser's own decoder from its file, as before (UI-103). A file
+ * that the decoder refuses, such as a damaged JPEG, is a frame that the app cannot show: its view
+ * shows it blank, with a notice that names it, as the Workspace says it of a still image, and the
+ * video plays on.
+ *
+ * @throws When the worker has no `createImageBitmap` at all.
+ */
+async function decodedByBrowser(
+  blob: Blob,
+  fileFormat: FrameFormatClass,
+  frame: FrameDecodeContext,
+): Promise<DecodedFrame> {
+  ensureBitmaps();
+  try {
+    return { kind: "ordinary", bitmap: await createImageBitmap(blob), fileFormat };
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    return { kind: "unshowable", reason: undecodableReasonOf(frame.fileName, why), fileFormat };
+  }
+}
+
+/**
+ * A frame read whole (DATA-64): a value image with its numbers, an ordinary TIFF decoded here, or
+ * a file that the app cannot show, and why (UI-103).
+ */
+async function decodedWhole(blob: Blob, frame: FrameDecodeContext): Promise<DecodedFrame> {
+  const read = await readFrame(new Uint8Array(await blob.arrayBuffer()), frame);
+  switch (read.kind) {
+    case "value":
+      return { kind: "value", shown: read.shown };
+    case "unshowable":
+      return { kind: "unshowable", reason: read.reason, fileFormat: read.fileFormat };
+    case "rgba": {
+      const bitmap = await bitmapOf(new ImageData(read.rgba, read.width, read.height));
+      return { kind: "ordinary", bitmap, fileFormat: read.fileFormat };
+    }
+    case "browser":
+      return decodedByBrowser(blob, read.fileFormat, frame);
+  }
+}
+
+/**
+ * Decode a frame by what its file holds (DATA-64): its first bytes say whether the browser's own
+ * decoder gets its file, unread past them, as before, or whether the worker reads it whole.
+ */
+async function handleDecodeFrame(request: WithRequestId<DecodeFrameRequest>): Promise<void> {
+  const { frame } = request;
+  const blob = await decodeFrameBlob(frame.view, frame.frameIndex, request.mimeType);
   if (!blob) {
     postResponse({
       requestId: request.requestId,
@@ -439,24 +530,33 @@ async function handleDecodeFrame(request: DecodeFrameRequest): Promise<void> {
     return;
   }
 
-  if (typeof createImageBitmap !== "function") {
-    throw new Error("createImageBitmap is not available in worker scope.");
-  }
-
-  const bitmap = await createImageBitmap(blob);
-  postResponse(
-    {
-      requestId: request.requestId,
-      ok: true,
-      type: "decodeFrame",
-      missing: false,
-      bitmap,
-    },
-    [bitmap],
-  );
+  const head = new Uint8Array(await blob.slice(0, FRAME_HEAD_BYTES).arrayBuffer());
+  const decoded =
+    frameReadingOf(head, frame) === "browser"
+      ? await decodedByBrowser(blob, frameFileFormatOf(head), frame)
+      : await decodedWhole(blob, frame);
+  const response: FrameWorkerResponse = {
+    requestId: request.requestId,
+    ok: true,
+    type: "decodeFrame",
+    missing: false,
+    decoded,
+  };
+  postResponse(response, transferListOf(response));
 }
 
-worker.onmessage = (event: MessageEvent<WorkerRequest>) => {
+/**
+ * End the session before the page stops the worker: stop its fetches, keep none of its frames, and
+ * remove its folder of frames from disk once the writes under way are done, then answer.
+ */
+async function handleEndSession(request: WithRequestId<EndSessionRequest>): Promise<void> {
+  clearState();
+  session = null;
+  await frameDiskCache.endSession();
+  postResponse({ requestId: request.requestId, ok: true, type: "endSession" });
+}
+
+worker.onmessage = (event: MessageEvent<FrameWorkerRequest>) => {
   const request = event.data;
   const requestType = request.type;
 
@@ -478,6 +578,10 @@ worker.onmessage = (event: MessageEvent<WorkerRequest>) => {
         clearState();
         session = null;
         postResponse({ requestId: request.requestId, ok: true, type: "clearSession" });
+        return;
+      }
+      if (requestType === "endSession") {
+        await handleEndSession(request);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

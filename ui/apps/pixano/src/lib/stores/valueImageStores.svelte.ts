@@ -14,6 +14,11 @@ License: CECILL-C
  * paints the numbers that the browser holds again, at the next frame, and asks nothing of the
  * server (UI-99); `valuePaintRevision` then changes, so that Canvas2D draws the canvas again.
  *
+ * A video shows its frames here in the same way, one frame per view at a time (`showVideoFrames`):
+ * the frame that a view shows on the canvas is its record's image, and only a frame shown opens
+ * its view on a range (UI-97). The range and the palette of a view stay from frame to frame and
+ * from video to video of a dataset (UI-98).
+ *
  * Its readers compute from its state when they are read, and no `$derived` holds them: the
  * painting reads them outside any effect, and a `$derived` that is not read in an effect is
  * computed once on the server, where the tests run the store.
@@ -24,8 +29,10 @@ import type {
   LoadedImage,
   LoadedImageElement,
   LoadedImagesPerView,
+  PaintedViewImage,
   ShownViewImage,
 } from "$lib/types/dataset";
+import { blankFrameSizeOf, type FrameSize } from "$lib/utils/videoFrameBudget";
 import { isValueRange, sameRange, type ValueRange } from "$lib/valueImages/exactNumbers";
 import { isPaletteName, type PaletteName } from "$lib/valueImages/palettes";
 import { sliderSpanOf, type ShownValueImage } from "$lib/valueImages/shownValueImage";
@@ -47,6 +54,7 @@ import { RGBA_CHANNELS } from "$lib/valueImages/valueImageConstants";
 import { paintValueImage } from "$lib/valueImages/valuePainting";
 import type { RangeEnd, TypedEnds } from "$lib/valueImages/valueRangeControls";
 import { wholeExtent } from "$lib/valueImages/valueRanges";
+import type { DecodedFrame } from "$lib/workers/videoFrameProtocol";
 
 // ─── What the Workspace loads ───────────────────────────────────────────────────
 
@@ -76,7 +84,39 @@ export interface RecordImages {
   readonly notices: readonly ValueImageNotice[];
 }
 
+/** A view of a video that the video workspace opens (`startVideoFrames`). */
+export interface VideoFramesView {
+  /** The logical name of the view. */
+  readonly view: string;
+  /**
+   * The largest size that the rows of its frames record, or null when they record none
+   * (`largestRecordedSizeOf`): the size of a frame that cannot show, when nothing else gives one.
+   */
+  readonly largestRecorded: FrameSize | null;
+}
+
+/** A frame that a view of a video shows on the canvas, as the frame worker decoded it. */
+export interface VideoViewFrame {
+  /** The logical name of its view. */
+  readonly view: string;
+  /** Its index in the video. */
+  readonly frameIndex: number;
+  /** The size that its row records, or null when it records none, as 0 × 0 says (DATA-64). */
+  readonly recorded: FrameSize | null;
+  /** What its file holds: an ordinary image, a value image, or a file that the app cannot show. */
+  readonly decoded: DecodedFrame;
+}
+
 // ─── What the Display settings show ─────────────────────────────────────────────
+
+/** The range and the palette on which a value image shows (DATA-63, UI-97, UI-108). */
+export interface FrameDisplay {
+  /** The range on which it shows, and where it comes from. */
+  readonly range: ValueRange;
+  readonly source: RangeSource;
+  /** The palette of its view. */
+  readonly palette: PaletteName;
+}
 
 /** A view of the record shown that shows a value image, as the Display settings show it (UI-94). */
 export interface ValueViewDisplay {
@@ -152,6 +192,61 @@ function canvasSurface(width: number, height: number): PaintSurface {
   };
 }
 
+/** A canvas that nothing paints, which shows nothing: the frame of a view that cannot show. */
+function blankCanvas({ width, height }: FrameSize): HTMLCanvasElement {
+  const element = document.createElement("canvas");
+  element.width = width;
+  element.height = height;
+  return element;
+}
+
+// ─── The frames of a video ──────────────────────────────────────────────────────
+
+/** Where a view of a video paints its value frames: a canvas of their size, and its colors. */
+interface FrameCanvas {
+  readonly surface: PaintSurface;
+  readonly rgba: Uint8ClampedArray<ArrayBuffer>;
+  /** What `shownViewImageOf` gives for the view while it shows a value frame in it. */
+  readonly image: PaintedViewImage;
+}
+
+/** What a view of a video shows. */
+type ShownFrame =
+  /** A value frame, painted into the canvas of its view. */
+  | { readonly kind: "value"; readonly shown: ShownValueImage; readonly image: PaintedViewImage }
+  /** An ordinary frame, which the store does not hold: the frame cache of the video does. */
+  | { readonly kind: "ordinary" }
+  /** A frame that the app cannot show, and why, in words that name its file (UI-103). */
+  | { readonly kind: "unshowable"; readonly reason: string };
+
+/** A view of the video shown. */
+interface VideoViewState {
+  /** The largest size that the rows of its frames record, or null when they record none. */
+  readonly largestRecorded: FrameSize | null;
+  /** The frame that it shows, or null before its first. */
+  shown: ShownFrame | null;
+  /** The size of the last frame that it showed, or null before its first. */
+  lastSize: FrameSize | null;
+  /** Where it paints its value frames, kept while their size stays, from one frame to the next. */
+  canvas: FrameCanvas | null;
+  /** What it shows for a frame that cannot show, kept while its size stays. */
+  blank: HTMLCanvasElement | null;
+}
+
+/** The video shown, from `startVideoFrames` until its frames are cleared. */
+interface VideoFrames {
+  /** Its views, in the order in which the Workspace lays them out. */
+  readonly views: Map<string, VideoViewState>;
+  /** What the app says of its views whatever their frames: pixel values that cannot be read. */
+  readonly notices: readonly ValueImageNotice[];
+  /** The record that its frames make, as the store holds it. */
+  record: ShownRecord;
+}
+
+function videoViewState(largestRecorded: FrameSize | null): VideoViewState {
+  return { largestRecorded, shown: null, lastSize: null, canvas: null, blank: null };
+}
+
 // ─── State ──────────────────────────────────────────────────────────────────────
 
 const session = createValueDisplaySession();
@@ -163,6 +258,8 @@ const revision = reactiveRawStore(0);
 let painters = new Map<string, ViewPainter>();
 // The frame at which the value images are painted again, or null when none is asked for.
 let repaintFrame: number | null = null;
+// The video whose frames show, or null when the record shown is no video.
+let video: VideoFrames | null = null;
 
 const NO_TYPED_ENDS: TypedEnds = Object.freeze({});
 
@@ -171,13 +268,10 @@ function typedOf(view: string): TypedEnds {
 }
 
 function displayOf(shown: ShownValueImage): ValueViewDisplay {
-  const { range, source } = shownRangeOf(shown, settings.value, opened.value);
   return {
     view: shown.view,
     shown,
-    range,
-    source,
-    palette: paletteOfView(settings.value, shown.view),
+    ...frameDisplayOf(shown),
     span: sliderSpanOf(shown),
     typed: typedOf(shown.view),
   };
@@ -259,8 +353,9 @@ export const valueImageNotices: ReactiveReadonly<readonly ValueImageNotice[]> = 
 
 /**
  * Whether the record shown shows an ordinary image, to which the smoothing, the brightness, the
- * contrast, the channels and the equalization apply; true too where no value image shows, as in a
- * video or while a record loads.
+ * contrast, the channels and the equalization apply; true too where no value image shows, as while
+ * a record loads, or in a video whose views show no value frame. In a video, it is whether a view
+ * shows an ordinary frame.
  */
 export const recordShowsOrdinaryImages: ReactiveReadonly<boolean> = {
   get value() {
@@ -281,12 +376,27 @@ export const valuePaintRevision: ReactiveReadonly<number> = {
  * view's shapes are drawn (UI-93): an ordinary image as it decoded it, a TIFF's included, or the
  * colors of a value image on the range and the palette of the view, painted again in place before
  * `valuePaintRevision` changes. None for a view that shows no image: while a record loads, for a
- * file that the app cannot show, or in the video workspace, which shows no record here.
+ * file that the app cannot show. In a video, the value frame that a view shows, and none for a
+ * view that shows an ordinary frame, or one that cannot show: their shapes are placed by the
+ * size that their rows record, and their crops are drawn from their files, as before.
  *
  * @param view - The logical name of the view.
  */
 export function shownViewImageOf(view: string): ShownViewImage | undefined {
   return record.value.images.get(view);
+}
+
+/**
+ * The range and the palette on which a value image of a view shows on the canvas now (DATA-63,
+ * UI-97, UI-108): those of its view, else its own automatic range, and a file of another type its
+ * own range only. For the crops of a frame that is not the one shown, painted again when this
+ * changes. Reading it opens no view: only a frame shown on the canvas does (`showVideoFrames`).
+ *
+ * @param shown - A value image of a view, such as a frame of a video, shown or not.
+ */
+export function frameDisplayOf(shown: ShownValueImage): FrameDisplay {
+  const { range, source } = shownRangeOf(shown, settings.value, opened.value);
+  return { range, source, palette: paletteOfView(settings.value, shown.view) };
 }
 
 // ─── The images of a record ─────────────────────────────────────────────────────
@@ -301,6 +411,8 @@ export function shownViewImageOf(view: string): ShownViewImage | undefined {
  */
 export function showRecordImages(datasetId: string, images: RecordImages): LoadedImagesPerView {
   if (session.configure(datasetId)) typedEnds.value = {};
+  // A record of still images takes the place of a video.
+  video = null;
   const values: ShownValueImage[] = [];
   const ordinaryViews: string[] = [];
   const nextPainters = new Map<string, ViewPainter>();
@@ -335,10 +447,14 @@ export function showRecordImages(datasetId: string, images: RecordImages): Loade
   return Object.fromEntries(loaded);
 }
 
-/** The record shown goes, or another one starts to load: no value image shows. */
+/**
+ * The record shown goes, or another one starts to load: no value image shows. The frames of a
+ * video go with it, and a frame shown after this shows nothing until the next video starts.
+ */
 export function clearRecordImages(): void {
   cancelRepaint();
   painters = new Map();
+  video = null;
   // The displays computed last hold the numbers of each image of the record, as large as its
   // file: kept until a view next reads them, which may be never once the Workspace closes.
   lastDisplays = null;
@@ -355,6 +471,198 @@ export function resetValueImages(): void {
   session.reset();
   mirrorSession();
   typedEnds.value = {};
+}
+
+// ─── The frames of a video ──────────────────────────────────────────────────────
+
+/**
+ * A video opens in the video workspace, or another record of it does: no frame shows yet. The
+ * ranges on which its views opened by themselves stay from video to video of a dataset, until the
+ * Workspace closes (UI-97, UI-98).
+ *
+ * @param datasetId - The dataset of the video, whose remembered settings apply (UI-98).
+ * @param views - Its views, in the order in which the Workspace lays them out.
+ * @param notices - What the app says of its views whatever their frames: pixel values that cannot
+ *   be read (`pixelValuesErrorOfView`). They show at once, and stay while the video shows.
+ */
+export function startVideoFrames(
+  datasetId: string,
+  views: readonly VideoFramesView[],
+  notices: readonly ValueImageNotice[] = [],
+): void {
+  clearRecordImages();
+  if (session.configure(datasetId)) typedEnds.value = {};
+  mirrorSession();
+  const started: ShownRecord =
+    notices.length === 0 ? EMPTY_RECORD : { ...EMPTY_RECORD, notices: Object.freeze([...notices]) };
+  video = {
+    views: new Map(
+      views.map(({ view, largestRecorded }) => [view, videoViewState(largestRecorded)]),
+    ),
+    notices: started.notices,
+    record: started,
+  };
+  record.value = started;
+}
+
+/**
+ * Show the frames that the views of the video show on the canvas now, one for each view given: a
+ * view that is not given keeps the frame that it shows. A value frame opens its view on its range
+ * when UI-97 says so, and is painted on the range and the palette of its view into the canvas of
+ * the view, which it keeps while its frames keep their size (UI-93, DATA-63).
+ *
+ * Only a frame shown on the canvas comes here, never one decoded ahead, downloaded or cropped: a
+ * view opens on the first frame that it shows holding two different valid, finite values, and the
+ * frames that it shows before take their own automatic range (UI-97). Call it outside any effect,
+ * as after the decoding of the frames.
+ *
+ * @returns The image of each frame given, by its view, for Canvas2D: a value frame as the canvas of
+ *   its view, with its numbers, which no frame shown before stays under (UI-102); a frame that
+ *   cannot show as a blank canvas of `blankFrameSizeOf`, with no numbers, which nothing stays under
+ *   either (UI-103); an ordinary frame as its bitmap, as before. Nothing before `startVideoFrames`,
+ *   or once the frames are cleared.
+ */
+export function showVideoFrames(
+  frames: readonly VideoViewFrame[],
+): Readonly<Record<string, LoadedImage>> {
+  const shownVideo = video;
+  if (shownVideo === null) return {};
+  let opening = false;
+  const loaded: Array<[string, LoadedImage]> = [];
+  for (const frame of frames) {
+    let state = shownVideo.views.get(frame.view);
+    if (!state) {
+      state = videoViewState(null);
+      shownVideo.views.set(frame.view, state);
+    }
+    if (frame.decoded.kind === "value" && session.open(frame.decoded.shown)) opening = true;
+    loaded.push([frame.view, showFrame(state, frame)]);
+  }
+  if (opening) mirrorSession();
+  const next = videoRecordOf(shownVideo);
+  if (next !== shownVideo.record) {
+    shownVideo.record = next;
+    record.value = next;
+  }
+  // Painted now, so that Canvas2D draws each value frame as it shows.
+  repaint();
+  return Object.fromEntries(loaded);
+}
+
+const ORDINARY_FRAME: ShownFrame = Object.freeze({ kind: "ordinary" });
+
+/** Show a frame in its view, and give the image that Canvas2D draws for it. */
+function showFrame(state: VideoViewState, frame: VideoViewFrame): LoadedImage {
+  const { view, decoded } = frame;
+  const id = `${view}_${frame.frameIndex}`;
+  if (decoded.kind === "value") {
+    const { shown } = decoded;
+    const canvas = frameCanvasOf(state, view, shown.image);
+    const painter = painters.get(view);
+    // The same frame shown again keeps its painting.
+    const kept = painter?.shown === shown && painter.surface === canvas.surface;
+    if (!kept) {
+      painters.set(view, { shown, surface: canvas.surface, rgba: canvas.rgba, painted: null });
+    }
+    state.shown = { kind: "value", shown, image: canvas.image };
+    state.lastSize = { width: shown.image.width, height: shown.image.height };
+    return { id, element: canvas.surface.element, value: shown };
+  }
+  // The view shows no value image: nothing paints it again.
+  painters.delete(view);
+  if (decoded.kind === "ordinary") {
+    state.shown = ORDINARY_FRAME;
+    state.lastSize = { width: decoded.bitmap.width, height: decoded.bitmap.height };
+    return { id, element: decoded.bitmap };
+  }
+  const size = blankFrameSizeOf(frame.recorded, state.lastSize, state.largestRecorded);
+  state.shown = { kind: "unshowable", reason: decoded.reason };
+  state.lastSize = size;
+  return { id, element: blankCanvasOf(state, size) };
+}
+
+/** The canvas into which a view paints a value frame of this size: its own, while the size stays. */
+function frameCanvasOf(state: VideoViewState, view: string, size: FrameSize): FrameCanvas {
+  const { width, height } = size;
+  const kept = state.canvas;
+  if (kept && kept.image.width === width && kept.image.height === height) return kept;
+  const surface = canvasSurface(width, height);
+  const rgba = new Uint8ClampedArray(width * height * RGBA_CHANNELS);
+  const canvas: FrameCanvas = {
+    surface,
+    rgba,
+    image: { kind: "value", view, width, height, rgba },
+  };
+  state.canvas = canvas;
+  return canvas;
+}
+
+/** The blank canvas of a frame that cannot show: the view's own, while its size stays. */
+function blankCanvasOf(state: VideoViewState, size: FrameSize): HTMLCanvasElement {
+  const kept = state.blank;
+  if (kept && kept.width === size.width && kept.height === size.height) return kept;
+  const blank = blankCanvas(size);
+  state.blank = blank;
+  return blank;
+}
+
+function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+function sameNotices(a: readonly ValueImageNotice[], b: readonly ValueImageNotice[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((notice, index) => notice.view === b[index].view && notice.text === b[index].text)
+  );
+}
+
+function sameImages(
+  a: ReadonlyMap<string, ShownViewImage>,
+  b: ReadonlyMap<string, ShownViewImage>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [view, image] of a) if (b.get(view) !== image) return false;
+  return true;
+}
+
+/**
+ * The record that the frames of a video make, in the order of its views: the record that the store
+ * holds while they make the same one, so that a video of ordinary frames changes nothing that reads
+ * it from one frame to the next.
+ */
+function videoRecordOf(frames: VideoFrames): ShownRecord {
+  const values: ShownValueImage[] = [];
+  const ordinaryViews: string[] = [];
+  const notices: ValueImageNotice[] = [...frames.notices];
+  const images = new Map<string, ShownViewImage>();
+  for (const [view, { shown }] of frames.views) {
+    if (shown === null) continue;
+    if (shown.kind === "ordinary") {
+      ordinaryViews.push(view);
+    } else if (shown.kind === "unshowable") {
+      notices.push({ view, text: shown.reason });
+    } else {
+      values.push(shown.shown);
+      images.set(view, shown.image);
+      for (const text of shown.shown.notices) notices.push({ view, text });
+    }
+  }
+  const last = frames.record;
+  const next: ShownRecord = {
+    values: sameItems(values, last.values) ? last.values : values,
+    ordinaryViews: sameItems(ordinaryViews, last.ordinaryViews)
+      ? last.ordinaryViews
+      : ordinaryViews,
+    notices: sameNotices(notices, last.notices) ? last.notices : notices,
+    images: sameImages(images, last.images) ? last.images : images,
+  };
+  const same =
+    next.values === last.values &&
+    next.ordinaryViews === last.ordinaryViews &&
+    next.notices === last.notices &&
+    next.images === last.images;
+  return same ? last : next;
 }
 
 // ─── What the person sets ───────────────────────────────────────────────────────

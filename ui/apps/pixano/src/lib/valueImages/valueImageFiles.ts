@@ -22,7 +22,7 @@ License: CECILL-C
  */
 
 import { decodeNpy, isNpy } from "./npy";
-import { decodePng, isPng, readPngHeader } from "./png";
+import { decodePng, isPng, readPngHeader, type PngHeader } from "./png";
 import { decodeTiff, isTiff, readTiffFile, tiffHeader } from "./tiff";
 import { bytesOf, kindOf, ValueImageError, type PixelType, type ValueImage } from "./valueImage";
 
@@ -57,6 +57,25 @@ function isOrdinaryColorType(dtype: PixelType | null): boolean {
   return dtype === null || bytesOf(dtype) === 1 || dtype === "uint16";
 }
 
+/**
+ * Whether a PNG holds a value image or an ordinary image, from its header alone (`readPngHeader`),
+ * which its first bytes hold: a value image is of one channel, of a type of numbers, and of a value
+ * type in its view (`isValueImageType`). The frames of a video take it from the head of a file to
+ * leave its ordinary PNGs to the browser's own decoder, unread (UI-103).
+ *
+ * @param declaredType - The type that the pixel values of its view declare (DATA-62), if any.
+ */
+export function pngReadingKindOf(
+  header: PngHeader,
+  declaredType: string | null | undefined,
+): "value" | "ordinary" {
+  return header.channels === 1 &&
+    header.dtype !== null &&
+    isValueImageType(header.dtype, declaredType)
+    ? "value"
+    : "ordinary";
+}
+
 async function read(
   bytes: Uint8Array,
   name: string,
@@ -65,13 +84,7 @@ async function read(
   if (isNpy(bytes)) return { kind: "value", image: decodeNpy(bytes, name) };
   if (isPng(bytes)) {
     const header = readPngHeader(bytes, name);
-    if (
-      header.channels !== 1 ||
-      header.dtype === null ||
-      !isValueImageType(header.dtype, declaredType)
-    ) {
-      return ORDINARY;
-    }
+    if (pngReadingKindOf(header, declaredType) === "ordinary") return ORDINARY;
     return { kind: "value", image: await decodePng(bytes, header, name) };
   }
   if (isTiff(bytes)) {

@@ -57,6 +57,7 @@ License: CECILL-C
   import ShowKeypoints from "./ShowKeypoint.svelte";
   import SmartPromptCursor from "./SmartPromptCursor.svelte";
   import { drawValueImage } from "./valueImageDrawing";
+  import { createValueReadout, shownValueOf, type ValueReadout } from "./valueReadout";
   import { ViewRefManager } from "./viewRefs";
   import type { AnnotationColorFn } from "$lib/coloring/colorResolver";
   import { createIdleSmartSegmentationUiState } from "$lib/segmentation/smartInferenceStatus";
@@ -111,7 +112,7 @@ License: CECILL-C
   import type { SmartSegmentationUiState } from "$lib/types/workspace";
   import { AiProcessingBadge } from "$lib/ui";
   import { clearHighlighting } from "$lib/utils/highlightOperations";
-  import { valueReadoutAt, type ShownValueImage } from "$lib/valueImages/shownValueImage";
+  import type { ShownValueImage } from "$lib/valueImages/shownValueImage";
 
   interface BrushSettings {
     brushRadius: number;
@@ -261,8 +262,16 @@ License: CECILL-C
   let queuedHoverTarget: Konva.Node | null = null;
   // Pointer over a box, in that view's image coordinates (see updateHoverPointer).
   let hoverPointer = $state.raw<{ view: string; x: number; y: number } | null>(null);
-  // The number of the pixel of a value image under the pointer (UI-101), with its place.
-  let valueReadout = $state.raw<{ view: string; x: number; y: number; text: string } | null>(null);
+  // The number of the pixel of a value image under the pointer (UI-101), with its place. It
+  // follows the pointer, and the frames of a video that change under it at rest (UI-102).
+  let valueReadout = $state.raw<ValueReadout | null>(null);
+  const valueReadoutTracker = createValueReadout(
+    () => imagesPerView,
+    (view_name) => getViewLayer(view_name)?.getRelativePointerPosition(),
+    (readout) => {
+      valueReadout = readout;
+    },
+  );
   let lastPointerView: string | undefined = undefined;
 
   // Centralized view-group and image ref management
@@ -616,9 +625,7 @@ License: CECILL-C
 
   /** The numbers of the value image of a view, or undefined for a view of an ordinary image. */
   function getValueImage(view_name: string): ShownValueImage | undefined {
-    const viewImages = imagesPerView[view_name];
-    if (!Array.isArray(viewImages) || viewImages.length === 0) return undefined;
-    return viewImages[viewImages.length - 1]?.value;
+    return shownValueOf(imagesPerView, view_name);
   }
 
   // The views of ordinary images: the filters and the render cache apply to them alone. A value
@@ -968,37 +975,14 @@ License: CECILL-C
     if (view) lastPointerView = view;
   }
 
-  /**
-   * Read the number of the pixel under the pointer from the value image that it is on, in that
-   * view's image coordinates, as the tools read the pointer (UI-101).
-   */
-  function updateValueReadout(): void {
-    let next: typeof valueReadout = null;
-    for (const view_name of Object.keys(imagesPerView)) {
-      const shown = getValueImage(view_name);
-      if (!shown) continue;
-      const point = getViewLayer(view_name)?.getRelativePointerPosition();
-      if (!point) continue;
-      const text = valueReadoutAt(shown, point.x, point.y);
-      if (text !== null)
-        next = { view: view_name, x: Math.floor(point.x), y: Math.floor(point.y), text };
-    }
-    if (
-      next?.text !== valueReadout?.text ||
-      next?.view !== valueReadout?.view ||
-      next?.x !== valueReadout?.x ||
-      next?.y !== valueReadout?.y
-    ) {
-      valueReadout = next;
-    }
-  }
-
   function flushCursorOverlayState() {
     cursorFrameRequested = false;
     const position = queuedCursorPosition;
     if (!position) return;
     updateHoverPointer(queuedHoverTarget);
-    updateValueReadout();
+    // The number under the pointer, read from the value image that it is on, in that view's image
+    // coordinates, as the tools read the pointer (UI-101).
+    valueReadoutTracker.pointerMoved();
 
     const flush = computeCursorFlushAction(selectedTool);
     if (flush.showCrosshair) {
@@ -1038,7 +1022,7 @@ License: CECILL-C
     }
     isViewportInteracting = false;
     crosshairPosition = null;
-    valueReadout = null;
+    valueReadoutTracker.clear();
     queuedCursorPosition = null;
     cursorFrameRequested = false;
     cleanupBrushCursor();
@@ -1074,7 +1058,7 @@ License: CECILL-C
 
   function handleMouseLeaveStage() {
     hoverPointer = null;
-    valueReadout = null;
+    valueReadoutTracker.pointerLeft();
     queuedHoverTarget = null;
     // Hide crosshair and brush cursor when mouse leaves stage
     crosshairPosition = null;
@@ -2063,6 +2047,13 @@ License: CECILL-C
     const s = stage;
     if (!s || revision === 0) return;
     untrack(() => s.findOne<Konva.Layer>("#background")?.batchDraw());
+  });
+
+  // The frames of a video change under a pointer at rest: the number under it follows them, and
+  // never shows the number of the frame shown before (UI-101, UI-102).
+  $effect(() => {
+    for (const view_name of Object.keys(imagesPerView)) getValueImage(view_name);
+    untrack(() => valueReadoutTracker.imagesChanged());
   });
   // Brush cursor is now declarative — BrushCursor.svelte renders from brushCursorState
 </script>

@@ -398,6 +398,12 @@ export const QUOTIENT_BITS = 64;
 /** The largest power of two by which a number is multiplied at once: 2^1000, a finite float. */
 export const POWER_OF_TWO_STEP = 1000;
 
+/**
+ * Where the center of a pixel lies, from its corner: the crop of a value image shows, under each
+ * pixel of its canvas, the pixel of the image under its center (UI-93).
+ */
+export const PIXEL_CENTER = 0.5;
+
 // ─── Palettes ───────────────────────────────────────────────────────────────────
 
 /** The grays of the gray palette, 0 black to 255 white, as DATA-61 paints the small pictures. */

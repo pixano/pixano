@@ -16,15 +16,21 @@ import {
 import { Annotation, type Mask } from "$lib/types/dataset";
 import {
   fitInSquare,
+  frameCropAreaOf,
+  frameCropLayoutOf,
+  imageAreaCutOf,
   overlapOf,
   previewCropOf,
   previewSizeOf,
   regionInPixels,
+  regionMayHaveCrop,
   shapeRegionOf,
+  type ShapeRegion,
 } from "$lib/utils/imageCrops";
 
-// Where the crop of a still image around a shape lies (UI-93): in the pixels of the image that the
-// Workspace shows, which has the size of its file, whatever size the dataset records (DATA-64).
+// Where the crop of an image around a shape lies (UI-93): in the pixels of the image that the
+// Workspace shows, or of the frame that the app decodes, which have the size of their files,
+// whatever size the dataset records (DATA-64).
 
 type Table = "bboxes" | "masks" | "multi_paths" | "keypoints";
 
@@ -204,5 +210,162 @@ describe("the crop of an entity card and of the relink menu", () => {
     expect(fitInSquare({ width: 200, height: 100 }, 36)).toEqual({ width: 36, height: 18 });
     expect(fitInSquare({ width: 1, height: 4 }, 36)).toEqual({ width: 9, height: 36 });
     expect(fitInSquare({ width: 5, height: 5 }, 22)).toEqual({ width: 22, height: 22 });
+  });
+});
+
+describe("the crop of a shape on a frame, in the pixels of the frame decoded (DATA-64)", () => {
+  const limits = {
+    minSide: PREVIEW_MIN_SIDE,
+    maxHeight: PREVIEW_MAX_HEIGHT,
+    maxWidth: PREVIEW_MAX_WIDTH,
+  };
+  const fractions: ShapeRegion = {
+    box: { x: 0.25, y: 0.5, width: 0.5, height: 0.25 },
+    normalized: true,
+  };
+  const pixels: ShapeRegion = {
+    box: { x: 100, y: 100, width: 50, height: 100 },
+    normalized: false,
+  };
+
+  it("is the shape's rectangle, or the preview's crop, for a box in fractions of its frame", () => {
+    const frame = { width: 640, height: 480 };
+    expect(frameCropAreaOf(fractions, frame, "shape")).toEqual({
+      x: 160,
+      y: 240,
+      width: 320,
+      height: 120,
+    });
+    expect(frameCropAreaOf(fractions, frame, "preview")).toEqual({
+      x: 96,
+      y: 216,
+      width: 448,
+      height: 168,
+    });
+  });
+
+  it("is the shape's rectangle, or the preview's crop, for a box in pixels", () => {
+    const frame = { width: 640, height: 480 };
+    expect(frameCropAreaOf(pixels, frame, "shape")).toEqual({
+      x: 100,
+      y: 100,
+      width: 50,
+      height: 100,
+    });
+    expect(frameCropAreaOf(pixels, frame, "preview")).toEqual({
+      x: 90,
+      y: 80,
+      width: 70,
+      height: 140,
+    });
+  });
+
+  it("lies in the frame's file when it holds another size than its row records", () => {
+    // Its row records 640 × 480; its file holds 320 × 240.
+    const file = { width: 320, height: 240 };
+    expect(frameCropAreaOf(fractions, file, "shape")).toEqual({
+      x: 80,
+      y: 120,
+      width: 160,
+      height: 60,
+    });
+    // A box in pixels stays where it is, cut to the file in the preview.
+    expect(
+      frameCropAreaOf(
+        { box: { x: 300, y: 200, width: 40, height: 60 }, normalized: false },
+        file,
+        "preview",
+      ),
+    ).toEqual({
+      x: 292,
+      y: 188,
+      width: 28,
+      height: 52,
+    });
+    expect(
+      frameCropAreaOf(
+        { box: { x: 330, y: 0, width: 10, height: 10 }, normalized: false },
+        file,
+        "shape",
+      ),
+    ).toBeNull();
+  });
+
+  it("is laid out as the crops of a still image: in a square, or between the preview's limits", () => {
+    const frame = { width: 640, height: 480 };
+    expect(frameCropLayoutOf(pixels, frame, { area: "shape", side: 36 })).toEqual({
+      crop: { x: 100, y: 100, width: 50, height: 100 },
+      size: { width: 18, height: 36 },
+    });
+    const preview = frameCropLayoutOf(pixels, frame, { area: "preview", limits });
+    expect(preview).toEqual({
+      crop: { x: 90, y: 80, width: 70, height: 140 },
+      size: previewSizeOf({ width: 70, height: 140 }, limits),
+    });
+    expect(
+      frameCropLayoutOf(pixels, { width: 50, height: 50 }, { area: "shape", side: 36 }),
+    ).toBeNull();
+  });
+
+  it("says, before its frame is decoded, whether a shape can have a crop in it at all", () => {
+    expect(regionMayHaveCrop(fractions)).toBe(true);
+    expect(regionMayHaveCrop(pixels)).toBe(true);
+    const region = (x: number, y: number, width: number, height: number, normalized: boolean) => ({
+      box: { x, y, width, height },
+      normalized,
+    });
+    // Past the far side of any frame, in fractions; before its top left corner, in either.
+    expect(regionMayHaveCrop(region(1, 0.2, 0.1, 0.1, true))).toBe(false);
+    expect(regionMayHaveCrop(region(0.5, 1.5, 0.1, 0.1, true))).toBe(false);
+    expect(regionMayHaveCrop(region(-20, 5, 20, 5, false))).toBe(false);
+    expect(regionMayHaveCrop(region(5, -5, 5, 5, false))).toBe(false);
+    // No area, or numbers that are not finite.
+    expect(regionMayHaveCrop(region(5, 5, 0, 5, false))).toBe(false);
+    expect(regionMayHaveCrop(region(5, 5, Number.NaN, 5, false))).toBe(false);
+    // A box in pixels far from the corner may lie in a frame large enough.
+    expect(regionMayHaveCrop(region(5000, 5000, 10, 10, false))).toBe(true);
+  });
+});
+
+describe("the part of an ordinary frame that its crop keeps", () => {
+  const frame = { width: 640, height: 480 };
+
+  it("keeps the whole pixels under the crop, at the scale of its canvas", () => {
+    const crop = { x: 10.5, y: 20.25, width: 100, height: 50 };
+    const cut = imageAreaCutOf(crop, frame, { width: 50, height: 25 });
+    expect(cut).toEqual({
+      source: { x: 10, y: 20, width: 101, height: 51 },
+      size: { width: 51, height: 26 },
+      crop: {
+        x: (10.5 - 10) * (51 / 101),
+        y: (20.25 - 20) * (26 / 51),
+        width: 100 * (51 / 101),
+        height: 50 * (26 / 51),
+      },
+    });
+  });
+
+  it("keeps no more pixels than the frame has there, and only those in the frame", () => {
+    // A crop of 20 × 10 pixels on a canvas of 200 × 100: the pixels themselves.
+    const small = imageAreaCutOf({ x: 4, y: 6, width: 20, height: 10 }, frame, {
+      width: 200,
+      height: 100,
+    });
+    expect(small).toEqual({
+      source: { x: 4, y: 6, width: 20, height: 10 },
+      size: { width: 20, height: 10 },
+      crop: { x: 0, y: 0, width: 20, height: 10 },
+    });
+    // A crop that reaches past the frame keeps the part in it, and lies past the part kept.
+    const edge = imageAreaCutOf({ x: -10, y: 470, width: 30, height: 40 }, frame, {
+      width: 30,
+      height: 40,
+    });
+    expect(edge?.source).toEqual({ x: 0, y: 470, width: 20, height: 10 });
+    expect(edge?.size).toEqual({ width: 20, height: 10 });
+    expect(edge?.crop).toEqual({ x: -10, y: 0, width: 30, height: 40 });
+    expect(
+      imageAreaCutOf({ x: 640, y: 0, width: 5, height: 5 }, frame, { width: 5, height: 5 }),
+    ).toBeNull();
   });
 });

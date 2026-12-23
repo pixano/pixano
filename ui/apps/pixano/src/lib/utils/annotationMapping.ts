@@ -93,7 +93,7 @@ const defineTooltip = (bbox: BBox, entity: Entity): string | null => {
 };
 
 /** The image that the Workspace shows for a view, if it shows one. */
-type ShownImageOf = (view: string) => ShownViewImage | undefined;
+export type ShownImageOf = (view: string) => ShownViewImage | undefined;
 
 /**
  * The size, in pixels, by which the normalized coordinates of the shapes of a view are placed: a
@@ -108,6 +108,36 @@ function placementSizeOf(viewName: string, image: Image, imageOf: ShownImageOf):
   if (shown && (shown.kind === "value" || recorded === null))
     return { width: shown.width, height: shown.height };
   return recorded ?? { width: image.data.width || 1, height: image.data.height || 1 };
+}
+
+/**
+ * The size, in pixels, by which a keyframe that a track adds on a frame of a view is saved. Its
+ * ghost, the shape that the track interpolates there, is in the pixels by which the display placed
+ * it (`placementSizeOf`): saved by the same size, the keyframe keeps the coordinates of the ghost,
+ * exactly. A view that shows a value image places its shapes by the size of the file shown, which
+ * may differ from the one that the rows of its frames record (DATA-64, UI-108). Any other view
+ * keeps the size that the row of the frame records, as before, and the size that placed the ghost
+ * where that row records none (0 × 0).
+ *
+ * @param viewName - The logical name of the view.
+ * @param views - The views of the record: those of a video are the rows of their frames.
+ * @param frameIndex - The frame on which the keyframe is added.
+ * @param imageOf - The image that the Workspace shows for a view: the store's by default.
+ * @returns The size, or undefined for a view that the record does not hold.
+ */
+export function keyframePlacementSizeOf(
+  viewName: string,
+  views: MView,
+  frameIndex: number,
+  imageOf: ShownImageOf = shownViewImageOf,
+): Size2D | undefined {
+  const view = views[viewName];
+  const rows: readonly Image[] = Array.isArray(view) ? view : view ? [view] : [];
+  if (rows.length === 0) return undefined;
+  const row = rows[frameIndex];
+  const recorded = row ? recordedSizeOf(row.data.width, row.data.height) : null;
+  if (recorded && imageOf(viewName)?.kind !== "value") return recorded;
+  return placementSizeOf(viewName, rows[0], imageOf);
 }
 
 /**

@@ -10,6 +10,7 @@ License: CECILL-C
   import { CaretUpDown, Check, Plus, TextT } from "phosphor-svelte";
   import { tick, untrack } from "svelte";
 
+  import FrameCrop from "../canvas2d/FrameCrop.svelte";
   import ImageCrop from "../canvas2d/ImageCrop.svelte";
   import { currentFrameIndex } from "$lib/stores/videoStores.svelte";
   import {
@@ -300,6 +301,8 @@ License: CECILL-C
       {#if thumb.kind === "still"}
         {@const fit = fitInSquare(thumb.rect, innerSize)}
         <ImageCrop image={thumb.image} crop={thumb.rect} width={fit.width} height={fit.height} />
+      {:else if thumb.kind === "frame"}
+        <FrameCrop {thumb} fit={{ area: "shape", side: innerSize }} />
       {:else}
         {@const cropW = thumb.coords[2] * thumb.baseImageDimensions.width}
         {@const cropH = thumb.coords[3] * thumb.baseImageDimensions.height}

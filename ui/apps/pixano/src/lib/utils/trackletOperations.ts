@@ -12,6 +12,7 @@ import {
   getKeypointsInterpolationIdentity,
 } from "$lib/stores/frameAnnotationSelectors";
 import { trackKeyframeFrames } from "$lib/stores/trackEditing";
+import { shownViewImageOf } from "$lib/stores/valueImageStores.svelte";
 import { currentFrameIndex, lastFrameIndex } from "$lib/stores/videoStores.svelte";
 import {
   annotations,
@@ -43,7 +44,12 @@ import {
 import type { KeypointAnnotation } from "$lib/types/shapeTypes";
 import { ToolType } from "$lib/types/tools";
 import type { MView as MediaViews } from "$lib/types/workspace";
-import { mapBBoxForDisplay, mapKeypointsForDisplay } from "$lib/utils/annotationMapping";
+import {
+  keyframePlacementSizeOf,
+  mapBBoxForDisplay,
+  mapKeypointsForDisplay,
+  type ShownImageOf,
+} from "$lib/utils/annotationMapping";
 import { applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
 import { appendAnnotationsSorted } from "$lib/utils/entityOperations";
 import { boxLinearInterpolation, keypointsLinearInterpolation } from "$lib/utils/interpolation";
@@ -58,9 +64,13 @@ type MView = Record<string, View | View[]>;
 /**
  * Add a keyframe at `frameIndex` (the current frame by default) within a tracklet.
  * Materialises the interpolated bbox/keypoints displayed on that frame, found among
- * `bboxes` and `keypoints`, into real annotations.
+ * `bboxes` and `keypoints`, into real annotations. Their pixels are normalized by the size
+ * that placed them for display (`keyframePlacementSizeOf`), so that the keyframe stays where its
+ * ghost was, on a value image of another size than its row records too (UI-108).
  *
- * Returns `true` if new annotations were added, `false` otherwise.
+ * @param imageOf - The image that the Workspace shows for a view, which placed the ghosts: the
+ *   store's by default, as for the display mapping.
+ * @returns `true` if new annotations were added, `false` otherwise.
  */
 export function addKeyItemToTracklet(
   tracklet: Tracklet,
@@ -69,9 +79,12 @@ export function addKeyItemToTracklet(
   bboxes: BBox[],
   keypoints: KeypointAnnotation[],
   frameIndex: number = currentFrameIndex.value,
+  imageOf: ShownImageOf = shownViewImageOf,
 ): boolean {
   let newItemBBox: BBox | undefined = undefined;
   let newItemKpt: Keypoints | undefined = undefined;
+  // The tracklet's views are media views (sequence frames), as the display mapping expects.
+  const mediaViews = views as unknown as MediaViews;
 
   // Find interpolated bbox for the current frame
   const interpolatedBox = bboxes.find(
@@ -79,7 +92,15 @@ export function addKeyItemToTracklet(
       box.ui.frame_index === frameIndex &&
       tracklet.ui.childs.some((ann) => ann.id === box.ui?.startRef?.id),
   );
-  if (interpolatedBox) {
+  const boxSize =
+    interpolatedBox &&
+    keyframePlacementSizeOf(
+      interpolatedBox.data.view_name,
+      mediaViews,
+      interpolatedBox.ui.frame_index,
+      imageOf,
+    );
+  if (interpolatedBox && boxSize) {
     // The ghost's id (`start::frame`) is display-only and its data.frame_index is still the
     // start keyframe's: the keyframe gets a fresh id and the frame it is created on.
     newItemBBox = BBox.cloneForFrame(interpolatedBox, {
@@ -89,16 +110,13 @@ export function addKeyItemToTracklet(
     newItemBBox.ui.displayControl = { ...newItemBBox.ui.displayControl, editing: false };
     newItemBBox.data.tracklet_id = tracklet.id;
     applyPixanoSourceFields(newItemBBox);
-    // Coords are denormalized: normalize them
-    const currentSf = (views[newItemBBox.data.view_name] as SequenceFrame[])[
-      newItemBBox.ui.frame_index
-    ];
+    // Coords are in the pixels that placed the ghost: normalize them by the same size
     const [x, y, w, h] = newItemBBox.data.coords;
     newItemBBox.data.coords = [
-      x / currentSf.data.width,
-      y / currentSf.data.height,
-      w / currentSf.data.width,
-      h / currentSf.data.height,
+      x / boxSize.width,
+      y / boxSize.height,
+      w / boxSize.width,
+      h / boxSize.height,
     ];
     saveTo("add", newItemBBox);
   }
@@ -113,16 +131,21 @@ export function addKeyItemToTracklet(
     const keypointsRef = annotations.value.find(
       (ann) => ann.id === interpolatedKpt.ui?.startRef?.id && ann.is_type(BaseSchema.Keypoints),
     ) as Keypoints;
-    if (keypointsRef) {
-      const currentSf = (views[keypointsRef.data.view_name] as SequenceFrame[])[
-        interpolatedKpt.ui.frame_index
-      ];
+    const keypointsSize =
+      keypointsRef &&
+      keyframePlacementSizeOf(
+        keypointsRef.data.view_name,
+        mediaViews,
+        interpolatedKpt.ui.frame_index,
+        imageOf,
+      );
+    if (keypointsRef && keypointsSize) {
       const coords: number[] = [];
       const states: string[] = [];
       for (let vi = 0; vi < interpolatedKpt.graph.vertices.length; vi++) {
         const vertex = interpolatedKpt.graph.vertices[vi];
-        coords.push(vertex.x / currentSf.data.width);
-        coords.push(vertex.y / currentSf.data.height);
+        coords.push(vertex.x / keypointsSize.width);
+        coords.push(vertex.y / keypointsSize.height);
         const meta = interpolatedKpt.vertexMetadata[vi];
         states.push(meta?.state ? meta.state : "visible");
       }

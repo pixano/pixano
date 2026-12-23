@@ -7,7 +7,7 @@ License: CECILL-C
 <script lang="ts">
   // Imports
 
-  import { ImageCrop, Thumbnail } from "$components/workspace/canvas2d";
+  import { FrameCrop, ImageCrop, Thumbnail } from "$components/workspace/canvas2d";
   import { untrack } from "svelte";
 
   import PreAnnotation from "../PreAnnotation/PreAnnotation.svelte";
@@ -49,7 +49,12 @@ License: CECILL-C
     getTopEntity,
     sortEntities,
   } from "$lib/utils/entityLookupUtils";
-  import { previewCropOf, previewSizeOf, type PreviewLimits } from "$lib/utils/imageCrops";
+  import {
+    previewCropOf,
+    previewSizeOf,
+    type FrameCropFit,
+    type PreviewLimits,
+  } from "$lib/utils/imageCrops";
   import { acceptAnnotations, canTakeReviewDecision } from "$lib/utils/reviewActions";
   import { isReviewedHere, pendingReviewOf, shownPendingReviewOf } from "$lib/utils/reviewStatus";
 
@@ -66,6 +71,8 @@ License: CECILL-C
     maxHeight: PREVIEW_MAX_HEIGHT,
     maxWidth: PREVIEW_MAX_WIDTH,
   };
+  // The preview of a shape on a frame that the app decodes, sized once the frame shows its size.
+  const PREVIEW_FIT: FrameCropFit = { area: "preview", limits: PREVIEW_LIMITS };
 
   // ─── Review of the record ───────────────────────────────────────────────────
   const recordHasReview = $derived(annotations.value.some(isReviewedHere));
@@ -392,6 +399,14 @@ License: CECILL-C
                     width={size.width}
                     height={size.height}
                   />
+                </div>
+              </div>
+            {/key}
+          {:else if selectedThumbnail.kind === "frame"}
+            {#key selectedThumbnail.region.box.x}
+              <div class="animate-in fade-in zoom-in-95 duration-300">
+                <div class="w-full h-fit flex justify-center">
+                  <FrameCrop thumb={selectedThumbnail} fit={PREVIEW_FIT} />
                 </div>
               </div>
             {/key}
