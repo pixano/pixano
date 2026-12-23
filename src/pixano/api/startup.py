@@ -18,9 +18,11 @@ import asyncio
 import logging
 import signal
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_for
+from contextlib import contextmanager
 
 from pixano.api.settings import Settings
 from pixano.db import (
@@ -41,6 +43,16 @@ RETRY_S = 1.0
 FIRST_CHECK_S = 5.0
 """How long a server that starts waits for its database, before it is live without it."""
 
+LOCK_WAIT_S = 5.0
+"""How long a check waits for a lock that another process holds on the database."""
+
+CHECK_S = 15.0
+"""How long a check may take in all, before the server gives it up and makes another: a connection can
+stall for good while a new one is answered."""
+
+STUCK_CHECKS = 4
+"""How many checks that were given up, and that nothing could end, may be left behind at once."""
+
 DATABASE_NOT_CHECKED_YET = (
     "the production database does not answer: the server waits for it, and nothing was read or written"
 )
@@ -51,12 +63,80 @@ def stop_process() -> None:
     signal.raise_signal(signal.SIGTERM)
 
 
-class DatabaseStartup:
-    """The one check of the production database that a server makes.
+class _Check:
+    """One check of the production database, in a thread and with connections of its own.
+
+    Neither the server nor its end waits for it for longer than they choose: `give_up` leaves it behind,
+    and what it finds afterwards counts for nothing.
 
     Attributes:
         database: The production database.
-        passed: Whether the check was made and passed. Until then the server is not ready.
+        result: Done when the check is. It holds the error of a database that did not pass.
+        given_up: Whether the server no longer waits for it.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        """Begin the check."""
+        self.database = Database(settings.database_url, interruptible=True)
+        self.result: Future[None] = Future()
+        self.result.set_running_or_notify_cancel()  # it has begun, and cannot be cancelled
+        self.given_up = False
+        self._settings = settings
+        self._making = threading.Lock()
+        self._deadline = time.monotonic() + CHECK_S
+        threading.Thread(target=self._run, name="pixano-database-check", daemon=True).start()
+
+    @property
+    def remaining_s(self) -> float:
+        """How long the check may still take."""
+        return max(0.0, self._deadline - time.monotonic())
+
+    def give_up(self) -> None:
+        """Leave the check behind. From now on it creates no folder, and its connection is cut."""
+        self.given_up = True
+        # A folder that is being created is waited for, but no longer: its storage may hang.
+        if self._making.acquire(timeout=1):
+            self._making.release()
+        self.database.interrupt()
+        if self.result.done():
+            self.database.close()
+
+    def _run(self) -> None:
+        try:
+            self._check()
+        except BaseException as error:  # noqa: BLE001 - for who asks for the result
+            self.database.close()
+            self.result.set_exception(error)
+        else:
+            # Left open: the file of the database stays known until the server serves (`is_same_file`).
+            self.result.set_result(None)
+            if self.given_up:
+                self.database.close()
+
+    def _check(self) -> None:
+        """Check the schema, then set up the default library where it never was (ARCH-63)."""
+        check_schema(self.database, self._settings.data_dir, wait_s=LOCK_WAIT_S)
+        library_dir = self._settings.default_library_dir
+        if library_dir is None:
+            return
+        try:
+            set_up_default_library(self.database, library_dir, wait_s=LOCK_WAIT_S, making=self._still_wanted)
+        except OSError as error:
+            raise DatabaseNotReadyError(f"the folder of the library cannot be made: {error}") from error
+
+    @contextmanager
+    def _still_wanted(self) -> Iterator[None]:
+        with self._making:
+            if self.given_up:
+                raise DatabaseUnreachableError("the server no longer waits for this check")
+            yield
+
+
+class DatabaseStartup:
+    """What a server makes of its production database before it serves.
+
+    Attributes:
+        passed: Whether the database was checked and passed. Until then the server is not ready.
         refusal: Why the server stops, when the database answered late and is refused.
     """
 
@@ -73,18 +153,15 @@ class DatabaseStartup:
             stop: Stops a server that is already up, when the database is refused.
             on_passed: The work on the storage that a server does once, when it starts. Run when the
                 check has passed, and before the API answers.
-
-        Raises:
-            DatabaseNotReadyError: The URL of the database cannot be read.
         """
-        self.database = Database(settings.database_url)
         self.passed = False
         self.refusal: ProductionDatabaseError | None = None
         self._settings = settings
         self._stop = stop
         self._on_passed = on_passed
         self._waiting = False
-        self._attempt: Future[bool]
+        self._check: _Check | None = None
+        self._stuck: list[_Check] = []
 
     def start(self) -> None:
         """Check the database, for a bounded time: `wait` takes over a check that is not done by then.
@@ -95,70 +172,29 @@ class DatabaseStartup:
         Raises:
             DatabaseNotReadyError: The database, or the default library, cannot serve this release.
         """
-        self._attempt = self._begin_check()
-        wait_for([self._attempt], timeout=FIRST_CHECK_S)
-        if not self._attempt.done():
+        self._check = _Check(self._settings)
+        wait_for([self._check.result], timeout=FIRST_CHECK_S)
+        if not self._check.result.done():
             self._tell_waiting(f"no answer within {FIRST_CHECK_S:g} s")
-        elif self._attempt.result():
-            self._pass()
-
-    def _begin_check(self) -> "Future[bool]":
-        """Check in a thread of its own, which keeps neither the server nor its end waiting."""
-        attempt: Future[bool] = Future()
-        attempt.set_running_or_notify_cancel()  # a check that has begun cannot be cancelled
-
-        def run() -> None:
-            try:
-                attempt.set_result(self._check())
-            except BaseException as error:  # noqa: BLE001 - for who asks for the result
-                attempt.set_exception(error)
-
-        threading.Thread(target=run, name="pixano-database-check", daemon=True).start()
-        return attempt
-
-    def _check(self) -> bool:
-        """Check the database, then set up the default library where it never was (ARCH-63).
-
-        Returns:
-            Whether the database answered, and passed.
-
-        Raises:
-            DatabaseNotReadyError: The database, or the default library, cannot serve this release.
-        """
+            return
         try:
-            check_schema(self.database, self._settings.data_dir)
-            library_dir = self._settings.default_library_dir
-            if library_dir is not None:
-                set_up_default_library(self.database, library_dir)
+            self._check.result.result()
         except DatabaseUnreachableError as error:
             self._tell_waiting(error)
-            return False
-        except OSError as error:
-            raise DatabaseNotReadyError(f"the folder of the library cannot be made: {error}") from error
-        return True
-
-    def _tell_waiting(self, reason: object) -> None:
-        if not self._waiting:
-            logger.warning("not ready, waiting for the production database: %s", reason)
-        self._waiting = True
-
-    def _pass(self) -> None:
-        self._on_passed()
-        self.passed = True
-        if self._waiting:
-            logger.info("the production database answers, and is up to date")
+        else:
+            self._pass(self._check)
+            self._check = None
 
     async def wait(self) -> None:
         """Check again until the database answers, and stop the server if it is then refused.
 
         It begins with the check that `start` left, if that one is still to answer.
         """
-        attempt = self._attempt
-        while True:
+        while not self.passed:
             try:
-                if await asyncio.wrap_future(attempt):
-                    await asyncio.to_thread(self._pass)
-                    return
+                await self._wait_once()
+            except DatabaseUnreachableError as error:
+                self._tell_waiting(error)
             except ProductionDatabaseError as error:
                 logger.critical("the server stops: %s", error)
                 self.refusal = error
@@ -166,5 +202,58 @@ class DatabaseStartup:
                 return
             except Exception:  # noqa: BLE001 - a wait that died would leave the server not ready for good
                 logger.exception("the production database could not be checked, trying again")
-            await asyncio.sleep(RETRY_S)
-            attempt = self._begin_check()
+            if not self.passed:
+                self._check = None
+                await asyncio.sleep(RETRY_S)
+
+    async def _wait_once(self) -> None:
+        """Wait for the check in progress, or for a new one, and act on what it finds."""
+        if self._check is None or self._check.given_up:
+            self._stuck = [check for check in self._stuck if not check.result.done()]
+            if len(self._stuck) >= STUCK_CHECKS:
+                raise DatabaseUnreachableError("the checks that were given up have not ended")
+            self._check = _Check(self._settings)
+        check = self._check
+        result = asyncio.wrap_future(check.result)
+        try:
+            await asyncio.wait([result], timeout=check.remaining_s)
+            if not check.result.done():
+                self._stuck.append(check)
+                await asyncio.to_thread(check.give_up)
+                raise DatabaseUnreachableError(f"no answer within {CHECK_S:g} s")
+            check.result.result()
+        finally:
+            result.cancel()
+        passing = asyncio.create_task(asyncio.to_thread(self._pass, check))
+        try:
+            await asyncio.shield(passing)
+        except asyncio.CancelledError:
+            # The server ends: not in the middle of what it does on the storage.
+            await passing
+            raise
+
+    def close(self) -> None:
+        """End the check in progress, which changes nothing any more: the server has stopped."""
+        if self._check is not None:
+            self._check.give_up()
+
+    def _pass(self, check: _Check) -> None:
+        """Do what the storage needs, then serve, if the database is still the one that was checked."""
+        try:
+            for step in (self._on_passed, self._serve):
+                if not check.database.is_same_file():
+                    self._tell_waiting("another file took its place, and is still to be checked")
+                    return
+                step()
+        finally:
+            check.database.close()
+
+    def _serve(self) -> None:
+        self.passed = True
+        if self._waiting:
+            logger.info("the production database answers, and is up to date")
+
+    def _tell_waiting(self, reason: object) -> None:
+        if not self._waiting:
+            logger.warning("not ready, waiting for the production database: %s", reason)
+        self._waiting = True

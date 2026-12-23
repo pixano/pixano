@@ -6,12 +6,21 @@
 
 """The database a deployment configures, and what a connection to it does."""
 
+import socket
+import sqlite3
+import struct
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 from s3path import S3Path
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
+from pixano.api.settings import Settings
 from pixano.db import (
     Database,
     DatabaseNotReadyError,
@@ -47,6 +56,14 @@ class TestTheUrl:
         monkeypatch.setenv("PIXANO_DATABASE_URL", "")
 
         assert deployment_database_url(tmp_path) == default_database_url(tmp_path)
+
+    @pytest.mark.parametrize("name", ["PIXANO_DATABASE_URL", "pixano_database_url", "Pixano_Database_Url"])
+    def test_the_commands_and_the_server_read_the_same(self, tmp_path: Path, monkeypatch, name: str) -> None:
+        """Whatever the case of the variable: a second database would not know that a library was lost."""
+        url = default_database_url(tmp_path / "elsewhere")
+        monkeypatch.setenv(name, url)
+
+        assert deployment_database_url(tmp_path) == Settings(data_dir=tmp_path).database_url == url
 
     @pytest.mark.parametrize("url", ["postgres//pixano:s3cret@db/pixano", "sqlite:pixano-s3cret.db"])
     def test_one_that_cannot_be_read_is_not_repeated(self, url: str) -> None:
@@ -102,3 +119,83 @@ class TestConnections:
         with pytest.raises(Exception, match="FOREIGN KEY"), database.write() as connection:
             connection.execute(text("INSERT INTO a VALUES (1, 2)"))
         database.close()
+
+
+class TestAFileThatIsReplaced:
+    """A connection keeps the file that it opened, whatever is at its path since (ARCH-7)."""
+
+    @pytest.fixture
+    def database(self, tmp_path: Path) -> Iterator[Database]:
+        database = Database(default_database_url(tmp_path), create=True)
+        with database.write() as connection:
+            connection.execute(text("CREATE TABLE t (id int)"))
+        yield database
+        database.close()
+
+    @staticmethod
+    def _replace(database: Database) -> None:
+        other = database.sqlite_path.with_name("other")
+        sqlite3.connect(other).close()
+        other.touch()
+        other.replace(database.sqlite_path)
+
+    def test_the_next_transaction_reads_the_new_one(self, database: Database) -> None:
+        self._replace(database)
+
+        with database.read() as connection:
+            assert inspect(connection).get_table_names() == []
+
+    @pytest.mark.parametrize("kind", ["read", "write"])
+    def test_a_transaction_that_it_cuts_across_is_refused(self, database: Database, kind: str) -> None:
+        with pytest.raises(DatabaseUnreachableError, match="took the place"), getattr(database, kind)() as connection:
+            assert connection.execute(text("SELECT * FROM t")).all() == []
+            self._replace(database)
+
+
+@pytest.fixture
+def stalled_url() -> Iterator[str]:
+    """A PostgreSQL that opens the connection, then answers no query: a pooler whose own database is gone."""
+
+    def message(kind: bytes, body: bytes) -> bytes:
+        return kind + struct.pack("!I", len(body) + 4) + body
+
+    def serve() -> None:
+        with suppress(OSError):
+            while True:
+                client, _ = listener.accept()
+                clients.append(client)
+                client.recv(4096)
+                settings = {b"server_version": b"16.0", b"client_encoding": b"UTF8"}
+                opened = message(b"R", struct.pack("!I", 0))
+                opened += b"".join(message(b"S", name + b"\0" + value + b"\0") for name, value in settings.items())
+                client.sendall(opened + message(b"Z", b"I"))
+
+    clients: list[socket.socket] = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        threading.Thread(target=serve, daemon=True).start()
+        port = listener.getsockname()[1]
+        yield f"postgresql://pixano@127.0.0.1:{port}/pixano?sslmode=disable&gssencmode=disable"
+        for client in clients:
+            client.close()
+
+
+def test_a_connection_that_stalls_is_ended_from_another_thread(stalled_url: str) -> None:
+    database = Database(stalled_url, interruptible=True)
+
+    def read() -> None:
+        with database.read(wait_s=0.1) as connection:
+            connection.execute(text("SELECT 1"))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reading = pool.submit(read)
+        with pytest.raises(FuturesTimeoutError):
+            reading.result(timeout=0.5)
+
+        database.interrupt()
+
+        with pytest.raises(DatabaseUnreachableError):
+            reading.result(timeout=5)
+        # Nor is another one opened.
+        with pytest.raises(DatabaseUnreachableError):
+            pool.submit(read).result(timeout=5)
+    database.close()

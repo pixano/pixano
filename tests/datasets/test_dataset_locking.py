@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.dataset_features_values import DatasetFeaturesValues
 from pixano.datasets.io import ImportEngine, ImportSpec, import_dataset
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
 from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, LibraryMissingError
@@ -243,3 +244,21 @@ def test_remote_dataset_does_not_use_local_stat_or_lock_paths(mocker):
     assert dataset.path is path
     with pytest.raises(UnsupportedStorageError):
         ImportEngine(path)
+
+
+def test_a_library_lost_as_a_dataset_is_opened_is_not_made_again(tmp_path, monkeypatch):
+    """LanceDB makes the folder that it opens, and those above it (ARCH-63)."""
+    library = tmp_path / "library"
+    Dataset.create(library / "ds", DatasetInfo(record=Record))
+    from_json = DatasetFeaturesValues.from_json
+
+    def then_lost(path):
+        values = from_json(path)
+        library.rename(tmp_path / "lost")
+        return values
+
+    monkeypatch.setattr(DatasetFeaturesValues, "from_json", then_lost)
+
+    with pytest.raises(FileNotFoundError):
+        Dataset(library / "ds")
+    assert not library.exists()

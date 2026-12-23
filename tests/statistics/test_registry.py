@@ -9,6 +9,8 @@
 import hashlib
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 
 import lancedb
@@ -16,6 +18,7 @@ import pyarrow as pa
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.utils.errors import LibraryMissingError
 from pixano.schemas import Record
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.definitions import (
@@ -41,6 +44,39 @@ class TestRegistry:
     def test_an_empty_library_has_none_and_creates_nothing(self, tmp_path: Path) -> None:
         assert StatisticRegistry(tmp_path).definitions() == []
         assert not (tmp_path / LIBRARY_STORE_DIR).exists()
+
+    def test_a_library_lost_while_a_statistic_waits_is_not_made_again(self, tmp_path: Path) -> None:
+        """Another request adds a statistic, and the library goes before it is done (ARCH-63)."""
+        library = tmp_path / "library"
+        library.mkdir()
+        registry = StatisticRegistry(library)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with registry._adding:
+                waiting = pool.submit(registry.add, define_statistic(_count(), label="Boxes"))
+                with pytest.raises(FuturesTimeoutError):
+                    waiting.result(timeout=0.3)
+                library.rename(tmp_path / "lost")
+
+            with pytest.raises(LibraryMissingError):
+                waiting.result(timeout=10)
+        assert not library.exists()
+
+    def test_nor_one_lost_as_it_is_opened(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        library = tmp_path / "library"
+        library.mkdir()
+        registry = StatisticRegistry(library)
+        rows = registry._rows
+
+        def then_lost() -> list[dict[str, object]]:
+            found = rows()
+            library.rename(tmp_path / "lost")
+            return found
+
+        monkeypatch.setattr(registry, "_rows", then_lost)
+
+        with pytest.raises(LibraryMissingError):
+            registry.add(define_statistic(_count(), label="Boxes"))
+        assert not library.exists()
 
     def test_a_statistic_added_is_kept_for_the_library(self, tmp_path: Path) -> None:
         definition = define_statistic(_count(), label="Boxes")

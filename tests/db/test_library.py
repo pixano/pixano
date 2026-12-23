@@ -93,8 +93,8 @@ def test_one_that_goes_while_two_set_it_up_is_not_made_again(
     read = database.read
 
     @contextmanager
-    def read_then_wait() -> Iterator[Connection]:
-        with read() as connection:
+    def read_then_wait(**options: object) -> Iterator[Connection]:
+        with read(**options) as connection:
             yield connection
         monkeypatch.undo()
         set_up_default_library(other, library)

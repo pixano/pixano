@@ -78,13 +78,20 @@ def _missing_versions(connection: Connection, migrations: Path) -> tuple[str | N
     return recorded[0], versions[versions.index(recorded[0]) + 1 :]
 
 
-def check_schema(database: Database, data_dir: object = "<data_dir>", migrations: Path = MIGRATIONS) -> None:
+def check_schema(
+    database: Database,
+    data_dir: object = "<data_dir>",
+    migrations: Path = MIGRATIONS,
+    *,
+    wait_s: float | None = None,
+) -> None:
     """Refuse a database that `pixano init` has not brought to the version of this release.
 
     Args:
         database: The production database.
         data_dir: The deployment's data directory, for the command that the message gives.
         migrations: The folder of the migrations.
+        wait_s: How long to wait for a lock that another holds. None: the usual time of the engine.
 
     Raises:
         DatabaseNotReadyError: The database is not set up, is behind, or is at a version that this
@@ -100,7 +107,7 @@ def check_schema(database: Database, data_dir: object = "<data_dir>", migrations
             f"the production database is not set up: there is no {path}, and this release expects a database "
             f"at version {expected}. If the data directory is the right one, and is mounted, {remedy}"
         )
-    with database.read() as connection:
+    with database.read(wait_s=wait_s) as connection:
         recorded, missing = _missing_versions(connection, migrations)
     if recorded is None:
         raise DatabaseNotReadyError(

@@ -93,7 +93,4 @@ def deploy(settings: Settings) -> FastAPI:
         pass
     finally:
         database.close()
-    app = create_app(settings)
-    # Most clients never run the end of the app, and hundreds of apps would each keep a connection.
-    app.state.database_startup.database.close()
-    return app
+    return create_app(settings)

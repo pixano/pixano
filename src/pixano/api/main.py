@@ -76,8 +76,9 @@ def _lifespan(settings: Settings, startup: DatabaseStartup):
         finally:
             if waiting is not None:
                 waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+            startup.close()
             await broker.stop()
-            startup.database.close()
 
     return lifespan
 

@@ -6,19 +6,21 @@
 
 """A deployment's production database, and the connections to it, on PostgreSQL or SQLite."""
 
-import os
+import socket
 import sqlite3
+import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cached_property
 from pathlib import Path
+from typing import cast
 from urllib.parse import quote, unquote
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from s3path import S3Path
 from sqlalchemy import Connection, Engine, create_engine, event, text
-from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, OperationalError
 from sqlalchemy.pool import QueuePool
 
 
@@ -35,6 +37,8 @@ SQLITE_LOCK_TIMEOUT_S = 30
 
 POOL_SIZE = 5
 """The connections a process holds at most (ARCH-10)."""
+
+_REPLACED = "another file took the place of the production database"
 
 _WRITES = "pixano_writes"
 _WAIT_S = "pixano_wait_s"
@@ -81,14 +85,6 @@ def default_database_url(data_dir: Path | S3Path) -> str:
     return _SQLITE_PREFIX + quote((Path(data_dir).absolute() / ".pixano" / "pixano.sqlite").as_posix(), safe="/:")
 
 
-def deployment_database_url(data_dir: Path | S3Path) -> str:
-    """The database that the environment configures, or the default one of the data directory.
-
-    For the commands that need no other setting of the deployment.
-    """
-    return os.environ.get(DATABASE_URL_VARIABLE) or default_database_url(data_dir)
-
-
 class Database:
     """The production database of a deployment.
 
@@ -96,18 +92,25 @@ class Database:
     except by `pixano init` (`create`): opened like any other, it would hide that it was lost.
     """
 
-    def __init__(self, url: str, *, create: bool = False) -> None:
+    def __init__(self, url: str, *, create: bool = False, interruptible: bool = False) -> None:
         """Name a database.
 
         Args:
             url: `postgresql://…`, given to psycopg as it is, or `sqlite:///<path>`.
             create: Create the SQLite file, and its directory, when they are missing.
+            interruptible: Whether `interrupt` ends what the database is asked. It takes a second
+                descriptor for each connection.
 
         Raises:
             DatabaseNotReadyError: The URL cannot be read.
         """
         self.url = url
         self._create = create
+        self._interruptible = interruptible
+        self._interrupted = False
+        self._sockets: list[socket.socket] = []
+        self._sockets_lock = threading.Lock()
+        self._file: tuple[int, int] | None = None
         if self.is_sqlite and not url.startswith(_SQLITE_PREFIX):
             raise DatabaseNotReadyError(f"{DATABASE_URL_VARIABLE} names no SQLite file: expected sqlite:///<path>")
         if not self.is_sqlite:
@@ -144,6 +147,7 @@ class Database:
         )
         if self.is_sqlite:
             event.listen(engine, "begin", _begin_sqlite)
+            event.listen(engine, "checkout", self._refuse_another_file)
         return engine
 
     def _connect_sqlite(self) -> sqlite3.Connection:
@@ -151,6 +155,7 @@ class Database:
         assert path is not None
         if self._create:
             path.parent.mkdir(parents=True, exist_ok=True)
+        before = _identity(path)
         connection = sqlite3.connect(
             f"file:{quote(path.as_posix(), safe='/:')}?mode={'rwc' if self._create else 'rw'}",
             uri=True,
@@ -159,7 +164,12 @@ class Database:
             # a CREATE or an ALTER, which would each be committed alone.
             isolation_level=None,
             check_same_thread=False,
+            factory=_SqliteConnection,
         )
+        connection.file = self._file = _identity(path)
+        if before not in (None, connection.file):
+            connection.close()
+            raise sqlite3.OperationalError(_REPLACED)
         # A migration that rebuilds a table drops the old one, which would delete the rows that refer to
         # it: the connection that migrates leaves the keys unchecked, as SQLite asks.
         if not self._create:
@@ -168,16 +178,51 @@ class Database:
 
     def _connect_postgresql(self) -> psycopg.Connection:
         # The second limit is for a host that vanishes once connected, where the system knows it (Linux).
-        return psycopg.connect(self.url, connect_timeout=CONNECT_TIMEOUT_S, tcp_user_timeout=CONNECT_TIMEOUT_S * 1000)
+        connection = psycopg.connect(
+            self.url, connect_timeout=CONNECT_TIMEOUT_S, tcp_user_timeout=CONNECT_TIMEOUT_S * 1000
+        )
+        if self._interruptible:
+            with self._sockets_lock:
+                if self._interrupted:
+                    connection.close()
+                    raise psycopg.OperationalError("interrupted")
+                # A descriptor of its own: that of the connection may be closed, and be another file by then.
+                self._sockets.append(socket.fromfd(connection.fileno(), socket.AF_INET, socket.SOCK_STREAM))
+        return connection
+
+    def _refuse_another_file(self, connection: "_SqliteConnection", *_: object) -> None:
+        """Have the pool open the file again when another one took its place."""
+        path = self.sqlite_path
+        assert path is not None
+        if not _is_at(connection.file, path):
+            raise DisconnectionError(_REPLACED)
+
+    def _require_same_file(self, connection: Connection) -> None:
+        path = self.sqlite_path
+        if path is not None:
+            opened = cast(_SqliteConnection, connection.connection.dbapi_connection)
+            if not _is_at(opened.file, path):
+                raise DatabaseUnreachableError(_REPLACED)
+
+    def is_same_file(self) -> bool:
+        """Whether the file that was opened last is still the one at the path. Always, on PostgreSQL.
+
+        Asked before `close`: the system may give the number of a file that nobody holds to another.
+        """
+        path = self.sqlite_path
+        return path is None or _is_at(self._file, path)
 
     @contextmanager
-    def read(self) -> Iterator[Connection]:
+    def read(self, *, wait_s: float | None = None) -> Iterator[Connection]:
         """A transaction that only reads.
+
+        Args:
+            wait_s: As for `write`.
 
         Raises:
             DatabaseUnreachableError: The database does not answer.
         """
-        with self._transaction(writes=False) as connection:
+        with self._transaction(writes=False, wait_s=wait_s) as connection:
             yield connection
 
     @contextmanager
@@ -188,15 +233,13 @@ class Database:
         would fail, without waiting, when another wrote in between.
 
         Args:
-            wait_s: How long to wait for a lock that another holds. On PostgreSQL this bounds each
-                statement too, until `stop_bounding`. None: the usual time of the engine.
+            wait_s: How long to wait for a lock that another holds, until `stop_bounding`. On
+                PostgreSQL this bounds each statement too. None: the usual time of the engine.
 
         Raises:
             DatabaseUnreachableError: The database does not answer.
         """
         with self._transaction(writes=True, wait_s=wait_s) as connection:
-            if wait_s is not None and not self.is_sqlite:
-                _bound_postgresql(connection, wait_s)
             yield connection
 
     @contextmanager
@@ -204,7 +247,13 @@ class Database:
         options = {_WRITES: writes, _WAIT_S: wait_s}
         try:
             with self.engine.connect().execution_options(**options) as connection, connection.begin():
+                if wait_s is not None and not self.is_sqlite:
+                    _bound_postgresql(connection, wait_s)
+                # Once it has waited for its lock, and again before it is committed: what is read or
+                # written in a file that is no longer the database counts for nothing.
+                self._require_same_file(connection)
                 yield connection
+                self._require_same_file(connection)
         except OperationalError as error:
             raise DatabaseUnreachableError(f"the production database does not answer: {error.orig}") from error
         except IntegrityError:
@@ -212,25 +261,57 @@ class Database:
         except DBAPIError as error:
             raise DatabaseNotReadyError(f"the production database cannot be used: {error.orig}") from error
 
+    def interrupt(self) -> None:
+        """End what the database is asked, from another thread: a connection can stall for good.
+
+        The transaction in progress fails with `DatabaseUnreachableError`, and so does the next one. On
+        SQLite nothing stalls: a transaction waits for its lock no longer than it is told.
+        """
+        with self._sockets_lock:
+            self._interrupted = True
+            for twin in self._sockets:
+                with suppress(OSError):
+                    twin.shutdown(socket.SHUT_RDWR)
+
     def close(self) -> None:
         """Close the pooled connections."""
         if "engine" in self.__dict__:
             self.engine.dispose()
+        with self._sockets_lock:
+            while self._sockets:
+                self._sockets.pop().close()
+
+
+class _SqliteConnection(sqlite3.Connection):
+    """A connection that remembers which file it opened: it keeps it, whatever is at the path since."""
+
+    file: tuple[int, int] | None = None
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    """The file at a path, whatever its content. None when there is none, or none that can be read."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _is_at(opened: tuple[int, int] | None, path: Path) -> bool:
+    return opened is not None and opened == _identity(path)
 
 
 def _begin_sqlite(connection: Connection) -> None:
     options = connection.get_execution_options()
     begin = "BEGIN IMMEDIATE" if options.get(_WRITES) else "BEGIN"
     wait_s = options.get(_WAIT_S)
-    if wait_s is None:
-        connection.exec_driver_sql(begin)
-        return
+    # Each time: the connection may come from a transaction that was bounded.
+    _wait_on_sqlite(connection, SQLITE_LOCK_TIMEOUT_S if wait_s is None else wait_s)
+    connection.exec_driver_sql(begin)
+
+
+def _wait_on_sqlite(connection: Connection, wait_s: float) -> None:
     connection.exec_driver_sql(f"PRAGMA busy_timeout = {_milliseconds(wait_s)}")
-    try:
-        connection.exec_driver_sql(begin)
-    finally:
-        # The commit waits for those who read, and it comes after the work.
-        connection.exec_driver_sql(f"PRAGMA busy_timeout = {_milliseconds(SQLITE_LOCK_TIMEOUT_S)}")
 
 
 def _bound_postgresql(connection: Connection, wait_s: float) -> None:
@@ -242,8 +323,11 @@ def _bound_postgresql(connection: Connection, wait_s: float) -> None:
 
 
 def stop_bounding(connection: Connection) -> None:
-    """End the limits that `Database.write(wait_s=…)` set: what follows takes the time it needs."""
-    if connection.dialect.name == "postgresql":
+    """End the limits that `wait_s` set on a transaction: what follows takes the time it needs."""
+    if connection.dialect.name == "sqlite":
+        # The commit waits for those who read, and it comes after the work.
+        _wait_on_sqlite(connection, SQLITE_LOCK_TIMEOUT_S)
+    else:
         connection.exec_driver_sql("SET LOCAL lock_timeout TO DEFAULT")
         connection.exec_driver_sql("SET LOCAL statement_timeout TO DEFAULT")
 

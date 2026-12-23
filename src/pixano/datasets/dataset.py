@@ -40,6 +40,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
+from pixano.datasets.utils.lance import connect_in_library
 from pixano.features.utils.image import create_mosaic, image_to_base64
 from pixano.schemas import (
     Conversation,
@@ -787,8 +788,8 @@ class Dataset:
             info.id = shortuuid.uuid()
         info = info.with_tables_of_every_dataset()
 
-        # Create directory structure
-        path.mkdir(parents=True)
+        # In the library that the lock found, and never with another one.
+        path.mkdir()
 
         # Write empty features_values.json
         features_values_file = path / cls._FEATURES_VALUES_FILE
@@ -796,7 +797,7 @@ class Dataset:
 
         # Create LanceDB database and tables
         db_path = path / cls._DB_PATH
-        db = lancedb.connect(db_path)
+        db = connect_in_library(db_path)
 
         for table_name, schema in info.tables.items():
             # Override blob/raw_bytes columns to large_binary
@@ -936,7 +937,7 @@ class Dataset:
         Returns:
             Dataset LanceDB connection.
         """
-        return lancedb.connect(self._db_path)
+        return connect_in_library(self._db_path)
 
     @dataset_write
     def create_table(

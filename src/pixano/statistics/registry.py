@@ -31,7 +31,8 @@ import pyarrow as pa
 from pydantic import ValidationError
 from s3path import S3Path
 
-from pixano.datasets.utils.errors import require_library
+from pixano.datasets.utils.errors import LIBRARY_MISSING, LibraryMissingError, require_library
+from pixano.datasets.utils.lance import connect_in_library
 
 from .definitions import MAX_COLUMN_NAME_LENGTH, StatisticChoices, StatisticDefinition, StatisticLevel
 
@@ -149,8 +150,9 @@ class StatisticRegistry:
         Raises:
             LibraryMissingError: The library's folder is missing. LanceDB would make it again.
         """
-        require_library(self._library_dir)
         with self._adding:
+            # Not before: the library may go while another request adds.
+            require_library(self._library_dir)
             rows = self._rows()
             stored = self._read(rows)
             same = next(
@@ -168,14 +170,24 @@ class StatisticRegistry:
                 definition = definition.model_copy(update={"name": _distinct_name(definition, taken)})
             table = self._table()
             if table is None:
+                self._make_store()
                 table = self._connection().create_table(DEFINITIONS_TABLE, schema=_SCHEMA, exist_ok=True)
             table.add(pa.Table.from_pylist([_row_of(definition)], schema=_SCHEMA))
             return definition, True
 
+    def _make_store(self) -> None:
+        """Make the registry's folder in the library, which is not made: LanceDB would make both."""
+        if isinstance(self._store_dir, S3Path):
+            return
+        try:
+            self._store_dir.mkdir(exist_ok=True)
+        except FileNotFoundError:
+            raise LibraryMissingError(LIBRARY_MISSING) from None
+
     def _connection(self) -> lancedb.DBConnection:
         if self._db is None:
-            uri = self._store_dir.as_uri() if isinstance(self._store_dir, S3Path) else self._store_dir
-            self._db = lancedb.connect(uri)
+            on_s3 = isinstance(self._store_dir, S3Path)
+            self._db = lancedb.connect(self._store_dir.as_uri()) if on_s3 else connect_in_library(self._store_dir)
         return self._db
 
     def _table(self) -> lancedb.table.Table | None:

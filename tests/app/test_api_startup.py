@@ -8,6 +8,7 @@
 
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -18,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from pixano.api import startup
+from pixano.api import main, startup
 from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import DATABASE_NOT_CHECKED_YET
@@ -59,10 +60,10 @@ def down(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
     switch = {"on": True}
     check = startup.check_schema
 
-    def check_schema(*args: object) -> None:
+    def check_schema(*args: object, **options: object) -> None:
         if switch["on"]:
             raise DatabaseUnreachableError("connection refused")
-        check(*args)
+        check(*args, **options)
 
     monkeypatch.setattr(startup, "check_schema", check_schema)
     monkeypatch.setattr(startup, "RETRY_S", 0.01)
@@ -220,6 +221,143 @@ class TestADatabaseThatTakesItsTime:
             _until(lambda: bool(stopped))
             assert "pixano init" in str(client.app.state.database_startup.refusal)
         assert not (tmp_path / "library").exists() and not (tmp_path / "models").exists()
+
+
+class TestACheckThatTheServerGivesUp:
+    """What it finds afterwards counts for nothing, and it changes nothing (ARCH-7, ARCH-63)."""
+
+    @pytest.fixture(autouse=True)
+    def _short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(startup, "FIRST_CHECK_S", 0.2)
+        monkeypatch.setattr(startup, "CHECK_S", 0.5, raising=False)
+        monkeypatch.setattr(startup, "RETRY_S", 0.01)
+
+    @pytest.fixture
+    def settings(self, tmp_path: Path) -> Settings:
+        """A deployment that was initialized, on SQLite."""
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+        return settings
+
+    @staticmethod
+    def _no_check_is_left() -> bool:
+        return not any(thread.name == "pixano-database-check" for thread in threading.enumerate())
+
+    def test_one_that_stalls_is_replaced(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The first connection never answers, and a new one does."""
+        check = startup.check_schema
+        begun: list[bool] = []
+        answers = threading.Event()
+
+        def stalls_first(*args: object, **options: object) -> None:
+            begun.append(True)
+            if len(begun) == 1:
+                assert answers.wait(20)
+            check(*args, **options)
+
+        monkeypatch.setattr(startup, "check_schema", stalls_first)
+        with _client_of(settings, create_app) as client:
+            try:
+                _until(lambda: client.get("/health/ready").status_code == 200)
+                settings.library_dir.rename(settings.data_dir / "lost")
+            finally:
+                answers.set()
+            _until(self._no_check_is_left)
+
+            assert not settings.library_dir.exists()
+            assert client.get("/health/ready").json()["missing"] == ["storage"]
+
+    def test_one_that_ends_after_the_server_makes_nothing(self, settings: Settings) -> None:
+        """A notebook goes on once its server has stopped."""
+        file = Database(settings.database_url).sqlite_path
+        with _locked(file):
+            with _client_of(settings, create_app) as client:
+                assert client.get("/health/live").status_code == 200
+
+        _until(self._no_check_is_left)
+        assert not settings.library_dir.exists()
+        database = Database(settings.database_url)
+        with database.read() as connection:
+            assert connection.exec_driver_sql("SELECT count(*) FROM default_library").scalar() == 0
+        database.close()
+
+        # The same app may start again.
+        with client:
+            _until(lambda: client.get("/health/ready").status_code == 200)
+
+    def test_the_recovery_that_has_begun_ends_before_the_server(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        file = Database(settings.database_url).sqlite_path
+        begun, ended = threading.Event(), threading.Event()
+
+        def recover(settings: Settings) -> None:
+            begun.set()
+            time.sleep(0.3)
+            ended.set()
+
+        monkeypatch.setattr(main, "_recover_imports", recover)
+        with _locked(file):
+            client = _client_of(settings, create_app)
+        with client:
+            assert begun.wait(10)
+
+        assert ended.is_set()
+
+
+class TestADatabaseThatIsReplaced:
+    """An empty one takes the place of the one that is being checked (ARCH-7)."""
+
+    @pytest.fixture
+    def settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+        monkeypatch.setattr(startup, "FIRST_CHECK_S", 0.2)
+        monkeypatch.setattr(startup, "RETRY_S", 0.01)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+        return settings
+
+    @staticmethod
+    def _replace(settings: Settings) -> None:
+        file = Database(settings.database_url).sqlite_path
+        other = file.with_name("other")
+        other.touch()
+        other.replace(file)
+
+    def _is_refused(self, client: TestClient, stopped: list[bool]) -> None:
+        with client:
+            _until(lambda: bool(stopped))
+            assert "it has no version" in str(client.app.state.database_startup.refusal)
+            assert client.get("/datasets").status_code == 503
+
+    def test_while_the_check_waits(self, settings: Settings) -> None:
+        stopped: list[bool] = []
+        with _locked(Database(settings.database_url).sqlite_path):
+            client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+            self._replace(settings)
+
+        self._is_refused(client, stopped)
+        assert not settings.library_dir.exists()
+
+    def test_while_the_imports_are_recovered(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+        stopped: list[bool] = []
+        monkeypatch.setattr(main, "_recover_imports", self._replace)
+
+        self._is_refused(_client_of(settings, create_app, stop=lambda: stopped.append(True)), stopped)
+
+    def test_before_the_server_takes_the_check_over(self, settings: Settings) -> None:
+        """The check ends well after the app is made, and the app is started later still."""
+        stopped: list[bool] = []
+        with _locked(Database(settings.database_url).sqlite_path):
+            client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        _until(settings.library_dir.is_dir)
+        time.sleep(0.1)
+        self._replace(settings)
+
+        self._is_refused(client, stopped)
 
 
 class TestTheSettingsOfTheApp:

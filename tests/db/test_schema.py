@@ -366,6 +366,26 @@ class TestADatabaseThatDoesNotAnswer:
         assert len(refused) == 2
 
 
+def test_a_check_waits_no_longer_than_it_is_told(database: Database, database_url: str) -> None:
+    """Another process has the database to itself, and PostgreSQL would wait for as long as it does."""
+    set_up_database(database)
+    if database.is_sqlite:
+        other = sqlite3.connect(database.sqlite_path, isolation_level=None)
+        other.execute("BEGIN EXCLUSIVE")
+    else:
+        other = psycopg.connect(database_url)
+        other.execute("LOCK TABLE alembic_version IN ACCESS EXCLUSIVE MODE")
+    try:
+        started = time.monotonic()
+        with pytest.raises(DatabaseUnreachableError):
+            check_schema(database, wait_s=0.1)
+        assert time.monotonic() - started < 2
+    finally:
+        other.close()
+
+    check_schema(database, wait_s=0.1)
+
+
 class TestAVersionThatThisReleaseDoesNotKnow:
     def test_nothing_is_changed_and_nothing_is_to_drop(self, database: Database, migrations) -> None:
         newer = migrations(CREATE_ITEMS, ALTER_ITEMS, CREATE_LAST)

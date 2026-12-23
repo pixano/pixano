@@ -11,14 +11,14 @@ from urllib.parse import urlparse
 
 import boto3
 from pydantic import ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings
 from s3path import S3Path, register_configuration_parameter
 from typing_extensions import Self
 
-from pixano.db.engine import DATABASE_URL_VARIABLE, default_database_url, is_sqlite
+from pixano.db.engine import default_database_url, is_sqlite
+from pixano.db.settings import DatabaseSettings
 
 
-class Settings(BaseSettings):
+class Settings(DatabaseSettings):
     """Pixano app settings.
 
     Attributes:
@@ -69,9 +69,6 @@ class Settings(BaseSettings):
     aws_region: str | None = None
     aws_access_key: str | None = None
     aws_secret_key: str | None = None
-    # The field's name alone would read DATABASE_URL; the alias makes it read the worker's
-    # variable, so that a single value configures both components.
-    database_url: str = Field(default="", validation_alias=DATABASE_URL_VARIABLE)
     # With the PIXANO_ prefix of the deployment's other variables (`.env.example`), as the queue's URL.
     embeddings_after_import: bool = Field(default=True, validation_alias="PIXANO_EMBEDDINGS_AFTER_IMPORT")
     embeddings_model: str | None = Field(default=None, validation_alias="PIXANO_EMBEDDINGS_MODEL")
