@@ -10,6 +10,7 @@ License: CECILL-C
   import { CaretUpDown, Check, Plus, TextT } from "phosphor-svelte";
   import { tick, untrack } from "svelte";
 
+  import ImageCrop from "../canvas2d/ImageCrop.svelte";
   import { currentFrameIndex } from "$lib/stores/videoStores.svelte";
   import {
     annotationColors,
@@ -29,6 +30,7 @@ License: CECILL-C
   } from "$lib/ui";
   import { defineAnnotationThumbnail, getTopEntity } from "$lib/utils/entityLookupUtils";
   import { OVERLAPIDS_SEPARATOR } from "$lib/utils/entityRelink";
+  import { fitInSquare } from "$lib/utils/imageCrops";
   import { getDefaultDisplayFeat } from "$lib/utils/workspaceDefaultFeatures";
 
   interface Props {
@@ -290,29 +292,34 @@ License: CECILL-C
   {@const color = entityColor(item.id)}
   {@const thumb = item.entity ? entityThumbnail(item.entity) : null}
   {#if thumb}
-    {@const cropW = thumb.coords[2] * thumb.baseImageDimensions.width}
-    {@const cropH = thumb.coords[3] * thumb.baseImageDimensions.height}
-    {@const cropAspect = cropW / cropH}
     {@const innerSize = size - 4}
-    {@const fitW = cropAspect >= 1 ? innerSize : innerSize * cropAspect}
-    {@const fitH = cropAspect >= 1 ? innerSize / cropAspect : innerSize}
-    {@const imgScale = fitW / cropW}
-    {@const imgW = thumb.baseImageDimensions.width * imgScale}
-    {@const imgH = thumb.baseImageDimensions.height * imgScale}
-    {@const offX = -thumb.coords[0] * thumb.baseImageDimensions.width * imgScale}
-    {@const offY = -thumb.coords[1] * thumb.baseImageDimensions.height * imgScale}
     <span
       class="flex shrink-0 items-center justify-center overflow-hidden rounded-md"
       style="width: {size}px; height: {size}px; border: 2px solid {color}; background: hsl(var(--muted) / 0.8);"
     >
-      <span class="relative block overflow-hidden" style="width: {fitW}px; height: {fitH}px;">
-        <img
-          src="/{thumb.uri}"
-          alt=""
-          class="absolute max-w-none"
-          style="width: {imgW}px; height: {imgH}px; left: {offX}px; top: {offY}px;"
-        />
-      </span>
+      {#if thumb.kind === "still"}
+        {@const fit = fitInSquare(thumb.rect, innerSize)}
+        <ImageCrop image={thumb.image} crop={thumb.rect} width={fit.width} height={fit.height} />
+      {:else}
+        {@const cropW = thumb.coords[2] * thumb.baseImageDimensions.width}
+        {@const cropH = thumb.coords[3] * thumb.baseImageDimensions.height}
+        {@const cropAspect = cropW / cropH}
+        {@const fitW = cropAspect >= 1 ? innerSize : innerSize * cropAspect}
+        {@const fitH = cropAspect >= 1 ? innerSize / cropAspect : innerSize}
+        {@const imgScale = fitW / cropW}
+        {@const imgW = thumb.baseImageDimensions.width * imgScale}
+        {@const imgH = thumb.baseImageDimensions.height * imgScale}
+        {@const offX = -thumb.coords[0] * thumb.baseImageDimensions.width * imgScale}
+        {@const offY = -thumb.coords[1] * thumb.baseImageDimensions.height * imgScale}
+        <span class="relative block overflow-hidden" style="width: {fitW}px; height: {fitH}px;">
+          <img
+            src="/{thumb.uri}"
+            alt=""
+            class="absolute max-w-none"
+            style="width: {imgW}px; height: {imgH}px; left: {offX}px; top: {offY}px;"
+          />
+        </span>
+      {/if}
     </span>
   {:else if item.entity && hasOnlyTextSpans(item.entity)}
     <span

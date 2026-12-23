@@ -5,6 +5,7 @@ License: CECILL-C
 -------------------------------------*/
 
 import { PRE_ANNOTATION } from "$lib/constants/workspaceConstants";
+import { shownViewImageOf } from "$lib/stores/valueImageStores.svelte";
 import { entities } from "$lib/stores/workspaceStores.svelte";
 import {
   Annotation,
@@ -14,12 +15,16 @@ import {
   WorkspaceType,
   type AnnotationThumbnail,
   type BBox,
+  type FileThumbnail,
   type Mask,
   type MultiPath,
   type Schema,
+  type ShownViewImage,
+  type StillThumbnail,
   type Tracklet,
 } from "$lib/types/dataset";
 import type { ItemsMeta, MView } from "$lib/types/workspace";
+import { regionInPixels, shapeRegionOf } from "$lib/utils/imageCrops";
 import type { WorkspaceManifest, WorkspaceTableGroup } from "$lib/workspace/manifest";
 import { resolveWorkspaceTable } from "$lib/workspace/manifest";
 
@@ -164,11 +169,59 @@ export const sortAndFilterAnnotations = (
     });
 };
 
+/**
+ * The workspaces whose viewer does not show the images of a record through the Workspace's store,
+ * from which the crops are drawn: the video's, which shows the frames of a video, and the 3D one.
+ * Every other type opens a viewer that does (`resolveWorkspaceVariant`).
+ */
+const FILE_CROP_WORKSPACES: ReadonlySet<WorkspaceType> = new Set([
+  WorkspaceType.VIDEO,
+  WorkspaceType.PCL_3D,
+]);
+
+/**
+ * The crop of the image of a view around a shape, which the inspector's preview, the entity cards
+ * and the relink menu show (UI-93). In a workspace that shows still images, it is drawn from the
+ * image that the Workspace shows for the view, and placed in the pixels of its file, whatever size
+ * the dataset records (DATA-64). In the video and 3D workspaces, it is decoded from the file of the
+ * image or of the frame, as before.
+ *
+ * @param imageOf - The image that the Workspace shows for a view: the store's by default.
+ * @returns Null for a shape that has no rectangle, for a still image that the Workspace does not
+ *   show, and for a shape that lies outside its image.
+ */
 export const defineAnnotationThumbnail = (
   metas: ItemsMeta | undefined,
   views: MView,
   object: Annotation,
+  imageOf: (view: string) => ShownViewImage | undefined = shownViewImageOf,
 ): AnnotationThumbnail | null => {
+  if (!metas) return null;
+  return FILE_CROP_WORKSPACES.has(metas.type)
+    ? fileThumbnailOf(metas, views, object)
+    : stillThumbnailOf(object, imageOf);
+};
+
+/** The crop of a still image around a shape, drawn from the image that its view shows. */
+const stillThumbnailOf = (
+  object: Annotation,
+  imageOf: (view: string) => ShownViewImage | undefined,
+): StillThumbnail | null => {
+  const view = object.data.view_name;
+  if (!view) return null;
+  const image = imageOf(view);
+  const region = shapeRegionOf(object);
+  if (!image || !region) return null;
+  const rect = regionInPixels(region, image);
+  return rect ? { kind: "still", view, image, rect } : null;
+};
+
+/** The crop of an image or a frame around a shape, decoded from its file. */
+const fileThumbnailOf = (
+  metas: ItemsMeta,
+  views: MView,
+  object: Annotation,
+): FileThumbnail | null => {
   let coords: number[] | undefined = undefined;
   let frame_index: number | undefined = undefined;
 
@@ -204,7 +257,7 @@ export const defineAnnotationThumbnail = (
   }
 
   const view_name = object.data.view_name;
-  if (!coords || !view_name || !metas) return null;
+  if (!coords || !view_name) return null;
   if (!(view_name in views)) return null;
   const candidateView = views[view_name];
   if (!candidateView) return null;
@@ -237,6 +290,7 @@ export const defineAnnotationThumbnail = (
     ];
   }
   return {
+    kind: "file",
     baseImageDimensions: {
       width: viewData.width,
       height: viewData.height,

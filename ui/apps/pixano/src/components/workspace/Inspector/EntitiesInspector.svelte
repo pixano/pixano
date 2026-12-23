@@ -7,7 +7,7 @@ License: CECILL-C
 <script lang="ts">
   // Imports
 
-  import { Thumbnail } from "$components/workspace/canvas2d";
+  import { ImageCrop, Thumbnail } from "$components/workspace/canvas2d";
   import { untrack } from "svelte";
 
   import PreAnnotation from "../PreAnnotation/PreAnnotation.svelte";
@@ -23,6 +23,11 @@ License: CECILL-C
     matchesParsedSearchQuery,
     parseSearchQuery,
   } from "./entitySearch";
+  import {
+    PREVIEW_MAX_HEIGHT,
+    PREVIEW_MAX_WIDTH,
+    PREVIEW_MIN_SIDE,
+  } from "$lib/constants/workspaceConstants";
   import { currentFrameIndex } from "$lib/stores/videoStores.svelte";
   import {
     annotations,
@@ -44,6 +49,7 @@ License: CECILL-C
     getTopEntity,
     sortEntities,
   } from "$lib/utils/entityLookupUtils";
+  import { previewCropOf, previewSizeOf, type PreviewLimits } from "$lib/utils/imageCrops";
   import { acceptAnnotations, canTakeReviewDecision } from "$lib/utils/reviewActions";
   import { isReviewedHere, pendingReviewOf, shownPendingReviewOf } from "$lib/utils/reviewStatus";
 
@@ -53,6 +59,13 @@ License: CECILL-C
   let wasVisibilityFilterActive = $state(false);
 
   const globalSourceLabel = { name: "All", kind: "global" };
+
+  // The sizes between which the preview shows the crop of the shape selected.
+  const PREVIEW_LIMITS: PreviewLimits = {
+    minSide: PREVIEW_MIN_SIDE,
+    maxHeight: PREVIEW_MAX_HEIGHT,
+    maxWidth: PREVIEW_MAX_WIDTH,
+  };
 
   // ─── Review of the record ───────────────────────────────────────────────────
   const recordHasReview = $derived(annotations.value.some(isReviewedHere));
@@ -367,18 +380,35 @@ License: CECILL-C
       >
         {#if selectedPreviewEntityId && thumbnailsByEntityId[selectedPreviewEntityId]}
           {@const selectedThumbnail = thumbnailsByEntityId[selectedPreviewEntityId]}
-          {#key selectedThumbnail.coords?.[0]}
-            <div class="animate-in fade-in zoom-in-95 duration-300">
-              <Thumbnail
-                imageDimension={selectedThumbnail.baseImageDimensions}
-                coords={selectedThumbnail.coords}
-                imageUrl={`/${selectedThumbnail.uri}`}
-                minSide={180}
-                maxHeight={200}
-                maxWidth={300}
-              />
-            </div>
-          {/key}
+          {#if selectedThumbnail.kind === "still"}
+            {@const crop = previewCropOf(selectedThumbnail.rect, selectedThumbnail.image)}
+            {@const size = previewSizeOf(crop, PREVIEW_LIMITS)}
+            {#key selectedThumbnail.rect.x}
+              <div class="animate-in fade-in zoom-in-95 duration-300">
+                <div class="w-full h-fit flex justify-center">
+                  <ImageCrop
+                    image={selectedThumbnail.image}
+                    {crop}
+                    width={size.width}
+                    height={size.height}
+                  />
+                </div>
+              </div>
+            {/key}
+          {:else}
+            {#key selectedThumbnail.coords?.[0]}
+              <div class="animate-in fade-in zoom-in-95 duration-300">
+                <Thumbnail
+                  imageDimension={selectedThumbnail.baseImageDimensions}
+                  coords={selectedThumbnail.coords}
+                  imageUrl={`/${selectedThumbnail.uri}`}
+                  minSide={PREVIEW_LIMITS.minSide}
+                  maxHeight={PREVIEW_LIMITS.maxHeight}
+                  maxWidth={PREVIEW_LIMITS.maxWidth}
+                />
+              </div>
+            {/key}
+          {/if}
         {:else}
           <div class="flex flex-col items-center gap-2 text-center px-8">
             <div class="w-10 h-10 rounded-full bg-muted/50 flex items-center justify-center mb-1">

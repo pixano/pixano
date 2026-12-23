@@ -5,7 +5,7 @@ License: CECILL-C
 -------------------------------------*/
 
 import { cutRectToImage } from "./canvasGeometry";
-import type { Reference } from "$lib/types/dataset";
+import type { LoadedImageElement, Reference } from "$lib/types/dataset";
 import type { Point2D, PolygonOutputMode } from "$lib/types/geometry";
 import { ShapeType, type PolygonVertex, type Shape } from "$lib/types/shapeTypes";
 import {
@@ -108,7 +108,7 @@ export function buildRectangleSaveShape(
   localDraftShape: Shape | null,
   viewRef: Reference,
   selectedItemId: string,
-  currentImage: HTMLImageElement | ImageBitmap | undefined,
+  currentImage: LoadedImageElement | undefined,
 ): Shape | null {
   // Prefer the current local draft geometry (updated by Transformer/drag) over FSM's stale geometry
   let finalGeo = geometry;
@@ -149,7 +149,7 @@ export function buildPolygonSaveShape(
   payload: PolygonSavePayload,
   viewRef: Reference,
   selectedItemId: string,
-  currentImage: HTMLImageElement | ImageBitmap | undefined,
+  currentImage: LoadedImageElement | undefined,
   selectedToolOutputMode: PolygonOutputMode,
 ): Shape | null {
   const sourcePolygons = getSourcePolygons(payload);
@@ -209,7 +209,7 @@ export function buildPolylineSaveShape(
   payload: PolygonSavePayload,
   viewRef: Reference,
   selectedItemId: string,
-  currentImage: HTMLImageElement | ImageBitmap | undefined,
+  currentImage: LoadedImageElement | undefined,
 ): Shape | null {
   const sourcePolygons = getSourcePolygons(payload);
   if (sourcePolygons.length === 0) return null;

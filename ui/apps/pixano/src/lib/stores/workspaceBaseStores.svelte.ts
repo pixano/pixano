@@ -69,7 +69,6 @@ export const filters = reactiveStore<Filters>({
   redRange: [0, 255],
   greenRange: [0, 255],
   blueRange: [0, 255],
-  u16BitRange: [0, 65535],
 });
 export const imageSmoothing = reactiveStore<boolean>(true);
 export const brushSettings = reactiveStore({ brushRadius: 20, lazyRadius: 10, friction: 0.15 });

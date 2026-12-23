@@ -5,16 +5,23 @@ License: CECILL-C
 -------------------------------------*/
 
 import { Image as ImageJS } from "image-js";
-import type { BitDepth } from "image-js";
 
-import { filters, itemMetas } from "$lib/stores/workspaceStores.svelte";
-import { Image, isImage, type LoadedImagesPerView } from "$lib/types/dataset";
+import type {
+  RecordImages,
+  RecordViewImage,
+  ValueImageNotice,
+} from "$lib/stores/valueImageStores.svelte";
+import { itemMetas } from "$lib/stores/workspaceStores.svelte";
+import { Image, isImage } from "$lib/types/dataset";
 import { toClientAssetUrl } from "$lib/utils/coreUtils";
-
-// image-js types `Image.bitDepth` with the `BitDepth` enum but never exports it at
-// runtime, so only the type is imported and the members are spelled out here.
-const BIT_DEPTH_BINARY: BitDepth = 1;
-const BIT_DEPTH_UINT8: BitDepth = 8;
+import {
+  pixelValuesErrorOfView,
+  pixelValuesOfView,
+  type ViewPixelValues,
+  type ViewsPixelValues,
+} from "$lib/valueImages/pixelValues";
+import { imageFileName, recordedSizeOf, showValueImage } from "$lib/valueImages/shownValueImage";
+import { readValueImage } from "$lib/valueImages/valueImageFiles";
 
 export const equalizeHistogram = (imageData: ImageData) => {
   const { width, height, data } = imageData;
@@ -60,38 +67,6 @@ export const equalizeHistogram = (imageData: ImageData) => {
   }
 };
 
-/**
- * Normalize the pixel values of a 16-bit image to 8-bit range [0, 255].
- * Mutates the image in place.
- */
-export const normalize16BitImage = (image: ImageJS, min: number, max: number): void => {
-  image.bitDepth = BIT_DEPTH_UINT8;
-  image.maxValue = 255;
-
-  const nPixels: number = image.size;
-  if (image.channels === 4) {
-    for (let i = 0; i < nPixels; i += 4) {
-      let rPixel: number = image.data[i];
-      let gPixel: number = image.data[i + 1];
-      let bPixel: number = image.data[i + 2];
-
-      rPixel = rPixel < min ? 0 : rPixel > max ? 255 : ((rPixel - min) / (max - min)) * 255;
-      gPixel = gPixel < min ? 0 : gPixel > max ? 255 : ((gPixel - min) / (max - min)) * 255;
-      bPixel = bPixel < min ? 0 : bPixel > max ? 255 : ((bPixel - min) / (max - min)) * 255;
-
-      image.data[i] = rPixel;
-      image.data[i + 1] = gPixel;
-      image.data[i + 2] = bPixel;
-    }
-  } else {
-    for (let i = 0; i < nPixels; ++i) {
-      let pixel: number = image.data[i];
-      pixel = pixel < min ? 0 : pixel > max ? 255 : ((pixel - min) / (max - min)) * 255;
-      image.data[i] = pixel;
-    }
-  }
-};
-
 async function imageToBitmap(img: ImageJS): Promise<ImageBitmap> {
   const offscreen = new OffscreenCanvas(img.width, img.height);
   const ctx = offscreen.getContext("2d");
@@ -111,18 +86,80 @@ export interface LoadImagesOptions {
   unwrapArrays?: boolean;
   /** If true, filter views to only images (isImage check). */
   filterImages?: boolean;
+  /**
+   * The pixel values that the dataset's views declare (DATA-62): which files of a view are value
+   * images, and how their numbers read.
+   */
+  pixelValues?: ViewsPixelValues | null;
+}
+
+/** An image that the app cannot show, and why (UI-103). */
+interface UnshowableImage {
+  readonly kind: "unshowable";
+  readonly reason: string;
 }
 
 /**
- * Load images from views, probing bit depth and normalizing 16-bit images.
+ * Load the image of a view: fetch its file once, and read it as the file holds it (DATA-64). A
+ * value image keeps its numbers, which the Workspace paints (UI-93); an ordinary image is decoded
+ * as it always was, and shows its own colors (UI-103): a color image of 16-bit whole numbers each
+ * channel from 0, black, to 65535, full.
+ */
+async function loadViewImage(
+  view: string,
+  image: Image,
+  declared: ViewPixelValues | null,
+): Promise<RecordViewImage | UnshowableImage> {
+  const url = image.data.url;
+  const response = await fetch(toClientAssetUrl(url));
+  if (!response.ok) {
+    throw new Error(
+      `The image of the view '${view}' could not be loaded: ${response.status} ${response.statusText}`,
+    );
+  }
+  const bytes = await response.arrayBuffer();
+  const fileName = imageFileName(url, image.id);
+  const reading = await readValueImage(bytes, fileName, declared?.dtype);
+  if (reading.kind === "unshowable") return reading;
+  if (reading.kind === "value") {
+    const recorded = recordedSizeOf(image.data.width, image.data.height);
+    const shown = showValueImage(view, fileName, reading.image, declared, recorded);
+    return { kind: "value", view, id: image.id, shown };
+  }
+  // An ordinary image that image-js cannot decode, such as an interlaced color PNG or a TIFF
+  // compressed with JPEG, leaves a notice, and the other views of the record show.
+  let img: ImageJS;
+  try {
+    img = await ImageJS.load(bytes);
+  } catch (error) {
+    return {
+      kind: "unshowable",
+      reason: `'${fileName}' cannot be decoded: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const color = img.channels === 4 ? "rgba" : img.channels === 3 ? "rgb" : "grayscale";
+  itemMetas.update((metas) => (metas ? { ...metas, color } : metas));
+  const bitmap = await imageToBitmap(img);
+  return { kind: "ordinary", view, image: { id: image.id, element: bitmap } };
+}
+
+/**
+ * Load the images of a record's views, each file fetched once: the ordinary ones decoded, the
+ * value ones with their numbers (UI-93), which `showRecordImages` paints. A file that the app
+ * cannot show, and pixel values that cannot be read, leave a notice that says why.
+ *
+ * @returns The images of the views, in the order in which they finished loading, or in the order
+ *   of their names with `sortKeys`.
  */
 export async function loadImagesFromViews(
   views: Record<string, Image | Image[]>,
   options: LoadImagesOptions = {},
-): Promise<LoadedImagesPerView> {
+): Promise<RecordImages> {
   const { sortKeys = false, unwrapArrays = false, filterImages = false } = options;
+  const pixelValues = options.pixelValues ?? null;
 
-  const images: LoadedImagesPerView = {};
+  const loaded: RecordViewImage[] = [];
+  const notices: ValueImageNotice[] = [];
   const promises: Promise<void>[] = Object.entries(views).map(async ([key, value]) => {
     const imageObject = unwrapArrays && Array.isArray(value) ? value[0] : value;
     if (Array.isArray(imageObject)) return;
@@ -130,30 +167,19 @@ export async function loadImagesFromViews(
     if (!isImage(imageObject)) return;
     if (!imageObject.data.url) return;
 
-    const imageUrl = toClientAssetUrl(imageObject.data.url);
-    const img: ImageJS = await ImageJS.load(imageUrl);
-    const bitDepth = img.bitDepth;
-    const format =
-      bitDepth === BIT_DEPTH_BINARY ? "1bit" : bitDepth === BIT_DEPTH_UINT8 ? "8bit" : "16bit";
-    const color = img.channels === 4 ? "rgba" : img.channels === 3 ? "rgb" : "grayscale";
-    itemMetas.update((metas) => (metas ? { ...metas, format, color } : metas));
-
-    if (format === "16bit") {
-      normalize16BitImage(img, filters.value.u16BitRange[0], filters.value.u16BitRange[1]);
-    }
-    const bitmap = await imageToBitmap(img);
-    images[key] = [{ id: imageObject.id, element: bitmap }];
+    const error = pixelValuesErrorOfView(pixelValues, key);
+    if (error !== null) notices.push({ view: key, text: error });
+    const entry = await loadViewImage(key, imageObject, pixelValuesOfView(pixelValues, key));
+    if (entry.kind === "unshowable") notices.push({ view: key, text: entry.reason });
+    else loaded.push(entry);
   });
 
   await Promise.all(promises);
 
-  if (sortKeys) {
-    const sorted: LoadedImagesPerView = {};
-    for (const key of Object.keys(images).sort()) {
-      sorted[key] = images[key];
-    }
-    return sorted;
-  }
-
-  return images;
+  const byName = (a: { view: string }, b: { view: string }) =>
+    a.view < b.view ? -1 : a.view > b.view ? 1 : 0;
+  return {
+    views: sortKeys ? [...loaded].sort(byName) : loaded,
+    notices: [...notices].sort(byName),
+  };
 }
