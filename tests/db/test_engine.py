@@ -9,9 +9,10 @@
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -27,7 +28,7 @@ from pixano.db import (
     DatabaseUnreachableError,
     default_database_url,
     deployment_database_url,
-    engine,
+    hosts,
 )
 from pixano.db.engine import POOL_SIZE, fetch_value
 
@@ -184,6 +185,13 @@ def test_the_time_of_a_value_is_that_of_all_the_hosts(silent_hosts_url: str) -> 
     assert time.monotonic() - started < 2
 
 
+@pytest.mark.parametrize("silent", [1, 2, 7])
+def test_a_host_that_answers_is_reached_in_time_behind_silent_ones(
+    behind_silent_hosts_url: Callable[[int], str], silent: int
+) -> None:
+    assert fetch_value(behind_silent_hosts_url(silent), "SELECT 1", timeout_s=2) == 1
+
+
 def test_a_connection_that_is_being_made_is_ended_too(silent_hosts_url: str) -> None:
     database = Database(silent_hosts_url)
 
@@ -206,7 +214,7 @@ def test_a_connection_that_comes_too_late_is_closed(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(psycopg, "connect", connect)
     with pytest.raises(psycopg.OperationalError):
-        fetch_value("postgresql://db/pixano", "SELECT 1", timeout_s=0.1)
+        fetch_value("postgresql://127.0.0.1/pixano", "SELECT 1", timeout_s=0.1)
     made.set()
 
     deadline = time.monotonic() + 5
@@ -225,11 +233,11 @@ def test_the_connections_left_behind_have_a_maximum(monkeypatch: pytest.MonkeyPa
         raise psycopg.OperationalError("no such host")
 
     monkeypatch.setattr(psycopg, "connect", connect)
-    monkeypatch.setattr(engine, "_CONNECTING", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(hosts, "_ATTEMPTS", threading.BoundedSemaphore(2))
     try:
         for _ in range(4):
             with pytest.raises(psycopg.OperationalError):
-                fetch_value("postgresql://db/pixano", "SELECT 1", timeout_s=0.05)
+                fetch_value("postgresql://127.0.0.1/pixano", "SELECT 1", timeout_s=0.05)
         assert len(asked) == 2
     finally:
         end.set()
@@ -255,3 +263,67 @@ def test_a_connection_that_stalls_is_ended_from_another_thread(stalled_url: str)
         with pytest.raises(DatabaseUnreachableError):
             pool.submit(read).result(timeout=5)
     database.close()
+
+
+class TestTheTimeLimitOnSQLite:
+    """One time for all that the block asks, however many locks it waits for."""
+
+    @pytest.fixture
+    def file(self, tmp_path: Path) -> Path:
+        database = Database(default_database_url(tmp_path), create=True)
+        with database.write() as connection:
+            connection.execute(text("CREATE TABLE t (id int)"))
+        database.close()
+        return database.sqlite_path
+
+    @staticmethod
+    @contextmanager
+    def _held(file: Path, begin: str) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(file, isolation_level=None, check_same_thread=False)) as other:
+            other.execute(begin)
+            other.execute("SELECT * FROM t").fetchall()
+            yield other
+
+    def test_the_transactions_share_it(self, file: Path) -> None:
+        database = Database(f"sqlite:///{file}")
+
+        with self._held(file, "BEGIN IMMEDIATE"):
+            started = time.monotonic()
+            with database.time_limit(1):
+                for _ in range(3):
+                    with pytest.raises(DatabaseUnreachableError), database.write(wait_s=1):
+                        pass
+            assert time.monotonic() - started < 1.5
+        database.close()
+
+    def test_so_does_the_end_of_a_transaction(self, file: Path) -> None:
+        """The commit waits for those who read, once the transaction has waited to begin."""
+        database = Database(f"sqlite:///{file}")
+
+        with self._held(file, "BEGIN IMMEDIATE") as writer, self._held(file, "BEGIN"):
+            release = threading.Timer(0.8, writer.execute, ("ROLLBACK",))
+            release.start()
+            started = time.monotonic()
+            with pytest.raises(DatabaseUnreachableError), database.time_limit(1):
+                with database.write(wait_s=1) as connection:
+                    connection.execute(text("INSERT INTO t VALUES (1)"))
+            assert time.monotonic() - started < 1.5
+            release.join()
+        database.close()
+
+    @pytest.mark.parametrize("lifted", [True, False])
+    def test_what_follows_it_has_the_usual_time(self, file: Path, lifted: bool) -> None:
+        database = Database(f"sqlite:///{file}")
+
+        with self._held(file, "BEGIN IMMEDIATE") as writer:
+            release = threading.Timer(0.6, writer.execute, ("ROLLBACK",))
+            release.start()
+            with database.time_limit(0.1) as lift:
+                if lifted:
+                    lift()
+                    with database.write():
+                        pass
+            with database.write():
+                pass
+            release.join()
+        database.close()

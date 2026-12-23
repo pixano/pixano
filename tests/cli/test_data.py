@@ -6,13 +6,16 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+import typer
 import yaml
 from typer.testing import CliRunner
 
@@ -20,6 +23,7 @@ from pixano.cli import app, data
 from pixano.cli.data import _echo_follow_ups
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp, JobStore
+from pixano.db import Database, default_database_url
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
     KEPT_ENTITIES,
@@ -136,6 +140,30 @@ class TestADatabaseThatStalls:
         assert result.exit_code == 1
         assert "Nothing was imported" in result.output
         assert store.get_job(job.id).status == job.status
+
+
+class TestASQLiteFileThatIsLocked:
+    def test_the_time_is_that_of_every_lock(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        """One process holds the whole file, then lets others read it and still writes."""
+        monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+        monkeypatch.setattr(data, "DATABASE_TIME_S", 1.0)
+        data_dir = _init(tmp_path / "data")
+        file = Database(default_database_url(data_dir)).sqlite_path
+
+        with closing(sqlite3.connect(file, isolation_level=None, check_same_thread=False)) as other:
+            other.execute("BEGIN EXCLUSIVE")
+            # `executescript` ends the transaction in progress first.
+            let_read = threading.Timer(0.7, other.executescript, ("BEGIN IMMEDIATE;",))
+            let_read.start()
+            started = time.monotonic()
+            with pytest.raises(typer.Exit):
+                data._open_library(data_dir)
+            assert time.monotonic() - started < 1.4
+            let_read.join()
+
+        said = capsys.readouterr().err
+        assert "locked" in said and "Nothing was imported" in said
+        assert "PIXANO_DATABASE_URL" not in said
 
 
 class TestExportCommand:

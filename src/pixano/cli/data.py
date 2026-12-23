@@ -248,12 +248,14 @@ def _open_library(data_dir: Path) -> None:
         ProductionDatabaseError,
         check_schema,
         deployment_database_url,
+        is_sqlite,
         open_default_library,
     )
 
     library_dir = data_dir / "library"
+    database_url = deployment_database_url(data_dir)
     try:
-        database = Database(deployment_database_url(data_dir))
+        database = Database(database_url)
         try:
             with database.time_limit(DATABASE_TIME_S):
                 check_schema(database, data_dir, wait_s=DATABASE_TIME_S)
@@ -264,11 +266,12 @@ def _open_library(data_dir: Path) -> None:
         typer.echo(f"Error: {error} ({library_dir}).", err=True)
         raise typer.Exit(code=1) from None
     except DatabaseUnreachableError as error:
-        typer.echo(
-            f"Error: {error}. Nothing was imported. Start the database, or correct PIXANO_DATABASE_URL, "
-            "and try again.",
-            err=True,
+        advice = (
+            "Try again, once no other process writes to it"
+            if is_sqlite(database_url)
+            else "Start the database, or correct PIXANO_DATABASE_URL, and try again"
         )
+        typer.echo(f"Error: {error}. Nothing was imported. {advice}.", err=True)
         raise typer.Exit(code=1) from None
     except (ProductionDatabaseError, OSError) as error:
         typer.echo(f"Error: {error}", err=True)

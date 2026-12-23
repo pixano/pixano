@@ -115,6 +115,20 @@ def silent_hosts_url() -> Iterator[str]:
 
 
 @pytest.fixture
+def behind_silent_hosts_url(postgresql_url: str) -> Iterator[Callable[[int], str]]:
+    """A PostgreSQL that is the last host of its URL: `behind_silent_hosts_url(2)` puts two silent ones before."""
+    target = conninfo_to_dict(postgresql_url)
+    with _server(lambda client: threading.Event().wait(60)) as port:
+
+        def behind(silent: int) -> str:
+            hosts = ["127.0.0.1"] * silent + [str(target["host"])]
+            ports = [str(port)] * silent + [str(target.get("port") or 5432)]
+            return make_conninfo(postgresql_url, host=",".join(hosts), port=",".join(ports))
+
+        yield behind
+
+
+@pytest.fixture
 def stalled_at_first_url(postgresql_url: str) -> Iterator[Callable[[int], str]]:
     """A PostgreSQL that is back: the connections made before stay stalled, and the later ones answer.
 

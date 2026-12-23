@@ -18,7 +18,14 @@ import pytest
 from sqlalchemy import Connection, text
 
 from pixano.datasets.utils.errors import LibraryMissingError
-from pixano.db import Database, open_default_library, set_up_database, set_up_default_library
+from pixano.db import (
+    Database,
+    DatabaseNotReadyError,
+    check_schema,
+    open_default_library,
+    set_up_database,
+    set_up_default_library,
+)
 
 
 @pytest.fixture
@@ -45,6 +52,26 @@ def test_a_new_deployment_gets_its_library_and_the_record(database: Database, tm
 
     assert library.is_dir()
     assert _records(database) == 1
+
+
+@pytest.mark.parametrize("was_set_up", [True, False], ids=["recorded", "new"])
+def test_a_schema_that_changed_since_its_check_is_refused(
+    database: Database, tmp_path: Path, was_set_up: bool
+) -> None:
+    """A SQLite file restored in place, for one: the record that it has says nothing of its version."""
+    library = tmp_path / "data" / "library"
+    if was_set_up:
+        set_up_default_library(database, library)
+    check_schema(database)
+    with database.write() as connection:
+        connection.execute(text("DELETE FROM alembic_version"))
+
+    for set_up in (set_up_default_library, open_default_library):
+        with pytest.raises(DatabaseNotReadyError, match="it has no version"):
+            set_up(database, library)
+
+    assert library.is_dir() == was_set_up
+    assert _records(database) == int(was_set_up)
 
 
 def test_a_library_that_was_lost_is_not_made_again(database: Database, tmp_path: Path) -> None:

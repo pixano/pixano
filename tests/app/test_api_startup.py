@@ -444,9 +444,12 @@ class TestADatabaseThatIsReplaced:
 
         self._is_refused(client, stopped)
 
+    @pytest.mark.parametrize("was_set_up", [True, False], ids=["recorded", "new"])
     def test_in_place_between_the_schema_and_the_library(
-        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch, was_set_up: bool
     ) -> None:
+        if was_set_up:
+            _client_of(settings, create_app)
         stopped: list[bool] = []
         check_schema = startup.check_schema
         file = Database(settings.database_url).sqlite_path
@@ -459,7 +462,7 @@ class TestADatabaseThatIsReplaced:
         with pytest.raises(DatabaseNotReadyError, match="it has no version"):
             _client_of(settings, create_app, stop=lambda: stopped.append(True))
 
-        assert not settings.library_dir.exists()
+        assert settings.library_dir.exists() == was_set_up
 
     def test_by_a_sound_one_before_the_app_is_started(self, settings: Settings) -> None:
         """A backup that was restored: it is checked like any other, then served."""

@@ -9,8 +9,8 @@
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import CancelledError, Future
 from contextlib import closing, contextmanager, suppress
 from functools import cached_property
 from pathlib import Path
@@ -24,14 +24,16 @@ from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.exc import DBAPIError, DisconnectionError, IntegrityError, OperationalError
 from sqlalchemy.pool import QueuePool
 
+from .hosts import ENDED, Connecting
+
 
 DATABASE_URL_VARIABLE = "PIXANO_DATABASE_URL"
 
 _SQLITE_PREFIX = "sqlite:///"
 
 CONNECT_TIMEOUT_S = 5
-"""How long a connection to PostgreSQL may take for each address, whatever the URL sets: a host that
-drops packets would otherwise hold a server that starts, or a command, for minutes."""
+"""The time in which every host of PostgreSQL is tried, and how long each may take, whatever the URL sets:
+one that drops packets would otherwise hold a server that starts, or a command, for minutes."""
 
 SQLITE_LOCK_TIMEOUT_S = 30
 """How long a transaction waits for the one that writes the SQLite file: a file has one writer."""
@@ -40,8 +42,6 @@ POOL_SIZE = 5
 """The connections a process holds at most (ARCH-10)."""
 
 _REPLACED = "another file took the place of the production database"
-
-_ENDED = "its time is up"
 
 _WRITES = "pixano_writes"
 _WAIT_S = "pixano_wait_s"
@@ -88,20 +88,12 @@ def default_database_url(data_dir: Path | S3Path) -> str:
     return _SQLITE_PREFIX + quote((Path(data_dir).absolute() / ".pixano" / "pixano.sqlite").as_posix(), safe="/:")
 
 
-_CONNECTING = threading.BoundedSemaphore(32)
-"""The connections to PostgreSQL that a process makes at once, those that nobody waits for any more
-included."""
-
-
 class _Connections:
     """Connections to PostgreSQL that another thread can end, since one can stall for good.
 
-    One that is being made is left behind: psycopg gives each host of the URL, and each address of a
-    host, a time of its own, and the search for a name has none. So it is made in a thread, which closes
-    what comes too late.
-
-    One that is made cannot be closed while a thread waits on it, but its socket can be shut down. That
-    is done through a second descriptor: the connection's own may be closed, and be another file by then.
+    One that is being made is left behind (`Connecting`). One that is made cannot be closed while a thread
+    waits on it, but its socket can be shut down. That is done through a second descriptor: the
+    connection's own may be closed, and be another file by then.
 
     Attributes:
         ended: Whether they were ended. A new one is refused then, until `clear`.
@@ -109,7 +101,7 @@ class _Connections:
 
     def __init__(self) -> None:
         self.ended = False
-        self._making: set[Future[psycopg.Connection]] = set()
+        self._making: set[Connecting] = set()
         self._sockets: dict[psycopg.Connection, socket.socket] = {}
         self._limit: object | None = None
         self._lock = threading.Lock()
@@ -119,51 +111,25 @@ class _Connections:
 
         Args:
             url: The database.
-            timeout_s: How long each address may take, and, where the system knows it (Linux), a host that
-                vanishes once connected. Whatever the URL sets: it could hold a caller for minutes.
+            timeout_s: The time in which every host is tried, as for `Connecting`.
 
         Raises:
             psycopg.Error: No connection can be made, or it was ended meanwhile.
         """
-
-        def make() -> None:
-            try:
-                connection = psycopg.connect(url, connect_timeout=timeout_s, tcp_user_timeout=timeout_s * 1000)
-            except BaseException as error:  # noqa: BLE001 - for who waits, if anyone still does
-                if made.set_running_or_notify_cancel():
-                    made.set_exception(error)
-            else:
-                if made.set_running_or_notify_cancel():
-                    made.set_result(connection)
-                else:
-                    connection.close()
-            finally:
-                slots.release()
-
-        slots = _CONNECTING
-        made: Future[psycopg.Connection] = Future()
+        connecting = Connecting(url, timeout_s)
         with self._lock:
             if self.ended:
-                raise psycopg.OperationalError(_ENDED)
-            if not slots.acquire(blocking=False):
-                raise psycopg.OperationalError("too many connections are still being made")
-            self._making.add(made)
-        threading.Thread(target=make, name="pixano-database-connect", daemon=True).start()
+                raise psycopg.OperationalError(ENDED)
+            self._making.add(connecting)
         try:
-            connection = made.result()
-        except CancelledError:
-            raise psycopg.OperationalError(_ENDED) from None
-        except KeyboardInterrupt:
-            if not made.cancel() and made.exception() is None:
-                made.result().close()
-            raise
+            connection = connecting.result()
         finally:
             with self._lock:
-                self._making.discard(made)
+                self._making.discard(connecting)
         with self._lock:
             if self.ended:
                 connection.close()
-                raise psycopg.OperationalError(_ENDED)
+                raise psycopg.OperationalError(ENDED)
             self._sockets[connection] = socket.fromfd(connection.fileno(), socket.AF_INET, socket.SOCK_STREAM)
         return connection
 
@@ -179,8 +145,8 @@ class _Connections:
             if limit is not None and limit is not self._limit:
                 return
             self.ended = True
-            for made in self._making:
-                made.cancel()
+            for connecting in self._making:
+                connecting.give_up()
             for twin in self._sockets.values():
                 with suppress(OSError):
                     twin.shutdown(socket.SHUT_RDWR)
@@ -241,6 +207,7 @@ class Database:
         self.url = url
         self._create = create
         self._connections = _Connections()
+        self._deadline: float | None = None
         self._file: tuple[int, int] | None = None
         self._was_replaced = False
         if self.is_sqlite and not url.startswith(_SQLITE_PREFIX):
@@ -371,7 +338,7 @@ class Database:
 
     @contextmanager
     def _transaction(self, *, writes: bool, wait_s: float | None = None) -> Iterator[Connection]:
-        options = {_WRITES: writes, _WAIT_S: wait_s}
+        options = {_WRITES: writes, _WAIT_S: self._within_limit(wait_s)}
         try:
             with self.engine.connect().execution_options(**options) as connection, connection.begin():
                 if wait_s is not None and not self.is_sqlite:
@@ -381,12 +348,22 @@ class Database:
                 self._require_same_file(connection)
                 yield connection
                 self._require_same_file(connection)
+                if self._deadline is not None:
+                    # The commit waits too, for those who read.
+                    _wait_on_sqlite(connection, max(0.0, self._deadline - time.monotonic()))
         except OperationalError as error:
             raise DatabaseUnreachableError(f"the production database does not answer: {error.orig}") from error
         except IntegrityError:
             raise  # the caller's to answer: a row that another wrote first
         except DBAPIError as error:
             raise DatabaseNotReadyError(f"the production database cannot be used: {error.orig}") from error
+
+    def _within_limit(self, wait_s: float | None) -> float | None:
+        """How long to wait for a lock, in what is left of the time limit on SQLite."""
+        if self._deadline is None:
+            return wait_s
+        left_s = max(0.0, self._deadline - time.monotonic())
+        return left_s if wait_s is None else min(wait_s, left_s)
 
     def interrupt(self) -> None:
         """End what the database is asked, from another thread: a connection can stall for good.
@@ -398,10 +375,11 @@ class Database:
 
     @contextmanager
     def time_limit(self, seconds: float) -> Iterator[Callable[[], None]]:
-        """Give what the block asks PostgreSQL a time, connections that stall included.
+        """Give all that the block asks one time: connections that stall, and on SQLite every lock.
 
         The block is given what lifts the limit: what follows takes the time it needs. The limit is
-        lifted, or the block fails, never both. On SQLite there is no limit: see `interrupt`.
+        lifted, or the block fails, never both. On SQLite the time only bounds the waits for a lock, the
+        one thing that takes long there: a transaction that finds the file free goes on.
 
         Args:
             seconds: The time, for all that the block asks.
@@ -410,7 +388,15 @@ class Database:
             DatabaseUnreachableError: The time is up. The next transaction opens a new connection.
         """
         if self.is_sqlite:
-            yield lambda: None
+
+            def forget() -> None:
+                self._deadline = None
+
+            self._deadline = time.monotonic() + seconds
+            try:
+                yield forget
+            finally:
+                forget()
             return
         too_late = f"the production database does not answer: nothing within {seconds:.3g} s"
 

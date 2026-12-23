@@ -316,6 +316,19 @@ class TestAConnectionThatStalls:
         assert time.monotonic() - started < 4
         database.close()
 
+    def test_a_host_that_answers_is_found_behind_silent_ones(
+        self, behind_silent_hosts_url: Callable[[int], str], migrations, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With the times of a release: each attempt begins again at the first host."""
+        monkeypatch.setattr(schema, "LEAST_ATTEMPT_S", 5.0)
+        monkeypatch.setattr(schema, "ATTEMPT_S", 10.0)
+        database = Database(behind_silent_hosts_url(2), create=True)
+        reasons: list[str] = []
+
+        assert set_up_database(database, migrations=migrations(CREATE_ITEMS), on_wait=reasons.append) == ["0001"]
+        assert reasons == []
+        database.close()
+
     @pytest.mark.parametrize("url", ["stalled_url", "silent_hosts_url"])
     def test_ctrl_c_is_not_lost(
         self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, url: str

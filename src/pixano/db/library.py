@@ -50,11 +50,13 @@ def set_up_default_library(
     """
     remedy = remedy_for(database, library_dir.parent)
     with database.read(wait_s=wait_s) as connection:
+        # In each transaction: a SQLite file may have been restored in place since its schema was checked,
+        # and the record that it has says nothing of its version.
+        require_version(connection, remedy)
         if connection.scalar(select(DefaultLibrary.id)) is not None:
             return
     try:
         with database.write(wait_s=wait_s) as connection:
-            # A SQLite file may have been restored in place since its schema was checked.
             require_version(connection, remedy)
             # The record first, which only one process can write: another one waits here, then makes
             # nothing, as the folder that the first one made may be lost by then. The folder before the
@@ -78,6 +80,7 @@ def open_default_library(database: Database, library_dir: Path, *, wait_s: float
     Raises:
         LibraryMissingError: The library was set up, and its folder is gone.
         DatabaseUnreachableError: The database does not answer.
+        DatabaseNotReadyError: The database is no longer at the current schema.
         OSError: The folder cannot be created.
     """
     set_up_default_library(database, library_dir, wait_s=wait_s)

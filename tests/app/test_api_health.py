@@ -334,6 +334,19 @@ class TestReadinessOfPostgreSQL:
         assert asked == [{"url": url, "connect_timeout": limit, "tcp_user_timeout": limit * 1000}] * 2
         opened.close()
 
+    def test_ready_with_a_host_that_answers_behind_silent_ones(
+        self, tmp_path: Path, behind_silent_hosts_url: Callable[[int], str]
+    ) -> None:
+        """A failover: the first hosts of the URL are gone, and each check begins with them."""
+        client = _client(tmp_path)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=behind_silent_hosts_url(2))
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+
+        assert [client.get("/health/ready").status_code for _ in range(3)] == [200] * 3
+
     def test_ready_again_while_the_connections_made_before_stay_stalled(
         self, tmp_path: Path, stalled_at_first_url: Callable[[int], str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
