@@ -8,6 +8,7 @@
 
 import hashlib
 import logging
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -66,40 +67,68 @@ class TestRegistry:
         library = tmp_path / "library"
         library.mkdir()
         registry = StatisticRegistry(library)
-        rows = registry._rows
+        table = registry._table
 
-        def then_lost() -> list[dict[str, object]]:
-            found = rows()
+        def then_lost() -> LanceTable | None:
+            found = table()
             library.rename(tmp_path / "lost")
             return found
 
-        monkeypatch.setattr(registry, "_rows", then_lost)
+        monkeypatch.setattr(registry, "_table", then_lost)
 
         with pytest.raises(LibraryMissingError):
             registry.add(define_statistic(_count(), label="Boxes"))
         assert not library.exists()
 
     @pytest.mark.parametrize("first", [True, False], ids=["the first one", "another one"])
-    def test_nor_one_lost_once_the_table_is_open(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool
+    @pytest.mark.parametrize("moved", [True, False], ids=["moved", "deleted"])
+    @pytest.mark.parametrize("replaced", [True, False], ids=["replaced", "missing"])
+    def test_one_that_goes_once_the_table_is_open_keeps_the_statistic_or_refuses_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool, moved: bool, replaced: bool
     ) -> None:
-        """LanceDB makes every folder that it misses when it writes, and the statistic would count as added."""
+        """LanceDB makes every folder that it misses when it writes, and the statistic would be lost (ARCH-63)."""
         library = tmp_path / "library"
         library.mkdir()
         registry = StatisticRegistry(library)
         if not first:
             registry.add(define_statistic(_count(), label="Boxes"))
+        statistic = define_statistic(_count().model_copy(update={"element": "mask"}), label="Masks")
         add = LanceTable.add
 
         def lost(table: LanceTable, *args: object, **options: object) -> object:
-            library.rename(tmp_path / "lost")
+            library.rename(tmp_path / "moved")
+            if not moved:
+                shutil.rmtree(tmp_path / "moved")
+            if replaced:
+                library.mkdir()
             return add(table, *args, **options)
 
-        monkeypatch.setattr(LanceTable, "add", lost)
+        with monkeypatch.context() as patched:
+            patched.setattr(LanceTable, "add", lost)
+            if moved:
+                assert registry.add(statistic) == (statistic, True)
+            else:
+                with pytest.raises(Exception if replaced else LibraryMissingError):
+                    registry.add(statistic)
 
-        with pytest.raises(LibraryMissingError):
-            registry.add(define_statistic(_count().model_copy(update={"element": "mask"}), label="Others"))
-        assert not library.exists()
+        assert library.exists() == replaced
+        assert not replaced or list(library.iterdir()) == []
+        if moved:
+            assert statistic.name in _store(tmp_path / "moved").to_arrow().column("name").to_pylist()
+
+    def test_a_library_restored_from_a_copy_is_the_one_that_is_read(self, tmp_path: Path) -> None:
+        library = tmp_path / "library"
+        library.mkdir()
+        registry = StatisticRegistry(library)
+        registry.add(define_statistic(_count(), label="Boxes"))
+        shutil.copytree(library, tmp_path / "copy")
+        shutil.rmtree(library)
+        assert registry.definitions() == []
+        (tmp_path / "copy").rename(library)
+
+        assert [found.label for found in registry.definitions()] == ["Boxes"]
+        assert registry.add(define_statistic(_count().model_copy(update={"element": "mask"}), label="Masks"))[1]
+        assert _store(library).count_rows() == 2
 
     def test_a_statistic_added_is_kept_for_the_library(self, tmp_path: Path) -> None:
         definition = define_statistic(_count(), label="Boxes")

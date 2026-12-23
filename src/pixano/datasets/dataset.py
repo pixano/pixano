@@ -45,7 +45,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library, linked
+from pixano.datasets.utils.lance import connect_in_library, is_connected_to
 from pixano.features.utils.image import create_mosaic, image_to_base64
 from pixano.schemas import (
     Conversation,
@@ -256,7 +256,7 @@ class Dataset:
         self.thumbnail = self._thumb_file
         self.previews_path = self.path / self._PREVIEWS_PATH
 
-        self._connection = self._connect()
+        self._db_connection = self._connect()
         if self.info.spec_version < self._CURRENT_SPEC_VERSION:
             try:
                 # Concurrent openers should observe the finished upgrade, not
@@ -282,7 +282,7 @@ class Dataset:
         A long-lived holder — the API's cache — asks before serving a request: a job that gives
         the entities a new field rewrites `info.json`, and reading with the schema read before
         would leave that field out; a job that adds a model's embeddings rewrites
-        `embeddings.json`. Three `stat` calls; a replaced dataset counts as changed, and so does one
+        `embeddings.json`. Five `stat` calls; a replaced dataset counts as changed, and so does one
         whose `embeddings.json` this instance could not read.
 
         A dataset on S3 is never reported changed: there is no `stat` to compare, so its
@@ -300,6 +300,7 @@ class Dataset:
             (path_stat.st_dev, path_stat.st_ino) != self._directory_identity
             or info_mtime != self._info_mtime_ns
             or _file_stamp(self._embeddings_file) != self._embeddings_stamp
+            or not is_connected_to(self._db_connection, self._db_path)
         )
 
     @contextmanager
@@ -318,7 +319,7 @@ class Dataset:
             if self._write_depth == 0:
                 path_stat = self.path.stat()
                 identity = (path_stat.st_dev, path_stat.st_ino)
-                if identity != self._directory_identity:
+                if identity != self._directory_identity or not is_connected_to(self._db_connection, self._db_path):
                     self.invalidate_caches(self.info.id)
                     raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
                 current_mtime = self._info_file.stat().st_mtime_ns
@@ -944,13 +945,6 @@ class Dataset:
         """
         return connect_in_library(self._db_path)
 
-    @property
-    def _db_connection(self) -> lancedb.db.DBConnection:
-        """The connection, whose link to the dataset is there (`linked`)."""
-        if not isinstance(self._db_path, S3Path):
-            linked(self._db_path)
-        return self._connection
-
     @dataset_write
     def create_table(
         self,
@@ -1068,12 +1062,10 @@ class Dataset:
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
 
-        # Asked for even when the handle is kept: that one reads through the same link.
-        connection = self._db_connection
         cached = self._table_handles.get(name)
         if cached is not None:
             return cached
-        table = connection.open_table(name)
+        table = self._db_connection.open_table(name)
 
         schema_table = self.info.tables[name]
         if is_view_embedding(schema_table):

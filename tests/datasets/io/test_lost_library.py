@@ -6,6 +6,7 @@
 
 """A library whose storage is lost while an import, or a rollback, writes into it: nothing makes it again (ARCH-63)."""
 
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -165,7 +166,7 @@ def test_a_rollback_says_so_and_makes_nothing(data_dir: Path, lose, step: tuple[
 def test_a_query_makes_nothing(data_dir: Path) -> None:
     """One that is given no connection opens its own."""
     table = Dataset(data_dir / "library" / "ds").open_table("records")
-    (data_dir / "library").rename(data_dir / "lost")
+    shutil.rmtree(data_dir / "library")
 
     with pytest.raises(Exception):  # noqa: B017 - whatever LanceDB fails with
         TableQueryBuilder(table).select(["id"]).order_by("#image").limit(1).to_pandas()
