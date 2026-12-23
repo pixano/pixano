@@ -4,7 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-"""What a dataset offers to compose a statistic from: what it holds, never a fixed list."""
+"""What a dataset offers to compose a statistic from: what its tables hold a row of, never a fixed list."""
 
 import shutil
 from datetime import datetime, timezone
@@ -19,9 +19,13 @@ from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets import statistic_choices as choices_module
 from pixano.datasets.statistic_choices import (
     choices_for,
+    computed_statistics,
     default_statistics,
     default_statistics_to_compute,
+    measurable_tables,
+    offered_tables,
     statistic_applies,
+    statistic_computable,
 )
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 from pixano.statistics.computed import ComputedStatistic
@@ -29,6 +33,7 @@ from pixano.statistics.definitions import (
     AttributeFilter,
     StatisticAggregation,
     StatisticChoices,
+    StatisticDefinition,
     StatisticLevel,
     StatisticMeasure,
     define_statistic,
@@ -83,7 +88,7 @@ def _dataset(
 
 class TestChoicesFor:
     def test_what_a_dataset_of_boxes_offers(self, tmp_path: Path) -> None:
-        choices = choices_for(_dataset(tmp_path, bbox=BBox))
+        choices = choices_for(_with_boxes(_dataset(tmp_path, bbox=BBox)))
 
         assert [
             (element.element, element.levels, element.measures, element.reviewable) for element in choices.elements
@@ -103,12 +108,12 @@ class TestChoicesFor:
         ]
 
     def test_a_dataset_of_masks_offers_no_box(self, tmp_path: Path) -> None:
-        elements = [element.element for element in choices_for(_dataset(tmp_path, mask=CompressedRLE)).elements]
+        choices = choices_for(_with_masks(_dataset(tmp_path, bbox=BBox, mask=CompressedRLE)))
 
-        assert elements == ["entity", "mask"]
+        assert [element.element for element in choices.elements] == ["entity", "mask"]
 
     def test_a_dataset_without_objects_offers_records_alone_and_no_attribute(self, tmp_path: Path) -> None:
-        choices = choices_for(_dataset(tmp_path, entity=None, bbox=BBox))
+        choices = choices_for(_with_boxes(_dataset(tmp_path, categories=(), bbox=BBox)))
 
         assert [(element.element, element.levels) for element in choices.elements] == [
             ("bbox", [StatisticLevel.RECORD])
@@ -170,38 +175,72 @@ class TestStatisticApplies:
         fields = {"level": StatisticLevel.RECORD, "element": "bbox", "measure": StatisticMeasure.COUNT} | changes
         return StatisticChoices(**fields)
 
-    def test_to_a_dataset_that_holds_what_it_measures(self, tmp_path: Path) -> None:
-        assert statistic_applies(self._choices(), _dataset(tmp_path, bbox=BBox))
+    @staticmethod
+    def _applies(choices: StatisticChoices, dataset: Dataset) -> bool:
+        return statistic_applies(choices, offered_tables(dataset))
+
+    def test_to_a_dataset_once_it_holds_what_it_measures(self, tmp_path: Path) -> None:
+        """Every dataset has a table for every kind: an empty one counts as absent."""
+        dataset = _dataset(tmp_path, bbox=BBox)
+        assert not self._applies(self._choices(), dataset)
+
+        assert self._applies(self._choices(), _with_boxes(dataset))
 
     def test_not_to_a_dataset_without_it(self, tmp_path: Path) -> None:
         choices = self._choices(element="mask", measure=StatisticMeasure.AREA, aggregation=StatisticAggregation.MEAN)
-        assert not statistic_applies(choices, _dataset(tmp_path, bbox=BBox))
+        assert not self._applies(choices, _with_boxes(_dataset(tmp_path, bbox=BBox)))
 
     def test_not_per_object_to_a_dataset_without_objects(self, tmp_path: Path) -> None:
-        dataset = _dataset(tmp_path, entity=None, bbox=BBox)
-        assert not statistic_applies(self._choices(level=StatisticLevel.ENTITY), dataset)
+        dataset = _with_boxes(_dataset(tmp_path, categories=(), bbox=BBox))
+        assert not self._applies(self._choices(level=StatisticLevel.ENTITY), dataset)
 
     def test_not_on_an_attribute_the_objects_lack(self, tmp_path: Path) -> None:
         choices = self._choices(attribute=AttributeFilter(field="size", value="large"))
-        assert not statistic_applies(choices, _dataset(tmp_path, bbox=BBox))
+        assert not self._applies(choices, _with_boxes(_dataset(tmp_path, bbox=BBox)))
 
     def test_on_a_yes_or_no_attribute_only_at_yes_or_no(self, tmp_path: Path) -> None:
-        dataset = _dataset(tmp_path, bbox=BBox)
+        dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
         yes = AttributeFilter(field="is_difficult", value="true")
-        assert statistic_applies(self._choices(attribute=yes), dataset)
-        assert not statistic_applies(
-            self._choices(attribute=AttributeFilter(field="is_difficult", value="dog")), dataset
-        )
+        assert self._applies(self._choices(attribute=yes), dataset)
+        assert not self._applies(self._choices(attribute=AttributeFilter(field="is_difficult", value="dog")), dataset)
 
     def test_from_what_reads_a_dataset_as_the_worker_does(self) -> None:
         """The worker sees a dataset's tables through its reader, not a `Dataset`."""
+        tables = {"records": Record, "bboxes": BBox, "entities": VocEntity, "masks": CompressedRLE}
+        rows = {"bboxes": 1, "entities": 1, "masks": 0}
         source = SimpleNamespace(
-            info=SimpleNamespace(tables={"records": Record, "bboxes": BBox, "entities": VocEntity})
+            info=SimpleNamespace(tables=tables),
+            open_latest_table=lambda name: SimpleNamespace(count_rows=lambda: rows[name]),
         )
         dogs = self._choices(attribute=AttributeFilter(field="category", value="dog"))
 
-        assert statistic_applies(dogs, source)
-        assert not statistic_applies(self._choices(element="mask"), source)
+        held = measurable_tables(source, ["bbox", "entity", "mask"])
+
+        assert statistic_applies(dogs, held)
+        assert not statistic_applies(self._choices(element="mask"), held)
+
+
+class TestStatisticComputable:
+    def test_one_the_dataset_computed_whatever_its_tables_hold_told_by_its_name_and_choices(self) -> None:
+        """The name is the column computed and the choices what it measured, at its measure's version (JOB-134)."""
+        boxes = define_statistic(
+            StatisticChoices(level=StatisticLevel.RECORD, element="bbox", measure=StatisticMeasure.COUNT)
+        )
+        per_object = define_statistic(
+            StatisticChoices(level=StatisticLevel.ENTITY, element="bbox", measure=StatisticMeasure.COUNT)
+        )
+
+        def computed(*statistics: StatisticDefinition) -> frozenset:
+            recorded = [ComputedStatistic(definition=s, job_id="j", computed_at=COMPUTED_AT) for s in statistics]
+            return computed_statistics(SimpleNamespace(info=SimpleNamespace(statistics=recorded)))
+
+        assert statistic_computable(boxes, {}, computed(boxes))
+        # The same choices in another column, and the column of the same name per object.
+        assert not statistic_computable(boxes.model_copy(update={"name": "boxes"}), {}, computed(boxes))
+        assert per_object.name == boxes.name
+        assert not statistic_computable(per_object, {}, computed(boxes))
+        # Computed at an earlier version of its measure: no statistic computed any more (JOB-130).
+        assert not statistic_computable(boxes, {}, computed(boxes.model_copy(update={"version": 0})))
 
 
 class TestDefaultStatistics:
@@ -240,6 +279,17 @@ class TestDefaultStatistics:
             "bbox_count",
             "bbox_to_image_ratio_mean",
         ]
+
+    def test_one_the_dataset_computed_is_no_default_once_what_it_counts_is_gone(self, tmp_path: Path) -> None:
+        """The import computes what there is to count (JOB-140): only a job asked for computes it again (JOB-134)."""
+        dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))
+        boxes = default_statistics(dataset)[1]
+        dataset.ensure_statistic_columns(StatisticLevel.RECORD, {boxes.name: "int"})
+        dataset.record_computed_statistics([ComputedStatistic(definition=boxes, job_id="j", computed_at=COMPUTED_AT)])
+
+        dataset.delete_data("bboxes", ["b0"])
+
+        assert [statistic.name for statistic in default_statistics(dataset)] == ["entity_count"]
 
     def test_the_label_the_dataset_gave_one_stays(self, tmp_path: Path) -> None:
         dataset = _with_boxes(_dataset(tmp_path, bbox=BBox))

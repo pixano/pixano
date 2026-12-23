@@ -141,7 +141,10 @@ class TestDescribedToAClient:
 
         tables = client.get(BASE).json()["tables"]
 
-        assert tables.keys() == {"records", "images"}
+        embeddings = {space["table"] for space in dataset.record_embedding_spaces()}
+        assert len(embeddings) == 2
+        assert {"records", "images"} <= tables.keys()
+        assert tables.keys().isdisjoint(embeddings)
 
 
 class TestRecordSearch:

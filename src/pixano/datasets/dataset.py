@@ -744,16 +744,20 @@ class Dataset:
         """Create a new dataset on disk.
 
         This initialises the directory structure, writes ``info.json`` and
-        ``features_values.json``, creates the LanceDB database with empty
-        tables for every entry in ``info.tables`` and returns the opened
-        :class:`Dataset`.
+        ``features_values.json``, creates the LanceDB database and returns the
+        opened :class:`Dataset`.
+
+        The database gets an empty table for every entry in ``info.tables``,
+        and for every other family a person or a job may write into (DATA-54):
+        the entities and their dynamic states, each annotation kind, the
+        statistics. Those take their family's base schema.
 
         Args:
             path: Directory where the dataset will be stored.  The directory
                 is created (with parents) and **must not already exist**.
-            info: Dataset information including the ``tables`` mapping.
-                If ``info.id`` is empty, a random ID is generated
-                automatically.
+            info: Dataset information including the ``tables`` mapping, left
+                as it is but for its ``id``: when empty, a random ID is
+                generated.
 
         Returns:
             The newly created dataset.
@@ -779,13 +783,10 @@ class Dataset:
         # Auto-generate ID if not provided
         if not info.id:
             info.id = shortuuid.uuid()
+        info = info.with_tables_of_every_dataset()
 
         # Create directory structure
         path.mkdir(parents=True)
-
-        # Write info.json
-        info_file = path / cls._INFO_FILE
-        info.to_json(info_file)
 
         # Write empty features_values.json
         features_values_file = path / cls._FEATURES_VALUES_FILE
@@ -807,6 +808,9 @@ class Dataset:
                 db.create_table(table_name, schema=arrow_schema)
             else:
                 db.create_table(table_name, schema=schema)
+
+        # Write info.json last: it makes the folder a dataset, which holds every table it declares
+        info.to_json(path / cls._INFO_FILE)
 
         return cls(path)
 

@@ -388,6 +388,17 @@ def _annotated(library: Path) -> Dataset:
     return dataset
 
 
+def _computed_its_defaults(dataset: Dataset) -> Dataset:
+    """The dataset, each of its default statistics recorded as computed, as their job leaves it."""
+    statistics = default_statistics(dataset)
+    for statistic in statistics:
+        dataset.ensure_statistic_columns(statistic.level, {statistic.name: statistic.value_type})
+    dataset.record_computed_statistics(
+        [ComputedStatistic(definition=s, job_id="job-0", computed_at=s.created_at) for s in statistics]
+    )
+    return dataset
+
+
 def _queued_statistics(url: str) -> dict[str, str]:
     """The statistics the queued statistics job computes, by name, with their labels."""
     [(_kind, _dataset, params)] = [job for job in queued_jobs(url) if job[0] == STATISTICS_KIND]
@@ -453,6 +464,29 @@ class TestStartingTheStatistics:
         self, statistics_declared: str, tmp_path: Path
     ) -> None:
         _dataset(tmp_path, {"image": Image})
+
+        [(outcome,)] = submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+
+        assert (outcome.skipped, outcome.error, outcome.pending) == (NOTHING_TO_COUNT, "", False)
+        assert queued_jobs(statistics_declared) == []
+
+    def test_one_the_dataset_computed_is_left_out_once_what_it_counts_is_gone(
+        self, statistics_declared: str, tmp_path: Path
+    ) -> None:
+        """The job of what there is to count (JOB-140): only a job asked for computes the others again (JOB-134)."""
+        dataset = _computed_its_defaults(_annotated(tmp_path))
+        dataset.delete_data("bboxes", ["b1"])
+
+        submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+
+        assert list(_queued_statistics(statistics_declared)) == ["entity_count"]
+
+    def test_a_dataset_that_computed_them_needs_no_job_once_nothing_is_left_to_count(
+        self, statistics_declared: str, tmp_path: Path
+    ) -> None:
+        dataset = _computed_its_defaults(_annotated(tmp_path))
+        dataset.delete_data("bboxes", ["b1"])
+        dataset.delete_data("entities", ["e1"])
 
         [(outcome,)] = submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
 
