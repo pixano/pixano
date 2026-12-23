@@ -4,6 +4,9 @@
 # License: CECILL-C
 # =====================================
 
+import signal
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -51,6 +54,32 @@ class TestInit:
         assert result.exit_code == 0, result.output
         assert "PostgreSQL" in result.output and postgresql_url not in result.output
         assert not (tmp_path / "data").exists()
+
+    @pytest.mark.parametrize("cut_off", [signal.SIGINT, signal.SIGTERM])
+    def test_a_run_that_is_cut_off_says_to_run_it_again(self, tmp_path: Path, cut_off: signal.Signals) -> None:
+        """Ctrl-C, and what `docker stop` sends. The first migration is held while the signal comes."""
+        script = """
+import sys, time
+from pixano.cli import app
+from pixano.db import schema
+apply = schema._apply
+def slow(*args):
+    apply(*args)
+    print("migrating", flush=True)
+    time.sleep(60)
+schema._apply = slow
+app(["init", sys.argv[1]])
+"""
+        command = [sys.executable, "-c", script, str(tmp_path / "data")]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            assert process.stdout.readline() == "migrating\n"
+            process.send_signal(cut_off)
+            _, errors = process.communicate(timeout=30)
+
+        assert process.returncode == 1, errors
+        assert "Error: " in errors and "run `pixano init` again" in errors
+        assert "Traceback" not in errors
+        assert "Initialized" in runner.invoke(app, ["init", str(tmp_path / "data")]).output
 
     @pytest.mark.parametrize(
         ("data_dir", "url", "reason"),

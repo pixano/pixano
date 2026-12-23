@@ -82,6 +82,21 @@ def _lifespan(settings: Settings, startup: DatabaseStartup):
     return lifespan
 
 
+def _recover_imports(settings: Settings) -> None:
+    """Replay interrupted staging journals and mark orphaned import jobs as interrupted (spec §8/§9)."""
+    if (
+        isinstance(settings.library_dir, Path)
+        and not isinstance(settings.library_dir, S3Path)
+        and settings.library_dir.name == "library"
+    ):
+        try:
+            from pixano.datasets.io.jobs import boot_recover
+
+            boot_recover(settings.library_dir.parent)
+        except Exception:  # pragma: no cover - recovery must never block boot
+            logging.getLogger(__name__).warning("Data IO boot recovery failed", exc_info=True)
+
+
 def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_process) -> FastAPI:
     """Create and configure the Pixano app.
 
@@ -96,8 +111,8 @@ def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_
         DatabaseNotReadyError: `pixano init` has not set up the production database, or has not
             brought it to the version of this release.
     """
-    # Before anything is written: a server that is refused changes nothing.
-    startup = DatabaseStartup(settings, stop)
+    # Before the storage is touched: a server that is refused changes nothing there.
+    startup = DatabaseStartup(settings, stop, on_passed=lambda: _recover_imports(settings))
     startup.check()
 
     # Create app
@@ -117,19 +132,6 @@ def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_
     async def library_missing_handler(_request, error: LibraryMissingError):
         return JSONResponse(status_code=503, content={"detail": str(error)})
 
-    # Boot recovery: replay interrupted staging journals and mark orphaned
-    # import jobs as interrupted (spec §8/§9).
-    if (
-        isinstance(settings.library_dir, Path)
-        and not isinstance(settings.library_dir, S3Path)
-        and settings.library_dir.name == "library"
-    ):
-        try:
-            from pixano.datasets.io.jobs import boot_recover
-
-            boot_recover(settings.library_dir.parent)
-        except Exception:  # pragma: no cover - recovery must never block boot
-            logging.getLogger(__name__).warning("Data IO boot recovery failed", exc_info=True)
     app.add_middleware(SelectiveGZipMiddleware, minimum_size=500)
     if settings.cors_origins:
         app.add_middleware(

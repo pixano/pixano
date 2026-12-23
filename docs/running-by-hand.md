@@ -140,8 +140,9 @@ uv run pixano server run /srv/pixano/data --port 7492 --pixano-inference-url htt
 ```
 
 The application refuses to start on a database that `pixano init` did not set up, or that is behind
-this release, and says so. While the database does not answer, it stays alive and not ready, and
-goes on once it does.
+this release, and says so. While the database does not answer when it starts, it stays alive and not
+ready, and goes on once it does. Until then it touches nothing in the library: every route of the API
+answers 503, the ones that read included, since the application may still have to refuse the database.
 
 The first start creates the library, `/srv/pixano/data/library`, and records it in the database. If
 that folder is missing later, it was lost or is not mounted: the application is then not ready, and

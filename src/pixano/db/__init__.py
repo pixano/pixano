@@ -30,7 +30,7 @@ from .engine import (
     is_sqlite,
 )
 from .library import open_default_library, set_up_default_library
-from .schema import MigrationInterruptedError, check_schema, expected_version, set_up_database
+from .schema import MigrationInterruptedError, check_schema, expected_version, probe_schema, set_up_database
 
 
 __all__ = [
@@ -46,6 +46,7 @@ __all__ = [
     "expected_version",
     "is_sqlite",
     "open_default_library",
+    "probe_schema",
     "set_up_database",
     "set_up_default_library",
 ]

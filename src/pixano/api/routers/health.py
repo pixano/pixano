@@ -34,7 +34,7 @@ from pydantic import BaseModel
 from s3path import S3Path
 
 from pixano.api.settings import Settings, get_settings
-from pixano.db.engine import ping
+from pixano.db import DatabaseNotReadyError, probe_schema
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,7 @@ LIBRARY_DIRECTORY_MISSING = "the library directory is missing or cannot be reach
 LIBRARY_BUCKET_UNREACHABLE = f"the bucket of the library cannot be reached — {LOG_SAYS_WHY}"
 DATABASE_UNREACHABLE = f"the production database does not answer — {LOG_SAYS_WHY}"
 DATABASE_NOT_CHECKED = "the production database answers, and its version is still to be checked"
+DATABASE_NOT_THE_EXPECTED_ONE = f"the production database is not the one that the app started on — {LOG_SAYS_WHY}"
 INFERENCE_UNREACHABLE = f"the default inference provider could not list its models — {LOG_SAYS_WHY}"
 
 
@@ -136,7 +137,11 @@ class ReadinessResponse(BaseModel):
 
 
 async def _checked(
-    name: str, probe: Callable[[], Awaitable[object]], failed: str, *, optional: bool = False
+    name: str,
+    probe: Callable[[], Awaitable[object]],
+    failed: str | Callable[[Exception], str],
+    *,
+    optional: bool = False,
 ) -> DependencyCheck:
     """What a dependency answers to its probe, within the time a check is given.
 
@@ -152,7 +157,7 @@ async def _checked(
         return DependencyCheck(status="unavailable", detail=f"no answer within {timeout:g} s")
     except Exception as error:  # noqa: BLE001 - whatever a dependency fails with, it is missing
         logger.warning("%s: %s: %s: %s", consequence, name, type(error).__name__, error)
-        return DependencyCheck(status="unavailable", detail=failed)
+        return DependencyCheck(status="unavailable", detail=failed if isinstance(failed, str) else failed(error))
     return DependencyCheck(status="ok")
 
 
@@ -203,7 +208,9 @@ async def _storage(settings: Settings) -> DependencyCheck:
 
 
 async def _database(settings: Settings, *, checked: bool) -> DependencyCheck:
-    """Ask the production database for an answer: a connection on PostgreSQL, a read of the file on SQLite.
+    """Ask the production database for the version of its schema.
+
+    An empty file that took the place of the database would answer anything less.
 
     Whether the worker installed the queue is not asked: the app serves everything but the jobs
     without it, and the job routes say so themselves.
@@ -213,8 +220,14 @@ async def _database(settings: Settings, *, checked: bool) -> DependencyCheck:
         checked: Whether the app has checked the schema of the database, which it does as soon as the
             database answers. Before that, it does not know that it can serve from it.
     """
-    probe = _in_thread(_DATABASE_THREADS, ping, settings.database_url, CLIENT_TIMEOUT_S)
-    check = await _checked("the production database", probe, DATABASE_UNREACHABLE)
+    probe = _in_thread(_DATABASE_THREADS, probe_schema, settings.database_url, CLIENT_TIMEOUT_S)
+    check = await _checked(
+        "the production database",
+        probe,
+        lambda error: (
+            DATABASE_NOT_THE_EXPECTED_ONE if isinstance(error, DatabaseNotReadyError) else DATABASE_UNREACHABLE
+        ),
+    )
     if check.status == "ok" and not checked:
         return DependencyCheck(status="unavailable", detail=DATABASE_NOT_CHECKED)
     return check

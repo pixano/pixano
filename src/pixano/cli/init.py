@@ -4,6 +4,9 @@
 # License: CECILL-C
 # =====================================
 
+import signal
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -34,9 +37,10 @@ def init(
         url = _database_url(data_dir)
         database = Database(url, create=True)
         try:
-            applied = set_up_database(
-                database, on_wait=lambda reason: typer.echo(f"Waiting for the database: {reason}", err=True)
-            )
+            with _terminated_like_ctrl_c():
+                applied = set_up_database(
+                    database, on_wait=lambda reason: typer.echo(f"Waiting for the database: {reason}", err=True)
+                )
         finally:
             database.close()
     except (ProductionDatabaseError, OSError, ValueError) as error:
@@ -47,6 +51,16 @@ def init(
         typer.echo(f"Initialized the production database ({where}), now at version {applied[-1]}.")
     else:
         typer.echo(f"The production database ({where}) is up to date, at version {expected_version()}.")
+
+
+@contextmanager
+def _terminated_like_ctrl_c() -> Iterator[None]:
+    """Let `docker stop`, or a cluster, cut a migration off as Ctrl-C does, rather than without a word."""
+    before = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
 
 
 def _database_url(data_dir: str) -> str:

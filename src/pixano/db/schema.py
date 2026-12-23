@@ -10,18 +10,28 @@
 with a role that needs no right to create anything.
 """
 
+import sqlite3
 import time
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
+import psycopg
 from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import Connection
 
-from .engine import Database, DatabaseNotReadyError, DatabaseUnreachableError, ProductionDatabaseError, lock_migrations
+from .engine import (
+    Database,
+    DatabaseNotReadyError,
+    DatabaseUnreachableError,
+    ProductionDatabaseError,
+    fetch_value,
+    lock_migrations,
+    stop_bounding,
+)
 
 
 MIGRATIONS = Path(__file__).parent / "migrations"
@@ -103,6 +113,34 @@ def check_schema(database: Database, data_dir: object = "<data_dir>", migrations
         )
 
 
+def probe_schema(url: str, timeout_s: int, migrations: Path = MIGRATIONS) -> None:
+    """Ask a running server's database whether it is still the one that the server checked.
+
+    A file or a database that was replaced has no version, or an older one. One that a later release
+    migrated passes: an upgrade migrates before its servers start, and those that run go on until then.
+
+    Args:
+        url: The production database.
+        timeout_s: How long the connection may take.
+        migrations: The folder of the migrations.
+
+    Raises:
+        DatabaseNotReadyError: The database has no version, or an older one.
+        Exception: Whatever else the database fails with.
+    """
+    try:
+        recorded = fetch_value(url, "SELECT version_num FROM alembic_version", timeout_s)
+    except (sqlite3.OperationalError, psycopg.errors.UndefinedTable) as error:
+        if isinstance(error, sqlite3.OperationalError) and "no such table" not in str(error):
+            raise
+        recorded = None
+    versions = _versions(migrations)
+    if recorded is None or recorded in versions[:-1]:
+        raise DatabaseNotReadyError(
+            f"the production database is at version {recorded}, and this server was started on {versions[-1]}"
+        )
+
+
 def set_up_database(
     database: Database,
     *,
@@ -119,7 +157,8 @@ def set_up_database(
 
     Args:
         database: The production database, opened with `create`.
-        wait_s: How long to wait for a database that does not answer, before the first migration.
+        wait_s: How long to wait, before each migration, for a database that does not answer or that
+            another process migrates. A connection that is being made may take its own time beyond it.
         migrations: The folder of the migrations.
         on_wait: Told once why the database does not answer, when the wait begins.
 
@@ -136,29 +175,45 @@ def set_up_database(
     waiting = False
     while True:
         applying: str | None = None
+        started = time.monotonic()
         try:
-            with database.write() as connection:
+            # In short steps, so that a lock that another holds is told of like a database that is down.
+            with database.write(wait_s=min(RETRY_S, max(0.0, deadline - started))) as connection:
                 lock_migrations(connection)
                 _, missing = _missing_versions(connection, migrations)
                 if not missing:
                     return applied
+                stop_bounding(connection)
                 applying = missing[0]
                 _apply(connection, applying, migrations)
             applied.append(applying)
-        except Exception as error:
+            deadline = time.monotonic() + wait_s
+        except KeyboardInterrupt:
             if applying or applied:
-                raise MigrationInterruptedError(
-                    f"the migrations of the production database may not be finished, run `pixano init` again: "
-                    f"{f'migration {applying}' if applying else 'the next migration'} stopped: {error}"
-                ) from error
-            if not isinstance(error, DatabaseUnreachableError):
+                raise _interrupted(applying, "it was cut off") from None
+            raise
+        except Exception as error:
+            if applying:
+                raise _interrupted(applying, error) from error
+            now = time.monotonic()
+            if not isinstance(error, DatabaseUnreachableError) or now >= deadline:
+                if applied:
+                    raise _interrupted(None, error) from error
+                if isinstance(error, DatabaseUnreachableError):
+                    raise DatabaseUnreachableError(f"{error}. Nothing was changed") from error
                 raise
-            if time.monotonic() >= deadline:
-                raise DatabaseUnreachableError(f"{error}. Nothing was changed") from error
             if not waiting:
                 waiting = True
                 on_wait(str(error))
-            time.sleep(min(RETRY_S, wait_s))
+            time.sleep(max(0.0, min(started + RETRY_S, deadline) - now))
+
+
+def _interrupted(applying: str | None, reason: object) -> MigrationInterruptedError:
+    what = f"migration {applying}" if applying else "the next migration"
+    return MigrationInterruptedError(
+        "the migrations of the production database may not be finished, run `pixano init` again: "
+        f"{what} stopped: {reason}"
+    )
 
 
 def _apply(connection: Connection, version: str, migrations: Path) -> None:

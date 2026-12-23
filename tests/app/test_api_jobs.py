@@ -84,10 +84,13 @@ class TestWithoutAJobQueue:
         assert DATABASE_URL_VARIABLE in detail
         assert "pixano-worker" in detail
 
-    def test_an_unreachable_database_says_so(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
-        monkeypatch.setenv(DATABASE_URL_VARIABLE, UNREACHABLE_DATABASE_URL)
+    def test_an_unreachable_database_says_so(self, tmp_path: Path, path: str) -> None:
+        """One that went down once the server had checked it: before that, no route of the API answers."""
+        client = _client(tmp_path)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=UNREACHABLE_DATABASE_URL)
+        client.app.dependency_overrides[get_settings] = lambda: settings
 
-        response = _client(tmp_path).get(path)
+        response = client.get(path)
 
         assert response.status_code == QUEUE_UNAVAILABLE_STATUS
         assert "unreachable" in response.json()["detail"]

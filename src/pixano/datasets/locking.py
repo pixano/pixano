@@ -6,7 +6,10 @@
 
 """Cooperative, process-safe exclusion for local dataset mutations."""
 
+import os
+import sys
 from contextlib import contextmanager
+from errno import EAGAIN, ENOSYS, EWOULDBLOCK
 from functools import wraps
 from pathlib import Path
 from uuid import uuid4
@@ -14,7 +17,65 @@ from uuid import uuid4
 from filelock import FileLock, Timeout
 from s3path import S3Path
 
-from .utils.errors import DatasetBusyError, require_library
+from .utils.errors import LIBRARY_MISSING, DatasetBusyError, LibraryMissingError, require_library
+
+
+if sys.platform == "win32":
+    # A folder that holds an open file cannot be moved there: `require_library`, before, is enough.
+    _LibraryLock = FileLock
+else:
+    import fcntl
+
+    class _LibraryLock(FileLock):
+        """The lock of a dataset, in the library's folder, which it never makes.
+
+        `FileLock` makes the folder of its file at each attempt: a writer that waits while the library
+        is lost would make it again, and lock a file that nobody else holds. The file and the way it is
+        locked are the same, so the two exclude each other.
+        """
+
+        def _acquire(self) -> None:
+            descriptor = self._open()
+            if descriptor is None:
+                return
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                os.close(descriptor)
+                if error.errno == ENOSYS:
+                    # No `flock` on this file system: `FileLock` has another way.
+                    require_library(Path(self.lock_file).parent)
+                    super()._acquire()
+                elif error.errno not in (EAGAIN, EWOULDBLOCK):
+                    raise
+                return
+            try:
+                is_the_file = os.path.samestat(os.fstat(descriptor), os.stat(self.lock_file))
+            except FileNotFoundError:
+                is_the_file = False
+            if is_the_file:
+                self._context.lock_file_fd = descriptor
+                return
+            # Its folder was moved, or the file replaced, since it was opened.
+            os.close(descriptor)
+            self._require_folder()
+
+        def _open(self) -> int | None:
+            """Open the file, or make it. None: it cannot be yet, and the next attempt may."""
+            flags = os.O_RDWR | os.O_NOFOLLOW
+            try:
+                return os.open(self.lock_file, flags)
+            except FileNotFoundError:
+                pass
+            try:
+                return os.open(self.lock_file, flags | os.O_CREAT, 0o666)
+            except FileNotFoundError:
+                self._require_folder()
+                return None
+
+        def _require_folder(self) -> None:
+            if not Path(self.lock_file).parent.is_dir():
+                raise LibraryMissingError(LIBRARY_MISSING)
 
 
 @contextmanager
@@ -41,9 +102,10 @@ def dataset_mutation_lock(path: Path, *, timeout: float = 0):
     if path.parent.name == "staging" and path.parent.parent.name == ".pixano":
         lock_path = path.parent.parent / "locks" / f"{path.name}.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(lock_path), timeout=0, thread_local=True, is_singleton=True)
     else:
         require_library(path.parent)
-    lock = FileLock(str(lock_path), timeout=0, thread_local=True, is_singleton=True)
+        lock = _LibraryLock(str(lock_path), timeout=0, thread_local=True, is_singleton=True)
     try:
         lock.acquire(timeout=timeout)
     except Timeout as error:

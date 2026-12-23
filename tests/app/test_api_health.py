@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 
 from pixano.api.routers import health
 from pixano.api.settings import Settings, get_settings
-from pixano.db import Database, set_up_database
+from pixano.db import Database, expected_version, set_up_database
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.types import InferenceTask, ModelInfo, ServerInfo
 from tests.fixtures.deployment import deploy
@@ -298,6 +298,12 @@ class TestReadinessOfPostgreSQL:
         asked: list[dict] = []
 
         class _Connection:
+            def execute(self, query: str) -> "_Connection":
+                return self
+
+            def fetchone(self) -> tuple[str]:
+                return (expected_version(),)
+
             def close(self) -> None:
                 pass
 
@@ -313,13 +319,15 @@ class TestReadinessOfPostgreSQL:
         client.app.dependency_overrides[get_settings] = lambda: settings
         monkeypatch.setattr(psycopg, "connect", connect)
 
+        limit = health.CLIENT_TIMEOUT_S
+
         assert client.get("/health/ready").json()["missing"] == ["database"]
         down = False
         response = client.get("/health/ready")
 
         assert response.status_code == 200
         assert response.json()["checks"]["database"] == OK
-        assert asked == [{"url": url, "connect_timeout": health.CLIENT_TIMEOUT_S}] * 2
+        assert asked == [{"url": url, "connect_timeout": limit, "tcp_user_timeout": limit * 1000}] * 2
 
     def test_ready_with_a_postgresql_that_answers(self, tmp_path: Path, live_database_url: str) -> None:
         """An answer is all that is asked of it: the tables of the queue are not read."""
@@ -350,6 +358,38 @@ class TestReadinessOfSQLite:
         assert not path.exists()
 
         kept.rename(path)
+        assert client.get("/health/ready").status_code == 200
+
+    def test_a_file_that_was_replaced_by_an_empty_one_is_not_the_database(self, tmp_path: Path) -> None:
+        """A server that starts on it is refused: one that runs is not ready until its own is back."""
+        settings = Settings(data_dir=tmp_path)
+        client = _client(tmp_path)
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        file = Database(settings.database_url, create=True)
+        set_up_database(file)
+        file.close()
+        path = file.sqlite_path
+        kept = path.rename(tmp_path / "elsewhere")
+        path.touch()
+
+        response = client.get("/health/ready")
+        assert (response.status_code, response.json()["missing"]) == (503, ["database"])
+        assert response.json()["checks"]["database"]["detail"] == health.DATABASE_NOT_THE_EXPECTED_ONE
+
+        kept.replace(path)
+        assert client.get("/health/ready").status_code == 200
+
+    def test_a_database_that_a_later_release_migrated_still_answers(self, tmp_path: Path) -> None:
+        """An upgrade migrates before its servers start (ARCH-62): the ones that run go on until then."""
+        settings = Settings(data_dir=tmp_path)
+        client = _client(tmp_path)
+        client.app.dependency_overrides[get_settings] = lambda: settings
+        file = Database(settings.database_url, create=True)
+        set_up_database(file)
+        with file.write() as connection:
+            connection.exec_driver_sql("UPDATE alembic_version SET version_num = '9999'")
+        file.close()
+
         assert client.get("/health/ready").status_code == 200
 
     def test_a_file_that_is_no_database_does_not_answer(self, tmp_path: Path) -> None:
@@ -471,7 +511,7 @@ def test_a_dependency_that_hangs_holds_its_own_threads_and_no_more(
     monkeypatch.setattr(health, "CHECK_TIMEOUT_S", SHORT_CHECK_TIMEOUT_S)
     monkeypatch.setattr(health, "_STORAGE_THREADS", threads)
     monkeypatch.setattr(health, "_library_directory_exists", hang)
-    monkeypatch.setattr(health, "ping", lambda url, timeout_s: None)
+    monkeypatch.setattr(health, "probe_schema", lambda url, timeout_s: None)
 
     try:
         for _ in range(4):

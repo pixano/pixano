@@ -37,6 +37,11 @@ POOL_SIZE = 5
 """The connections a process holds at most (ARCH-10)."""
 
 _WRITES = "pixano_writes"
+_WAIT_S = "pixano_wait_s"
+
+_STATEMENT_FLOOR_S = 1.0
+"""The least time a statement is given in a transaction whose wait is bounded: a sound database may
+take that long to answer."""
 
 
 class ProductionDatabaseError(RuntimeError):
@@ -175,22 +180,29 @@ class Database:
             yield connection
 
     @contextmanager
-    def write(self) -> Iterator[Connection]:
+    def write(self, *, wait_s: float | None = None) -> Iterator[Connection]:
         """A transaction that writes, committed when the block ends without error.
 
         On SQLite it takes the file's one write lock from its start. One that took it after a read
         would fail, without waiting, when another wrote in between.
 
+        Args:
+            wait_s: How long to wait for a lock that another holds. On PostgreSQL this bounds each
+                statement too, until `stop_bounding`. None: the usual time of the engine.
+
         Raises:
             DatabaseUnreachableError: The database does not answer.
         """
-        with self._transaction(writes=True) as connection:
+        with self._transaction(writes=True, wait_s=wait_s) as connection:
+            if wait_s is not None and not self.is_sqlite:
+                _bound_postgresql(connection, wait_s)
             yield connection
 
     @contextmanager
-    def _transaction(self, *, writes: bool) -> Iterator[Connection]:
+    def _transaction(self, *, writes: bool, wait_s: float | None = None) -> Iterator[Connection]:
+        options = {_WRITES: writes, _WAIT_S: wait_s}
         try:
-            with self.engine.connect().execution_options(**{_WRITES: writes}) as connection, connection.begin():
+            with self.engine.connect().execution_options(**options) as connection, connection.begin():
                 yield connection
         except OperationalError as error:
             raise DatabaseUnreachableError(f"the production database does not answer: {error.orig}") from error
@@ -206,29 +218,67 @@ class Database:
 
 
 def _begin_sqlite(connection: Connection) -> None:
-    connection.exec_driver_sql("BEGIN IMMEDIATE" if connection.get_execution_options().get(_WRITES) else "BEGIN")
+    options = connection.get_execution_options()
+    begin = "BEGIN IMMEDIATE" if options.get(_WRITES) else "BEGIN"
+    wait_s = options.get(_WAIT_S)
+    if wait_s is None:
+        connection.exec_driver_sql(begin)
+        return
+    connection.exec_driver_sql(f"PRAGMA busy_timeout = {_milliseconds(wait_s)}")
+    try:
+        connection.exec_driver_sql(begin)
+    finally:
+        # The commit waits for those who read, and it comes after the work.
+        connection.exec_driver_sql(f"PRAGMA busy_timeout = {_milliseconds(SQLITE_LOCK_TIMEOUT_S)}")
 
 
-def ping(url: str, timeout_s: int) -> None:
-    """Ask a database for an answer, over a connection of its own.
+def _bound_postgresql(connection: Connection, wait_s: float) -> None:
+    limits = {"lock_timeout": wait_s, "statement_timeout": max(wait_s, _STATEMENT_FLOOR_S)}
+    for name, limit_s in limits.items():
+        # `true`: for this transaction only.
+        query = text("SELECT set_config(:name, :limit, true)")
+        connection.execute(query, {"name": name, "limit": f"{_milliseconds(limit_s)}ms"})
+
+
+def stop_bounding(connection: Connection) -> None:
+    """End the limits that `Database.write(wait_s=…)` set: what follows takes the time it needs."""
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql("SET LOCAL lock_timeout TO DEFAULT")
+        connection.exec_driver_sql("SET LOCAL statement_timeout TO DEFAULT")
+
+
+def _milliseconds(seconds: float) -> int:
+    # Never 0, which PostgreSQL reads as no limit.
+    return max(1, round(seconds * 1000))
+
+
+def fetch_value(url: str, query: str, timeout_s: int) -> object:
+    """Ask a database for one value, over a connection of its own.
 
     Not one of a pool: a pooled connection to a host that vanished holds its caller long after the
     host is back. On SQLite the file is read, and never created.
 
     Args:
         url: The database.
-        timeout_s: How long the connection may take. psycopg takes no less than 2 s.
+        query: What to ask, in the SQL that both engines read.
+        timeout_s: How long the connection may take, and a host that vanished once connected.
+            psycopg takes no less than 2 s.
+
+    Returns:
+        The first column of the first row. None without a row.
 
     Raises:
         Exception: Whatever the database fails with.
     """
-    if not is_sqlite(url):
-        psycopg.connect(url, connect_timeout=timeout_s).close()
-        return
-    path = unquote(url[len(_SQLITE_PREFIX) :])
-    connection = sqlite3.connect(f"file:{quote(path, safe='/:')}?mode=rw", uri=True, timeout=timeout_s)
+    connection: psycopg.Connection | sqlite3.Connection
+    if is_sqlite(url):
+        path = unquote(url[len(_SQLITE_PREFIX) :])
+        connection = sqlite3.connect(f"file:{quote(path, safe='/:')}?mode=rw", uri=True, timeout=timeout_s)
+    else:
+        connection = psycopg.connect(url, connect_timeout=timeout_s, tcp_user_timeout=timeout_s * 1000)
     try:
-        connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        row = connection.execute(query).fetchone()
+        return None if row is None else row[0]
     finally:
         connection.close()
 

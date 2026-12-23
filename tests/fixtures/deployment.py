@@ -22,6 +22,7 @@ import psycopg
 from fastapi import FastAPI
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from s3path import S3Path
 
 from pixano.api.main import create_app
 from pixano.api.settings import Settings
@@ -70,6 +71,10 @@ def _empty_schema() -> str:
     return make_conninfo(url, options=f"-csearch_path={name}")
 
 
+def _is_temporary(folder: Path | S3Path) -> bool:
+    return not isinstance(folder, S3Path) and folder.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+
+
 def deploy(settings: Settings) -> FastAPI:
     """The app of a deployment, once `pixano init` was run on it.
 
@@ -78,8 +83,8 @@ def deploy(settings: Settings) -> FastAPI:
     if not settings.database_url or is_sqlite(settings.database_url):
         if ON_POSTGRESQL:
             settings.database_url = _empty_schema()
-        elif "data_dir" not in settings.model_fields_set:
-            # The data directory is then the folder the tests run in.
+        elif not _is_temporary(settings.data_dir):
+            # The folder the tests run in, where a test names none. Never a folder that somebody uses.
             settings.database_url = default_database_url(Path(tempfile.mkdtemp()))
     database = Database(settings.database_url, create=True)
     try:

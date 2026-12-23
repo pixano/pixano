@@ -5,6 +5,8 @@
 # =====================================
 
 import multiprocessing
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,7 +16,7 @@ import pytest
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import ImportEngine, ImportSpec, import_dataset
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, LibraryMissingError
 from pixano.schemas import Record
 from tests.datasets.io._toy_importer import ToyImporter
 
@@ -53,6 +55,48 @@ def test_mutations_fail_fast_across_processes_and_release_after_exit(tmp_path):
     dataset.add_records({"records": Record(id="allowed")})
     assert dataset.get_records(ids="allowed") is not None
     assert dataset.get_records(ids="blocked") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
+def test_a_writer_that_waits_does_not_make_a_lost_library_again(tmp_path):
+    """The library goes while one writer holds the lock and another waits for it (ARCH-63)."""
+    library = tmp_path / "library"
+    (library / "ds").mkdir(parents=True)
+
+    def wait():
+        with dataset_mutation_lock(library / "ds", timeout=10):
+            pytest.fail("two writers hold the lock of one dataset")
+
+    with _other_process_lock(library / "ds"), ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(wait)
+        time.sleep(0.3)  # a few attempts
+        assert not waiting.done()
+        library.rename(tmp_path / "lost")
+
+        with pytest.raises(LibraryMissingError, match="lost or not mounted"):
+            waiting.result(timeout=5)
+        assert not library.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
+def test_a_library_moved_away_as_its_lock_is_taken_is_not_locked(tmp_path, monkeypatch):
+    """The file is open, then the folder goes: the lock would be that of a file nobody finds."""
+    import fcntl
+
+    library = tmp_path / "library"
+    (library / "ds").mkdir(parents=True)
+    flock = fcntl.flock
+
+    def flock_once_moved(descriptor, operation):
+        if library.exists():
+            library.rename(tmp_path / "lost")
+        flock(descriptor, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock_once_moved)
+
+    with pytest.raises(LibraryMissingError), dataset_mutation_lock(library / "ds", timeout=5):
+        pytest.fail("the lock was taken")
+    assert not library.exists()
 
 
 def test_nested_writes_are_reentrant_and_refresh_stale_handles(tmp_path):

@@ -9,6 +9,9 @@
 A server that starts on a database that `pixano init` has not set up, or has not brought to the
 version of this release, stops and names the command. A database that does not answer is neither: the
 server stays alive, not ready, asks again until it answers, and makes the same check then (ARCH-7).
+
+Until that check has passed, the server may still have to stop: it answers no route of the API, not
+even one that reads, since opening a dataset of an older layout upgrades it.
 """
 
 import asyncio
@@ -33,6 +36,11 @@ RETRY_S = 1.0
 """How long a server waits before it asks again a database that did not answer."""
 
 
+DATABASE_NOT_CHECKED_YET = (
+    "the production database does not answer: the server waits for it, and nothing was read or written"
+)
+
+
 def stop_process() -> None:
     """Stop this server the way its supervisor would: Uvicorn ends its requests, then the process."""
     signal.raise_signal(signal.SIGTERM)
@@ -47,12 +55,19 @@ class DatabaseStartup:
         refusal: Why the server stops, when the database answered late and is refused.
     """
 
-    def __init__(self, settings: Settings, stop: Callable[[], None] = stop_process) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        stop: Callable[[], None] = stop_process,
+        on_passed: Callable[[], None] = lambda: None,
+    ) -> None:
         """Check nothing yet.
 
         Args:
             settings: The server's settings.
             stop: Stops a server that is already up, when the database is refused.
+            on_passed: The work on the storage that a server does once, when it starts. Run when the
+                check has passed, and before the API answers.
 
         Raises:
             DatabaseNotReadyError: The URL of the database cannot be read.
@@ -62,6 +77,7 @@ class DatabaseStartup:
         self.refusal: ProductionDatabaseError | None = None
         self._settings = settings
         self._stop = stop
+        self._on_passed = on_passed
         self._waiting = False
 
     def check(self) -> bool:
@@ -85,6 +101,7 @@ class DatabaseStartup:
             return False
         except OSError as error:
             raise DatabaseNotReadyError(f"the folder of the library cannot be made: {error}") from error
+        self._on_passed()
         self.passed = True
         if self._waiting:
             logger.info("the production database answers, and is up to date")

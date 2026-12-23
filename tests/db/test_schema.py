@@ -10,8 +10,10 @@ import shutil
 import sqlite3
 import textwrap
 import threading
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
@@ -28,6 +30,7 @@ from pixano.db import (
     DatabaseUnreachableError,
     MigrationInterruptedError,
     check_schema,
+    default_database_url,
     expected_version,
     schema,
     set_up_database,
@@ -217,8 +220,98 @@ class TestARunThatIsCutOff:
         assert _version(database) == "0002"
         assert {"items", "last"} <= _tables(database)
 
+    @pytest.mark.parametrize("when", ["during", "between"])
+    def test_ctrl_c_says_to_run_it_again(
+        self, database: Database, migrations, monkeypatch: pytest.MonkeyPatch, when: str
+    ) -> None:
+        folder = migrations(CREATE_ITEMS, CREATE_LAST)
+        apply = schema._apply
+
+        def interrupted(connection, version: str, migrations: Path) -> None:
+            if version == "0002" and when == "between":
+                raise KeyboardInterrupt
+            apply(connection, version, migrations)
+            if version == "0002":
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(schema, "_apply", interrupted)
+            with pytest.raises(MigrationInterruptedError, match="run `pixano init` again"):
+                set_up_database(database, migrations=folder)
+
+        assert _version(database) == "0001"
+        assert "last" not in _tables(database)
+        assert set_up_database(database, migrations=folder) == ["0002"]
+
+    def test_ctrl_c_before_the_first_migration_is_only_that(
+        self, database: Database, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def interrupted(connection) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(schema, "lock_migrations", interrupted)
+
+        with pytest.raises(KeyboardInterrupt):
+            set_up_database(database)
+
 
 class TestADatabaseThatDoesNotAnswer:
+    @contextmanager
+    def _held(self, url: str) -> Iterator[None]:
+        """Another process migrates, and takes its time."""
+        other = Database(url, create=True)
+        try:
+            with other.write() as connection:
+                schema.lock_migrations(connection)
+                yield
+        finally:
+            other.close()
+
+    def test_a_lock_that_another_holds_is_waited_for_no_longer(self, database: Database, database_url: str) -> None:
+        told: list[str] = []
+        with self._held(database_url):
+            started = time.monotonic()
+            with pytest.raises(DatabaseUnreachableError, match="Nothing was changed"):
+                set_up_database(database, wait_s=0.1, on_wait=told.append)
+            assert time.monotonic() - started < 1
+
+        assert len(told) <= 1
+        assert "default_library" not in _tables(database)
+        assert set_up_database(database, wait_s=0.1)[-1] == expected_version()
+
+    def test_a_table_that_another_holds_is_waited_for_no_longer(self, postgresql_url: str) -> None:
+        """The version is read before the first migration, and that read may wait too."""
+        database = Database(postgresql_url, create=True)
+        set_up_database(database)
+        with psycopg.connect(postgresql_url) as other:
+            other.execute("LOCK TABLE alembic_version IN ACCESS EXCLUSIVE MODE")
+            started = time.monotonic()
+            with pytest.raises(DatabaseUnreachableError):
+                set_up_database(database, wait_s=0.1)
+            assert time.monotonic() - started < 2
+        database.close()
+
+    def test_a_migration_itself_has_no_time_limit(self, postgresql_url: str, migrations) -> None:
+        database = Database(postgresql_url, create=True)
+        slow = "def upgrade():\n    op.execute('SELECT pg_sleep(1.5)')\n"
+
+        assert set_up_database(database, wait_s=0.1, migrations=migrations(slow)) == ["0001"]
+        database.close()
+
+    def test_a_commit_still_waits_for_a_reader(self, tmp_path: Path) -> None:
+        """On SQLite a reader holds the commit back, and by then the migration has begun."""
+        url = default_database_url(tmp_path)
+        made = Database(url, create=True)
+        with made.write() as connection:
+            connection.execute(text("CREATE TABLE t (id int)"))
+        reader = sqlite3.connect(made.sqlite_path, isolation_level=None, check_same_thread=False)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM t").fetchall()
+        threading.Timer(0.8, reader.close).start()
+
+        assert set_up_database(made, wait_s=0.1)[-1] == expected_version()
+        made.close()
+
     def test_it_fails_after_a_bounded_time(self) -> None:
         told: list[str] = []
 
@@ -234,11 +327,11 @@ class TestADatabaseThatDoesNotAnswer:
         write = database.write
         refused: list[bool] = []
 
-        def refuse_twice():
+        def refuse_twice(**options: object):
             if len(refused) < 2:
                 refused.append(True)
                 raise DatabaseUnreachableError("the database system is starting up")
-            return write()
+            return write(**options)
 
         monkeypatch.setattr(database, "write", refuse_twice)
 

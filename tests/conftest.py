@@ -12,9 +12,21 @@ import pytest
 
 
 # A developer running the stack has these exported. Read from the environment by every `Settings`,
-# they would have an import queue real jobs on the stack's queue: the tests that need a queue reach
-# it through PIXANO_TEST_DATABASE_URL, and set what they need.
+# they would have a test write into the developer's own library, migrate its database, or queue real
+# jobs: the tests that need a queue reach it through PIXANO_TEST_DATABASE_URL, and set what they need.
+# Every variable that `Settings` reads is here (`tests/test_isolation.py`).
 DEPLOYMENT_VARIABLES = (
+    "ACTIVATE_UI_V1_0",
+    "AWS_ACCESS_KEY",
+    "AWS_ENDPOINT",
+    "AWS_REGION",
+    "AWS_SECRET_KEY",
+    "CORS_ORIGINS",
+    "DATA_DIR",
+    "DEFAULT_INFERENCE_PROVIDER",
+    "INFERENCE_PROVIDERS",
+    "LIBRARY_DIR",
+    "MODELS_DIR",
     "PIXANO_DATABASE_URL",
     "PIXANO_EMBEDDINGS_AFTER_IMPORT",
     "PIXANO_EMBEDDINGS_MODEL",
@@ -23,15 +35,16 @@ DEPLOYMENT_VARIABLES = (
 
 # Removed as the test session loads, before any plugin imports the application — whose module builds
 # a `Settings` when imported — and before fixtures of any scope run.
-for _variable in DEPLOYMENT_VARIABLES:
-    os.environ.pop(_variable, None)
+# Whatever their case: pydantic reads `data_dir` as it reads DATA_DIR.
+for _variable in [name for name in os.environ if name.upper() in DEPLOYMENT_VARIABLES]:
+    del os.environ[_variable]
 
 
 @pytest.fixture(autouse=True)
 def _no_deployment_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts without them, whatever an earlier test set without undoing it."""
-    for name in DEPLOYMENT_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
+    for name in [name for name in os.environ if name.upper() in DEPLOYMENT_VARIABLES]:
+        monkeypatch.delenv(name)
 
 
 pytest_plugins = [
