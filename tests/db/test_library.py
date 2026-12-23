@@ -6,12 +6,16 @@
 
 """The default library: made once, and never in the place of one that was lost (ARCH-63)."""
 
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
 import pytest
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from pixano.datasets.utils.errors import LibraryMissingError
 from pixano.db import Database, open_default_library, set_up_database, set_up_default_library
@@ -80,20 +84,63 @@ def test_a_folder_that_cannot_be_made_is_not_recorded(database: Database, tmp_pa
     assert _records(database) == 0
 
 
-def test_another_process_may_record_it_first(database: Database, tmp_path: Path, monkeypatch) -> None:
+def test_one_that_goes_while_two_set_it_up_is_not_made_again(
+    database: Database, database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One has read that there is no record. Before it goes on, another sets the library up, which is then lost."""
     library = tmp_path / "library"
-    mkdir = Path.mkdir
+    other = Database(database_url)
+    read = database.read
 
-    def mkdir_while_another_records(self: Path, *args: object, **options: object) -> None:
-        mkdir(self, *args, **options)
-        with database.write() as connection:
-            connection.execute(text("INSERT INTO default_library (id) VALUES (1)"))
+    @contextmanager
+    def read_then_wait() -> Iterator[Connection]:
+        with read() as connection:
+            yield connection
+        monkeypatch.undo()
+        set_up_default_library(other, library)
+        library.rename(tmp_path / "lost")
 
-    monkeypatch.setattr(Path, "mkdir", mkdir_while_another_records)
+    monkeypatch.setattr(database, "read", read_then_wait)
 
     set_up_default_library(database, library)
 
+    assert (tmp_path / "lost").is_dir()
+    assert not library.exists()
     assert _records(database) == 1
+    other.close()
+
+
+def test_two_at_once_set_it_up_one_after_the_other(
+    database: Database, database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    other = Database(database_url)
+    making, go_on = threading.Event(), threading.Event()
+    mkdir = Path.mkdir
+
+    def mkdir_slowly(self: Path, *args: object, **options: object) -> None:
+        if self == library and not making.is_set():
+            making.set()
+            assert go_on.wait(10)
+        mkdir(self, *args, **options)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_slowly)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(set_up_default_library, database, library)
+        assert making.wait(10)
+        second = pool.submit(set_up_default_library, other, library)
+        try:
+            with pytest.raises(FuturesTimeoutError):
+                second.result(timeout=0.5)
+        finally:
+            go_on.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+
+    assert library.is_dir()
+    assert _records(database) == 1
+    other.close()
 
 
 def test_a_database_where_a_worker_installed_its_queue_was_in_use(postgresql_url: str, tmp_path: Path) -> None:

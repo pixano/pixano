@@ -921,7 +921,8 @@ class Dataset:
             mosaic = create_mosaic(pil_images, (350, 150))
 
             # Save to disk
-            self.previews_path.mkdir(parents=True, exist_ok=True)
+            # Without its parents: the dataset may be gone, with the library.
+            self.previews_path.mkdir(exist_ok=True)
             preview_file = self.previews_path / "dataset_preview.jpg"
             mosaic.convert("RGB").save(preview_file, "JPEG")
 

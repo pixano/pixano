@@ -171,41 +171,44 @@ def set_up_database(
         MigrationInterruptedError: The migrations began and may not be finished.
     """
     applied: list[str] = []
+    applying: str | None = None
     deadline = time.monotonic() + wait_s
     waiting = False
-    while True:
-        applying: str | None = None
-        started = time.monotonic()
-        try:
-            # In short steps, so that a lock that another holds is told of like a database that is down.
-            with database.write(wait_s=min(RETRY_S, max(0.0, deadline - started))) as connection:
-                lock_migrations(connection)
-                _, missing = _missing_versions(connection, migrations)
-                if not missing:
-                    return applied
-                stop_bounding(connection)
-                applying = missing[0]
-                _apply(connection, applying, migrations)
-            applied.append(applying)
-            deadline = time.monotonic() + wait_s
-        except KeyboardInterrupt:
-            if applying or applied:
-                raise _interrupted(applying, "it was cut off") from None
-            raise
-        except Exception as error:
-            if applying:
-                raise _interrupted(applying, error) from error
-            now = time.monotonic()
-            if not isinstance(error, DatabaseUnreachableError) or now >= deadline:
-                if applied:
-                    raise _interrupted(None, error) from error
-                if isinstance(error, DatabaseUnreachableError):
-                    raise DatabaseUnreachableError(f"{error}. Nothing was changed") from error
-                raise
-            if not waiting:
-                waiting = True
-                on_wait(str(error))
-            time.sleep(max(0.0, min(started + RETRY_S, deadline) - now))
+    # Around the waits too: once a migration is applied, whatever cuts the run off leaves the rest to do.
+    try:
+        while True:
+            applying = None
+            started = time.monotonic()
+            try:
+                # In short steps, so that a lock that another holds is told of like a database that is down.
+                with database.write(wait_s=min(RETRY_S, max(0.0, deadline - started))) as connection:
+                    lock_migrations(connection)
+                    _, missing = _missing_versions(connection, migrations)
+                    if not missing:
+                        return applied
+                    stop_bounding(connection)
+                    applying = missing[0]
+                    _apply(connection, applying, migrations)
+                applied.append(applying)
+                deadline = time.monotonic() + wait_s
+            except Exception as error:
+                if applying:
+                    raise _interrupted(applying, error) from error
+                now = time.monotonic()
+                if not isinstance(error, DatabaseUnreachableError) or now >= deadline:
+                    if applied:
+                        raise _interrupted(None, error) from error
+                    if isinstance(error, DatabaseUnreachableError):
+                        raise DatabaseUnreachableError(f"{error}. Nothing was changed") from error
+                    raise
+                if not waiting:
+                    waiting = True
+                    on_wait(str(error))
+                time.sleep(max(0.0, min(started + RETRY_S, deadline) - now))
+    except KeyboardInterrupt:
+        if applying or applied:
+            raise _interrupted(applying, "it was cut off") from None
+        raise
 
 
 def _interrupted(applying: str | None, reason: object) -> MigrationInterruptedError:

@@ -21,7 +21,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from pixano.__version__ import __version__
 from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
-from pixano.api.settings import Settings
+from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import DatabaseStartup, stop_process
 from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError
 
@@ -97,11 +97,39 @@ def _recover_imports(settings: Settings) -> None:
             logging.getLogger(__name__).warning("Data IO boot recovery failed", exc_info=True)
 
 
+class _ModelsFiles(StaticFiles):
+    """The files of the models folder, which may be missing: the answer is 404 until it is there."""
+
+    def __init__(self, models_dir: Path) -> None:
+        super().__init__(directory=models_dir, check_dir=False)
+
+    async def check_config(self) -> None:
+        """Ask nothing of the folder: `StaticFiles` would fail each request while it is missing."""
+
+
+def _make_models_dir(settings: Settings) -> None:
+    """Make the models folder. Where it is inside the library, a library that is missing stays so (ARCH-63)."""
+    models_dir = settings.models_dir
+    assert models_dir is not None
+    if not isinstance(settings.library_dir, S3Path):
+        library_dir = settings.library_dir.resolve()
+        folder = models_dir.resolve()
+        if folder.is_relative_to(library_dir):
+            below = folder.relative_to(library_dir).parts
+            try:
+                for depth in range(len(below)):
+                    library_dir.joinpath(*below[: depth + 1]).mkdir(exist_ok=True)
+            except FileNotFoundError:
+                logging.getLogger(__name__).warning("no models folder: the library that holds it is missing")
+            return
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+
 def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_process) -> FastAPI:
     """Create and configure the Pixano app.
 
     Args:
-        settings: App settings.
+        settings: App settings, which every route is given.
         stop: Stops the server, when a production database that answered late is refused.
 
     Returns:
@@ -111,9 +139,14 @@ def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_
         DatabaseNotReadyError: `pixano init` has not set up the production database, or has not
             brought it to the version of this release.
     """
+
+    def prepare_storage() -> None:
+        _make_models_dir(settings)
+        _recover_imports(settings)
+
     # Before the storage is touched: a server that is refused changes nothing there.
-    startup = DatabaseStartup(settings, stop, on_passed=lambda: _recover_imports(settings))
-    startup.check()
+    startup = DatabaseStartup(settings, stop, on_passed=prepare_storage)
+    startup.start()
 
     # Create app
     app = FastAPI(
@@ -123,6 +156,8 @@ def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_
         lifespan=_lifespan(settings, startup),
     )
     app.state.database_startup = startup
+    # The routes serve the deployment that was checked, not the one that the environment names.
+    app.dependency_overrides[get_settings] = lambda: settings
 
     @app.exception_handler(DatasetBusyError)
     async def dataset_busy_handler(_request, error: DatasetBusyError):
@@ -145,13 +180,7 @@ def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_
     # Mount models folder
     if settings.models_dir is None:
         raise FileNotFoundError("Model directory not provided")
-    if not settings.models_dir.exists():
-        settings.models_dir.mkdir(parents=True, exist_ok=True)
-    app.mount(
-        "/app_models",
-        StaticFiles(directory=settings.models_dir),
-        name="models",
-    )
+    app.mount("/app_models", _ModelsFiles(settings.models_dir), name="models")
 
     # Health endpoint
     @app.get("/health", tags=["Health"], operation_id="health_check")

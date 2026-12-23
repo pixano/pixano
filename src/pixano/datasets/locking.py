@@ -8,7 +8,7 @@
 
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from errno import EAGAIN, ENOSYS, EWOULDBLOCK
 from functools import wraps
 from pathlib import Path
@@ -38,27 +38,41 @@ else:
             descriptor = self._open()
             if descriptor is None:
                 return
+            taken = False
+            try:
+                taken = self._take(descriptor)
+            except OSError as error:
+                if error.errno != ENOSYS:
+                    raise
+            else:
+                return
+            finally:
+                # Whatever went wrong: a file left open would keep its lock for as long as the process.
+                if not taken:
+                    with suppress(OSError):
+                        os.close(descriptor)
+            # No `flock` on this file system: `FileLock` has another way.
+            require_library(Path(self.lock_file).parent)
+            super()._acquire()
+
+        def _take(self, descriptor: int) -> bool:
+            """Lock the open file, unless another holds it. If it is locked, it is this lock's to close."""
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
-                os.close(descriptor)
-                if error.errno == ENOSYS:
-                    # No `flock` on this file system: `FileLock` has another way.
-                    require_library(Path(self.lock_file).parent)
-                    super()._acquire()
-                elif error.errno not in (EAGAIN, EWOULDBLOCK):
-                    raise
-                return
+                if error.errno in (EAGAIN, EWOULDBLOCK):
+                    return False
+                raise
             try:
                 is_the_file = os.path.samestat(os.fstat(descriptor), os.stat(self.lock_file))
             except FileNotFoundError:
                 is_the_file = False
-            if is_the_file:
-                self._context.lock_file_fd = descriptor
-                return
-            # Its folder was moved, or the file replaced, since it was opened.
-            os.close(descriptor)
-            self._require_folder()
+            if not is_the_file:
+                # Its folder was moved, or the file replaced, since it was opened.
+                self._require_folder()
+                return False
+            self._context.lock_file_fd = descriptor
+            return True
 
         def _open(self) -> int | None:
             """Open the file, or make it. None: it cannot be yet, and the next attempt may."""

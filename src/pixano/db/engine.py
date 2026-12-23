@@ -167,7 +167,8 @@ class Database:
         return connection
 
     def _connect_postgresql(self) -> psycopg.Connection:
-        return psycopg.connect(self.url, connect_timeout=CONNECT_TIMEOUT_S)
+        # The second limit is for a host that vanishes once connected, where the system knows it (Linux).
+        return psycopg.connect(self.url, connect_timeout=CONNECT_TIMEOUT_S, tcp_user_timeout=CONNECT_TIMEOUT_S * 1000)
 
     @contextmanager
     def read(self) -> Iterator[Connection]:

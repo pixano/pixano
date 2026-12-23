@@ -140,14 +140,16 @@ uv run pixano server run /srv/pixano/data --port 7492 --pixano-inference-url htt
 ```
 
 The application refuses to start on a database that `pixano init` did not set up, or that is behind
-this release, and says so. While the database does not answer when it starts, it stays alive and not
-ready, and goes on once it does. Until then it touches nothing in the library: every route of the API
-answers 503, the ones that read included, since the application may still have to refuse the database.
+this release, and says so. It gives the database 5 s to answer when it starts. After that it is alive
+and not ready, and goes on once the database answers. Until then it touches nothing in the library:
+every route of the API answers 503, the ones that read included, since the application may still have
+to refuse the database.
 
 The first start creates the library, `/srv/pixano/data/library`, and records it in the database. If
 that folder is missing later, it was lost or is not mounted: the application is then not ready, and
 refuses to write rather than start an empty library. To start again with an empty one, make the
-folder. A library named by `LIBRARY_DIR` is never created.
+folder. A library named by `LIBRARY_DIR` is never created. A models folder that `MODELS_DIR` puts
+inside the library is made only when the library is there.
 
 Open <http://localhost:7492> and switch to the new UI with the button in the header. Its Jobs
 panel shows the worker's kinds; a job submitted there is picked up by the worker started in

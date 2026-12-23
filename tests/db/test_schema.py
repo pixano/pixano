@@ -243,6 +243,33 @@ class TestARunThatIsCutOff:
         assert "last" not in _tables(database)
         assert set_up_database(database, migrations=folder) == ["0002"]
 
+    @pytest.mark.parametrize("applied", [["0001"], []], ids=["after a migration", "before the first"])
+    def test_ctrl_c_while_it_waits_to_try_again(
+        self, database: Database, migrations, monkeypatch: pytest.MonkeyPatch, applied: list[str]
+    ) -> None:
+        folder = migrations(CREATE_ITEMS, CREATE_LAST)
+        write = database.write
+        done: list[str] = []
+
+        def write_then_fail(**options: object):
+            if len(done) == len(applied):
+                raise DatabaseUnreachableError("connection refused")
+            done.append("a migration")
+            return write(**options)
+
+        def interrupted(seconds: float) -> None:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "write", write_then_fail)
+            patch.setattr(schema.time, "sleep", interrupted)
+            # Nothing was changed: only a Ctrl-C.
+            expected = MigrationInterruptedError if applied else KeyboardInterrupt
+            with pytest.raises(expected, match="run `pixano init` again" if applied else None):
+                set_up_database(database, migrations=folder)
+
+        assert applied + set_up_database(database, migrations=folder) == ["0001", "0002"]
+
     def test_ctrl_c_before_the_first_migration_is_only_that(
         self, database: Database, monkeypatch: pytest.MonkeyPatch
     ) -> None:

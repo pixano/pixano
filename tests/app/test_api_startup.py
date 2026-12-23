@@ -7,10 +7,13 @@
 """What a server does with its production database when it starts, and with a library that was lost."""
 
 import json
+import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -23,7 +26,14 @@ from pixano.cli import app as cli
 from pixano.datasets import Dataset
 from pixano.datasets.io import import_dataset
 from pixano.datasets.utils.errors import LIBRARY_MISSING
-from pixano.db import Database, DatabaseNotReadyError, DatabaseUnreachableError, expected_version, set_up_database
+from pixano.db import (
+    Database,
+    DatabaseNotReadyError,
+    DatabaseUnreachableError,
+    default_database_url,
+    expected_version,
+    set_up_database,
+)
 from tests.datasets.io import test_hardening as hardening
 from tests.fixtures.deployment import deploy
 
@@ -32,9 +42,8 @@ UNREACHABLE_DATABASE_URL = "postgresql://pixano@127.0.0.1:1/pixano"
 
 
 def _client_of(settings: Settings, make: Callable = deploy, **options: object) -> TestClient:
-    app = make(settings, **options)
-    app.dependency_overrides[get_settings] = lambda: settings
-    return TestClient(app)
+    """A client of the app as the public factory makes it: nothing is overridden."""
+    return TestClient(make(settings, **options))
 
 
 def _until(condition: Callable[[], bool]) -> None:
@@ -140,6 +149,102 @@ class TestADatabaseThatDoesNotAnswer:
         assert client.get("/health/ready").json()["missing"] == ["storage", "database"]
 
 
+@contextmanager
+def _locked(file: Path) -> Iterator[None]:
+    """Another process has the SQLite file to itself: whoever opens it waits, and reads nothing."""
+    other = sqlite3.connect(file, isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    try:
+        yield
+    finally:
+        other.close()
+
+
+class TestADatabaseThatTakesItsTime:
+    """It takes the connection, then answers nothing. The server is live all the same (API-89)."""
+
+    @pytest.fixture(autouse=True)
+    def _short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(startup, "FIRST_CHECK_S", 0.2, raising=False)
+        monkeypatch.setattr(startup, "RETRY_S", 0.01)
+
+    def _serves_then_is_ready(self, settings: Settings, held: contextmanager) -> None:
+        with held:
+            started = time.monotonic()
+            client = _client_of(settings, create_app)
+            assert time.monotonic() - started < 2
+            client.__enter__()
+            assert client.get("/health/live").status_code == 200
+            assert client.get("/datasets").status_code == 503
+            assert not settings.library_dir.exists()
+        try:
+            _until(lambda: client.get("/health/ready").status_code == 200)
+            assert settings.library_dir.is_dir()
+        finally:
+            client.__exit__(None, None, None)
+
+    def test_a_sqlite_file_that_another_locks(self, tmp_path: Path) -> None:
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+
+        self._serves_then_is_ready(settings, _locked(database.sqlite_path))
+
+    def test_a_table_that_another_locks(self, tmp_path: Path, postgresql_url: str) -> None:
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=postgresql_url)
+        database = Database(postgresql_url, create=True)
+        set_up_database(database)
+        database.close()
+
+        @contextmanager
+        def held() -> Iterator[None]:
+            with psycopg.connect(postgresql_url) as other:
+                other.execute("LOCK TABLE alembic_version IN ACCESS EXCLUSIVE MODE")
+                yield
+
+        self._serves_then_is_ready(settings, held())
+
+    def test_the_server_stops_if_it_is_then_refused(self, tmp_path: Path) -> None:
+        """The attempt in progress is the one that refuses it, whether it ends before the server is up or after."""
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        file = Database(settings.database_url).sqlite_path
+        file.parent.mkdir()
+        sqlite3.connect(file).close()
+        file.touch()
+        stopped: list[bool] = []
+        with _locked(file):
+            client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+
+        with client:
+            _until(lambda: bool(stopped))
+            assert "pixano init" in str(client.app.state.database_startup.refusal)
+        assert not (tmp_path / "library").exists() and not (tmp_path / "models").exists()
+
+
+class TestTheSettingsOfTheApp:
+    @pytest.fixture
+    def elsewhere(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+        """Another deployment, which the environment names."""
+        data_dir = tmp_path / "elsewhere"
+        (data_dir / "library").mkdir(parents=True)
+        monkeypatch.setenv("DATA_DIR", str(data_dir))
+        get_settings.cache_clear()
+        yield data_dir
+        get_settings.cache_clear()
+
+    def test_it_serves_the_deployment_that_it_checked(self, tmp_path: Path, elsewhere: Path) -> None:
+        client = _client_of(Settings(data_dir=tmp_path / "data"))
+
+        assert client.get("/health/ready").status_code == 200
+        choices = {"level": "record", "element": "bbox", "measure": "count"}
+        response = client.post("/statistics/definitions", json={"choices": choices, "label": "Boxes"})
+
+        assert response.status_code == 201, response.text
+        assert _files(elsewhere) == {}
+        assert _files(tmp_path / "data" / "library") != {}
+
+
 def _files(folder: Path) -> dict[str, bytes]:
     return {str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
 
@@ -227,6 +332,40 @@ class TestTheDefaultLibrary:
 
         assert client.get("/health/ready").json()["missing"] == ["storage"]
         assert not named.exists() and not (tmp_path / "library").exists()
+
+
+class TestAModelsFolderInTheLibrary:
+    """Making the one never makes the other (ARCH-63)."""
+
+    @pytest.fixture(params=["library/models", "library/a/models", "link/models", "library"])
+    def settings(self, request: pytest.FixtureRequest, tmp_path: Path) -> Settings:
+        (tmp_path / "link").symlink_to(tmp_path / "library", target_is_directory=True)
+        return Settings(data_dir=tmp_path, models_dir=str(tmp_path / request.param))
+
+    def test_it_is_made_in_a_new_library_and_not_in_a_lost_one(self, settings: Settings, tmp_path: Path) -> None:
+        assert _client_of(settings).get("/health/ready").status_code == 200
+        assert settings.models_dir.is_dir()
+        (settings.models_dir / "sam.onnx").write_bytes(b"model")
+        (tmp_path / "library").rename(tmp_path / "lost")
+
+        client = _client_of(settings, create_app)
+
+        assert client.get("/health/ready").json()["missing"] == ["storage"]
+        assert client.get("/app_models/sam.onnx").status_code == 404
+        assert not (tmp_path / "library").exists()
+
+        (tmp_path / "lost").rename(tmp_path / "library")
+        assert client.get("/health/ready").status_code == 200
+        assert client.get("/app_models/sam.onnx").content == b"model"
+
+    def test_it_waits_for_the_database(self, settings: Settings, tmp_path: Path, down: dict[str, bool]) -> None:
+        with _client_of(settings) as client:
+            assert not (tmp_path / "library").exists()
+
+            down["on"] = False
+            _until(lambda: client.get("/health/ready").status_code == 200)
+
+            _until(settings.models_dir.is_dir)
 
 
 class TestALibraryThatWasLost:

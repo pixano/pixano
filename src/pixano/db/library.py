@@ -25,7 +25,8 @@ def set_up_default_library(database: Database, library_dir: Path) -> None:
     """Create the folder of the default library and record it, unless the database has the record.
 
     With the record, nothing is created: a folder that is then missing is storage that was lost, and
-    a new one in its place would hide the loss.
+    a new one in its place would hide the loss. Of the processes that find no record at the same moment,
+    one creates the folder.
 
     Args:
         database: The production database, at the current schema.
@@ -38,13 +39,15 @@ def set_up_default_library(database: Database, library_dir: Path) -> None:
     with database.read() as connection:
         if connection.scalar(select(DefaultLibrary.id)) is not None:
             return
-    # The folder first: a crash before the record leaves a folder that the next start records.
-    library_dir.mkdir(parents=True, exist_ok=True)
     try:
         with database.write() as connection:
+            # The record first, which only one process can write: another one waits here, then makes
+            # nothing, as the folder that the first one made may be lost by then. The folder before the
+            # commit: a crash in between leaves a folder that the next start records.
             connection.execute(insert(DefaultLibrary).values(id=1))
+            library_dir.mkdir(parents=True, exist_ok=True)
     except IntegrityError:
-        return  # another process recorded it first
+        return  # another process set it up first
     logger.info("the default library is set up: %s", library_dir)
 
 

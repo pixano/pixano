@@ -4,7 +4,9 @@
 # License: CECILL-C
 # =====================================
 
+import errno
 import multiprocessing
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -97,6 +99,30 @@ def test_a_library_moved_away_as_its_lock_is_taken_is_not_locked(tmp_path, monke
     with pytest.raises(LibraryMissingError), dataset_mutation_lock(library / "ds", timeout=5):
         pytest.fail("the lock was taken")
     assert not library.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the lock is the one of `filelock` there")
+@pytest.mark.parametrize("call", ["stat", "fstat"])
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "I/O error"), KeyboardInterrupt()], ids=["EIO", "ctrl-c"])
+def test_a_lock_that_could_not_be_checked_is_let_go(tmp_path, monkeypatch, call, error):
+    """The file is locked, then the file system fails: nobody holds the lock after that."""
+    (tmp_path / "ds").mkdir()
+    real = getattr(os, call)
+
+    def failing(target, *args, **options):
+        if call == "fstat" or str(target).endswith(".pixano-write.lock"):
+            raise error
+        return real(target, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, call, failing)
+        with pytest.raises(type(error)), dataset_mutation_lock(tmp_path / "ds"):
+            pytest.fail("the lock was taken")
+
+    with dataset_mutation_lock(tmp_path / "ds"):
+        pass
+    with _other_process_lock(tmp_path / "ds"):
+        pass
 
 
 def test_nested_writes_are_reentrant_and_refresh_stale_handles(tmp_path):
