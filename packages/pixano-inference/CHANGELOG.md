@@ -41,10 +41,28 @@ now do.
   automatic range (from the 1st to the 99th percentile of its valid, finite values, each taken by
   the nearest rank), the minimum and a pixel that holds no value black, the maximum white. The
   type and the size come from the file, and are checked against the media policy before any
-  pixel is decoded; a value image of another type than the declared one is refused. A
-  `VideoReader` reads the frames of a video, from its first frame of two different values on one
-  range, and `list_frames` lists the frames of a folder, its value images only when it holds no
-  ordinary one. See §2.9 of the custom model specification.
+  pixel is decoded; a value image of another type than the declared one is refused. The numbers
+  are those that the file stores, in the order that it stores them, as Pixano shows them: a TIFF is
+  not turned as its orientation says, nor inverted where 0 is white. The server reads the tags of a
+  TIFF as Pixano's browser reads them, the first entry of a repeated tag counting, and refuses one
+  whose tags the browser cannot read, such as one without its width. It reads each strip or tile
+  from the bytes that its byte count gives, cut at the end of the file. It reads an uncompressed
+  TIFF itself, and decompresses an LZW, Deflate or PackBits one through libtiff, then undoes its
+  predictor and reads its byte order itself: every type of numbers, in strips or in tiles, in
+  either byte order and either fill order, classic TIFF or BigTIFF. It refuses any other
+  compression, such as JPEG, LZMA, ZSTD or LERC, with a message that says to save it without
+  compression, or with LZW, Deflate or PackBits. It reads a `.npy` of the versions 1.0, 2.0 and 3.0.
+  It reads a PNG from its first IHDR chunk and its IDAT chunks, whatever its other chunks hold,
+  checks its IHDR chunk as libpng does, and checks its image data as zlib reads a whole stream in
+  one call before Pillow decodes it. It refuses one whose image data stops before the rows that its
+  header says, where Pillow would give 0 for numbers that the file does not store, one whose data
+  breaks or whose Adler-32 is wrong, wherever its bytes lie, and one that Pillow cannot decode, with
+  a message that says to save it again. Every refusal of a value image says how to save the file.
+  The pixel limit of the media policy alone bounds a value image, checked before any pixel is
+  decoded, whatever Pillow's own limit says. A `VideoReader` reads the frames of a video, from its
+  first frame of two different values on one range, and `list_frames` lists the frames of a
+  folder, its value images only when it holds no ordinary one. See §2.9 of the custom model
+  specification.
 - **Exact numbers.** The numbers of the pixel values and of the ranges keep their exact value: a
   whole number stays an `int`, and JSON writes one beyond ±9007199254740991 as the string of its
   digits, which reads back as that whole number.

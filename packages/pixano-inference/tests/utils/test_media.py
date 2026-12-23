@@ -8,7 +8,8 @@
 
 import base64
 import math
-import sys
+import re
+import struct
 import zlib
 from io import BytesIO
 
@@ -31,12 +32,16 @@ from pixano_inference.utils.media_security import MediaPolicy
 from pixano_inference.utils.value_images import automatic_range
 from tests.value_image_files import (
     DEPTH_IMAGES,
+    chunked_png_bytes,
     data_uri,
     jpeg_bytes,
+    lzw,
     npy_bytes,
     packbits,
     pillow_tiff_bytes,
     png_bytes,
+    png_chunk,
+    png_rows,
     tiff_bytes,
 )
 
@@ -312,42 +317,36 @@ def test_a_tiff_is_read_whatever_its_layout(policy, layout, byte_order):
     assert np.array_equal(read.numbers, numbers)
 
 
-def test_a_compressed_tiff_that_pillow_does_not_decode_right_is_refused(policy):
-    payload = tiff_bytes(np.zeros((2, 3), dtype=np.float64), compression=5)  # LZW
-
-    with pytest.raises(ValueError, match="only uncompressed"):
-        read_image(payload)
-
-
-# The byte order of the machine, and the other one.
-_NATIVE, _SWAPPED = ("<", ">") if sys.byteorder == "little" else (">", "<")
-_CODECS = {"deflate": (8, zlib.compress), "packbits": (32773, packbits)}
+# The compressions that every reader of value images decodes, as the files of these tests write them.
+_CODECS = {"lzw": (5, lzw), "deflate": (8, zlib.compress), "packbits": (32773, packbits)}
+_TYPES = ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "float16", "float32", "float64"]
 
 
 @pytest.mark.parametrize("codec", sorted(_CODECS))
-@pytest.mark.parametrize("dtype", ["int16", "int32", "float32"])
-def test_a_compressed_tiff_whose_numbers_pillow_would_swap_is_refused(policy, dtype, codec):
-    """Pillow gives back the numbers of such a file with their bytes swapped: the server refuses it."""
-    compression, encode = _CODECS[codec]
-    payload = tiff_bytes(_extremes(dtype), byte_order=_SWAPPED, compression=compression, encode=encode)
-
-    with pytest.raises(ValueError, match=f"this TIFF of {dtype} numbers only uncompressed"):
-        read_image(payload, pixel_values={"modality": "depth", "dtype": dtype})
-
-
-@pytest.mark.parametrize("codec", sorted(_CODECS))
-@pytest.mark.parametrize(
-    ("dtype", "byte_order"),
-    [("int16", _NATIVE), ("int32", _NATIVE), ("float32", _NATIVE), ("uint16", _NATIVE), ("uint16", _SWAPPED)],
-    ids=["int16", "int32", "float32", "uint16", "uint16 of the other byte order"],
-)
-def test_a_compressed_tiff_that_pillow_decodes_right_keeps_its_numbers(policy, dtype, byte_order, codec):
+@pytest.mark.parametrize("byte_order", ["<", ">"])
+@pytest.mark.parametrize("dtype", _TYPES)
+def test_a_compressed_tiff_of_any_type_keeps_its_numbers_in_either_byte_order(policy, dtype, byte_order, codec):
+    """libtiff decompresses its strips, and the server reads their numbers itself: no mode of Pillow limits them."""
     compression, encode = _CODECS[codec]
     numbers = _extremes(dtype)
+    payload = tiff_bytes(numbers, byte_order=byte_order, compression=compression, encode=encode)
 
-    read = read_image(tiff_bytes(numbers, byte_order=byte_order, compression=compression, encode=encode), numbers=True)
+    read = read_image(payload, pixel_values={"modality": "depth", "dtype": dtype}, numbers=True)
 
     assert read.numbers.dtype == np.dtype(dtype) and np.array_equal(read.numbers, numbers)
+
+
+def test_a_compressed_tiff_that_no_reader_decodes_is_refused_with_how_to_save_it(policy):
+    """The model gets a refusal that says how to save the file, not the ``OSError`` of a library."""
+    numbers = np.arange(15, dtype=np.uint8).reshape(3, 5)
+    # ZSTD, where 0 is white: its strips hold Deflate data.
+    payload = tiff_bytes(numbers, photometric=0, compression=50000, encode=zlib.compress)
+    refusal = (
+        "compressed with ZSTD (compression 50000): save it without compression, or with LZW, Deflate or PackBits."
+    )
+
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        read_image(payload, pixel_values={"modality": "depth", "dtype": "uint8"}, numbers=True)
 
 
 def test_a_uint32_tiff_above_2_31_is_not_read_as_signed(policy):
@@ -369,8 +368,114 @@ def test_a_uint32_tiff_above_2_31_is_not_read_as_signed(policy):
     ],
 )
 def test_a_value_image_of_another_type_than_the_declared_one_is_refused(policy, payload, declared, found):
-    with pytest.raises(ValueError, match=f"holds {found} numbers.*declare {declared}"):
+    advice = f"Save it as {declared} numbers, or declare {found}."
+    with pytest.raises(ValueError, match=f"holds {found} numbers.*declare {declared}.*{re.escape(advice)}"):
         read_image(payload(), pixel_values={"modality": "depth", "dtype": declared})
+
+
+def test_a_value_tiff_whose_header_is_damaged_is_refused_for_it_before_its_type_is_compared(policy):
+    """Saved again, as the refusal says, it would give its type: what it holds is told afterwards."""
+    payload = tiff_bytes(np.zeros((5, 7), dtype=np.int16), rows_per_strip=2, past_the_end={279})
+
+    with pytest.raises(
+        ValueError, match=r"^The server .* whose tag 279 lies past the end of the file: save it again\.$"
+    ):
+        read_image(payload, pixel_values={"modality": "depth", "dtype": "uint16"})
+
+
+# Value images of 19 rows by 23 columns, 437 pixels, each as its file stores them.
+_LIMITED = np.arange(19 * 23, dtype=np.uint16).reshape(19, 23)
+_LIMITED_FILES = {
+    "npy": lambda: npy_bytes(_LIMITED),
+    "png": lambda: png_bytes(_LIMITED),
+    "uncompressed tiff": lambda: tiff_bytes(_LIMITED),
+    "lzw tiff": lambda: tiff_bytes(_LIMITED, compression=5, encode=lzw),
+    "deflate tiff in tiles": lambda: tiff_bytes(_LIMITED, compression=8, encode=zlib.compress, tile=(16, 16)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_LIMITED_FILES))
+def test_the_pixel_limit_of_the_policy_alone_bounds_a_value_image(policy, monkeypatch, name):
+    """Pillow's decompression-bomb check decides nothing: an operator who raises the limit past it gets the image,
+    and one who lowers it below the pixels of the image gets a refusal that says how to save it."""
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 16)  # Pillow refuses an image of more than 32 pixels
+    payload = _LIMITED_FILES[name]()
+
+    for limit in [0, 437, 10**9]:  # no limit, the pixels of the image, and past Pillow's
+        monkeypatch.setattr(policy, "max_image_pixels", limit)
+        assert np.array_equal(read_image(payload, pixel_values=DEPTH, numbers=True).numbers, _LIMITED), limit
+    monkeypatch.setattr(policy, "max_image_pixels", 436)
+    refusal = "23x19 = 437 pixels exceeds the 436-pixel limit: save it as smaller images."
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        read_image(payload, pixel_values=DEPTH, numbers=True)
+    assert Image.MAX_IMAGE_PIXELS == 16
+
+
+def test_a_compressed_tiff_whose_tiles_exceed_the_pixel_limit_is_refused_with_how_to_save_it(policy, monkeypatch):
+    """Each tile is decoded whole, past the edges of the image too: nothing is allocated for tiles of more pixels than
+    the limit. A TIFF stored without compression holds each tile whole: it is read."""
+    numbers = np.arange(5 * 7, dtype=np.uint16).reshape(5, 7)
+    monkeypatch.setattr(policy, "max_image_pixels", 4000)
+    refusal = (
+        "its tiles of 4096 pixels each, each decoded whole, exceed the 4000-pixel limit: save it in smaller tiles"
+    )
+
+    with pytest.raises(ValueError, match=re.escape(refusal + ", or in strips.")):
+        read_image(tiff_bytes(numbers, tile=(64, 64), compression=8, encode=zlib.compress), numbers=True)
+    for saved in [{"tile": (16, 16), "compression": 8, "encode": zlib.compress}, {"tile": (64, 64)}]:
+        assert np.array_equal(read_image(tiff_bytes(numbers, **saved), numbers=True).numbers, numbers)
+
+
+def test_a_value_image_of_a_format_that_the_policy_does_not_allow_is_refused_with_how_to_save_it(policy, monkeypatch):
+    monkeypatch.setattr(policy, "allowed_image_formats", frozenset({"JPEG", "PNG"}))
+    refusal = "Image format TIFF is not allowed. Allowed formats: JPEG, PNG: save the image in one of them."
+
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        read_image(tiff_bytes(_LIMITED), numbers=True)
+
+
+def test_a_value_image_of_no_pixel_is_refused_with_how_to_save_it(policy):
+    payload = chunked_png_bytes(np.zeros((0, 3), dtype=np.uint16))
+    refusal = "The PNG file holds no pixel: 3x0: save it with one row and one column at least."
+
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        read_image(payload, numbers=True)
+
+
+def test_a_npy_of_version_3_0_is_read_as_numpy_reads_it(policy):
+    """numpy writes the header of the third version in UTF-8."""
+    numbers = np.arange(6, dtype=np.float32).reshape(2, 3)
+    buffer = BytesIO()
+    np.lib.format.write_array(buffer, numbers, version=(3, 0))
+
+    assert np.array_equal(read_image(buffer.getvalue(), numbers=True).numbers, numbers)
+
+
+def _npy_of_header(version: tuple[int, int], header: bytes) -> bytes:
+    """A ``.npy`` of a version and a header, as numpy writes one, then the bytes of 6 numbers of 4 bytes."""
+    length = struct.pack("<H" if version == (1, 0) else "<I", len(header))
+    return b"\x93NUMPY" + bytes(version) + length + header + bytes(24)
+
+
+_DESCRIPTION = b"{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }"
+# Headers that numpy does not read, each with what numpy raises on it, or lets ``ast`` raise.
+_UNREAD_NPY = {
+    "of the version 4.0": ((4, 0), _DESCRIPTION),  # ValueError
+    "keyed by a list": ((1, 0), b"{[1]: 2}"),  # TypeError
+    "that is not a dictionary": ((2, 0), b"[1, 2]"),  # ValueError
+    "whose UTF-8 is not UTF-8": ((3, 0), b"{'descr': '\xff'}"),  # UnicodeDecodeError
+    "that is not Python": ((3, 0), b"{'descr': "),  # SyntaxError
+}
+
+
+@pytest.mark.parametrize("why", sorted(_UNREAD_NPY))
+def test_a_npy_whose_header_numpy_does_not_read_is_refused_with_how_to_save_it(policy, why):
+    version, header = _UNREAD_NPY[why]
+
+    with pytest.raises(
+        ValueError, match=r"^The server cannot read this \.npy file \(.*\): save it again with numpy\.$"
+    ):
+        read_image(_npy_of_header(version, header), numbers=True)
 
 
 def test_a_gray_8_bit_png_is_a_value_image_only_where_its_type_is_declared(policy):
@@ -385,6 +490,68 @@ def test_a_gray_8_bit_png_is_a_value_image_only_where_its_type_is_declared(polic
         ordinary = read_image(payload, pixel_values=pixel_values)
         assert not ordinary.is_value_image
         assert ordinary.image.tobytes() == convert_string_to_image(payload).tobytes()
+
+
+# Image data that zlib and Pillow cannot decode: the header of a zlib stream, then a last deflate block of type 3,
+# which deflate does not have.
+_NO_BLOCK_TYPE = b"\x78\x01\x07" + bytes(8)
+# The numbers of a small depth PNG, of an odd size.
+_DEPTH_NUMBERS = np.arange(1, 16, dtype=np.uint16).reshape(3, 5)
+
+
+def test_a_value_png_whose_data_stops_before_its_rows_is_refused_from_every_reference(policy, tmp_path):
+    """Pillow gives the row that the file does not store as 0: the model gets a refusal that says to save it again."""
+    numbers = np.arange(1, 16, dtype=np.uint16).reshape(3, 5)
+    payload = chunked_png_bytes(numbers, stream=zlib.compress(b"".join(png_rows(numbers)[:2])))
+    (tmp_path / "depth.png").write_bytes(payload)
+    refusal = "this PNG of uint16 numbers, whose data stops after 2 of its 3 rows: save it again."
+
+    for image in [payload, tmp_path / "depth.png", data_uri(payload, "image/png")]:
+        for call in [{}, {"pixel_values": DEPTH, "range": [0, 10]}, {"pixel_values": DEPTH, "numbers": True}]:
+            with pytest.raises(ValueError, match=re.escape(refusal)):
+                read_image(image, **call)
+
+
+@pytest.mark.parametrize(
+    "idat",
+    [[_NO_BLOCK_TYPE], [zlib.compress(b"".join(png_rows(_DEPTH_NUMBERS)))[:-4], b"\0\0\0\0"]],
+    ids=["its data breaks", "its Adler-32 is wrong, in an IDAT chunk of its own"],
+)
+def test_a_damaged_value_png_is_refused_raised_from_the_error_of_zlib(policy, idat):
+    """``read_image`` raises a ``ValueError`` on it, as it says, from the error of zlib, which checks its image data as
+    the browser does, before Pillow decodes it. Pillow reads the second one."""
+    payload = chunked_png_bytes(_DEPTH_NUMBERS, idat=idat)
+    refusal = "this PNG of uint16 numbers, which is damaged: save it again."
+
+    for call in [{"pixel_values": DEPTH}, {"pixel_values": DEPTH, "numbers": True}]:
+        with pytest.raises(ValueError, match=re.escape(refusal)) as refused:
+            read_image(payload, **call)
+        assert isinstance(refused.value.__cause__, zlib.error)
+
+
+def test_a_value_png_whose_other_chunks_pillow_refuses_is_read_with_its_numbers(policy):
+    """A text chunk that inflates past the 1 MiB of Pillow holds no number: the numbers are read, as the browser reads
+    them. An ordinary PNG is still decoded by Pillow, which refuses it."""
+    text = png_chunk(b"zTXt", b"Comment\0\0" + zlib.compress(b"x" * (2 << 20), 9))
+    payload = chunked_png_bytes(_DEPTH_NUMBERS, before=text)
+
+    assert np.array_equal(read_image(payload, pixel_values=DEPTH, numbers=True).numbers, _DEPTH_NUMBERS)
+    ordinary = chunked_png_bytes(_DEPTH_NUMBERS.astype(np.uint8), before=text)
+    with pytest.raises(ValueError, match="Decompressed data too large"):
+        read_image(ordinary)
+
+
+def test_an_ordinary_png_cut_short_or_damaged_is_read_as_0_7_1_reads_it(policy):
+    """A gray 8-bit PNG of no declared type is an ordinary image: Pillow decodes it, its errors included."""
+    numbers = np.arange(1, 16, dtype=np.uint8).reshape(3, 5)
+    short = chunked_png_bytes(numbers, stream=zlib.compress(b"".join(png_rows(numbers)[:2])))
+    damaged = chunked_png_bytes(numbers, stream=_NO_BLOCK_TYPE)
+
+    read = read_image(short)
+    assert not read.is_value_image and read.image.tobytes() == convert_string_to_image(short).tobytes()
+    for decode in [convert_string_to_image, read_image]:
+        with pytest.raises(OSError, match="broken data stream"):
+            decode(damaged)
 
 
 @pytest.mark.parametrize("media_type", ["application/x-npy", "application/octet-stream", "image/png", "image/x-npy"])

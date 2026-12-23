@@ -159,11 +159,44 @@ pixel, or a PNG or a TIFF of one channel whose numbers are whole numbers of more
 floating-point numbers. A gray 8-bit PNG or TIFF is one when the call declares that type. Any
 other image is ordinary. The server takes the kind of a medium from its bytes, whatever its
 `data:` type says (`image/*`, `application/x-npy` or `application/octet-stream`), and the type and
-the size of a value image from its file. It reads a `.npy` without pickles (the format allowlist
-names it `NPY`). It reads a TIFF with Pillow where Pillow decodes its numbers right: one channel,
-black is zero, of 8-bit or 16-bit unsigned numbers, or of 16-bit or 32-bit signed or 32-bit
-floating-point numbers, these three uncompressed or in the byte order of the machine. It reads any
-other TIFF only uncompressed, with the bits of each byte in their usual order (fill order 1).
+the size of a value image from its file. It reads a `.npy` of the versions 1.0, 2.0 and 3.0 as
+numpy reads it, without pickles (the format allowlist names it `NPY`). A model gets the numbers
+that the file of a value image stores, in the order that it stores them, as Pixano shows them, or
+the server refuses the file with a message that says how to save it.
+
+It reads the tags of a TIFF as Pixano's browser reads them: the first entry of a repeated tag
+counts, and the first value of a tag that holds one. It refuses a value TIFF whose tags the
+browser cannot read, such as one of whose tags lies past the end of the file, or that does not
+give its width or its height, with a message that says to save it again. Its orientation and its
+photometric interpretation change neither the numbers nor their order: the server neither turns a
+TIFF nor inverts one where 0 is white. Each strip or tile holds the bytes that its byte count
+gives, cut at the end of the file, and the server refuses a TIFF only when those bytes cannot give
+the numbers of its rows. It reads an uncompressed TIFF itself, with the bits of each byte as the
+file stores them. It decompresses one compressed with LZW, Deflate or PackBits through libtiff,
+from a copy made in memory that holds only the compressed data, its bits reversed first in fill
+order 2, and then undoes the predictor itself, horizontal differencing or, of floating-point
+numbers, the floating-point predictor, and reads the byte order of the file: every type, strips or
+tiles, classic TIFF or BigTIFF. It checks Deflate data as it checks the image data of a PNG,
+below. It refuses any other compression, such as JPEG, LZMA, ZSTD, WebP or LERC, with a message
+that says to save it without compression, or with LZW, Deflate or PackBits, and the LZW of the
+TIFFs before TIFF 5.0, with a message that says to save it again with LZW or Deflate. The pixel
+limit of the media policy alone bounds a value image, whatever Pillow's own limit says: the server
+checks it on the pixels of the image, and on those of each tile of a compressed TIFF, which it
+decodes whole, before it decodes any pixel.
+
+It reads a PNG from its first IHDR chunk and its IDAT chunks alone: what its other chunks hold
+changes nothing, such as a text or an ICC profile that inflates past the 1 MiB that Pillow takes.
+It checks the IHDR chunk as libpng checks it: 13 bytes, a right CRC, the compression method 0, the
+filter method 0 and the interlace method 0 or 1. It then checks the image data, its IDAT chunks
+joined, as zlib reads a whole stream given to it in one call, with the default window of zlib, 32
+KiB, before Pillow decodes it. It refuses one whose image data stops before the rows that its
+header says, where Pillow would give 0 for numbers that the file does not store, with a message
+that says after how many of its rows the data stops and to save it again. Past the last byte of
+those rows, it reads on while the data gives no other byte: to the end of its Deflate blocks, then
+its Adler-32. It refuses one whose data breaks before the end of that, or whose Adler-32 does not
+match the bytes that the data gives, wherever its 4 bytes lie, and one that Pillow cannot decode,
+with a message that says that it is damaged and to save it again. It reads one whose data ends
+before its Adler-32 or inside it, and one whose data gives more bytes than its rows.
 
 Beside its images, an input carries what the view of each declares: `pixel_values`
 (`PixelValues`: `modality`, `dtype`, `unit`, `scale`, `offset`, `valid_range`, `invalid_values`,
