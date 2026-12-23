@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError, Future
 from contextlib import closing, contextmanager, suppress
 from functools import cached_property
 from pathlib import Path
@@ -29,8 +30,8 @@ DATABASE_URL_VARIABLE = "PIXANO_DATABASE_URL"
 _SQLITE_PREFIX = "sqlite:///"
 
 CONNECT_TIMEOUT_S = 5
-"""How long a connection to PostgreSQL may take, whatever the URL sets: a host that drops packets
-would otherwise hold a server that starts, or a command, for minutes."""
+"""How long a connection to PostgreSQL may take for each address, whatever the URL sets: a host that
+drops packets would otherwise hold a server that starts, or a command, for minutes."""
 
 SQLITE_LOCK_TIMEOUT_S = 30
 """How long a transaction waits for the one that writes the SQLite file: a file has one writer."""
@@ -39,6 +40,8 @@ POOL_SIZE = 5
 """The connections a process holds at most (ARCH-10)."""
 
 _REPLACED = "another file took the place of the production database"
+
+_ENDED = "its time is up"
 
 _WRITES = "pixano_writes"
 _WAIT_S = "pixano_wait_s"
@@ -85,11 +88,20 @@ def default_database_url(data_dir: Path | S3Path) -> str:
     return _SQLITE_PREFIX + quote((Path(data_dir).absolute() / ".pixano" / "pixano.sqlite").as_posix(), safe="/:")
 
 
+_CONNECTING = threading.BoundedSemaphore(32)
+"""The connections to PostgreSQL that a process makes at once, those that nobody waits for any more
+included."""
+
+
 class _Connections:
     """Connections to PostgreSQL that another thread can end, since one can stall for good.
 
-    A connection cannot be closed while a thread waits on it, but its socket can be shut down. That is
-    done through a second descriptor: the connection's own may be closed, and be another file by then.
+    One that is being made is left behind: psycopg gives each host of the URL, and each address of a
+    host, a time of its own, and the search for a name has none. So it is made in a thread, which closes
+    what comes too late.
+
+    One that is made cannot be closed while a thread waits on it, but its socket can be shut down. That
+    is done through a second descriptor: the connection's own may be closed, and be another file by then.
 
     Attributes:
         ended: Whether they were ended. A new one is refused then, until `clear`.
@@ -97,16 +109,63 @@ class _Connections:
 
     def __init__(self) -> None:
         self.ended = False
+        self._making: set[Future[psycopg.Connection]] = set()
         self._sockets: dict[psycopg.Connection, socket.socket] = {}
         self._limit: object | None = None
         self._lock = threading.Lock()
 
-    def add(self, connection: psycopg.Connection) -> None:
+    def connect(self, url: str, timeout_s: int) -> psycopg.Connection:
+        """Make a connection.
+
+        Args:
+            url: The database.
+            timeout_s: How long each address may take, and, where the system knows it (Linux), a host that
+                vanishes once connected. Whatever the URL sets: it could hold a caller for minutes.
+
+        Raises:
+            psycopg.Error: No connection can be made, or it was ended meanwhile.
+        """
+
+        def make() -> None:
+            try:
+                connection = psycopg.connect(url, connect_timeout=timeout_s, tcp_user_timeout=timeout_s * 1000)
+            except BaseException as error:  # noqa: BLE001 - for who waits, if anyone still does
+                if made.set_running_or_notify_cancel():
+                    made.set_exception(error)
+            else:
+                if made.set_running_or_notify_cancel():
+                    made.set_result(connection)
+                else:
+                    connection.close()
+            finally:
+                slots.release()
+
+        slots = _CONNECTING
+        made: Future[psycopg.Connection] = Future()
+        with self._lock:
+            if self.ended:
+                raise psycopg.OperationalError(_ENDED)
+            if not slots.acquire(blocking=False):
+                raise psycopg.OperationalError("too many connections are still being made")
+            self._making.add(made)
+        threading.Thread(target=make, name="pixano-database-connect", daemon=True).start()
+        try:
+            connection = made.result()
+        except CancelledError:
+            raise psycopg.OperationalError(_ENDED) from None
+        except KeyboardInterrupt:
+            if not made.cancel() and made.exception() is None:
+                made.result().close()
+            raise
+        finally:
+            with self._lock:
+                self._making.discard(made)
         with self._lock:
             if self.ended:
                 connection.close()
-                raise psycopg.OperationalError("its time is up")
+                raise psycopg.OperationalError(_ENDED)
             self._sockets[connection] = socket.fromfd(connection.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+        return connection
 
     def forget(self, connection: psycopg.Connection) -> None:
         """Let go of a connection that is being closed."""
@@ -120,6 +179,8 @@ class _Connections:
             if limit is not None and limit is not self._limit:
                 return
             self.ended = True
+            for made in self._making:
+                made.cancel()
             for twin in self._sockets.values():
                 with suppress(OSError):
                     twin.shutdown(socket.SHUT_RDWR)
@@ -252,12 +313,7 @@ class Database:
         return connection
 
     def _connect_postgresql(self) -> psycopg.Connection:
-        # The second limit is for a host that vanishes once connected, where the system knows it (Linux).
-        connection = psycopg.connect(
-            self.url, connect_timeout=CONNECT_TIMEOUT_S, tcp_user_timeout=CONNECT_TIMEOUT_S * 1000
-        )
-        self._connections.add(connection)
-        return connection
+        return self._connections.connect(self.url, CONNECT_TIMEOUT_S)
 
     def _refuse_another_file(self, connection: "_SqliteConnection", *_: object) -> None:
         """Have the pool let go of a file that is no longer at the path, and connect again."""
@@ -444,8 +500,8 @@ def fetch_value(url: str, query: str, timeout_s: int) -> object:
     Args:
         url: The database.
         query: What to ask, in the SQL that both engines read.
-        timeout_s: How long PostgreSQL may take in all: a connection that stalls is ended. psycopg
-            takes no less than 2 s to connect. On SQLite, how long to wait for a lock.
+        timeout_s: How long PostgreSQL may take in all, whatever the number of its hosts: a connection that
+            stalls is ended. On SQLite, how long to wait for a lock.
 
     Returns:
         The first column of the first row. None without a row.
@@ -463,9 +519,7 @@ def fetch_value(url: str, query: str, timeout_s: int) -> object:
         connections = _Connections()
         try:
             with connections.time_limit(timeout_s):
-                opened = psycopg.connect(url, connect_timeout=timeout_s, tcp_user_timeout=timeout_s * 1000)
-                connections.add(opened)
-                row = opened.execute(query).fetchone()
+                row = connections.connect(url, timeout_s).execute(query).fetchone()
         finally:
             connections.clear()
     return None if row is None else row[0]

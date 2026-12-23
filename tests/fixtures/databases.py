@@ -6,7 +6,7 @@
 
 """A production database that nothing was done to yet, on each engine."""
 
-import select
+import selectors
 import socket
 import struct
 import threading
@@ -50,7 +50,10 @@ def on_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @contextmanager
 def _server(serve: Callable[[socket.socket], None]) -> Iterator[int]:
-    """The port of a server that gives each connection a thread, and ends them all with the test."""
+    """The port of a server that gives each connection a thread, and ends them all with the test.
+
+    What a thread fails with, other than a connection that ends, fails the test.
+    """
 
     def accept() -> None:
         with suppress(OSError):
@@ -60,9 +63,15 @@ def _server(serve: Callable[[socket.socket], None]) -> Iterator[int]:
                 threading.Thread(target=answer, args=(client,), daemon=True).start()
 
     def answer(client: socket.socket) -> None:
-        with suppress(OSError):
+        try:
             serve(client)
+        except OSError:
+            pass
+        except Exception as error:  # noqa: BLE001 - raised below, in the thread of the test
+            errors.append(error)
+            client.close()  # whoever waits for an answer is told at once
 
+    errors: list[Exception] = []
     clients: list[socket.socket] = []
     with socket.create_server(("127.0.0.1", 0)) as listener:
         threading.Thread(target=accept, daemon=True).start()
@@ -73,6 +82,8 @@ def _server(serve: Callable[[socket.socket], None]) -> Iterator[int]:
                 with suppress(OSError):
                     client.shutdown(socket.SHUT_RDWR)
                 client.close()
+    if errors:
+        raise errors[0]
 
 
 def _open_and_stall(client: socket.socket) -> None:
@@ -96,6 +107,14 @@ def stalled_url() -> Iterator[str]:
 
 
 @pytest.fixture
+def silent_hosts_url() -> Iterator[str]:
+    """Eight hosts that take the connection and never open it: each is given its own time by psycopg."""
+    with _server(lambda client: threading.Event().wait(60)) as port:
+        hosts, ports = ",".join(["127.0.0.1"] * 8), ",".join([str(port)] * 8)
+        yield f"postgresql://pixano@/pixano?host={hosts}&port={ports}&sslmode=disable&gssencmode=disable"
+
+
+@pytest.fixture
 def stalled_at_first_url(postgresql_url: str) -> Iterator[Callable[[int], str]]:
     """A PostgreSQL that is back: the connections made before stay stalled, and the later ones answer.
 
@@ -112,13 +131,17 @@ def stalled_at_first_url(postgresql_url: str) -> Iterator[Callable[[int], str]]:
             to_stall -= 1
         if stalls:
             return _open_and_stall(client)
-        with socket.create_connection((target["host"], int(target.get("port") or 5432))) as server:
+        address = target["host"], int(target.get("port") or 5432)
+        # Not `select.select`, which refuses the high descriptors of a long run.
+        with socket.create_connection(address) as server, selectors.DefaultSelector() as ready:
+            ready.register(client, selectors.EVENT_READ, server)
+            ready.register(server, selectors.EVENT_READ, client)
             while True:
-                for ready in select.select([client, server], [], [])[0]:
-                    sent = ready.recv(65536)
+                for key, _ in ready.select():
+                    sent = key.fileobj.recv(65536)
                     if not sent:
                         return client.shutdown(socket.SHUT_RDWR)
-                    (server if ready is client else client).sendall(sent)
+                    key.data.sendall(sent)
 
     with _server(serve) as port:
 

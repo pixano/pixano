@@ -22,7 +22,7 @@ from pixano.__version__ import __version__
 from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings, get_settings
-from pixano.api.startup import DatabaseStartup, stop_process
+from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
 from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError
 
 
@@ -70,13 +70,16 @@ def _lifespan(settings: Settings, startup: DatabaseStartup):
         broker = EventBroker(settings.queue_url)
         broker.start()
         app.state.job_events = broker
-        waiting = None if startup.serve() else asyncio.create_task(startup.wait(), name="pixano-database-wait")
+        had_passed = startup.begin()
+        waiting = asyncio.create_task(startup.wait(), name="pixano-database-wait")
         try:
+            if had_passed:
+                # So that the first request finds the server ready.
+                await asyncio.wait([waiting], timeout=FIRST_CHECK_S)
             yield
         finally:
-            if waiting is not None:
-                waiting.cancel()
-                await asyncio.gather(waiting, return_exceptions=True)
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
             startup.close()
             await broker.stop()
 

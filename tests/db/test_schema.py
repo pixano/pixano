@@ -306,15 +306,34 @@ class TestAConnectionThatStalls:
         assert len(reasons) == 1
         database.close()
 
-    def test_ctrl_c_is_not_lost(self, stalled_url: str) -> None:
+    def test_nor_do_hosts_that_never_open_one_hold_it(self, silent_hosts_url: str) -> None:
+        database = Database(silent_hosts_url, create=True)
+
+        started = time.monotonic()
+        with pytest.raises(DatabaseUnreachableError, match="Nothing was changed"):
+            set_up_database(database, wait_s=1.5)
+
+        assert time.monotonic() - started < 4
+        database.close()
+
+    @pytest.mark.parametrize("url", ["stalled_url", "silent_hosts_url"])
+    def test_ctrl_c_is_not_lost(
+        self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, url: str
+    ) -> None:
         """psycopg catches it, then waits for the server again: only an error of the connection comes out."""
-        database = Database(stalled_url, create=True)
+        monkeypatch.setattr(schema, "LEAST_ATTEMPT_S", 1.0)
+        database = Database(request.getfixturevalue(url), create=True)
+        # A process that a shell starts in the background ignores the signal.
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
         ctrl_c = threading.Timer(0.2, signal.raise_signal, (signal.SIGINT,))
         ctrl_c.start()
 
         started = time.monotonic()
-        with pytest.raises(KeyboardInterrupt):
-            set_up_database(database, wait_s=8)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                set_up_database(database, wait_s=8)
+        finally:
+            signal.signal(signal.SIGINT, before)
 
         assert time.monotonic() - started < 4
         ctrl_c.join()

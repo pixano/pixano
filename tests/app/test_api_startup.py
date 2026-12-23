@@ -328,6 +328,13 @@ class TestADatabaseThatIsReplaced:
         other.touch()
         other.replace(file)
 
+    @staticmethod
+    def _put_behind(file: Path) -> None:
+        """Leave the tables, and no version."""
+        with closing(sqlite3.connect(file)) as connection:
+            connection.execute("DELETE FROM alembic_version")
+            connection.commit()
+
     def _is_refused(self, client: TestClient, stopped: list[bool]) -> None:
         with client:
             _until(lambda: bool(stopped))
@@ -372,9 +379,7 @@ class TestADatabaseThatIsReplaced:
                 file = Database(settings.database_url).sqlite_path
                 other = file.with_name("other")
                 shutil.copy(file, other)
-                with closing(sqlite3.connect(other)) as connection:
-                    connection.execute("DELETE FROM alembic_version")
-                    connection.commit()
+                self._put_behind(other)
                 other.replace(file)
 
         monkeypatch.setattr(startup, "check_schema", check_then_replace)
@@ -401,6 +406,60 @@ class TestADatabaseThatIsReplaced:
             _until(lambda: bool(stopped))
             assert "pixano init" in str(client.app.state.database_startup.refusal)
             assert client.get("/datasets").status_code == 503
+
+    @staticmethod
+    def _empty(file: Path) -> None:
+        with closing(sqlite3.connect(":memory:")) as empty, closing(sqlite3.connect(file)) as target:
+            empty.backup(target)
+
+    @pytest.mark.parametrize("how", ["restored", "truncated", "copied over"])
+    def test_in_place_before_the_app_is_started(self, settings: Settings, how: str) -> None:
+        """The file is the same one for the system, and its content is another."""
+        stopped: list[bool] = []
+        client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        file = Database(settings.database_url).sqlite_path
+        number = file.stat().st_ino
+        if how == "restored":
+            self._empty(file)
+        elif how == "truncated":
+            file.write_bytes(b"")
+        else:
+            behind = file.with_name("behind")
+            shutil.copy(file, behind)
+            self._put_behind(behind)
+            file.write_bytes(behind.read_bytes())
+        assert file.stat().st_ino == number
+
+        self._is_refused(client, stopped)
+
+    def test_in_place_while_the_imports_are_recovered_late(
+        self, settings: Settings, down: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What a server does on the storage takes time: the last thing before it serves is a check."""
+        stopped: list[bool] = []
+        file = Database(settings.database_url).sqlite_path
+        monkeypatch.setattr(main, "_recover_imports", lambda _: self._empty(file))
+        client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        down["on"] = False
+
+        self._is_refused(client, stopped)
+
+    def test_in_place_between_the_schema_and_the_library(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stopped: list[bool] = []
+        check_schema = startup.check_schema
+        file = Database(settings.database_url).sqlite_path
+
+        def check_then_change(*args: object, **options: object) -> None:
+            check_schema(*args, **options)
+            self._put_behind(file)
+
+        monkeypatch.setattr(startup, "check_schema", check_then_change)
+        with pytest.raises(DatabaseNotReadyError, match="it has no version"):
+            _client_of(settings, create_app, stop=lambda: stopped.append(True))
+
+        assert not settings.library_dir.exists()
 
     def test_by_a_sound_one_before_the_app_is_started(self, settings: Settings) -> None:
         """A backup that was restored: it is checked like any other, then served."""

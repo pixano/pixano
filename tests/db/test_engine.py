@@ -8,11 +8,14 @@
 
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
+from unittest.mock import Mock
 
+import psycopg
 import pytest
 from s3path import S3Path
 from sqlalchemy import inspect, text
@@ -24,8 +27,9 @@ from pixano.db import (
     DatabaseUnreachableError,
     default_database_url,
     deployment_database_url,
+    engine,
 )
-from pixano.db.engine import POOL_SIZE
+from pixano.db.engine import POOL_SIZE, fetch_value
 
 
 class TestTheUrl:
@@ -169,6 +173,66 @@ class TestAFileThatIsReplaced:
         with pytest.raises(DatabaseUnreachableError, match="took the place"), getattr(database, kind)() as connection:
             assert connection.execute(text("SELECT * FROM t")).all() == []
             self._replace(database)
+
+
+def test_the_time_of_a_value_is_that_of_all_the_hosts(silent_hosts_url: str) -> None:
+    started = time.monotonic()
+
+    with pytest.raises(psycopg.OperationalError):
+        fetch_value(silent_hosts_url, "SELECT 1", timeout_s=1)
+
+    assert time.monotonic() - started < 2
+
+
+def test_a_connection_that_is_being_made_is_ended_too(silent_hosts_url: str) -> None:
+    database = Database(silent_hosts_url)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reading = pool.submit(lambda: database.read().__enter__())
+        with pytest.raises(FuturesTimeoutError):
+            reading.result(timeout=0.3)
+        database.interrupt()
+        with pytest.raises(DatabaseUnreachableError):
+            reading.result(timeout=1)
+    database.close()
+
+
+def test_a_connection_that_comes_too_late_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    made, late = threading.Event(), Mock()
+
+    def connect(*_: object, **__: object) -> Mock:
+        made.wait(10)
+        return late
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    with pytest.raises(psycopg.OperationalError):
+        fetch_value("postgresql://db/pixano", "SELECT 1", timeout_s=0.1)
+    made.set()
+
+    deadline = time.monotonic() + 5
+    while not late.close.called:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_the_connections_left_behind_have_a_maximum(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name that does not resolve can hold a connection for minutes, and a probe calls every few seconds."""
+    end, asked = threading.Event(), []
+
+    def connect(*_: object, **__: object) -> None:
+        asked.append(True)
+        end.wait(10)
+        raise psycopg.OperationalError("no such host")
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(engine, "_CONNECTING", threading.BoundedSemaphore(2))
+    try:
+        for _ in range(4):
+            with pytest.raises(psycopg.OperationalError):
+                fetch_value("postgresql://db/pixano", "SELECT 1", timeout_s=0.05)
+        assert len(asked) == 2
+    finally:
+        end.set()
 
 
 def test_a_connection_that_stalls_is_ended_from_another_thread(stalled_url: str) -> None:

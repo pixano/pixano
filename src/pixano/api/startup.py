@@ -58,9 +58,6 @@ DATABASE_NOT_CHECKED_YET = (
 )
 
 
-_REPLACED = "another file took its place, and is still to be checked"
-
-
 def stop_process() -> None:
     """Stop this server the way its supervisor would: Uvicorn ends its requests, then the process."""
     signal.raise_signal(signal.SIGTERM)
@@ -111,7 +108,7 @@ class _Check:
             self.database.close()
             self.result.set_exception(error)
         else:
-            # Left open: the file of the database stays known until the server serves (`DatabaseStartup.serve`).
+            # Left open: the file of the database stays known until the server serves (`is_same_file`).
             self.result.set_result(None)
             if self.given_up:
                 self.database.close()
@@ -139,7 +136,8 @@ class DatabaseStartup:
     """What a server makes of its production database before it serves.
 
     Attributes:
-        passed: Whether the database was checked and passed. Until then the server is not ready.
+        passed: Whether the database was checked and passed. Until then the server is not ready. Checked
+            again when the server begins to serve.
         refusal: Why the server stops, when the database answered late and is refused.
     """
 
@@ -164,11 +162,11 @@ class DatabaseStartup:
         self._on_passed = on_passed
         self._waiting = False
         self._check: _Check | None = None
-        self._checked: Database | None = None
+        self._prepared = False
         self._stuck: list[_Check] = []
 
     def start(self) -> None:
-        """Check the database, for a bounded time: `serve` and `wait` take over from there.
+        """Check the database, for a bounded time: `begin` and `wait` take over from there.
 
         A database can take the connection and answer nothing: a table or a file that another process
         locks, a pooler whose own database is down. The server must be live all the same (API-89).
@@ -186,30 +184,31 @@ class DatabaseStartup:
         except DatabaseUnreachableError as error:
             self._tell_waiting(error)
         else:
-            self._pass(self._check)
+            if self._prepare(self._check):
+                self._say_passed()
             self._check = None
 
-    def serve(self) -> bool:
-        """Tell whether the server that now begins to serve is ready. If not, it is to `wait`.
+    def begin(self) -> bool:
+        """The server begins to serve: from now on it is to `wait`, whatever `start` found.
 
-        Any time may have passed since `start`: on SQLite, a file that is no longer the one that was
-        checked counts for nothing.
+        Any time may have passed since, and a SQLite file can be replaced, or restored in place.
+
+        Returns:
+            Whether `start` had passed the database. The check that `wait` makes then ends at once.
         """
-        if self.passed and self._checked is not None:
-            if not self._checked.is_same_file():
-                self.passed = False
-                self._tell_waiting(_REPLACED)
-            self._checked.close()
-        return self.passed
+        had_passed, self.passed = self.passed, False
+        return had_passed
 
     async def wait(self) -> None:
         """Check again until the database answers, and stop the server if it is then refused.
 
-        It begins with the check that `start` left, if that one is still to answer.
+        It begins with the check that `start` left, if that one is still to answer. The last thing that
+        it does before the server serves is a check.
         """
         while not self.passed:
             try:
-                await self._wait_once()
+                if await self._wait_once():
+                    continue
             except DatabaseUnreachableError as error:
                 self._tell_waiting(error)
             except ProductionDatabaseError as error:
@@ -223,8 +222,13 @@ class DatabaseStartup:
                 self._check = None
                 await asyncio.sleep(RETRY_S)
 
-    async def _wait_once(self) -> None:
-        """Wait for the check in progress, or for a new one, and act on what it finds."""
+    async def _wait_once(self) -> bool:
+        """Wait for the check in progress, or for a new one, and act on what it finds.
+
+        Returns:
+            Whether to go on at once: the server serves, or did its work on the storage, which takes a
+            time in which the database may change, so that it is to be checked again.
+        """
         if self._check is None or self._check.given_up:
             self._stuck = [check for check in self._stuck if not check.result.done()]
             if len(self._stuck) >= STUCK_CHECKS:
@@ -241,34 +245,34 @@ class DatabaseStartup:
             check.result.result()
         finally:
             result.cancel()
-        passing = asyncio.create_task(asyncio.to_thread(self._pass, check))
+        self._check = None
+        was_prepared = self._prepared
+        preparing = asyncio.create_task(asyncio.to_thread(self._prepare, check))
         try:
-            await asyncio.shield(passing)
+            done = await asyncio.shield(preparing)
         except asyncio.CancelledError:
             # The server ends: not in the middle of what it does on the storage.
-            await passing
+            await preparing
             raise
+        if done and was_prepared:
+            self._say_passed()
+        return done
 
     def close(self) -> None:
         """End the check in progress, which changes nothing any more: the server has stopped."""
         if self._check is not None:
             self._check.give_up()
-        if self._checked is not None:
-            self._checked.close()
 
-    def _pass(self, check: _Check) -> None:
-        """Do what the storage needs, then serve, if the database is still the one that was checked."""
-        self._checked = check.database
-        try:
-            for step in (self._on_passed, self._say_passed):
-                if not check.database.is_same_file():
-                    self._tell_waiting(_REPLACED)
-                    return
-                step()
-        finally:
-            # On SQLite the file stays open until `serve`: nobody else then has its number.
-            if not (self.passed and check.database.is_sqlite):
-                check.database.close()
+    def _prepare(self, check: _Check) -> bool:
+        """Do the work on the storage, once, if the database is still the one that was checked."""
+        same = check.database.is_same_file()
+        check.database.close()
+        if not same:
+            self._tell_waiting("another file took its place, and is still to be checked")
+        elif not self._prepared:
+            self._on_passed()
+            self._prepared = True
+        return same
 
     def _say_passed(self) -> None:
         self.passed = True

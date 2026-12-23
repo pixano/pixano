@@ -85,6 +85,12 @@ def _missing_versions(connection: Connection, migrations: Path) -> tuple[str | N
     return recorded[0], versions[versions.index(recorded[0]) + 1 :]
 
 
+def remedy_for(database: Database, data_dir: object) -> str:
+    """What to do about a database that is not at the version of this release."""
+    same = "" if database.is_sqlite else ", with the same PIXANO_DATABASE_URL"
+    return f"run `pixano init {data_dir}`{same}, then start again"
+
+
 def check_schema(
     database: Database,
     data_dir: object = "<data_dir>",
@@ -105,8 +111,7 @@ def check_schema(
             release does not know.
         DatabaseUnreachableError: The database does not answer.
     """
-    same = "" if database.is_sqlite else ", with the same PIXANO_DATABASE_URL"
-    remedy = f"run `pixano init {data_dir}`{same}, then start again"
+    remedy = remedy_for(database, data_dir)
     expected = expected_version(migrations)
     path = database.sqlite_path
     if path is not None and not path.is_file():
@@ -115,7 +120,22 @@ def check_schema(
             f"at version {expected}. If the data directory is the right one, and is mounted, {remedy}"
         )
     with database.read(wait_s=wait_s) as connection:
-        recorded, missing = _missing_versions(connection, migrations)
+        require_version(connection, remedy, migrations)
+
+
+def require_version(connection: Connection, remedy: str, migrations: Path = MIGRATIONS) -> None:
+    """Refuse a database that is not at the version of this release, in the transaction that uses it.
+
+    Args:
+        connection: The transaction.
+        remedy: What the message says to do.
+        migrations: The folder of the migrations.
+
+    Raises:
+        DatabaseNotReadyError: As for `check_schema`.
+    """
+    expected = expected_version(migrations)
+    recorded, missing = _missing_versions(connection, migrations)
     if recorded is None:
         raise DatabaseNotReadyError(
             f"the production database is not set up: it has no version, and this release expects {expected}: {remedy}"

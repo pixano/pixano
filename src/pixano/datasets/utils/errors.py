@@ -64,18 +64,21 @@ LIBRARY_LOST = (
 
 
 @contextmanager
-def unless_library_lost(library_dir: Path) -> Iterator[None]:
+def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterator[None]:
     """Say of whatever the block fails with that the library was lost meanwhile, when it was.
 
     Each step fails in its own way without its files: a dataset that does not exist, an error of LanceDB.
 
     Args:
         library_dir: The library's folder, local. One that is missing from the start was not lost.
+        required: Refuse to begin without the folder.
 
     Raises:
-        LibraryMissingError: The block failed, and the folder is gone.
+        LibraryMissingError: The block failed, and the folder is gone. Or it was required, and is missing.
     """
-    was_there = library_dir.is_dir()
+    if required:
+        require_library(library_dir)
+    was_there = required or library_dir.is_dir()
     try:
         yield
     except LibraryMissingError:

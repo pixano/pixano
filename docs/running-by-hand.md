@@ -145,8 +145,8 @@ and not ready, and goes on once the database answers. Until then it touches noth
 every route of the API answers 503, the ones that read included, since the application may still have
 to refuse the database.
 
-A SQLite file that is replaced while the application starts is checked again, like any other. Do not
-replace it while the application runs: stop the application first.
+A SQLite file that is replaced, or restored in place, while the application starts is checked again.
+Do neither while the application runs: stop it first.
 
 The first start creates the library, `/srv/pixano/data/library`, and records it in the database. If
 that folder is missing later, it was lost or is not mounted: the application is then not ready, and

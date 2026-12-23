@@ -46,7 +46,7 @@ from s3path import S3Path
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
-from pixano.datasets.utils.errors import require_library, unless_library_lost
+from pixano.datasets.utils.errors import unless_library_lost
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -217,10 +217,21 @@ class ImportEngine:
         already-committed work — requires ``importer.supports_resume`` and
         ``deterministic_ids`` (boundary flushes upsert, so replays converge).
         """
+        with unless_library_lost(self.library_dir, required=not self.create_library):
+            return self._run(importer, source, spec, plan, info, sinks, job_id or shortuuid.uuid(), resume_cursor)
+
+    def _run(
+        self,
+        importer: DatasetImporter,
+        source: SourceRef,
+        spec: ImportSpec,
+        plan: ImportPlan,
+        info: DatasetInfo,
+        sinks: Sequence[ProgressSink],
+        job_id: str,
+        resume_cursor: Cursor | None,
+    ) -> ImportResult:
         started_at = time.monotonic()
-        if not self.create_library:
-            require_library(self.library_dir)
-        job_id = job_id or shortuuid.uuid()
         if resume_cursor is not None and not (importer.supports_resume and importer.deterministic_ids):
             raise ResumeError(
                 f"Format '{importer.format_name}' does not support resume "
@@ -263,24 +274,23 @@ class ImportEngine:
 
         replay_journals(self.data_dir)
 
-        with unless_library_lost(self.library_dir):
-            if spec.mode == "add":
-                return self._run_add(
-                    importer, source, spec, plan, job_id, target_dir, sinks, started_at, resume_cursor=resume_cursor
-                )
-            return self._run_build(
-                importer,
-                source,
-                spec,
-                plan,
-                info,
-                job_id,
-                dataset_name,
-                target_dir,
-                sinks,
-                started_at,
-                resume_cursor=resume_cursor,
+        if spec.mode == "add":
+            return self._run_add(
+                importer, source, spec, plan, job_id, target_dir, sinks, started_at, resume_cursor=resume_cursor
             )
+        return self._run_build(
+            importer,
+            source,
+            spec,
+            plan,
+            info,
+            job_id,
+            dataset_name,
+            target_dir,
+            sinks,
+            started_at,
+            resume_cursor=resume_cursor,
+        )
 
     # ------------------------------------------------------------------
     # create / overwrite: staged build + atomic promotion

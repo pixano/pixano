@@ -9,13 +9,14 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
-from pixano.cli import app
+from pixano.cli import app, data
 from pixano.cli.data import _echo_follow_ups
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp, JobStore
@@ -98,6 +99,43 @@ class TestImportCommand:
         again = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes"])
         assert again.exit_code == 1
         assert "already exists" in again.output
+
+
+class TestADatabaseThatStalls:
+    """It opens the connection, and answers nothing on it: no import waits for it for good."""
+
+    @pytest.fixture(autouse=True)
+    def short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(data, "DATABASE_TIME_S", 0.5)
+
+    @pytest.mark.parametrize("url", ["stalled_url", "silent_hosts_url"])
+    def test_an_import_is_refused_and_no_job_is_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, url: str
+    ) -> None:
+        data_dir, source = _prepare_source(tmp_path)
+        monkeypatch.setenv("PIXANO_DATABASE_URL", request.getfixturevalue(url))
+
+        flags = ["--yes", "--no-embeddings", "--no-statistics"]
+        started = time.monotonic()
+        result = runner.invoke(app, ["data", "import", str(data_dir), str(source), *flags])
+
+        assert result.exit_code == 1
+        assert "does not answer" in result.output and "Nothing was imported" in result.output
+        assert time.monotonic() - started < 5
+        assert JobStore.for_data_dir(data_dir).list_jobs() == []
+
+    def test_so_is_one_that_is_resumed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stalled_url: str
+    ) -> None:
+        data_dir, _, store = _interrupted_import(tmp_path, monkeypatch)
+        job = store.list_jobs()[0]
+        monkeypatch.setenv("PIXANO_DATABASE_URL", stalled_url)
+
+        result = runner.invoke(app, ["data", "jobs", str(data_dir), "resume", job.id])
+
+        assert result.exit_code == 1
+        assert "Nothing was imported" in result.output
+        assert store.get_job(job.id).status == job.status
 
 
 class TestExportCommand:

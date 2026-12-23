@@ -26,6 +26,9 @@ from tests.datasets.io.test_rollback import _spec
 
 
 STEPS: dict[str, tuple[object, str, int]] = {
+    "while the source is read again": (ToyImporter, "source_fingerprint", 2),
+    "before the source is recorded": (engine, "verify_import_source", 1),
+    "before the journals": (engine, "replay_journals", 1),
     "before the lock": (engine, "dataset_mutation_lock", 1),
     "before the dataset is opened": (engine, "Dataset", 1),
     "before the first manifest": (ImportManifest, "save", 1),
@@ -69,8 +72,8 @@ def lose(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]
     return lose_at
 
 
-def _add(data_dir: Path, source: Path) -> None:
-    spec = _spec("ds", mode="add", namespace="second")
+def _import(data_dir: Path, source: Path, mode: str = "add") -> None:
+    spec = _spec("new" if mode == "create" else "ds", mode=mode, namespace="second")
     # As the command line and the server run it.
     engine_ = ImportEngine(data_dir, create_library=False)
     import_dataset(source, data_dir, spec, importer=ToyImporter(num_records=2), engine=engine_)
@@ -84,7 +87,28 @@ def test_an_add_import_says_so_and_makes_nothing(data_dir: Path, tmp_path: Path,
         lose(DatasetInfo, "to_json", after=True)
 
     with pytest.raises(LibraryMissingError):
-        _add(data_dir, tmp_path / "s3")
+        _import(data_dir, tmp_path / "s3")
+
+    assert not (data_dir / "library").exists()
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+@pytest.mark.parametrize(
+    "step",
+    [
+        (ToyImporter, "source_fingerprint", 2),
+        (engine, "verify_import_source"),
+        (engine, "replay_journals"),
+        (ImportEngine, "_flush_rows"),
+        (ImportEngine, "_finalize"),
+    ],
+    ids=lambda step: step[1],
+)
+def test_so_does_one_that_makes_a_dataset(data_dir: Path, tmp_path: Path, lose, step: tuple, mode: str) -> None:
+    lose(*step)
+
+    with pytest.raises(LibraryMissingError):
+        _import(data_dir, tmp_path / "s3", mode)
 
     assert not (data_dir / "library").exists()
 

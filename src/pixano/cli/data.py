@@ -231,6 +231,10 @@ def _follow_up_starter(data_dir: Path) -> FollowUpStarter:
     return submit
 
 
+DATABASE_TIME_S = 15.0
+"""How long an import waits for the production database, before it gives up with nothing done."""
+
+
 def _open_library(data_dir: Path) -> None:
     """Have the library that an import writes into ready, or stop the command and say why (ARCH-63).
 
@@ -240,6 +244,7 @@ def _open_library(data_dir: Path) -> None:
     """
     from pixano.db import (
         Database,
+        DatabaseUnreachableError,
         ProductionDatabaseError,
         check_schema,
         deployment_database_url,
@@ -250,12 +255,20 @@ def _open_library(data_dir: Path) -> None:
     try:
         database = Database(deployment_database_url(data_dir))
         try:
-            check_schema(database, data_dir)
-            open_default_library(database, library_dir)
+            with database.time_limit(DATABASE_TIME_S):
+                check_schema(database, data_dir, wait_s=DATABASE_TIME_S)
+                open_default_library(database, library_dir, wait_s=DATABASE_TIME_S)
         finally:
             database.close()
     except LibraryMissingError as error:
         typer.echo(f"Error: {error} ({library_dir}).", err=True)
+        raise typer.Exit(code=1) from None
+    except DatabaseUnreachableError as error:
+        typer.echo(
+            f"Error: {error}. Nothing was imported. Start the database, or correct PIXANO_DATABASE_URL, "
+            "and try again.",
+            err=True,
+        )
         raise typer.Exit(code=1) from None
     except (ProductionDatabaseError, OSError) as error:
         typer.echo(f"Error: {error}", err=True)

@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from pixano.datasets.utils.errors import require_library
 
 from .engine import Database
+from .schema import remedy_for, require_version
 from .tables import DefaultLibrary
 
 
@@ -44,13 +45,17 @@ def set_up_default_library(
 
     Raises:
         DatabaseUnreachableError: The database does not answer.
+        DatabaseNotReadyError: The database is no longer at the current schema.
         OSError: The folder cannot be created.
     """
+    remedy = remedy_for(database, library_dir.parent)
     with database.read(wait_s=wait_s) as connection:
         if connection.scalar(select(DefaultLibrary.id)) is not None:
             return
     try:
         with database.write(wait_s=wait_s) as connection:
+            # A SQLite file may have been restored in place since its schema was checked.
+            require_version(connection, remedy)
             # The record first, which only one process can write: another one waits here, then makes
             # nothing, as the folder that the first one made may be lost by then. The folder before the
             # commit: a crash in between leaves a folder that the next start records.
@@ -62,17 +67,18 @@ def set_up_default_library(
     logger.info("the default library is set up: %s", library_dir)
 
 
-def open_default_library(database: Database, library_dir: Path) -> None:
+def open_default_library(database: Database, library_dir: Path, *, wait_s: float | None = None) -> None:
     """Have the default library ready to be written into: set up the first time, there afterwards.
 
     Args:
         database: The production database, at the current schema.
         library_dir: `<data_dir>/library`.
+        wait_s: How long to wait for a lock that another holds. None: the usual time of the engine.
 
     Raises:
         LibraryMissingError: The library was set up, and its folder is gone.
         DatabaseUnreachableError: The database does not answer.
         OSError: The folder cannot be created.
     """
-    set_up_default_library(database, library_dir)
+    set_up_default_library(database, library_dir, wait_s=wait_s)
     require_library(library_dir)
