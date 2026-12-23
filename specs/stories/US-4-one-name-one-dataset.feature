@@ -10,7 +10,7 @@ Feature: One name, one dataset
 
   Creating a dataset and adding to one are two different requests.
   A new dataset needs a name that no other dataset has, letter for letter.
-  An addition needs the name of a dataset that exists.
+  An addition needs the name of a dataset that exists, letter for letter too.
   When Pixano refuses the import, its answer has the status and the code or the message given below.
 
   Out of scope: replacing a dataset, renaming or deleting one, adding images that the dataset already holds,
@@ -32,12 +32,18 @@ Feature: One name, one dataset
     And "pets" holds each image of "monday" exactly once, and no other image
 
   @AC-2
-  Scenario: I cannot add to a dataset that does not exist
-    Given I have imported "monday" into a new dataset "pets"
-    When I ask to add "tuesday" to the dataset "birds"
-    Then my request is refused with the status 404 and a message that names "birds"
+  Scenario Outline: I cannot add to a dataset that does not exist, even when its name looks like another
+    Given I have imported "monday" into a new dataset "<existing>"
+    When I ask to add "tuesday" to the dataset "<unknown>"
+    Then my request is refused with the status 404 and a message that names "<unknown>"
     And no import job was started for that request
-    And my library holds exactly one dataset, named "pets"
+    And my library holds exactly one dataset, named "<existing>"
+    And "<existing>" holds each image of "monday" exactly once, and no other image
+
+    Examples:
+      | existing | unknown |
+      | pets     | birds   |
+      | my-pets  | my_pets |
 
   @AC-3
   Scenario: Two names that look alike are two datasets
