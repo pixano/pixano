@@ -137,23 +137,28 @@ def _close(outcome: psycopg.Connection | list[str] | BaseException) -> None:
 
 
 def _setting(params: dict[str, object], name: str) -> str:
-    """A setting of the connection, which the environment gives when the URL does not (`PGHOST`)."""
-    return str(params.get(name) or os.environ.get(f"PG{name.upper().replace('_', '')}", ""))
+    """A setting of the connection, which the environment gives (`PGHOST`) when the URL does not.
+
+    One that the URL gives empty is given: PostgreSQL then ignores the environment.
+    """
+    return str(params[name]) if name in params else os.environ.get(f"PG{name.upper()}", "")
 
 
 def _each_host(url: str) -> list[str]:
-    """The URL of each host of a URL, in the order to try them."""
+    """The URL of each host of a URL, in the order to try them.
+
+    What differs between them is set, and nothing else: a setting that is empty is not one that is absent.
+    """
     params = conninfo_to_dict(url)
-    lists = {name: _setting(params, name).split(",") for name in ("host", "hostaddr", "port")}
-    count = max(len(lists["host"]), len(lists["hostaddr"]))
-    for name, values in lists.items():
-        # One port is that of every host. Of a name and an address, a host may have only one.
-        if values == [""] or (name == "port" and len(values) == 1):
-            lists[name] = values * count
-    if count == 1 or any(len(values) != count for values in lists.values()):
+    given = {name: _setting(params, name) for name in ("host", "hostaddr", "port")}
+    lists = {name: value.split(",") for name, value in given.items() if value}
+    count = max(len(lists.get("host", [])), len(lists.get("hostaddr", [])))
+    if len(lists.get("port", [])) == 1:
+        lists["port"] *= count  # the port of every host
+    if count <= 1 or any(len(values) != count for values in lists.values()):
         return [url]  # psycopg says which list has too few
-    each = [_with(params, **dict(zip(lists, values))) for values in zip(*lists.values())]
-    if _setting(params, "load_balance_hosts") == "random":
+    each = [make_conninfo(url, **dict(zip(lists, values))) for values in zip(*lists.values())]
+    if params.get("load_balance_hosts", os.environ.get("PGLOADBALANCEHOSTS")) == "random":
         random.shuffle(each)
     return each
 
@@ -162,7 +167,7 @@ def _each_address(conninfo: str) -> list[str]:
     """The URL of each address of a host that is given by its name. None for one that needs no search."""
     params = conninfo_to_dict(conninfo)
     host = _setting(params, "host")
-    if not host or host[0] in "/@" or _setting(params, "hostaddr") or _is_address(host):
+    if not host or host[0] in "/@" or "," in host or _setting(params, "hostaddr") or _is_address(host):
         return []
     try:
         found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
@@ -170,11 +175,7 @@ def _each_address(conninfo: str) -> list[str]:
         raise psycopg.OperationalError(f"failed to resolve host {host!r}: {error}") from None
     addresses = dict.fromkeys(str(address[0]) for *_, address in found)
     # The name stays: it is what the certificate of the server is checked against.
-    return [_with(params, host=host, hostaddr=address) for address in addresses]
-
-
-def _with(params: dict[str, object], **settings: str) -> str:
-    return make_conninfo("", **{name: value for name, value in {**params, **settings}.items() if value != ""})
+    return [make_conninfo(conninfo, hostaddr=address) for address in addresses]
 
 
 def _is_address(host: str) -> bool:

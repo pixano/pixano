@@ -12,8 +12,11 @@ from unittest.mock import Mock
 
 import psycopg
 import pytest
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from sqlalchemy import text
 
+from pixano.db import Database, set_up_database
+from pixano.db.engine import fetch_value
 from pixano.db.hosts import Connecting
 
 
@@ -130,7 +133,7 @@ def test_a_name_that_does_not_resolve_is_passed_over(network: _Hosts, monkeypatc
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
-        ("postgresql://10.0.0.1,10.0.0.2/pixano", [("10.0.0.1", None), ("10.0.0.2", None)]),
+        ("postgresql://10.0.0.1,10.0.0.2/pixano", [("10.0.0.1", ""), ("10.0.0.2", "")]),
         ("postgresql://10.0.0.1:1,10.0.0.2:2/pixano", [("10.0.0.1", "1"), ("10.0.0.2", "2")]),
         ("postgresql:///pixano?host=10.0.0.1,10.0.0.2&port=5433", [("10.0.0.1", "5433"), ("10.0.0.2", "5433")]),
         ("postgresql:///pixano?hostaddr=10.0.0.1,10.0.0.2&port=1,2", [("10.0.0.1", "1"), ("10.0.0.2", "2")]),
@@ -163,6 +166,84 @@ def test_the_error_tells_of_every_host_and_not_of_the_password(network: _Hosts) 
     assert "secret" not in str(refused.value)
 
 
+@pytest.mark.parametrize("host", ["db.example", "10.0.0.1,10.0.0.2", "one.example,two.example"])
+def test_the_other_settings_stay_as_they_are_given(
+    network: _Hosts, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    """An empty one above all: it is what keeps the one of the environment out."""
+    found = [(None, None, None, "", (address, 0)) for address in ("10.0.0.1", "10.0.0.2")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+    network.does = dict.fromkeys(["10.0.0.1", "10.0.0.2"], network.refuses)
+    names = [option.keyword.decode() for option in psycopg.pq.Conninfo.get_defaults()]
+    others = [name for name in names if name not in ("host", "hostaddr", "port", "load_balance_hosts")]
+    # Each one is given, empty and absent in turn.
+    for turn in range(3):
+        kinds = {name: (number + turn) % 3 for number, name in enumerate(others)}
+        settings = {name: "it's given" if kind else "" for name, kind in kinds.items() if kind < 2}
+        network.asked.clear()
+
+        with pytest.raises(psycopg.OperationalError):
+            Connecting(make_conninfo("", host=host, **settings), 2).result()
+
+        assert len(network.asked) >= 2
+        for asked in network.asked:
+            assert {name: value for name, value in asked.items() if name in others} == settings
+
+
+@pytest.mark.parametrize(
+    "url", ["postgresql://10.0.0.1,10.0.0.2/pixano?port=", "postgresql://db.example/pixano?port="]
+)
+def test_an_empty_port_is_not_the_one_of_the_environment(
+    network: _Hosts, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    found = [(None, None, None, "", (address, 0)) for address in ("10.0.0.1", "10.0.0.2")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+    monkeypatch.setenv("PGPORT", "6000")
+    network.does = dict.fromkeys(["10.0.0.1", "10.0.0.2"], network.refuses)
+
+    with pytest.raises(psycopg.OperationalError):
+        Connecting(url, 2).result()
+
+    assert [asked["port"] for asked in network.asked] == ["", ""]
+
+
+def test_an_empty_host_is_not_the_one_of_the_environment(network: _Hosts, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It is the socket of this machine."""
+    monkeypatch.setenv("PGHOST", "10.0.0.1,10.0.0.2")
+    network.does = {"": network.refuses}
+
+    with pytest.raises(psycopg.OperationalError):
+        Connecting("postgresql:///pixano?host=", 2).result()
+
+    assert network.addresses() == [""]
+
+
+@pytest.mark.parametrize("hosts", [1, 2], ids=["a name", "two hosts"])
+@pytest.mark.parametrize("options", [None, "", "-c search_path=tenant_b"], ids=["absent", "empty", "given"])
+def test_the_schema_is_the_one_that_psycopg_finds(
+    postgresql_url: str, monkeypatch: pytest.MonkeyPatch, hosts: int, options: str | None
+) -> None:
+    """What `pixano init` makes must be where every other reader of the same URL looks."""
+    with psycopg.connect(postgresql_url, autocommit=True) as connection:
+        connection.execute("CREATE SCHEMA tenant_a")
+        connection.execute("CREATE SCHEMA tenant_b")
+    host = str(conninfo_to_dict(postgresql_url)["host"]).replace("127.0.0.1", "localhost")
+    url = make_conninfo(postgresql_url, host=",".join([host] * hosts), options=options)
+    monkeypatch.setenv("PGOPTIONS", "-c search_path=tenant_a")
+    database = Database(url, create=True)
+
+    set_up_database(database)
+
+    with psycopg.connect(url) as connection:
+        expected = connection.execute("SELECT current_schema()").fetchone()
+        found = connection.execute("SELECT schemaname FROM pg_tables WHERE tablename = 'alembic_version'").fetchall()
+    with database.read() as connection:
+        assert connection.scalar(text("SELECT current_schema()")) == expected[0]
+    assert fetch_value(url, "SELECT current_schema()", timeout_s=2) == expected[0]
+    assert found == [expected]
+    database.close()
+
+
 def test_lists_that_do_not_match_are_an_error() -> None:
-    with pytest.raises(psycopg.Error):
+    with pytest.raises(psycopg.Error, match="could not match 2 port numbers"):
         Connecting("postgresql:///pixano?host=127.0.0.1,127.0.0.1,127.0.0.1&port=1,2", 2).result()
