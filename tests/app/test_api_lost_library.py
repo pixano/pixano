@@ -168,3 +168,39 @@ def test_a_library_that_goes_as_a_request_writes(
     if not write.is_done(library):
         assert write.ask(client).is_success
     assert write.is_done(library)
+
+
+def _bookmark(client: TestClient) -> Response:
+    return client.patch("/datasets/info/ds/bookmark", params={"bookmark": "TODO"})
+
+
+@pytest.mark.parametrize("request_", [*(name for name in REQUESTS if name != "a statistic"), "a bookmark"])
+@pytest.mark.parametrize("opened", [True, False], ids=["opened before", "not opened yet"])
+def test_a_library_that_goes_before_the_dataset_is_found_is_the_reason_given(
+    library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch, request_: str, opened: bool
+) -> None:
+    """The library was there when the request came. A 404 would say that the dataset never was."""
+    if opened:
+        assert client.get(f"{ENTITIES}/e1").is_success
+
+    def losing(function: Callable) -> Callable:
+        def after_the_library(*args: object, **options: object) -> object:
+            shutil.rmtree(library, ignore_errors=True)
+            return function(*args, **options)
+
+        return after_the_library
+
+    monkeypatch.setattr(Dataset, "is_stale", losing(Dataset.is_stale))
+    monkeypatch.setattr(Dataset, "find", losing(Dataset.find))
+    monkeypatch.setattr(DatasetInfo, "load_id", losing(DatasetInfo.load_id))
+
+    answer = REQUESTS[request_].ask(client) if request_ in REQUESTS else _bookmark(client)
+
+    assert not library.exists()
+    assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
+
+
+def test_a_write_to_a_dataset_that_never_was_is_still_a_404(client: TestClient) -> None:
+    answer = client.post("/datasets/none/entities", json={"id": "e2", "record_id": "r1", "parent_id": ""})
+
+    assert answer.status_code == 404
