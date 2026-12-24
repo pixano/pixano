@@ -17,7 +17,7 @@ from uuid import uuid4
 from filelock import FileLock, Timeout
 from s3path import S3Path
 
-from .utils.errors import LIBRARY_MISSING, DatasetBusyError, LibraryMissingError, require_library
+from .utils.errors import DatasetBusyError, require_library
 
 
 if sys.platform == "win32":
@@ -52,7 +52,7 @@ else:
                     with suppress(OSError):
                         os.close(descriptor)
             # No `flock` on this file system: `FileLock` has another way.
-            require_library(Path(self.lock_file).parent)
+            self._require_folder()
             super()._acquire()
 
         def _take(self, descriptor: int) -> bool:
@@ -88,8 +88,7 @@ else:
                 return None
 
         def _require_folder(self) -> None:
-            if not Path(self.lock_file).parent.is_dir():
-                raise LibraryMissingError(LIBRARY_MISSING)
+            require_library(Path(self.lock_file).parent)
 
 
 @contextmanager

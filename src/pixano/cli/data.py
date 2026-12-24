@@ -26,7 +26,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
-from pixano.datasets.utils.errors import LibraryMissingError
+from pixano.datasets.utils.errors import LibraryMissingError, require_library
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.utils import to_snake_case
 
@@ -483,12 +483,13 @@ def export_command(
     library_dir = data_dir / "library"
     dataset_dir = library_dir / to_snake_case(dataset)
     try:
+        require_library(library_dir)
         resolved = Dataset(dataset_dir) if dataset_dir.is_dir() else Dataset.find(dataset, library_dir)
         options = {"include_record_fields": include_record_field} if include_record_field else None
         exported = export_dataset(
             resolved, destination, format=format, media=media, options=options, review_statuses=review_status
         )
-    except (PixanoDataError, FileNotFoundError) as error:
+    except (PixanoDataError, FileNotFoundError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' exported to '{exported}'.")
@@ -518,10 +519,10 @@ def optimize_dataset(
     from pixano.datasets.utils.errors import DatasetBusyError, unless_library_lost
 
     target = data_dir / "library" / dataset
-    if not target.is_dir():
-        typer.echo(f"Error: no dataset at '{target}'.", err=True)
-        raise typer.Exit(code=1)
     try:
+        require_library(target.parent)
+        if not target.is_dir():
+            raise PixanoDataError(f"no dataset at '{target}'.")
         with unless_library_lost(target.parent), dataset_mutation_lock(target):
             ds = Dataset(target)
             mark_dataset_mutated(target)
@@ -529,7 +530,7 @@ def optimize_dataset(
             for name in ds.info.tables:
                 ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
-    except (DatasetBusyError, LibraryMissingError) as error:
+    except (PixanoDataError, DatasetBusyError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")

@@ -24,7 +24,7 @@ from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, LibraryMissingError
 
 
 FAST = {"task_count": 200, "chunk_size": 20, "seconds_per_task": 0.0}
@@ -188,6 +188,15 @@ class TestTheDatasetCache:
         opened = runner._open_dataset(tmp_path, "ds")
 
         assert runner._open_dataset(tmp_path, "ds") is opened
+
+    def test_a_library_that_is_missing_is_the_reason_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not that the dataset does not exist: its storage is lost, or not mounted."""
+        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+
+        with pytest.raises(LibraryMissingError):
+            runner._open_dataset(tmp_path / "library", "ds")
 
 
 class TestPlanningSeesTheDatasetAsItIs:

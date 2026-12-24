@@ -4,6 +4,7 @@
 # License: CECILL-C
 # =====================================
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -82,13 +83,13 @@ def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterato
         return
     if required:
         require_library(library_dir)
-    was_there = required or library_dir.is_dir()
+    was_there = required or _is_there(library_dir)
     try:
         yield
     except LibraryMissingError:
         raise
     except Exception as error:
-        if was_there and not library_dir.is_dir():
+        if was_there and not _is_there(library_dir):
             raise LibraryMissingError(LIBRARY_LOST) from error
         raise
 
@@ -102,5 +103,30 @@ def require_library(library_dir: Path) -> None:
     Raises:
         LibraryMissingError: The folder is missing.
     """
-    if not isinstance(library_dir, S3Path) and not library_dir.is_dir():
+    if not isinstance(library_dir, S3Path) and not _is_there(library_dir):
         raise LibraryMissingError(LIBRARY_MISSING)
+
+
+def make_folder(folder: Path, *, never: Path) -> None:
+    """Make a folder, with those above it that are missing, but never the one that it may be in: a library, say.
+
+    Args:
+        folder: The folder, wherever it is.
+        never: The folder that is not made, nor those above it. One on S3 holds none.
+
+    Raises:
+        FileNotFoundError: The folder is in the one that is not made, which is missing.
+    """
+    if not isinstance(never, S3Path):
+        made, inside = never.resolve(), folder.resolve()
+        if inside.is_relative_to(made):
+            for name in inside.relative_to(made).parts:
+                made = made / name
+                made.mkdir(exist_ok=True)
+            return
+    folder.mkdir(parents=True, exist_ok=True)
+
+
+def _is_there(library_dir: Path) -> bool:
+    """Whether the folder can be reached. `Path.is_dir` fails where a mount that died does not say what it is."""
+    return os.path.isdir(library_dir)

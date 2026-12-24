@@ -23,7 +23,7 @@ from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
-from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError
+from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError, make_folder
 
 
 # Media blobs are already compressed (JPEG/PNG/MP4); running them through gzip
@@ -112,24 +112,15 @@ class _ModelsFiles(StaticFiles):
 
 
 def _make_models_dir(settings: Settings) -> None:
-    """Make the models folder. Where it is inside the library, a library that is missing stays so (ARCH-63)."""
-    models_dir = settings.models_dir
-    assert models_dir is not None
-    if not isinstance(settings.library_dir, S3Path):
-        library_dir = settings.library_dir.resolve()
-        folder = models_dir.resolve()
-        if folder.is_relative_to(library_dir):
-            below = folder.relative_to(library_dir).parts
-            try:
-                for depth in range(len(below)):
-                    library_dir.joinpath(*below[: depth + 1]).mkdir(exist_ok=True)
-            except FileNotFoundError:
-                logging.getLogger(__name__).warning("no models folder: the library that holds it is missing")
-            return
-    models_dir.mkdir(parents=True, exist_ok=True)
+    """Make the models folder. Without it, or the storage that holds it, the server goes on (ARCH-63)."""
+    assert settings.models_dir is not None
+    try:
+        make_folder(settings.models_dir, never=settings.library_dir)
+    except OSError as error:
+        logging.getLogger(__name__).warning("the models folder cannot be made: %s", error)
 
 
-def create_app(settings: Settings = Settings(), stop: Callable[[], None] = stop_process) -> FastAPI:
+def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop_process) -> FastAPI:
     """Create and configure the Pixano app.
 
     Args:

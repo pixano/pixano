@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from pydantic import ValidationError
 
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.utils.errors import unless_library_lost
 
 
 if TYPE_CHECKING:
@@ -175,9 +176,12 @@ def export_dataset(
 
     Raises:
         SpecValidationError: An argument is invalid, or the format cannot export.
+        LibraryMissingError: The library went away meanwhile.
     """
     from pixano.datasets.dataset import Dataset
 
+    from .formats.coco.exporter import CocoExporter
+    from .formats.pixano_jsonl.exporter import PixanoJsonlExporter
     from .reader import RecordBundleReader
 
     if media not in ("files", "uris"):
@@ -200,14 +204,12 @@ def export_dataset(
     resolved = dataset if isinstance(dataset, Dataset) else Dataset(Path(dataset))
     # One reader applies the review selection, so every format exports the same rows.
     reader = RecordBundleReader(review_statuses=[status.value for status in spec.review_statuses])
+    exporter: PixanoJsonlExporter | CocoExporter
     if spec.format == "pixano_jsonl":
-        from .formats.pixano_jsonl.exporter import PixanoJsonlExporter
-
-        return PixanoJsonlExporter(media=spec.media, reader=reader, options=spec.options).export(
-            resolved, Path(destination)
-        )
-    if spec.format == "coco":
-        from .formats.coco.exporter import CocoExporter
-
-        return CocoExporter(media=spec.media, reader=reader).export(resolved, Path(destination))
-    raise SpecValidationError(f"Export format '{format}' is not available; use 'pixano_jsonl' or 'coco'.")
+        exporter = PixanoJsonlExporter(media=spec.media, reader=reader, options=spec.options)
+    elif spec.format == "coco":
+        exporter = CocoExporter(media=spec.media, reader=reader)
+    else:
+        raise SpecValidationError(f"Export format '{format}' is not available; use 'pixano_jsonl' or 'coco'.")
+    with unless_library_lost(resolved.path.parent):
+        return exporter.export(resolved, Path(destination))

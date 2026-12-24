@@ -727,7 +727,7 @@ class JobRunner:
                 self.store.update_job(
                     job_id, status="done", progress={"phase": "done", "message": str(exported), "final": True}
                 )
-            except PixanoDataError as error:
+            except (PixanoDataError, LibraryMissingError) as error:
                 self.store.update_job(
                     job_id, status="error", error={"type": type(error).__name__, "message": str(error)}
                 )
@@ -796,7 +796,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
     # under their writer locks, then recheck journals and current job state.
     # Without the library, they stay: they may be all that is left of a dataset.
     state = state_dir(data_dir)
-    library_is_there = (data_dir / "library").is_dir()
+    library_is_there = os.path.isdir(data_dir / "library")  # `Path.is_dir` fails on a mount that died
     trash_root = state / "trash"
     if library_is_there and trash_root.is_dir():
         for trashed in trash_root.iterdir():
@@ -805,7 +805,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
                 with dataset_mutation_lock(target):
                     if not _referenced_by_swap_journal(state, trashed):
                         shutil.rmtree(trashed, ignore_errors=True)
-            except DatasetBusyError:
+            except (DatasetBusyError, LibraryMissingError):  # a dataset that is a link has a storage of its own
                 continue
         try:
             trash_root.rmdir()  # never remove entries created after our scan
@@ -836,7 +836,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
                     ):
                         continue
                     shutil.rmtree(staged, ignore_errors=True)
-            except DatasetBusyError:
+            except (DatasetBusyError, LibraryMissingError):
                 continue
 
     # Staged client uploads: kept while a resumable job imports from them, or

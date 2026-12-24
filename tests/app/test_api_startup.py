@@ -660,3 +660,13 @@ class TestALibraryThatWasLost:
     def test_what_only_reads_still_answers(self, client: TestClient) -> None:
         assert client.get("/health/live").status_code == 200
         assert client.get("/io/jobs").status_code == 200
+def test_a_models_folder_that_cannot_be_made_does_not_end_the_server(tmp_path: Path) -> None:
+    """The data directory is not mounted, and its place is not the server's to write in, say."""
+    (tmp_path / "file").touch()
+
+    client = _client_of(Settings(data_dir=tmp_path, models_dir=str(tmp_path / "file" / "models")))
+
+    assert client.get("/health/ready").status_code == 200
+    assert client.get("/app_models/sam.onnx").status_code == 404
+
+

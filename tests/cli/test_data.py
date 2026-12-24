@@ -266,6 +266,19 @@ def test_dataset_maintenance_reports_busy_writer(tmp_path: Path, command: str):
         thread.join(timeout=10)
 
 
+@pytest.mark.parametrize("command", ["optimize", "export"])
+def test_a_library_that_is_missing_is_the_reason_given(tmp_path: Path, command: str):
+    """Not that the dataset does not exist: its storage is lost, or not mounted."""
+    (tmp_path / "data").mkdir()
+    args = ["data", command, str(tmp_path / "data"), "ds", *([str(tmp_path / "out")] if command == "export" else [])]
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "Error: the folder of the library is missing" in result.output
+    assert not (tmp_path / "data" / "library").exists() and not (tmp_path / "out").exists()
+
+
 class TestJobsCommand:
     def test_cli_import_records_into_the_shared_store(self, tmp_path: Path):
         data_dir, source = _prepare_source(tmp_path)

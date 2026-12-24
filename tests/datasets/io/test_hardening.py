@@ -21,6 +21,7 @@ from pixano.datasets.io.errors import UnsupportedStorageError
 from pixano.datasets.io.jobs import JobStore, boot_recover
 from pixano.datasets.locking import dataset_mutation_lock
 from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.storage import cut
 
 
 def _spec(name: str, mode: str = "create") -> ImportSpec:
@@ -185,6 +186,37 @@ class TestBootGc:
         assert not (state / "trash").exists()
         assert not (state / "staging" / "ds-deadjob").exists()  # no job -> reclaimed
         assert (state / "staging" / f"ds-{live.id}").exists()  # interrupted -> resumable, kept
+
+    @staticmethod
+    def _left_behind(data_dir: Path) -> list[Path]:
+        """Of two datasets, what a swap and an import left; and an old upload, which is looked at last."""
+        state = state_dir(data_dir)
+        left = [state / "trash" / "a-1", state / "trash" / "b-1", state / "staging" / "a-2", state / "staging" / "b-2"]
+        for folder in (*left, state / "uploads" / "old"):
+            folder.mkdir(parents=True)
+        os.utime(state / "uploads" / "old", (time.time() - 48 * 3600,) * 2)
+        return [*left, state / "uploads" / "old"]
+
+    def test_a_linked_dataset_whose_storage_is_missing_does_not_stop_it(self, tmp_path: Path):
+        (tmp_path / "library").mkdir()
+        (tmp_path / "library" / "a").symlink_to(tmp_path / "not mounted" / "a")
+        of_a, of_b, of_a_too, of_b_too, upload = self._left_behind(tmp_path)
+
+        boot_recover(tmp_path)
+
+        assert of_a.is_dir() and of_a_too.is_dir()  # they may be all that is left of it
+        assert not of_b.exists() and not of_b_too.exists() and not upload.exists()
+
+    def test_nor_does_a_library_whose_storage_does_not_answer(self, tmp_path: Path, monkeypatch):
+        (tmp_path / "library").mkdir()
+        *of_datasets, upload = self._left_behind(tmp_path)
+
+        with monkeypatch.context() as patched:
+            cut(patched, tmp_path / "library")
+            boot_recover(tmp_path)
+
+        assert all(folder.is_dir() for folder in of_datasets)
+        assert not upload.exists()
 
     def test_old_recoverable_jobs_survive_more_than_1000_completed_jobs(self, tmp_path: Path):
         store = JobStore.for_data_dir(tmp_path)

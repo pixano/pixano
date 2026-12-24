@@ -4,11 +4,13 @@
 # License: CECILL-C
 # =====================================
 
-"""A library whose storage is lost while an import, or a rollback, writes into it: nothing makes it again (ARCH-63)."""
+"""A library whose storage is lost while an import, a rollback or an export uses it: it is not made again (ARCH-63)."""
 
+import itertools
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from lancedb.merge import LanceMergeInsertBuilder
@@ -17,15 +19,20 @@ from typer.testing import CliRunner
 
 from pixano.cli import app as cli
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io import engine, import_dataset
+from pixano.datasets.io import engine, export_dataset, import_dataset
 from pixano.datasets.io.engine import ImportEngine
 from pixano.datasets.io.errors import SpecValidationError
+from pixano.datasets.io.formats.coco import exporter as coco
+from pixano.datasets.io.formats.pixano_jsonl import exporter as jsonl
+from pixano.datasets.io.jobs import JobRunner, JobStore
 from pixano.datasets.io.manifest import ImportManifest
+from pixano.datasets.io.reader import RecordBundleReader
 from pixano.datasets.queries import TableQueryBuilder
 from pixano.datasets.utils.errors import LibraryMissingError
 from tests.cli.test_data import _prepare_source
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.datasets.io.test_rollback import _spec
+from tests.fixtures.steps import run_until
 
 
 STEPS: dict[str, tuple[object, str, int]] = {
@@ -160,6 +167,58 @@ def test_a_rollback_says_so_and_makes_nothing(data_dir: Path, lose, step: tuple[
     with pytest.raises(LibraryMissingError):
         ImportEngine(data_dir).rollback(data_dir / "library" / "ds", "added")
 
+    assert not (data_dir / "library").exists()
+
+
+@pytest.mark.parametrize(("format", "exporter"), [("pixano_jsonl", jsonl), ("coco", coco)], ids=["jsonl", "coco"])
+def test_an_export_into_the_library_does_not_make_it_again(tmp_path: Path, format: str, exporter: ModuleType) -> None:
+    """Before each line of the exporter that it goes through."""
+    library, lost, exports = tmp_path / "library", tmp_path / "lost", tmp_path / "library" / "exports"
+    import_dataset(tmp_path / "source", tmp_path, _spec("ds"), importer=ToyImporter(num_records=1))
+    dataset = Dataset(library / "ds")
+
+    for step in itertools.count(1):
+        if not run_until(exporter, step, lambda: library.rename(lost), export_dataset, dataset, exports / "x", format):
+            break
+        assert not library.exists(), f"made again when it goes before line {step}"
+        lost.rename(library)
+        shutil.rmtree(exports, ignore_errors=True)
+
+    assert step > 50
+    assert any((exports / "x").iterdir())
+
+
+@pytest.mark.parametrize("format", ["pixano_jsonl", "coco"])
+def test_an_export_says_so_too(data_dir: Path, lose, format: str) -> None:
+    lose(RecordBundleReader, "iter_bundles")
+
+    with pytest.raises(LibraryMissingError):
+        export_dataset(data_dir / "library" / "ds", data_dir / "library" / "exports" / "x", format)
+
+    assert not (data_dir / "library").exists()
+
+
+def test_so_does_the_job_of_an_export(data_dir: Path, lose) -> None:
+    lose(RecordBundleReader, "iter_bundles")
+    runner = JobRunner(JobStore.for_data_dir(data_dir), data_dir)
+
+    paths = [str(data_dir / "library" / name) for name in ("ds", "exports")]
+    job = runner.submit_export(*paths, "pixano_jsonl", "files")
+    runner.join(timeout=30)
+
+    ended = runner.store.get_job(job.id)
+    assert (ended.status, ended.error["type"]) == ("error", "LibraryMissingError")
+    assert not (data_dir / "library").exists()
+
+
+def test_so_does_its_command(data_dir: Path, lose) -> None:
+    lose(RecordBundleReader, "iter_bundles")
+    destination = data_dir / "library" / "exports"
+
+    result = CliRunner().invoke(cli, ["data", "export", str(data_dir), "ds", str(destination)])
+
+    assert result.exit_code == 1, result.output
+    assert "Error: the folder of the library" in result.output
     assert not (data_dir / "library").exists()
 
 

@@ -39,7 +39,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from pixano.datasets import Dataset
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, require_library
 
 from . import queue
 from .kinds import Chunk, JobKind, JobParams, Outcome, Registry, TransientError
@@ -542,6 +542,7 @@ def _open_dataset(library: Path, dataset_id: str) -> Dataset:
             if _open_datasets.get(key) is cached:
                 _open_datasets.move_to_end(key)
         return cached
+    require_library(library)  # or its datasets would seem never to have been
     opened = Dataset.find(dataset_id, library)
     with _open_datasets_guard:
         _open_datasets[key] = opened
