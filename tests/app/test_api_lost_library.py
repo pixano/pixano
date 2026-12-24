@@ -29,6 +29,7 @@ from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.datasets.utils import lance
 from pixano.features import BBox, Entity, Image, Record
 from tests.fixtures.deployment import deploy
+from tests.fixtures.storage import cut
 
 
 ENTITIES = "/datasets/ds/entities"
@@ -39,6 +40,12 @@ MUTATIONS = [
     (LanceMergeInsertBuilder, "execute"),
     (LanceDBConnection, "create_table"),
 ]
+
+
+class Labelled(Entity):
+    """An entity with an attribute of its own."""
+
+    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -97,10 +104,10 @@ REQUESTS = {
 @pytest.fixture
 def library(tmp_path: Path) -> Path:
     library = tmp_path / "library"
-    info = DatasetInfo(id="ds", name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
+    info = DatasetInfo(id="ds", name="ds", record=Record, entity=Labelled, bbox=BBox, views={"image": Image})
     dataset = Dataset.create(library / "ds", info)
     dataset.add_records({"records": [Record(id="r1")]})
-    dataset.add_data("entities", [Entity(id=id, record_id="r1") for id in ("e0", "e1")], raise_or_warn="none")
+    dataset.add_data("entities", [Labelled(id=id, record_id="r1") for id in ("e0", "e1")], raise_or_warn="none")
     return library
 
 
@@ -152,6 +159,8 @@ def test_a_library_that_goes_as_a_request_writes(
     assert not answer.is_success or write.is_done(moved)
     if fate == "moved, and another in its place":
         assert not write.is_done(library)
+        if request_ != "a statistic":  # it belongs to no dataset, and the store of the first library has it
+            assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
         # Whole: what was lost is another library, which this one owes nothing.
         assert write.ask(client).is_success
         assert write.is_done(library)
@@ -172,6 +181,55 @@ def test_a_library_that_goes_as_a_request_writes(
     if not write.is_done(library):
         assert write.ask(client).is_success
     assert write.is_done(library)
+
+
+@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
+@pytest.mark.parametrize("backup", [True, False], ids=["a backup in the first", "none"])
+def test_a_dataset_that_changed_library_is_written_where_it_is(
+    library: Path, tmp_path: Path, client: TestClient, request_: str, backup: bool
+) -> None:
+    """The library is renamed, another is made, and the dataset goes there. The server had it open before."""
+    write, first = REQUESTS[request_], tmp_path / "first"
+    assert client.get(f"{ENTITIES}/e1").is_success
+    library.rename(first)
+    library.mkdir()
+    (first / "ds").rename(library / "ds")
+    if backup:
+        shutil.copytree(library / "ds", first / "ds")
+
+    assert write.ask(client).is_success
+
+    assert write.is_done(library)
+    if backup:
+        assert not write.is_done(first)
+
+
+@pytest.mark.parametrize("request_", REQUESTS)
+@pytest.mark.parametrize("nth", [0, 1], ids=["before the request", "as it writes"])
+def test_a_library_whose_storage_stops_answering_is_lost_too(
+    library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch, request_: str, nth: int
+) -> None:
+    """A network mount that died: the folder is there, and nothing about it can be read."""
+    write = REQUESTS[request_]
+    assert client.get(f"{ENTITIES}/e1").is_success
+
+    def dying(*_: object, **__: object) -> object:
+        cut(patched, library)
+        raise RuntimeError("lance error: Transport endpoint is not connected")
+
+    with monkeypatch.context() as patched:
+        if nth:
+            for owner, name in MUTATIONS:
+                patched.setattr(owner, name, dying)
+        else:
+            cut(patched, library)
+        answer = write.ask(client)
+        assert client.get("/health/ready").status_code == 503
+
+    assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
+    assert client.get("/health/ready").status_code == 200
+    assert not write.is_done(library)
+    assert write.ask(client).is_success
 
 
 def _bookmark(client: TestClient) -> Response:
@@ -285,3 +343,32 @@ def test_a_database_restored_between_two_requests_is_the_one_that_answers(
     assert read() == at_first
     write("later")
     assert read() == sorted([*at_first, "later"])
+
+
+def test_the_values_offered_are_those_of_the_database_that_was_restored(
+    tmp_path: Path, library: Path, client: TestClient
+) -> None:
+    """The filters and the statistics list them once for each version of a table, and a backup counts from its own."""
+
+    def write(split: str) -> None:
+        assert client.put("/datasets/ds/records/r1", json={"split": split}).is_success
+        assert client.put(f"{ENTITIES}/e1", json={"label": split}).is_success
+
+    def offered() -> tuple[list[str], list[str]]:
+        columns = client.get("/datasets/ds/filters").json()["columns"]
+        attributes = client.get("/datasets/ds/statistics/choices").json()["attributes"]
+        return (
+            next(column["values"] for column in columns if column["name"] == "split"),
+            next(attribute["values"] for attribute in attributes if attribute["field"] == "label"),
+        )
+
+    db = library / "ds" / "db"
+    shutil.copytree(db, tmp_path / "backup")
+    write("lost")
+    assert offered() == (["lost"], ["lost"])
+
+    shutil.rmtree(db)
+    shutil.copytree(tmp_path / "backup", db)
+    write("kept")
+
+    assert offered() == (["kept"], ["kept"])

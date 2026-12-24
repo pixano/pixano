@@ -139,6 +139,8 @@ _NEW_FILE_MODE = 0o666
 #: The stamp of a file an instance could not read: equal to no file's, so that its holder reads it again.
 _UNREAD = object()
 
+_REPLACED = "Dataset was replaced; reload it before retrying the operation."
+
 
 def _file_stamp(path: Path) -> object:
     """What tells a file's versions apart — its inode, modification time and size —; None when it does not exist.
@@ -257,6 +259,8 @@ class Dataset:
             path_stat = self.path.stat()
             self._directory_identity = (path_stat.st_dev, path_stat.st_ino)
             self._info_mtime_ns = self._info_file.stat().st_mtime_ns
+        # What the database's folder was when this instance connected to it (`_folder_stamp`).
+        self._db_stamp: tuple[int, ...] = ()
         self._write_depth = 0
         self.info = DatasetInfo.from_json(self._info_file)
         validate_canonical_table_map(self.info.tables)
@@ -270,6 +274,8 @@ class Dataset:
         self.previews_path = self.path / self._PREVIEWS_PATH
 
         self._db_connection = self._connect()
+        # The device and the inode, which no later connection changes: another folder is another database.
+        self._db_identity = self._db_stamp[:2]
         if self.info.spec_version < self._CURRENT_SPEC_VERSION:
             try:
                 # Concurrent openers should observe the finished upgrade, not
@@ -296,8 +302,9 @@ class Dataset:
         the entities a new field rewrites `info.json`, and reading with the schema read before
         would leave that field out; a job that adds a model's embeddings rewrites
         `embeddings.json`. A few `stat` calls; a dataset or a database that was replaced counts as
-        changed, and so does one whose `embeddings.json` this instance could not read. A table that
-        another process made or dropped counts too: it changes the folder as a replacement does.
+        changed, and so does one whose `embeddings.json` this instance could not read, and one that
+        its connection does not lead to any more. A table that another process made or dropped
+        counts too: it changes the folder as a replacement does.
 
         A dataset on S3 is never reported changed: there is no `stat` to compare, so its
         holder serves the schema it first read until it drops the dataset — when a job ends,
@@ -314,7 +321,7 @@ class Dataset:
             (path_stat.st_dev, path_stat.st_ino) != self._directory_identity
             or info_mtime != self._info_mtime_ns
             or _file_stamp(self._embeddings_file) != self._embeddings_stamp
-            or _folder_stamp(self._db_path) != self._db_stamp
+            or self._database_stamp() != self._db_stamp
         )
 
     @contextmanager
@@ -323,6 +330,10 @@ class Dataset:
 
         Callers performing read/modify/write operations may hold this context
         around several Dataset methods; nesting in the same thread is safe.
+
+        Raises:
+            DatasetReplacedError: Another dataset has the place of this one, or its database another
+                one. When it took it during the write, what was written went away with this one.
         """
         if isinstance(self.path, S3Path):
             # Remote Dataset access predates local add/rollback jobs. Keep its
@@ -331,20 +342,16 @@ class Dataset:
             return
         with unless_library_lost(self.path.parent), dataset_mutation_lock(self.path):
             if self._write_depth == 0:
-                path_stat = self.path.stat()
-                identity = (path_stat.st_dev, path_stat.st_ino)
-                db_stamp = _folder_stamp(self._db_path)
-                if identity != self._directory_identity or db_stamp[:2] != self._db_stamp[:2]:
-                    self.invalidate_caches(self.info.id)
-                    raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
+                # In this order: what the connection is made to is what is then checked.
+                self._follow_database()
+                self._require_same_dataset()
                 current_mtime = self._info_file.stat().st_mtime_ns
                 current_info = self.info
                 if current_mtime != self._info_mtime_ns:
                     current_info = DatasetInfo.from_json(self._info_file)
                     if current_info.id != self.info.id:
                         self.invalidate_caches(self.info.id)
-                        raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
-                self._follow_database(db_stamp)
+                        raise DatasetReplacedError(_REPLACED)
                 self._table_handles.clear()
                 self._num_rows_cache = None
                 self.features_values = DatasetFeaturesValues.from_json(self._features_values_file)
@@ -358,19 +365,42 @@ class Dataset:
                 self._write_depth -= 1
                 self._info_mtime_ns = self._info_file.stat().st_mtime_ns
                 if self._write_depth == 0:
-                    db_stamp = _folder_stamp(self._db_path)
-                    if db_stamp[:2] == self._db_stamp[:2]:  # else it was replaced: `is_stale` says so
-                        self._follow_database(db_stamp)
+                    self._require_same_dataset()
+                    self._follow_database()
 
-    def _follow_database(self, stamp: tuple[int, ...]) -> None:
-        """Connect again when the database's folder has changed under the same inode.
+    def _database_stamp(self) -> tuple[int, ...]:
+        """The stamp of the database's folder. Empty when it is missing, or when the connection leads elsewhere.
 
-        A table was made or dropped, most often by this very write. But it may be another folder that got the
+        The connection stays with the library that it was made in. The two part when that library is moved, and the
+        dataset is back under its name in another one.
+        """
+        stamp = _folder_stamp(self._db_path)
+        try:
+            reached = _folder_stamp(folder_of(self._db_connection))
+        except OSError:  # a network storage that was cut, and is back
+            reached = ()
+        return stamp if reached[:2] == stamp[:2] else ()
+
+    def _follow_database(self) -> None:
+        """Connect again when the connection leads elsewhere, or when the database's folder has changed.
+
+        A table was made or dropped there, most often by this very write. But it may be another folder that got the
         inode of the first one, whose tables a kept handle would still read.
         """
-        if stamp != self._db_stamp:
+        if self._database_stamp() == self._db_stamp:
+            return
+        # Not to another database, nor to one that is missing, which LanceDB would make.
+        if _folder_stamp(self._db_path)[:2] == self._db_identity:
             self._db_connection = self._connect()
             self._table_handles.clear()
+
+    def _require_same_dataset(self) -> None:
+        """Refuse a dataset, or a database, that another one replaced."""
+        path_stat = self.path.stat()
+        identity = (path_stat.st_dev, path_stat.st_ino)
+        if identity != self._directory_identity or self._database_stamp()[:2] != self._db_identity:
+            self.invalidate_caches(self.info.id)
+            raise DatasetReplacedError(_REPLACED)
 
     # ------------------------------------------------------------------
     # Storage-layout migrations
@@ -394,14 +424,6 @@ class Dataset:
         idempotent (all writers produce identical content).
         """
         if self.info.spec_version < 2:
-    def _require_same_dataset(self) -> None:
-        """Refuse a dataset, or a database, that another one replaced."""
-        path_stat = self.path.stat()
-        identity = (path_stat.st_dev, path_stat.st_ino)
-        if identity != self._directory_identity or self._database_stamp()[:2] != self._db_identity:
-            self.invalidate_caches(self.info.id)
-            raise DatasetReplacedError(_REPLACED)
-
             self._backfill_columns(is_video, {"from_timestamp": "0.0", "to_timestamp": "-1.0"})
         if self.info.spec_version < 3:
             self._backfill_columns(is_entity_annotation, {"review_status": "''"})
@@ -981,8 +1003,9 @@ class Dataset:
             Dataset LanceDB connection.
         """
         connection = self._connect_to(self.path)
-        # The folder that the connection leads to, and not the one that this name may have by now.
-        self._db_stamp = () if isinstance(self.path, S3Path) else _folder_stamp(Path(connection.uri))
+        if not isinstance(self.path, S3Path):
+            # The folder that the connection leads to, and not the one that this name may have by now.
+            self._db_stamp = _folder_stamp(folder_of(connection))
         return connection
 
     @classmethod
