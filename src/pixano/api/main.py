@@ -124,7 +124,7 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
     """Create and configure the Pixano app.
 
     Args:
-        settings: App settings, which every route is given.
+        settings: App settings, which every route is given. By default, those of the environment.
         stop: Stops the server, when a production database that answered late is refused.
 
     Returns:
@@ -134,6 +134,8 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
         DatabaseNotReadyError: `pixano init` has not set up the production database, or has not
             brought it to the version of this release.
     """
+    # Not as the default of the argument: an environment that is wrong would then fail every import of this module.
+    settings = settings or Settings()
 
     def prepare_storage() -> None:
         _make_models_dir(settings)

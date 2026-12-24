@@ -29,6 +29,7 @@ from pixano.api.jobs.follow_ups import (
 from pixano.api.routers import data_io as data_io_router
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
+from pixano.datasets.io import api as io_api
 from pixano.datasets.io.jobs import JobStore
 from pixano.inference.types import InferenceTask, ModelInfo
 from tests.datasets.io._review_fixture import (
@@ -193,6 +194,43 @@ class TestEmbeddingsAfterAnImport:
         (follow_up,) = final["follow_ups"]
         assert follow_up["job_id"] and not follow_up["error"], follow_up
         assert queued_jobs(embeddings_declared) == [(EMBEDDINGS_KIND, final["dataset"], {"model": "clip"})]
+
+    def test_two_servers_of_one_data_directory_have_each_their_queue(self, tmp_path: Path, embeddings_declared: str):
+        """In one process, as in a notebook that starts a second one on another database."""
+        assert _embeddings_client(tmp_path).get("/io/jobs").json() == []
+        client = _embeddings_client(tmp_path, PIXANO_DATABASE_URL=embeddings_declared)
+
+        started = client.post("/io/imports", json={"source": str(_image_source(tmp_path))})
+        final = _wait_done(client, started.json()["job_id"])
+
+        assert [follow_up["error"] for follow_up in final["follow_ups"]] == [""]
+        assert queued_jobs(embeddings_declared) == [(EMBEDDINGS_KIND, final["dataset"], {"model": "clip"})]
+
+    def test_two_servers_of_one_data_directory_import_one_after_the_other(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Whichever server was asked: an import has the data directory to itself."""
+        import_dataset, running, most = io_api.import_dataset, [], []
+
+        def import_slowly(*args: object, **options: object) -> object:
+            running.append(True)
+            most.append(len(running))
+            time.sleep(0.2)
+            running.pop()
+            return import_dataset(*args, **options)
+
+        monkeypatch.setattr(io_api, "import_dataset", import_slowly)
+        source = _image_source(tmp_path)
+        clients = [_embeddings_client(tmp_path) for _ in range(2)]
+
+        started = [
+            client.post("/io/imports", json={"source": str(source), "spec": {"dataset": {"name": f"photos_{number}"}}})
+            for number, client in enumerate(clients)
+        ]
+        ended = [_wait_done(client, answer.json()["job_id"]) for client, answer in zip(clients, started, strict=True)]
+
+        assert [job["status"] for job in ended] == ["done", "done"]
+        assert most == [1, 1]
 
     def test_by_default_an_import_where_the_job_cannot_run_asks_nothing(self, tmp_path: Path):
         """No queue: the import ends as it did before the embeddings could follow it."""

@@ -10,6 +10,7 @@ What an import reads from its source is still what its own schema declares.
 """
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,7 +20,6 @@ from fastapi.testclient import TestClient
 from pydantic import create_model
 from typer.testing import CliRunner
 
-from pixano.api.routers import data_io
 from pixano.api.settings import Settings, get_settings
 from pixano.cli import app as command_line
 from pixano.datasets import Dataset, DatasetInfo
@@ -185,8 +185,11 @@ def _from_the_interface(source: Path, data_dir: Path) -> None:
     app.dependency_overrides[get_settings] = lambda: settings
     client = TestClient(app)
     job = client.post("/io/imports", json={"source": str(source)}).json()
-    data_io._runner(settings)[1].join()
-    assert client.get(f"/io/jobs/{job['job_id']}").json()["status"] == "done"
+    deadline = time.monotonic() + 60
+    while job["status"] in ("pending", "running") and time.monotonic() < deadline:
+        time.sleep(0.05)
+        job = client.get(f"/io/jobs/{job['job_id']}").json()
+    assert job["status"] == "done", job["error"]
 
 
 @pytest.mark.parametrize("import_it", [_from_python, _from_the_command_line, _from_the_interface])

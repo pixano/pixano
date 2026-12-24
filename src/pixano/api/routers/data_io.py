@@ -62,8 +62,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/io", tags=["Data IO"])
 legacy_router = APIRouter(prefix="/datasets", tags=["Datasets"])
 
-_runners: dict[str, tuple[JobStore, JobRunner]] = {}
-_runners_lock = threading.Lock()
+_stores: dict[str, JobStore] = {}
+_stores_lock = threading.Lock()
 
 
 def _data_dir(settings: Settings) -> Path:
@@ -94,14 +94,15 @@ def _spec_payload_for_source(source: str, overrides: dict[str, Any]) -> dict[str
 
 
 def _runner(settings: Settings) -> tuple[JobStore, JobRunner]:
+    """The jobs of the data directory, which its servers share, and a runner bound to this one's job queue."""
     data_dir = _data_dir(settings)
     key = str(data_dir)
-    with _runners_lock:
-        if key not in _runners:
-            store = JobStore.for_data_dir(data_dir)
-            starter = partial(submit_follow_ups, settings.queue_url, settings.library_dir)
-            _runners[key] = (store, JobRunner(store, data_dir, follow_up_starter=starter))
-        return _runners[key]
+    with _stores_lock:
+        if key not in _stores:
+            _stores[key] = JobStore.for_data_dir(data_dir)
+        store = _stores[key]
+    starter = partial(submit_follow_ups, settings.queue_url, settings.library_dir)
+    return store, JobRunner(store, data_dir, follow_up_starter=starter)
 
 
 # How long an inference may take to say which embeddings models it serves. The answer is a short

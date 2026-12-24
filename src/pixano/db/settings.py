@@ -9,7 +9,7 @@
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from s3path import S3Path
 
 from .engine import DATABASE_URL_VARIABLE, default_database_url
@@ -22,6 +22,9 @@ class DatabaseSettings(BaseSettings):
         database_url: A PostgreSQL connection URL, or the URL of a SQLite file. Empty when the
             deployment configures none.
     """
+
+    # An error is printed, and logged: it must not show the values, some of which are secrets.
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
 
     # The field's name alone would read DATABASE_URL; the alias makes it read the worker's
     # variable, so that a single value configures both components.

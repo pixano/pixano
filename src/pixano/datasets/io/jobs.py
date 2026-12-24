@@ -306,6 +306,7 @@ class JobStore:
         """Open (and initialize) the store at ``db_path``."""
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.running = threading.Lock()  # held by the job that runs: one at a time, whichever runner has it
         self._local = threading.local()
         with self._connect() as db:
             db.executescript(_SCHEMA)
@@ -506,7 +507,6 @@ class JobRunner:
         self.store = store
         self.data_dir = Path(data_dir)
         self._follow_up_starter = follow_up_starter
-        self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
 
     def submit_import(
@@ -594,7 +594,7 @@ class JobRunner:
         from .engine import ImportEngine
         from .spec import ImportSpec
 
-        with self._lock:  # concurrency 1: imports serialize
+        with self.store.running:  # concurrency 1: imports serialize
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
                 self._discard_upload_source(source)
@@ -710,7 +710,7 @@ class JobRunner:
     ) -> None:
         from .api import export_dataset
 
-        with self._lock:
+        with self.store.running:
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
                 return
