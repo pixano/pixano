@@ -239,11 +239,17 @@ def test_a_library_that_goes_as_it_is_opened_is_not_made_again(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
-def test_the_datasets_that_are_visited_leave_no_file_open(library: Path, client: TestClient) -> None:
+@pytest.mark.parametrize("linked", [False, True], ids=["in the library", "links"])
+def test_the_datasets_that_are_visited_leave_no_file_open(
+    tmp_path: Path, library: Path, client: TestClient, linked: bool
+) -> None:
     """The app keeps every dataset that it opened."""
     for number in range(100):
-        shutil.copytree(library / "ds", library / f"ds{number}")
-        info = library / f"ds{number}" / "info.json"
+        dataset = tmp_path / "far" / str(number) / "ds" if linked else library / f"ds{number}"
+        shutil.copytree(library / "ds", dataset)
+        if linked:
+            (library / f"ds{number}").symlink_to(dataset)
+        info = dataset / "info.json"
         info.write_text(json.dumps({**json.loads(info.read_text()), "id": f"ds{number}"}))
     assert client.get("/datasets/ds/stats").is_success
     before = len(os.listdir("/proc/self/fd"))
@@ -253,3 +259,29 @@ def test_the_datasets_that_are_visited_leave_no_file_open(library: Path, client:
 
     # Not one for each: the pool of threads may open a few of its own.
     assert len(os.listdir("/proc/self/fd")) - before < 20
+
+
+def test_a_database_restored_between_two_requests_is_the_one_that_answers(
+    tmp_path: Path, library: Path, client: TestClient
+) -> None:
+    def write(name: str) -> None:
+        answer = client.post(ENTITIES, json={"id": name, "record_id": "r1", "parent_id": ""})
+        assert answer.is_success, answer.text
+
+    def read() -> list[str]:
+        answer = client.get(ENTITIES)
+        assert answer.status_code == 200, answer.text
+        return sorted(entity["id"] for entity in answer.json()["items"])
+
+    db = library / "ds" / "db"
+    at_first = read()
+    shutil.copytree(db, tmp_path / "backup")
+    write("late")
+    assert read() == sorted([*at_first, "late"])
+
+    shutil.rmtree(db)
+    shutil.copytree(tmp_path / "backup", db)
+
+    assert read() == at_first
+    write("later")
+    assert read() == sorted([*at_first, "later"])

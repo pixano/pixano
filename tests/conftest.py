@@ -7,7 +7,6 @@
 """Shared pytest configuration for the v2 test surface."""
 
 import os
-import sys
 
 import pytest
 
@@ -39,14 +38,6 @@ DEPLOYMENT_VARIABLES = (
 # Whatever their case: pydantic reads `data_dir` as it reads DATA_DIR.
 for _variable in [name for name in os.environ if name.upper() in DEPLOYMENT_VARIABLES]:
     del os.environ[_variable]
-
-if sys.platform == "linux":
-    import resource
-
-    # A process holds open the folder of each library that it reached (`pixano.datasets.utils.lance`): one for
-    # a server, and one for almost every test here.
-    _most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
-    resource.setrlimit(resource.RLIMIT_NOFILE, (_most, _most))
 
 
 @pytest.fixture(autouse=True)

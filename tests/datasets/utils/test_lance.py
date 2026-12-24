@@ -14,6 +14,7 @@ import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import lancedb
 import pyarrow as pa
@@ -27,6 +28,8 @@ from pixano.datasets.utils.lance import connect_in_library
 from pixano.schemas import Record
 from tests.fixtures.steps import run_until
 
+
+on_linux = pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
 
 ROWS = pa.table({"id": ["b"], "v": [2]})
 OTHERS = [{"id": "other", "v": 0}]
@@ -198,42 +201,102 @@ def _noise(part: int) -> pa.Table:
     return pa.table({"id": [f"{part}_{row}" for row in range(1500)], "v": [os.urandom(4000) for _ in range(1500)]})
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
-def test_one_file_is_open_for_each_library_and_none_for_its_datasets(tmp_path: Path, library: Path) -> None:
-    def held() -> int:
-        links = [Path("/proc/self/fd") / number for number in os.listdir("/proc/self/fd")]
-        return sum(link.is_symlink() and os.readlink(link).startswith(str(tmp_path)) for link in links)
+def _held(folder: Path) -> int:
+    """How many files this process has open there."""
+    links = [Path("/proc/self/fd") / number for number in os.listdir("/proc/self/fd")]
+    return sum(link.is_symlink() and os.readlink(link).startswith(str(folder)) for link in links)
 
-    kept = []
+
+@on_linux
+def test_a_library_takes_one_file_until_nothing_uses_it(tmp_path: Path, library: Path) -> None:
+    kept: list[object] = []
     for number in range(50):
         (library / str(number)).mkdir()
         kept.append(connect_in_library(library, f"{number}/db"))
-    assert held() == 1
-
     other = tmp_path / "other"
     (other / "ds").mkdir(parents=True)
     kept.append(connect_in_library(other, "ds/db"))
-    assert held() == 2
+    assert _held(tmp_path) == 2
+
+    kept.clear()
+    gc.collect()
+    assert _held(tmp_path) == 0
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
+@on_linux
+def test_a_table_then_a_stream_hold_the_library_as_long_as_they_last(tmp_path: Path, library: Path) -> None:
+    """The system gives the number of a closed file to the next one: a stream would go on in another library."""
+    db, table = _open(library)
+    del db
+    gc.collect()
+    assert _held(tmp_path) == 1
+    batches = table.search().to_batches(1)
+    del table
+    gc.collect()
+    assert _held(tmp_path) == 1
+
+    assert sum(batch.num_rows for batch in batches) == 2
+    del batches
+    gc.collect()
+    assert _held(tmp_path) == 0
+
+
+@on_linux
+def test_so_does_what_the_lance_library_opens(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`to_lance` needs the `pylance` package, which Pixano does not install."""
+    monkeypatch.setitem(sys.modules, "lance", SimpleNamespace(dataset=lambda uri, **_: SimpleNamespace(uri=uri)))
+    db, table = _open(library)
+    dataset = table.to_lance()
+    del db, table
+    gc.collect()
+    assert Path(dataset.uri).is_dir()
+
+
+@on_linux
+def test_libraries_that_a_script_makes_and_drops_are_let_go(tmp_path: Path) -> None:
+    """A search leaves a cycle that keeps the dataset, which only the garbage collector sees."""
+    for number in range(3 * lance._LOOK_FROM):
+        library = tmp_path / str(number)
+        library.mkdir()
+        dataset = Dataset.create(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+        dataset.add_records({"records": [Record(id="r1")]})
+        assert [row.id for row in dataset.get_data("records")] == ["r1"]
+        shutil.rmtree(library)
+        assert _held(tmp_path) <= lance._LOOK_FROM + 1
+
+
+@on_linux
 def test_a_storage_that_was_cut_is_opened_again(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The folder that is held no longer answers, and the one that is there now has the same identity."""
     first, _ = _open(library)
-    held = lance._hold(library)
-    identity = lance._identity
+    identity = lance._Folder.identity
 
-    def cut(folder: int) -> tuple[int, int]:
-        if folder == held:
+    def cut(folder: lance._Folder) -> tuple[int, int]:
+        if folder is first.folder:
             raise OSError(errno.ESTALE, "Stale file handle")
         return identity(folder)
 
-    monkeypatch.setattr(lance, "_identity", cut)
+    monkeypatch.setattr(lance._Folder, "identity", cut)
     second = connect_in_library(library, "ds/db")
 
     assert second.uri != first.uri
     second.open_table("rows").add(ROWS)
     assert _rows(library / "ds" / "db") == [A, B, C]
+
+
+@pytest.mark.parametrize("lost", ["far", "far/away", "far/away/ds"])
+def test_a_dataset_that_is_a_link_is_not_made_again_where_it_led(tmp_path: Path, library: Path, lost: str) -> None:
+    (library / "ds").rmdir()
+    (tmp_path / "far" / "away" / "ds").mkdir(parents=True)
+    (library / "ds").symlink_to(tmp_path / "far" / "away" / "ds")
+    db, table = _open(library)
+    shutil.rmtree(tmp_path / lost)
+
+    for write, _ in WRITES.values():
+        with pytest.raises(Exception):  # noqa: B017 - whatever LanceDB fails with
+            write(db, table)
+
+    assert not (tmp_path / lost).exists()
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
@@ -252,7 +315,7 @@ def test_a_system_without_such_a_path_gets_the_folder(
     assert _rows(library / "ds" / "db") == [B]
 
 
-@pytest.mark.parametrize("replaced", ["library", "library/ds"])
+@pytest.mark.parametrize("replaced", ["library", "library/ds", "library/ds/db"])
 def test_a_dataset_that_is_kept_open_knows_that_its_folder_was_replaced(tmp_path: Path, replaced: str) -> None:
     """By a copy that was restored, say: the folder it holds is not the one that is there."""
     (tmp_path / "library").mkdir()
@@ -268,3 +331,27 @@ def test_a_dataset_that_is_kept_open_knows_that_its_folder_was_replaced(tmp_path
     with pytest.raises(DatasetReplacedError):
         dataset.add_records({"records": [Record(id="r2")]})
     assert [row.id for row in Dataset(dataset.path).get_data("records")] == ["r1"]
+
+
+def test_a_database_restored_in_place_is_read_and_written_as_it_is(tmp_path: Path) -> None:
+    """`rm -r db; cp -r backup db`: ext4 gives the new folder the inode of the one that was deleted."""
+    (tmp_path / "library").mkdir()
+    dataset = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    dataset.add_records({"records": [Record(id="r1")]})
+    db = dataset.path / "db"
+    shutil.copytree(db, tmp_path / "backup")
+    dataset.add_records({"records": [Record(id="r2")]})
+    assert dataset.num_rows == 2
+    assert not dataset.is_stale()
+
+    inode = db.stat().st_ino
+    shutil.rmtree(db)
+    shutil.copytree(tmp_path / "backup", db)
+
+    assert dataset.is_stale()
+    if db.stat().st_ino == inode:
+        dataset.add_records({"records": [Record(id="r3")]})
+        assert sorted(row.id for row in Dataset(dataset.path).get_data("records")) == ["r1", "r3"]
+    else:
+        with pytest.raises(DatasetReplacedError):
+            dataset.add_records({"records": [Record(id="r3")]})

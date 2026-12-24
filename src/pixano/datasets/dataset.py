@@ -45,7 +45,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library, is_connected_to
+from pixano.datasets.utils.lance import connect_in_library
 from pixano.features.utils.image import create_mosaic, image_to_base64
 from pixano.schemas import (
     Conversation,
@@ -153,6 +153,19 @@ def _file_stamp(path: Path) -> object:
     except OSError:
         return _UNREAD
     return (status.st_ino, status.st_mtime_ns, status.st_size)
+
+
+def _folder_stamp(folder: Path) -> tuple[int, ...]:
+    """What tells a folder from another one put in its place — its device, inode and last change —; empty when missing.
+
+    The inode is not enough: a file system may give that of a deleted folder to the next one, as ext4 does. No copy
+    keeps the time of the last change, which moves as an entry of the folder is made or removed.
+    """
+    try:
+        status = folder.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    return (status.st_dev, status.st_ino, status.st_ctime_ns)
 
 
 def _replace_file(path: Path, content: str, permissions: int | None = None) -> None:
@@ -282,8 +295,9 @@ class Dataset:
         A long-lived holder — the API's cache — asks before serving a request: a job that gives
         the entities a new field rewrites `info.json`, and reading with the schema read before
         would leave that field out; a job that adds a model's embeddings rewrites
-        `embeddings.json`. Five `stat` calls; a replaced dataset counts as changed, and so does one
-        whose `embeddings.json` this instance could not read.
+        `embeddings.json`. A few `stat` calls; a dataset or a database that was replaced counts as
+        changed, and so does one whose `embeddings.json` this instance could not read. A table that
+        another process made or dropped counts too: it changes the folder as a replacement does.
 
         A dataset on S3 is never reported changed: there is no `stat` to compare, so its
         holder serves the schema it first read until it drops the dataset — when a job ends,
@@ -300,7 +314,7 @@ class Dataset:
             (path_stat.st_dev, path_stat.st_ino) != self._directory_identity
             or info_mtime != self._info_mtime_ns
             or _file_stamp(self._embeddings_file) != self._embeddings_stamp
-            or not is_connected_to(self._db_connection, self._db_path)
+            or _folder_stamp(self._db_path) != self._db_stamp
         )
 
     @contextmanager
@@ -319,7 +333,8 @@ class Dataset:
             if self._write_depth == 0:
                 path_stat = self.path.stat()
                 identity = (path_stat.st_dev, path_stat.st_ino)
-                if identity != self._directory_identity or not is_connected_to(self._db_connection, self._db_path):
+                db_stamp = _folder_stamp(self._db_path)
+                if identity != self._directory_identity or db_stamp[:2] != self._db_stamp[:2]:
                     self.invalidate_caches(self.info.id)
                     raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
                 current_mtime = self._info_file.stat().st_mtime_ns
@@ -329,6 +344,7 @@ class Dataset:
                     if current_info.id != self.info.id:
                         self.invalidate_caches(self.info.id)
                         raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
+                self._follow_database(db_stamp)
                 self._table_handles.clear()
                 self._num_rows_cache = None
                 self.features_values = DatasetFeaturesValues.from_json(self._features_values_file)
@@ -341,6 +357,20 @@ class Dataset:
             finally:
                 self._write_depth -= 1
                 self._info_mtime_ns = self._info_file.stat().st_mtime_ns
+                if self._write_depth == 0:
+                    db_stamp = _folder_stamp(self._db_path)
+                    if db_stamp[:2] == self._db_stamp[:2]:  # else it was replaced: `is_stale` says so
+                        self._follow_database(db_stamp)
+
+    def _follow_database(self, stamp: tuple[int, ...]) -> None:
+        """Connect again when the database's folder has changed under the same inode.
+
+        A table was made or dropped, most often by this very write. But it may be another folder that got the
+        inode of the first one, whose tables a kept handle would still read.
+        """
+        if stamp != self._db_stamp:
+            self._db_connection = self._connect()
+            self._table_handles.clear()
 
     # ------------------------------------------------------------------
     # Storage-layout migrations
@@ -942,13 +972,17 @@ class Dataset:
         Returns:
             Dataset LanceDB connection.
         """
-        return self._connect_to(self.path)
+        connection = self._connect_to(self.path)
+        # The folder that the connection leads to, and not the one that this name may have by now.
+        self._db_stamp = () if isinstance(self.path, S3Path) else _folder_stamp(Path(connection.uri))
+        return connection
 
     @classmethod
     def _connect_to(cls, path: Path) -> lancedb.db.DBConnection:
         """Connect to the database of the dataset of this folder, in the folder that holds it: its library."""
         if not isinstance(path, S3Path):
-            path = Path(path).resolve()
+            # Not `resolve`: a dataset that is a link is reached through the library that holds the link.
+            path = Path(path).absolute()
         return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}")
 
     @dataset_write

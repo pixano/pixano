@@ -158,8 +158,8 @@ refuses to write rather than start an empty library. To start again with an empt
 folder. A library named by `LIBRARY_DIR` is never created. A models folder that `MODELS_DIR` puts
 inside the library is made only when the library is there.
 
-On Linux, the application and the worker hold the folder of the library open. Stop them before you
-unmount its storage: it is busy until then.
+On Linux, the application and the worker hold the folder of the library open while they use it. Stop
+them before you unmount its storage: it is busy until then.
 
 Open <http://localhost:7492> and switch to the new UI with the button in the header. Its Jobs
 panel shows the worker's kinds; a job submitted there is picked up by the worker started in
