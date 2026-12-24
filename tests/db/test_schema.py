@@ -37,6 +37,7 @@ from pixano.db import (
     set_up_database,
 )
 from pixano.db.tables import Base
+from tests.fixtures.storage import cut
 
 
 UNREACHABLE_DATABASE_URL = "postgresql://pixano@127.0.0.1:1/pixano"
@@ -159,6 +160,17 @@ class TestSetUp:
         with database.read() as connection:
             rows = connection.execute(text("SELECT id, name, parent, size FROM items ORDER BY id")).all()
         assert [tuple(row) for row in rows] == [(1, "one", None, 0), (2, "two", 1, 0)]
+
+    @pytest.mark.parametrize("isolation", ["read committed", "repeatable read", "serializable"])
+    def test_so_do_two_runs_whatever_a_transaction_sees_by_default(
+        self, postgresql_url: str, migrations, isolation: str
+    ) -> None:
+        """The one that waited for its turn must see what the other did meanwhile."""
+        by_default = sql.SQL("ALTER DATABASE {} SET default_transaction_isolation = {}")
+        with psycopg.connect(postgresql_url, autocommit=True) as admin:
+            admin.execute(by_default.format(sql.Identifier(admin.info.dbname), sql.Literal(isolation)))
+
+        self.test_two_runs_at_once_apply_each_migration_once(postgresql_url, migrations)
 
     def test_two_runs_at_once_apply_each_migration_once(self, database_url: str, migrations) -> None:
         folder = migrations(CREATE_ITEMS, ALTER_ITEMS, CREATE_LAST)
@@ -525,6 +537,37 @@ class TestCheck:
 
         assert "`pixano init ./data`" in str(refused.value) and expected_version() in str(refused.value)
         assert not (tmp_path / "data").exists()
+
+    @pytest.mark.parametrize("where", ["data/.pixano", "elsewhere"])
+    def test_the_command_is_the_one_for_the_file_that_is_configured(self, tmp_path: Path, where: str) -> None:
+        """Without the variable, it would set up another database, and the server would be refused again."""
+        opened = Database(f"sqlite:///{tmp_path / where}/pixano.sqlite")
+
+        with pytest.raises(DatabaseNotReadyError) as refused:
+            check_schema(opened, tmp_path / "data")
+
+        assert ("with the same PIXANO_DATABASE_URL" in str(refused.value)) == (where == "elsewhere")
+
+    def test_a_file_that_cannot_be_looked_at_does_not_answer(self, tmp_path: Path, monkeypatch) -> None:
+        """Its storage died, or its folder is closed to this user. Not a file that is missing (API-90)."""
+        database = Database(default_database_url(tmp_path), create=True)
+        set_up_database(database)
+        database.close()
+
+        with monkeypatch.context() as patched:
+            cut(patched, tmp_path)
+            with pytest.raises(DatabaseUnreachableError, match="does not answer"):
+                check_schema(Database(database.url))
+
+        check_schema(Database(database.url))
+
+    def test_a_postgresql_whose_text_has_no_encoding(self, postgresql_url: str) -> None:
+        """What a server makes where the locale is `C`: its text comes as bytes."""
+        opened = Database(psycopg.conninfo.make_conninfo(postgresql_url, client_encoding="SQL_ASCII"), create=True)
+
+        with pytest.raises(DatabaseNotReadyError, match="UTF8"):
+            set_up_database(opened)
+        opened.close()
 
     def test_an_empty_sqlite_file(self, tmp_path: Path) -> None:
         """What `sqlite3.connect` leaves when it is given a path by mistake."""

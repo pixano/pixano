@@ -6,7 +6,9 @@
 
 """The database a deployment configures, and what a connection to it does."""
 
+import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -39,16 +41,30 @@ class TestTheUrl:
 
         assert Database(default_database_url(Path("data"))).sqlite_path == tmp_path / "data/.pixano/pixano.sqlite"
 
-    @pytest.mark.parametrize("name", ["with space", "a?b", "a#b", "100%25", "été"])
-    def test_a_directory_of_any_name_works(self, tmp_path: Path, name: str) -> None:
-        """Each of these characters means something in a URL."""
-        database = Database(default_database_url(tmp_path / name), create=True)
-
+    @staticmethod
+    def _is_served(data_dir: Path) -> bool:
+        url = default_database_url(data_dir)
+        database = Database(url, create=True)
         with database.write() as connection:
             connection.execute(text("CREATE TABLE t (id int)"))
         database.close()
+        assert fetch_value(url, "SELECT count(*) FROM t", timeout_s=1) == 0
+        return (data_dir / ".pixano" / "pixano.sqlite").is_file()
 
-        assert (tmp_path / name / ".pixano" / "pixano.sqlite").is_file()
+    @pytest.mark.parametrize("name", ["with space", "a?b", "a#b", "100%25", "été"])
+    def test_a_directory_of_any_name_works(self, tmp_path: Path, name: str) -> None:
+        """Each of these characters means something in a URL."""
+        assert self._is_served(tmp_path / name)
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="names are text elsewhere")
+    def test_so_does_one_whose_name_is_no_text(self, tmp_path: Path) -> None:
+        """A folder that came from a disk of another encoding."""
+        assert self._is_served(tmp_path / os.fsdecode(b"donn\xe9es"))
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the name of a server there")
+    def test_so_does_one_that_begins_with_two_slashes(self, tmp_path: Path) -> None:
+        """`$ROOT/data`, where `$ROOT` is `/`. In a URL, what follows them is the name of a server."""
+        assert self._is_served(Path(f"/{tmp_path}"))
 
     def test_a_data_directory_on_s3_needs_postgresql(self) -> None:
         with pytest.raises(ValueError, match="PIXANO_DATABASE_URL"):
@@ -121,6 +137,35 @@ class TestConnections:
         with pytest.raises(Exception, match="FOREIGN KEY"), database.write() as connection:
             connection.execute(text("INSERT INTO a VALUES (1, 2)"))
         database.close()
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any file")
+class TestAFileThatThisUserMayNotWrite:
+    """`pixano init` was run by another user, say. Waiting changes nothing."""
+
+    @pytest.fixture(params=["pixano.sqlite", "."], ids=["the file", "its folder"])
+    def database(self, request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Database]:
+        made = Database(default_database_url(tmp_path), create=True)
+        with made.write() as connection:
+            connection.execute(text("CREATE TABLE t (id int)"))
+        made.close()
+        refused = tmp_path / ".pixano" / request.param
+        mode = refused.stat().st_mode
+        refused.chmod(mode & 0o555)
+        opened = Database(made.url)
+        yield opened
+        opened.close()
+        refused.chmod(mode)
+
+    def test_a_write_is_refused_with_the_reason(self, database: Database, tmp_path: Path) -> None:
+        reason = f"no right to write {tmp_path / '.pixano'}"
+
+        with pytest.raises(DatabaseNotReadyError, match=reason), database.write() as connection:
+            connection.execute(text("INSERT INTO t VALUES (1)"))
+
+    def test_a_read_is_served(self, database: Database) -> None:
+        with database.read() as connection:
+            assert connection.execute(text("SELECT * FROM t")).all() == []
 
 
 class TestAFileThatIsReplaced:
@@ -241,6 +286,22 @@ def test_the_connections_left_behind_have_a_maximum(monkeypatch: pytest.MonkeyPa
         assert len(asked) == 2
     finally:
         end.set()
+
+
+def test_a_value_that_is_locked_leaves_nothing_on_the_server(postgresql_url: str) -> None:
+    """A probe asks again and again. What it no longer waits for must not go on there, and take a connection each."""
+    waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    with psycopg.connect(postgresql_url, autocommit=True) as admin, psycopg.connect(postgresql_url) as other:
+        admin.execute("CREATE TABLE t (id int)")
+        other.execute("LOCK TABLE t")
+        for _ in range(3):
+            with pytest.raises(psycopg.Error):
+                fetch_value(postgresql_url, "SELECT count(*) FROM t", timeout_s=1)
+
+        deadline = time.monotonic() + 3
+        while left := admin.execute(waiting).fetchone()[0]:
+            assert time.monotonic() < deadline, f"{left} go on"
+            time.sleep(0.05)
 
 
 def test_a_connection_that_stalls_is_ended_from_another_thread(stalled_url: str) -> None:

@@ -5,6 +5,7 @@
 # =====================================
 
 import signal
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,6 +20,11 @@ from pixano.db import (
     expected_version,
     set_up_database,
 )
+
+
+CUT_OFF_S = 6.0
+"""How long a run that is cut off waits for PostgreSQL: a little more than the 5 s that psycopg gives it to
+cancel a query, and less than the 10 s that Docker gives a command to end."""
 
 
 def init(
@@ -37,7 +43,7 @@ def init(
         url = _database_url(data_dir)
         database = Database(url, create=True)
         try:
-            with _terminated_like_ctrl_c():
+            with _cut_off_by_signals(database):
                 applied = set_up_database(
                     database, on_wait=lambda reason: typer.echo(f"Waiting for the database: {reason}", err=True)
                 )
@@ -54,13 +60,26 @@ def init(
 
 
 @contextmanager
-def _terminated_like_ctrl_c() -> Iterator[None]:
-    """Let `docker stop`, or a cluster, cut a migration off as Ctrl-C does, rather than without a word."""
-    before = signal.signal(signal.SIGTERM, signal.default_int_handler)
+def _cut_off_by_signals(database: Database) -> Iterator[None]:
+    """Let `docker stop`, or a cluster, cut a migration off as Ctrl-C does, rather than without a word.
+
+    psycopg then asks PostgreSQL to cancel the query, and waits for the answer. From one that hangs, none
+    comes: the connection is ended.
+    """
+
+    def cut_off(*_: object) -> None:
+        # In a thread of its own: this one may be the one that waits.
+        ending = threading.Timer(CUT_OFF_S, database.interrupt)
+        ending.daemon = True
+        ending.start()
+        raise KeyboardInterrupt
+
+    before = {number: signal.signal(number, cut_off) for number in (signal.SIGINT, signal.SIGTERM)}
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def _database_url(data_dir: str) -> str:

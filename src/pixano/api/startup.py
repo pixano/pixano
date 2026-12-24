@@ -191,12 +191,16 @@ class DatabaseStartup:
     def begin(self) -> bool:
         """The server begins to serve: from now on it is to `wait`, whatever `start` found.
 
-        Any time may have passed since, and a SQLite file can be replaced, or restored in place.
+        Any time may have passed since, and a SQLite file can be replaced, or restored in place. What a check
+        that `start` left has found by now counts for nothing either.
 
         Returns:
             Whether `start` had passed the database. The check that `wait` makes then ends at once.
         """
         had_passed, self.passed = self.passed, False
+        if self._check is not None and self._check.result.done():
+            self._check.give_up()
+            self._check = None
         return had_passed
 
     async def wait(self) -> None:

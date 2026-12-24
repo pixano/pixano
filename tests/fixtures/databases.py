@@ -10,6 +10,7 @@ import selectors
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -128,6 +129,41 @@ def behind_silent_hosts_url(postgresql_url: str) -> Iterator[Callable[[int], str
         yield behind
 
 
+def _relay(client: socket.socket, target: dict[str, object], frozen: threading.Event) -> None:
+    """Pass on what a client and PostgreSQL tell each other, but while it is frozen."""
+    address = str(target["host"]), int(str(target.get("port") or 5432))
+    # Not `select.select`, which refuses the high descriptors of a long run.
+    with socket.create_connection(address) as server, selectors.DefaultSelector() as ready:
+        ready.register(client, selectors.EVENT_READ, server)
+        ready.register(server, selectors.EVENT_READ, client)
+        while True:
+            for key, _ in ready.select():
+                sent = key.fileobj.recv(65536)
+                while frozen.is_set():
+                    time.sleep(0.01)
+                if not sent:
+                    return client.shutdown(socket.SHUT_RDWR)
+                key.data.sendall(sent)
+
+
+@pytest.fixture
+def freezing_url(postgresql_url: str) -> Iterator[tuple[str, threading.Event]]:
+    """A PostgreSQL that answers nothing, and takes no other connection, while the event is set."""
+    target = conninfo_to_dict(postgresql_url)
+    frozen = threading.Event()
+
+    def serve(client: socket.socket) -> None:
+        if frozen.is_set():
+            return client.shutdown(socket.SHUT_RDWR)
+        _relay(client, target, frozen)
+
+    with _server(serve) as port:
+        yield (
+            make_conninfo(postgresql_url, host="127.0.0.1", port=port, sslmode="disable", gssencmode="disable"),
+            frozen,
+        )
+
+
 @pytest.fixture
 def stalled_at_first_url(postgresql_url: str) -> Iterator[Callable[[int], str]]:
     """A PostgreSQL that is back: the connections made before stay stalled, and the later ones answer.
@@ -145,17 +181,7 @@ def stalled_at_first_url(postgresql_url: str) -> Iterator[Callable[[int], str]]:
             to_stall -= 1
         if stalls:
             return _open_and_stall(client)
-        address = target["host"], int(target.get("port") or 5432)
-        # Not `select.select`, which refuses the high descriptors of a long run.
-        with socket.create_connection(address) as server, selectors.DefaultSelector() as ready:
-            ready.register(client, selectors.EVENT_READ, server)
-            ready.register(server, selectors.EVENT_READ, client)
-            while True:
-                for key, _ in ready.select():
-                    sent = key.fileobj.recv(65536)
-                    if not sent:
-                        return client.shutdown(socket.SHUT_RDWR)
-                    key.data.sendall(sent)
+        _relay(client, target, threading.Event())
 
     with _server(serve) as port:
 

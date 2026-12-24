@@ -21,6 +21,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from s3path import S3Path
 from sqlalchemy import Connection
 
 from .engine import (
@@ -28,6 +29,7 @@ from .engine import (
     DatabaseNotReadyError,
     DatabaseUnreachableError,
     ProductionDatabaseError,
+    default_database_url,
     fetch_value,
     lock_migrations,
     stop_bounding,
@@ -87,7 +89,9 @@ def _missing_versions(connection: Connection, migrations: Path) -> tuple[str | N
 
 def remedy_for(database: Database, data_dir: object) -> str:
     """What to do about a database that is not at the version of this release."""
-    same = "" if database.is_sqlite else ", with the same PIXANO_DATABASE_URL"
+    is_local = isinstance(data_dir, Path) and not isinstance(data_dir, S3Path)
+    is_default = is_local and database.url == default_database_url(data_dir)
+    same = "" if is_default else ", with the same PIXANO_DATABASE_URL"
     return f"run `pixano init {data_dir}`{same}, then start again"
 
 
@@ -114,7 +118,11 @@ def check_schema(
     remedy = remedy_for(database, data_dir)
     expected = expected_version(migrations)
     path = database.sqlite_path
-    if path is not None and not path.is_file():
+    try:
+        is_there = path is None or path.is_file()
+    except OSError as error:  # a folder that this user may not read, a mount that died
+        raise DatabaseUnreachableError(f"the production database does not answer: {error}") from error
+    if not is_there:
         raise DatabaseNotReadyError(
             f"the production database is not set up: there is no {path}, and this release expects a database "
             f"at version {expected}. If the data directory is the right one, and is mounted, {remedy}"
@@ -233,10 +241,10 @@ def set_up_database(
                 applied.append(applying)
                 deadline = time.monotonic() + wait_s
             except Exception as error:
-                if applying:
-                    raise _interrupted(applying, error) from error
                 if _hides_ctrl_c(error):
                     raise KeyboardInterrupt from error
+                if applying:
+                    raise _interrupted(applying, error) from error
                 now = time.monotonic()
                 if not isinstance(error, DatabaseUnreachableError) or now >= deadline:
                     if applied:
@@ -259,7 +267,7 @@ def _hides_ctrl_c(error: BaseException | None) -> bool:
     """Whether an error took the place of a Ctrl-C.
 
     psycopg catches the Ctrl-C that comes during a query, asks the server to cancel it, then waits for the
-    answer. From a connection that stalls comes an error instead, once its time is up.
+    answer. From a connection that stalls comes an error instead, once it is ended.
     """
     while error is not None:
         if isinstance(error, KeyboardInterrupt):

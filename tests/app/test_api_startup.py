@@ -7,6 +7,7 @@
 """What a server does with its production database when it starts, and with a library that was lost."""
 
 import json
+import os
 import shutil
 import sqlite3
 import threading
@@ -160,6 +161,37 @@ def _locked(file: Path) -> Iterator[None]:
         yield
     finally:
         other.close()
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads and writes any file")
+class TestAFileThatIsNotTheServersToUse:
+    """`pixano init` was run by another user, say."""
+
+    @pytest.fixture
+    def settings(self, tmp_path: Path) -> Iterator[Settings]:
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+        yield settings
+        (tmp_path / ".pixano").chmod(0o755)
+
+    def test_one_that_it_may_not_write_stops_it(self, settings: Settings, tmp_path: Path) -> None:
+        (tmp_path / ".pixano").chmod(0o555)
+
+        with pytest.raises(DatabaseNotReadyError, match="write"):
+            create_app(settings)
+
+    def test_one_that_it_may_not_read_is_waited_for(self, settings: Settings, tmp_path: Path) -> None:
+        """It does not answer (API-90)."""
+        (tmp_path / ".pixano").chmod(0)
+
+        with _client_of(settings, create_app) as client:
+            assert client.get("/health/live").status_code == 200
+            assert "database" in client.get("/health/ready").json()["missing"]
+
+            (tmp_path / ".pixano").chmod(0o755)
+            _until(lambda: client.get("/health/ready").status_code == 200)
 
 
 class TestADatabaseThatTakesItsTime:
@@ -366,6 +398,23 @@ class TestADatabaseThatIsReplaced:
         self._replace(settings)
 
         self._is_refused(client, stopped)
+
+    def test_in_place_before_the_server_takes_the_check_over(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What an old check found is not enough for the work on the storage either."""
+        stopped: list[bool] = []
+        prepared: list[Settings] = []
+        monkeypatch.setattr(main, "_recover_imports", prepared.append)
+        file = Database(settings.database_url).sqlite_path
+        with _locked(file):
+            client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
+        _until(settings.library_dir.is_dir)
+        time.sleep(0.1)
+        self._put_behind(file)
+
+        self._is_refused(client, stopped)
+        assert prepared == []
 
     def test_between_the_schema_and_the_library(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
         """By one that has the tables, at a version that is not that of the release."""
@@ -629,6 +678,16 @@ class TestAModelsFolderInTheLibrary:
             _until(settings.models_dir.is_dir)
 
 
+def test_a_models_folder_that_cannot_be_made_does_not_end_the_server(tmp_path: Path) -> None:
+    """The data directory is not mounted, and its place is not the server's to write in, say."""
+    (tmp_path / "file").touch()
+
+    client = _client_of(Settings(data_dir=tmp_path, models_dir=str(tmp_path / "file" / "models")))
+
+    assert client.get("/health/ready").status_code == 200
+    assert client.get("/app_models/sam.onnx").status_code == 404
+
+
 class TestALibraryThatWasLost:
     @pytest.fixture
     def client(self, tmp_path: Path) -> TestClient:
@@ -660,13 +719,3 @@ class TestALibraryThatWasLost:
     def test_what_only_reads_still_answers(self, client: TestClient) -> None:
         assert client.get("/health/live").status_code == 200
         assert client.get("/io/jobs").status_code == 200
-def test_a_models_folder_that_cannot_be_made_does_not_end_the_server(tmp_path: Path) -> None:
-    """The data directory is not mounted, and its place is not the server's to write in, say."""
-    (tmp_path / "file").touch()
-
-    client = _client_of(Settings(data_dir=tmp_path, models_dir=str(tmp_path / "file" / "models")))
-
-    assert client.get("/health/ready").status_code == 200
-    assert client.get("/app_models/sam.onnx").status_code == 404
-
-

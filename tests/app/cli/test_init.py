@@ -7,6 +7,8 @@
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -79,6 +81,47 @@ app(["init", sys.argv[1]])
         assert process.returncode == 1, errors
         assert "Error: " in errors and "run `pixano init` again" in errors
         assert "Traceback" not in errors
+        assert "Initialized" in runner.invoke(app, ["init", str(tmp_path / "data")]).output
+
+    @pytest.mark.parametrize("cut_off", [signal.SIGINT, signal.SIGTERM])
+    def test_so_does_one_on_a_server_that_hangs(
+        self, tmp_path: Path, monkeypatch, freezing_url: tuple[str, threading.Event], cut_off: signal.Signals
+    ) -> None:
+        """psycopg asks it to stop, then would wait for the answer for as long as it takes."""
+        url, frozen = freezing_url
+        script = """
+import sys
+from pixano.cli import app
+from pixano.db import schema
+sys.modules["pixano.cli.init"].CUT_OFF_S = 0.5
+apply = schema._apply
+def then_ask(connection, *args):
+    apply(connection, *args)
+    print("migrating", flush=True)
+    sys.stdin.readline()
+    connection.exec_driver_sql("SELECT 1")
+schema._apply = then_ask
+app(["init", sys.argv[1]])
+"""
+        monkeypatch.setenv("PIXANO_DATABASE_URL", url)
+        command = [sys.executable, "-c", script, str(tmp_path / "data")]
+        pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+        with subprocess.Popen(command, text=True, **pipes) as process:
+            try:
+                assert process.stdout.readline() == "migrating\n"
+                frozen.set()
+                process.stdin.write("\n")
+                process.stdin.flush()
+                time.sleep(0.5)  # it asks, and waits
+                process.send_signal(cut_off)
+                _, errors = process.communicate(timeout=8)
+            finally:
+                process.kill()
+
+        assert process.returncode == 1, errors
+        assert "Error: " in errors and "run `pixano init` again" in errors and "it was cut off" in errors
+        assert "Traceback" not in errors
+        frozen.clear()
         assert "Initialized" in runner.invoke(app, ["init", str(tmp_path / "data")]).output
 
     @pytest.mark.parametrize(

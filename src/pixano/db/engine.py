@@ -6,6 +6,7 @@
 
 """A deployment's production database, and the connections to it, on PostgreSQL or SQLite."""
 
+import os
 import socket
 import sqlite3
 import threading
@@ -14,7 +15,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, suppress
 from functools import cached_property
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import quote, unquote
 
 import psycopg
@@ -85,7 +86,19 @@ def default_database_url(data_dir: Path | S3Path) -> str:
             f"A data directory on S3 cannot hold the production database: set {DATABASE_URL_VARIABLE} "
             "to a PostgreSQL database."
         )
-    return _SQLITE_PREFIX + quote((Path(data_dir).absolute() / ".pixano" / "pixano.sqlite").as_posix(), safe="/:")
+    path = Path(data_dir).absolute() / ".pixano" / "pixano.sqlite"
+    # The bytes of the name: the system takes some that are no text.
+    return _SQLITE_PREFIX + quote(os.fsencode(path.as_posix()), safe="/:")
+
+
+def _sqlite_path(url: str) -> Path:
+    return Path(unquote(url[len(_SQLITE_PREFIX) :], errors="surrogateescape"))
+
+
+def _sqlite_uri(path: Path, *, create: bool = False) -> str:
+    """What opens a SQLite file, which is made only on request."""
+    # In full: in a shorter URI, `//data/file` names a server.
+    return f"{path.absolute().as_uri()}?mode={'rwc' if create else 'rw'}"
 
 
 class _Connections:
@@ -230,19 +243,28 @@ class Database:
     @property
     def sqlite_path(self) -> Path | None:
         """The database's file, on SQLite."""
-        return Path(unquote(self.url[len(_SQLITE_PREFIX) :])) if self.is_sqlite else None
+        return _sqlite_path(self.url) if self.is_sqlite else None
 
     @cached_property
     def engine(self) -> Engine:
         """The SQLAlchemy engine, with its pool of connections."""
         # Each driver is given its own address, rather than let SQLAlchemy read the URL: the worker
         # hands the same value to psycopg, and one variable must mean the same to both.
+        options: dict[str, Any] = {}
         if self.is_sqlite:
             dialect, connect = "sqlite+pysqlite://", self._connect_sqlite
         else:
             dialect, connect = "postgresql+psycopg://", self._connect_postgresql
+            # Whatever the server's default: whoever waited for a lock must see what its holder did.
+            options["isolation_level"] = "READ COMMITTED"
         engine = create_engine(
-            dialect, creator=connect, poolclass=QueuePool, pool_size=POOL_SIZE, max_overflow=0, pool_pre_ping=True
+            dialect,
+            creator=connect,
+            poolclass=QueuePool,
+            pool_size=POOL_SIZE,
+            max_overflow=0,
+            pool_pre_ping=True,
+            **options,
         )
         if self.is_sqlite:
             event.listen(engine, "begin", _begin_sqlite)
@@ -258,7 +280,7 @@ class Database:
             path.parent.mkdir(parents=True, exist_ok=True)
         before = _identity(path)
         connection = sqlite3.connect(
-            f"file:{quote(path.as_posix(), safe='/:')}?mode={'rwc' if self._create else 'rw'}",
+            _sqlite_uri(path, create=self._create),
             uri=True,
             timeout=SQLITE_LOCK_TIMEOUT_S,
             # The driver starts no transaction of its own (`_begin_sqlite` does): it starts none before
@@ -280,7 +302,15 @@ class Database:
         return connection
 
     def _connect_postgresql(self) -> psycopg.Connection:
-        return self._connections.connect(self.url, CONNECT_TIMEOUT_S)
+        connection = self._connections.connect(self.url, CONNECT_TIMEOUT_S)
+        if connection.info.encoding == "ascii":
+            self._connections.forget(connection)
+            connection.close()
+            raise DatabaseNotReadyError(
+                "the production database cannot be used: its encoding is SQL_ASCII, which says nothing of its text. "
+                "Pixano needs a database in UTF8"
+            )
+        return connection
 
     def _refuse_another_file(self, connection: "_SqliteConnection", *_: object) -> None:
         """Have the pool let go of a file that is no longer at the path, and connect again."""
@@ -352,11 +382,22 @@ class Database:
                     # The commit waits too, for those who read.
                     _wait_on_sqlite(connection, max(0.0, self._deadline - time.monotonic()))
         except OperationalError as error:
+            if writes:
+                self._require_right_to_write()
             raise DatabaseUnreachableError(f"the production database does not answer: {error.orig}") from error
         except IntegrityError:
             raise  # the caller's to answer: a row that another wrote first
         except DBAPIError as error:
             raise DatabaseNotReadyError(f"the production database cannot be used: {error.orig}") from error
+
+    def _require_right_to_write(self) -> None:
+        """Refuse a SQLite file that this user may not write. Waiting changes nothing, as for a role of PostgreSQL."""
+        path = self.sqlite_path
+        if path is None:
+            return
+        for needed in (path, path.parent):  # SQLite writes its journal beside the file
+            if os.path.exists(needed) and not os.access(needed, os.W_OK):
+                raise DatabaseNotReadyError(f"the production database cannot be used: no right to write {needed}")
 
     def _within_limit(self, wait_s: float | None) -> float | None:
         """How long to wait for a lock, in what is left of the time limit on SQLite."""
@@ -496,16 +537,16 @@ def fetch_value(url: str, query: str, timeout_s: int) -> object:
         Exception: Whatever the database fails with.
     """
     if is_sqlite(url):
-        path = unquote(url[len(_SQLITE_PREFIX) :])
-        with closing(
-            sqlite3.connect(f"file:{quote(path, safe='/:')}?mode=rw", uri=True, timeout=timeout_s)
-        ) as connection:
-            row = connection.execute(query).fetchone()
+        with closing(sqlite3.connect(_sqlite_uri(_sqlite_path(url)), uri=True, timeout=timeout_s)) as file:
+            row = file.execute(query).fetchone()
     else:
         connections = _Connections()
         try:
             with connections.time_limit(timeout_s):
-                row = connections.connect(url, timeout_s).execute(query).fetchone()
+                connection = connections.connect(url, timeout_s)
+                # The server gives up too: a query that waits for a lock would go on there, one more each time.
+                connection.execute(f"SET LOCAL statement_timeout = {_milliseconds(timeout_s)}")
+                row = connection.execute(query).fetchone()
         finally:
             connections.clear()
     return None if row is None else row[0]
