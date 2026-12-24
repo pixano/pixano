@@ -72,20 +72,21 @@ jobs:
           docker run --rm -v pixano_data:/library pixano/pixano:test pixano init /library
           docker run -p 7492:7492 --name pixano -v pixano_data:/library -d pixano/pixano:test
           for i in $(seq 1 30); do
-            if curl -sf http://localhost:7492/health > /dev/null 2>&1; then
-              echo "Server is up after ${i}s"
+            if curl -sf http://localhost:7492/health/ready > /dev/null 2>&1; then
+              echo "Server is ready after ${i}s"
               break
             fi
             if [ "$i" -eq 30 ]; then
-              echo "Server failed to start within 30s"
+              echo "Server is not ready after 30s"
+              curl -s http://localhost:7492/health/ready || true
               docker logs pixano
               docker rm -f pixano
               exit 1
             fi
             sleep 1
           done
-          RESPONSE=$(curl -sf http://localhost:7492/health)
-          echo "Health check response: $RESPONSE"
+          RESPONSE=$(curl -sf http://localhost:7492/health/ready)
+          echo "Readiness: $RESPONSE"
           echo "$RESPONSE" | grep -q '"status":"ok"'
           echo "Test passed"
           docker rm -f pixano

@@ -5,8 +5,9 @@ features go here. The new workspace UI, `ui/apps/web`, is leaving the repository
 
 ## Develop
 
-Start a backend first, from the repository root: `uv run pixano server run /path/to/data`. The
-dev server sends its API calls to it, at `http://127.0.0.1:7492`. Then, from `ui/`:
+Start a backend first, from the repository root: `uv run pixano init /path/to/data`, once, then
+`uv run pixano server run /path/to/data`. The dev server sends its API calls to it, at
+`http://127.0.0.1:7492`. Then, from `ui/`:
 
 ```sh
 pnpm install

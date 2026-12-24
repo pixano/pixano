@@ -39,7 +39,7 @@ The model only works if `main` can be released on any day, including by someone 
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `Backend`        | pre-commit (Ruff, mypy, license headers), `pytest` on Python 3.10 to 3.13, the `pixano-worker` tests, and the wheel smoke test |
 | `Frontend`       | ESLint, Prettier, `svelte-check`, Vitest, and the production build                                                             |
-| `Docker`         | The application and worker images build, the running container answers `/health`, and the compose files resolve                |
+| `Docker`         | The application and worker images build, the running container is ready (`/health/ready`), and the compose files resolve       |
 | `Documentation`  | The Astro site builds, including the generated API reference                                                                   |
 | `License header` | The copyright header is present in `.py`, `.ts`, and `.svelte` files                                                           |
 | `Specs`          | A pull request that changes a specification changes nothing else and carries the `spec-change` label                           |
@@ -104,6 +104,7 @@ Replace `X.Y.0` with the version being released.
 - The wheel needs no manual check: on every pull request, the `Wheel` job of `Backend` builds it, installs it in a clean environment, and starts it.
 
 - The application has been checked by hand, with every feature flag at its default, on a **copy** of a real data directory (opening a dataset can migrate it):
+  - `pixano init` sets up the database of the copy, or brings it to the new version;
   - the server starts and lists the existing datasets with the right record counts;
   - a dataset opens, media display, and existing annotations render;
   - an annotation can be created, saved, and found again after a reload;

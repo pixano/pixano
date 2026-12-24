@@ -20,6 +20,7 @@ and lets you diff the directory afterwards.
 cd /path/to/data-import-audit                # the redesign checkout
 git checkout <branch under test> && uv sync
 cp -R /path/to/real/data-dir /tmp/pixano-e2e # data dir = the folder holding library/
+uv run pixano init /tmp/pixano-e2e           # its production database, which the server needs
 uv run pixano server run /tmp/pixano-e2e --port 7981
 ```
 
