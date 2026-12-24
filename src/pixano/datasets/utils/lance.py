@@ -28,6 +28,7 @@ import pyarrow as pa
 from lancedb.db import LanceDBConnection
 from lancedb.table import LanceTable
 from s3path import S3Path
+from typing_extensions import override
 
 
 class _Folder:
@@ -115,6 +116,7 @@ def _hold(library_dir: Path) -> _Folder:
     return opened
 
 
+# Below Python 3.12, LanceDB refuses at import a class whose methods lack `override`. mypy does not see its classes.
 class _Connection(LanceDBConnection):
     """A connection that keeps the folder of its library open, with its tables and all that they give."""
 
@@ -122,9 +124,11 @@ class _Connection(LanceDBConnection):
         super().__init__(uri)
         self.folder = folder
 
+    @override  # type: ignore[misc]
     def open_table(self, *args: Any, **options: Any) -> LanceTable:
         return _keeping(super().open_table(*args, **options))
 
+    @override  # type: ignore[misc]
     def create_table(self, *args: Any, **options: Any) -> LanceTable:
         return _keeping(super().create_table(*args, **options))
 
