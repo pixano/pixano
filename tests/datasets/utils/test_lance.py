@@ -12,19 +12,23 @@ import itertools
 import os
 import shutil
 import sys
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import lancedb
 import pyarrow as pa
 import pytest
+from lancedb.permutation import Permutation
 from lancedb.table import LanceTable
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils import lance
 from pixano.datasets.utils.errors import DatasetReplacedError
-from pixano.datasets.utils.lance import connect_in_library
+from pixano.datasets.utils.lance import connect_in_library, folder_of
 from pixano.schemas import Record
 from tests.fixtures.steps import run_until
 
@@ -201,10 +205,44 @@ def _noise(part: int) -> pa.Table:
     return pa.table({"id": [f"{part}_{row}" for row in range(1500)], "v": [os.urandom(4000) for _ in range(1500)]})
 
 
+def _numbers(folder: Path) -> list[int]:
+    """The files that this process has open there, by the numbers that the system gave them. None but on Linux."""
+    found = []
+    for number in os.listdir("/proc/self/fd") if sys.platform == "linux" else ():
+        with suppress(OSError):  # the listing itself was one, and is closed
+            if os.readlink(f"/proc/self/fd/{number}").startswith(str(folder)):
+                found.append(int(number))
+    return found
+
+
 def _held(folder: Path) -> int:
-    """How many files this process has open there."""
-    links = [Path("/proc/self/fd") / number for number in os.listdir("/proc/self/fd")]
-    return sum(link.is_symlink() and os.readlink(link).startswith(str(folder)) for link in links)
+    return len(_numbers(folder))
+
+
+def _is_let_go(folder: Path) -> bool:
+    """Whether nothing there is open any more. LanceDB lets go from threads of its own, some at its next call."""
+    deadline = time.monotonic() + 10
+    while _held(folder) and time.monotonic() < deadline:
+        lancedb.connect("memory://")
+        gc.collect()
+        time.sleep(0.01)
+    return not _held(folder)
+
+
+@contextmanager
+def _given_to(other: Path, numbers: list[int]) -> Iterator[None]:
+    """Give another library each of these numbers that is free again, as the system does sooner or later."""
+    given = [os.open(other, os.O_RDONLY)]
+    for number in numbers:
+        try:
+            os.fstat(number)
+        except OSError:
+            given.append(os.dup2(given[0], number))
+    try:
+        yield
+    finally:
+        for number in given:
+            os.close(number)
 
 
 @on_linux
@@ -223,33 +261,113 @@ def test_a_library_takes_one_file_until_nothing_uses_it(tmp_path: Path, library:
     assert _held(tmp_path) == 0
 
 
-@on_linux
-def test_a_table_then_a_stream_hold_the_library_as_long_as_they_last(tmp_path: Path, library: Path) -> None:
-    """The system gives the number of a closed file to the next one: a stream would go on in another library."""
+def _in_order(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return sorted(rows, key=lambda row: str(row["id"]))
+
+
+def _tags(_: object, table: LanceTable) -> object:
+    table.tags.create("first", table.version)
+    return table.tags
+
+
+def _tag(tags: Any, _: Path) -> list[str]:
+    tags.create("late", max(tag["version"] for tag in tags.list().values()))
+    return sorted(tags.list())
+
+
+def _merge(merge: Any, library: Path) -> list[dict[str, object]]:
+    merge.execute(ROWS)
+    return _rows(library / "ds" / "db")
+
+
+#: What goes on without its table: how it is made, how it is used, and what comes of it.
+OUTLIVING: dict[str, tuple[Callable[..., Any], Callable[[Any, Path], object], object]] = {
+    "tags": (_tags, _tag, ["first", "late"]),
+    "rows by offset": (lambda _, table: table.take_offsets([0, 1]), lambda rows, _: _in_order(rows.to_list()), [A, C]),
+    "rows by id": (lambda _, table: table.take_row_ids([0]), lambda rows, _: rows.to_list(), [A]),
+    "a search": (lambda _, table: table.search().where("v > 1"), lambda search, _: search.to_list(), [C]),
+    "a stream": (
+        lambda _, table: table.search().to_batches(1),
+        lambda batches, _: _in_order(batches.read_all().to_pylist()),
+        [A, C],
+    ),
+    "a merge": (lambda _, table: table.merge_insert("id").when_not_matched_insert_all(), _merge, [A, B, C]),
+    "a permutation": (
+        lambda _, table: Permutation.identity(table).with_format("arrow"),
+        lambda rows, _: _in_order([row for batch in rows.iter(2, False) for row in batch.to_pylist()]),
+        [A, C],
+    ),
+}
+
+#: Every way to have a table.
+TABLES: dict[str, Callable[[lancedb.DBConnection, LanceTable], LanceTable]] = {
+    "opened": lambda db, _: db.open_table("rows"),
+    "made": lambda db, table: db.create_table("other", data=table.to_arrow()),
+    "made if it is missing": lambda db, table: db.create_table("rows", schema=table.schema, exist_ok=True),
+    "made again": lambda db, table: db.create_table("rows", data=table.to_arrow(), mode="overwrite"),
+    "cloned": lambda db, table: db.clone_table("other", table.uri),
+}
+
+
+@pytest.fixture
+def other(tmp_path: Path) -> Path:
+    """Another library, with a dataset and a table of the same names."""
+    (tmp_path / "other" / "ds").mkdir(parents=True)
+    table = lancedb.connect(tmp_path / "other" / "ds" / "db").create_table("rows", data=OTHERS)
+    table.tags.create("other", 1)
+    return tmp_path / "other"
+
+
+def _files(folder: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def _use_without_its_table(library: Path, other: Path, have: Callable, make: Callable, use: Callable) -> object:
+    """The system gives the number of a closed folder to the next file: here, to the folder of another library."""
     db, table = _open(library)
-    del db
-    gc.collect()
-    assert _held(tmp_path) == 1
-    batches = table.search().to_batches(1)
-    del table
-    gc.collect()
-    assert _held(tmp_path) == 1
-
-    assert sum(batch.num_rows for batch in batches) == 2
-    del batches
-    gc.collect()
-    assert _held(tmp_path) == 0
-
-
-@on_linux
-def test_so_does_what_the_lance_library_opens(library: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`to_lance` needs the `pylance` package, which Pixano does not install."""
-    monkeypatch.setitem(sys.modules, "lance", SimpleNamespace(dataset=lambda uri, **_: SimpleNamespace(uri=uri)))
-    db, table = _open(library)
-    dataset = table.to_lance()
+    table = have(db, table)
+    numbers, before = _numbers(library), _files(other)
+    kept = make(db, table)
     del db, table
     gc.collect()
-    assert Path(dataset.uri).is_dir()
+
+    with _given_to(other, numbers):
+        result = use(kept, library)
+
+    assert _files(other) == before
+    del kept
+    assert _is_let_go(library)
+    return result
+
+
+@pytest.mark.parametrize(("make", "use", "expected"), OUTLIVING.values(), ids=OUTLIVING)
+def test_what_goes_on_without_its_table_stays_in_its_library(
+    library: Path, other: Path, make: Callable, use: Callable, expected: object
+) -> None:
+    assert _use_without_its_table(library, other, TABLES["opened"], make, use) == expected
+
+
+@pytest.mark.parametrize("have", TABLES.values(), ids=TABLES)
+def test_however_the_table_was_made(library: Path, other: Path, have: Callable) -> None:
+    assert _use_without_its_table(library, other, have, _tags, _tag) == ["first", "late"]
+
+
+def test_a_connection_and_its_tables_say_the_name_of_the_folder(
+    library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clone writes it down, and `pylance`, which Pixano does not install, opens the dataset by it."""
+    monkeypatch.setitem(sys.modules, "lance", SimpleNamespace(dataset=lambda uri, **_: uri))
+    db, table = _open(library)
+    rows = str(library / "ds" / "db" / "rows.lance")
+
+    assert db.uri == str(library / "ds" / "db")
+    assert [table.uri, db.open_table("rows").uri, table.to_lance()] == [rows] * 3
+    db.clone_table("clone", table.uri)
+    del db, table
+    gc.collect()
+    library.rename(library.with_name("moved"))
+    library.with_name("moved").rename(library)
+    assert _in_order(lancedb.connect(library / "ds" / "db").open_table("clone").to_arrow().to_pylist()) == [A, C]
 
 
 @on_linux
@@ -279,7 +397,7 @@ def test_a_storage_that_was_cut_is_opened_again(library: Path, monkeypatch: pyte
     monkeypatch.setattr(lance._Folder, "identity", cut)
     second = connect_in_library(library, "ds/db")
 
-    assert second.uri != first.uri
+    assert folder_of(second) != folder_of(first)
     second.open_table("rows").add(ROWS)
     assert _rows(library / "ds" / "db") == [A, B, C]
 
@@ -310,7 +428,7 @@ def test_a_system_without_such_a_path_gets_the_folder(
         patched.setattr(os.path, "isdir", lambda path: not str(path).startswith(("/proc", "/.vol")) and isdir(path))
         db = connect_in_library(library, "ds/db")
 
-    assert db.uri == str(library / "ds" / "db")
+    assert folder_of(db) == library / "ds" / "db"
     db.create_table("rows", data=ROWS)
     assert _rows(library / "ds" / "db") == [B]
 

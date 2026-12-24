@@ -45,7 +45,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library
+from pixano.datasets.utils.lance import connect_in_library, folder_of
 from pixano.features.utils.image import create_mosaic, image_to_base64
 from pixano.schemas import (
     Conversation,
@@ -394,6 +394,14 @@ class Dataset:
         idempotent (all writers produce identical content).
         """
         if self.info.spec_version < 2:
+    def _require_same_dataset(self) -> None:
+        """Refuse a dataset, or a database, that another one replaced."""
+        path_stat = self.path.stat()
+        identity = (path_stat.st_dev, path_stat.st_ino)
+        if identity != self._directory_identity or self._database_stamp()[:2] != self._db_identity:
+            self.invalidate_caches(self.info.id)
+            raise DatasetReplacedError(_REPLACED)
+
             self._backfill_columns(is_video, {"from_timestamp": "0.0", "to_timestamp": "-1.0"})
         if self.info.spec_version < 3:
             self._backfill_columns(is_entity_annotation, {"review_status": "''"})

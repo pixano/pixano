@@ -19,24 +19,24 @@ import gc
 import os
 import sys
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import lancedb
-import pyarrow as pa
 from lancedb.db import LanceDBConnection
 from lancedb.table import LanceTable
 from s3path import S3Path
 from typing_extensions import override
 
 
-class _Folder:
-    """On Linux, the folder of a library, open for as long as anything can read or write through it.
+class _Folder(lancedb.StorageOptionsProvider):
+    """On Linux, the folder of a library, open for as long as LanceDB can read or write in it.
 
-    The connections, their tables and the streams of rows each keep this object, and nothing else closes the
-    folder: the system gives the number of a closed file to the next one, and what still used it would then be
-    in another library.
+    The path that LanceDB gets is made of the number of the open folder, and the system gives the number of a
+    closed file to the next one: whatever still used the path would then be in another library. LanceDB alone
+    knows what does: a table, its tags, a query, a stream of rows. It keeps, with each of them, the object that
+    gives the credentials of their storage. A folder asks for none, and is that object.
     """
 
     def __init__(self, library_dir: Path) -> None:
@@ -51,6 +51,10 @@ class _Folder:
     def identity(self) -> tuple[int, int]:
         found = os.fstat(self.number)
         return found.st_dev, found.st_ino
+
+    @override  # type: ignore[misc]
+    def fetch_storage_options(self) -> dict[str, str]:
+        return {}
 
 
 #: The folders that are open, by their device and their inode: one for each library, whatever its datasets.
@@ -83,13 +87,18 @@ def connect_in_library(library_dir: Path | S3Path, name: str) -> lancedb.DBConne
     # look like a system without them.
     if sys.platform == "linux" and os.path.isdir("/proc/self/fd"):
         folder = _hold(library_dir)
-        return _Connection(_made(Path(f"/proc/self/fd/{folder.number}") / name), folder)
+        return _Connection(_made(Path(f"/proc/self/fd/{folder.number}") / name), library_dir / name, folder)
     if sys.platform == "darwin":
         found = os.stat(library_dir)
         volume = Path(f"/.vol/{found.st_dev}")
         if os.path.isdir(volume / "2"):  # the root of a volume, always
-            library_dir = volume / str(found.st_ino)
+            return _Connection(_made(volume / str(found.st_ino) / name), library_dir / name)
     return lancedb.connect(_made(library_dir / name))
+
+
+def folder_of(connection: lancedb.DBConnection) -> Path:
+    """The folder that a connection of `connect_in_library` leads to, whatever has its name by now."""
+    return connection.path if isinstance(connection, _Connection) else Path(connection.uri)
 
 
 def _made(folder: Path) -> Path:
@@ -118,43 +127,46 @@ def _hold(library_dir: Path) -> _Folder:
 
 # Below Python 3.12, LanceDB refuses at import a class whose methods lack `override`. mypy does not see its classes.
 class _Connection(LanceDBConnection):
-    """A connection that keeps the folder of its library open, with its tables and all that they give."""
+    """A connection by a path that names a library's folder itself, which says the ordinary name of the database.
 
-    def __init__(self, uri: Path, folder: _Folder) -> None:
-        super().__init__(uri)
+    The name is what a clone of a table writes down, and what `pylance` opens.
+
+    Attributes:
+        path: The database's folder, by the path that LanceDB gets.
+        folder: What holds the library's folder open, where its path needs it.
+    """
+
+    def __init__(self, path: Path, name: Path, folder: _Folder | None = None) -> None:
+        self.path = path
         self.folder = folder
+        self._name = name
+        super().__init__(path)
+
+    @property
+    @override  # type: ignore[misc]
+    def uri(self) -> str:
+        return str(self._name)
 
     @override  # type: ignore[misc]
-    def open_table(self, *args: Any, **options: Any) -> LanceTable:
-        return _keeping(super().open_table(*args, **options))
+    def open_table(self, name: str, **options: Any) -> LanceTable:
+        return _Table.open(self, name, **{**options, "storage_options_provider": self.folder})
 
     @override  # type: ignore[misc]
-    def create_table(self, *args: Any, **options: Any) -> LanceTable:
-        return _keeping(super().create_table(*args, **options))
+    def create_table(self, name: str, *args: Any, **options: Any) -> LanceTable:
+        super().create_table(name, *args, **options)
+        # Opened again: LanceDB forgets the provider when the table was there already.
+        return self.open_table(name, namespace=options.get("namespace"))
+
+    @override  # type: ignore[misc]
+    def clone_table(self, target_table_name: str, *args: Any, **options: Any) -> LanceTable:
+        super().clone_table(target_table_name, *args, **options)
+        return self.open_table(target_table_name, namespace=options.get("target_namespace"))
 
 
 class _Table(LanceTable):
-    """A table of a `_Connection`, which it holds. What outlives a table of LanceDB holds the folder itself."""
+    """A table of a `_Connection`, which says its ordinary name too."""
 
-    _conn: _Connection
-
-    def _execute_query(self, *args: Any, **options: Any) -> pa.RecordBatchReader:
-        """Every query goes through here. A stream reads its files as it goes, and holds nothing of the table."""
-        batches = super()._execute_query(*args, **options)
-        return pa.RecordBatchReader.from_batches(batches.schema, _read(batches, self._conn.folder))
-
-    def to_lance(self, **options: Any) -> Any:
-        dataset = super().to_lance(**options)
-        dataset._pixano_folder = self._conn.folder
-        return dataset
-
-
-def _keeping(table: LanceTable) -> LanceTable:
-    # LanceDB makes its tables itself, and has no place to name their class.
-    table.__class__ = _Table
-    return table
-
-
-def _read(batches: pa.RecordBatchReader, folder: _Folder) -> Iterator[pa.RecordBatch]:
-    yield from batches
-    del folder  # held until the last batch, or until the reader is dropped
+    @property
+    @override  # type: ignore[misc]
+    def uri(self) -> str:
+        return self._dataset_path
