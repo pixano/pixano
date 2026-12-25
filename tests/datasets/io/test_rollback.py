@@ -124,7 +124,8 @@ class TestRollback:
         if invalid_anchor == "legacy":
             manifest.pop("rollback_safe")
         elif invalid_anchor == "missing_table":
-            dataset._db_connection.drop_table("images")
+            with dataset.write_lock():
+                dataset._db_connection.drop_table("images")
         elif invalid_anchor == "missing_version":
             manifest["pre_import_versions"]["images"] = 999999
         else:

@@ -80,7 +80,7 @@ def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterato
     Raises:
         LibraryMissingError: The block failed, and the folder is gone, or is another one. Or it was required,
             and is missing.
-        DatasetReplacedError: As the block raised it: it says more.
+        DatasetReplacedError: As the block raised it, when another library is there: it says more.
     """
     if isinstance(library_dir, S3Path):
         yield
@@ -90,10 +90,11 @@ def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterato
     before = _identity(library_dir)
     try:
         yield
-    except (LibraryMissingError, DatasetReplacedError):
+    except LibraryMissingError:
         raise
     except Exception as error:
-        if before is not None and _identity(library_dir) != before:
+        now = _identity(library_dir)
+        if before not in (None, now) and not (now and isinstance(error, DatasetReplacedError)):
             raise LibraryMissingError(LIBRARY_LOST) from error
         raise
 

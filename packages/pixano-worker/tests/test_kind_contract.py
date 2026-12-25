@@ -18,6 +18,7 @@ its schema carries, and each is exercised set.
 
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -267,7 +268,8 @@ class _Target:
             list_indices=lambda: [],
         )
 
-    open_table_to_maintain = open_table
+    def table_to_maintain(self, table_name: str) -> Any:
+        return nullcontext(self.open_table(table_name))
 
     def record_embedding_spaces(self) -> list[dict[str, Any]]:
         return [space.as_document() for space in self.spaces.spaces]

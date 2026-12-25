@@ -206,6 +206,75 @@ def test_nor_is_one_that_goes_as_it_is_opened(tmp_path: Path) -> None:
     assert steps > 5
 
 
+@pytest.mark.parametrize("without_paths", [False, True], ids=["", "on a system without such paths"])
+def test_a_database_that_is_taken_away_as_it_is_opened_is_not_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_paths: bool
+) -> None:
+    """Before each line. LanceDB makes the folder that it connects to: a backup would land inside an empty one."""
+    if without_paths:
+        monkeypatch.setattr(sys, "platform", "win32")
+    library = tmp_path / "library"
+    Dataset.create(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    db, away = library / "ds" / "db", tmp_path / "away"
+
+    def read() -> None:
+        connection = connect_in_library(library, "ds/db")
+        connection.open_table("records").count_rows()
+        assert connection.list_tables().tables
+
+    for module in (lance, dataset_module):
+        steps = 0
+        for steps in itertools.count(1):
+            done = not run_until(module, steps, lambda: db.rename(away), read)
+            if not done:
+                assert not db.exists(), f"made again when it goes before line {steps}"
+                away.rename(db)
+                continue
+            break
+        assert module is not lance or steps > 5
+    read()
+
+
+def test_a_dataset_whose_database_goes_as_it_is_opened_is_not_found(tmp_path: Path) -> None:
+    """Rather than kept without one: it would then be written, or read as empty, once a database is there."""
+    library = tmp_path / "library"
+    Dataset.create(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    db, away = library / "ds" / "db", tmp_path / "away"
+    outcomes = set()
+
+    def read() -> None:
+        try:
+            assert Dataset(library / "ds").num_rows == 0
+            outcomes.add("read")
+        except (FileNotFoundError, DatasetReplacedError) as error:
+            outcomes.add(type(error).__name__)
+        except Exception as error:
+            outcomes.add(repr(error))
+
+    for module in (lance, dataset_module):
+        for steps in itertools.count(1):
+            if not run_until(module, steps, lambda: db.rename(away), read):
+                break
+            assert not db.exists()
+            away.rename(db)
+    assert outcomes == {"read", "FileNotFoundError", "DatasetReplacedError"}
+
+
+def test_nothing_is_written_through_a_connection_to_read(library: Path) -> None:
+    """LanceDB would keep the table in memory, and say that it is written."""
+    _open(library)
+    db = connect_in_library(library, "ds/db")
+
+    assert sorted(db.table_names()) == ["rows"]
+    with pytest.raises(NotImplementedError):
+        db.create_table("other", data=ROWS)
+    with pytest.raises(NotImplementedError):
+        db.drop_table("rows")
+    with pytest.raises(ValueError, match="name"):
+        db.open_table("../db/rows")
+    assert sorted(path.name for path in (library / "ds" / "db").iterdir()) == ["rows.lance"]
+
+
 def test_a_folder_named_from_the_current_one_stays_the_same(
     tmp_path: Path, library: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -501,30 +570,6 @@ def test_a_dataset_that_is_kept_open_knows_that_its_folder_was_replaced(tmp_path
     assert [row.id for row in Dataset(dataset.path).get_data("records")] == ["r1"]
 
 
-def test_a_database_restored_in_place_is_read_and_written_as_it_is(tmp_path: Path) -> None:
-    """`rm -r db; cp -r backup db`: ext4 gives the new folder the inode of the one that was deleted."""
-    (tmp_path / "library").mkdir()
-    dataset = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
-    dataset.add_records({"records": [Record(id="r1")]})
-    db = dataset.path / "db"
-    shutil.copytree(db, tmp_path / "backup")
-    dataset.add_records({"records": [Record(id="r2")]})
-    assert dataset.num_rows == 2
-    assert not dataset.is_stale()
-
-    inode = db.stat().st_ino
-    shutil.rmtree(db)
-    shutil.copytree(tmp_path / "backup", db)
-
-    assert dataset.is_stale()
-    if db.stat().st_ino == inode:
-        dataset.add_records({"records": [Record(id="r3")]})
-        assert sorted(row.id for row in Dataset(dataset.path).get_data("records")) == ["r1", "r3"]
-    else:
-        with pytest.raises(DatasetReplacedError):
-            dataset.add_records({"records": [Record(id="r3")]})
-
-
 def test_a_dataset_is_opened_from_one_of_its_own_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """LanceDB reads `..` as text, and the path that names a folder itself has another folder above it."""
     (tmp_path / "library").mkdir()
@@ -552,4 +597,4 @@ def test_the_folder_that_is_compared_is_held_meanwhile(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(dataset_module, "folder_of", then_let_go)
 
-    assert dataset._database_stamp() == stamp
+    assert dataset._database_stamp(dataset._reading) == stamp

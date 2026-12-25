@@ -14,9 +14,10 @@ from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET, canonical_tabl
 
 def drop_tables(dataset: Dataset, *slots: str) -> Dataset:
     """Take the tables of these slots from a dataset, and their declaration; the dataset, opened again."""
-    for slot in slots:
-        dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
-    dataset._patch_info_json(dict.fromkeys(slots))
+    with dataset.write_lock():
+        for slot in slots:
+            dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
+        dataset._patch_info_json(dict.fromkeys(slots))
     return Dataset(dataset.path)
 
 

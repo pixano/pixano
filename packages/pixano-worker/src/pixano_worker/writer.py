@@ -30,6 +30,7 @@ import logging
 import threading
 import uuid
 from collections import defaultdict
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Iterator, Protocol, Sequence
@@ -258,7 +259,7 @@ class DatasetWriteTarget(Protocol):
         """The LanceDB table itself, to read which columns it holds."""
         ...
 
-    def open_table_to_maintain(self, name: str) -> Any:
+    def table_to_maintain(self, name: str) -> AbstractContextManager[Any]:
         """The same as it is now, to compact it or to index it without the dataset's write lock."""
         ...
 
@@ -846,7 +847,8 @@ class JobWriter:
         next one will retry.
         """
         try:
-            self.dataset.open_table_to_maintain(table_name).optimize(cleanup_older_than=KEEP_OLD_VERSIONS_FOR)
+            with self.dataset.table_to_maintain(table_name) as table:
+                table.optimize(cleanup_older_than=KEEP_OLD_VERSIONS_FOR)
         except Exception as error:
             logger.warning("job %s: cannot compact %s (%s)", self.job_id, table_name, error)
 
@@ -990,22 +992,22 @@ class JobWriter:
         """Index one space's table; the vector index built, if it holds enough vectors for one."""
         table_name = space["table"]
         self.compact(table_name)
-        table = self.dataset.open_table_to_maintain(table_name)
-        table.create_scalar_index("record_id", index_type="BTREE", replace=True)
-        rows = table.count_rows()
-        if rows < min_rows:
-            logger.info(
-                "job %s: %d vector(s) of %s, under the %d that call for a vector index: exact search",
-                self.job_id,
-                rows,
-                space["id"],
-                min_rows,
+        with self.dataset.table_to_maintain(table_name) as table:
+            table.create_scalar_index("record_id", index_type="BTREE", replace=True)
+            rows = table.count_rows()
+            if rows < min_rows:
+                logger.info(
+                    "job %s: %d vector(s) of %s, under the %d that call for a vector index: exact search",
+                    self.job_id,
+                    rows,
+                    space["id"],
+                    min_rows,
+                )
+                return None
+            index_type = space.get("index_type", EMBEDDING_INDEX_TYPE)
+            table.create_index(
+                metric=space.get("metric", "cosine"), index_type=index_type, vector_column_name="vector", replace=True
             )
-            return None
-        index_type = space.get("index_type", EMBEDDING_INDEX_TYPE)
-        table.create_index(
-            metric=space.get("metric", "cosine"), index_type=index_type, vector_column_name="vector", replace=True
-        )
         logger.info(
             "job %s: %s vector index built over %d vector(s) of %s", self.job_id, index_type, rows, space["id"]
         )
