@@ -7,6 +7,7 @@
 """A deployment's production database, and the connections to it, on PostgreSQL or SQLite."""
 
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -94,16 +95,16 @@ def default_database_url(data_dir: Path | S3Path) -> str:
 def _names_a_server(url: str) -> bool:
     """Whether psycopg reads a URL of PostgreSQL as it is meant.
 
-    A password whose special characters are not encoded ends at the first of them. The rest is read as a host or as
-    a port, which never answers, and which the errors name.
+    A password whose special characters are not encoded ends at the first `@` or `/`. The rest is read as a host, a
+    port or the name of the database, which never answer, and which the errors name. The `@` that was to end it is
+    then left behind.
     """
     try:
-        params = conninfo_to_dict(url)
+        ports = str(conninfo_to_dict(url).get("port") or "").split(",")
     except psycopg.Error:  # its message quotes the URL
         return False
-    hosts, ports = (str(params.get(name) or "").split(",") for name in ("host", "port"))
-    # A host that begins with `@` is a socket of Linux.
-    return not any("@" in host[1:] for host in hosts) and all(not port or port.isdecimal() for port in ports)
+    given = re.match(r"postgres(?:ql)?://(?:[^@/]*@)?([^?]*)", url)
+    return not (given and "@" in given[1]) and all(not port or port.strip().isdecimal() for port in ports)
 
 
 def _sqlite_path(url: str) -> Path:
@@ -393,20 +394,21 @@ class Database:
                     # The commit waits too, for those who read.
                     _wait_on_sqlite(connection, max(0.0, self._deadline - time.monotonic()))
         except OperationalError as error:
-            if writes:
-                self._require_right_to_write()
+            self._require_usable_file(writes=writes)
             raise DatabaseUnreachableError(f"the production database does not answer: {error.orig}") from error
         except IntegrityError:
             raise  # the caller's to answer: a row that another wrote first
         except DBAPIError as error:
             raise DatabaseNotReadyError(f"the production database cannot be used: {error.orig}") from error
 
-    def _require_right_to_write(self) -> None:
-        """Refuse a SQLite file that this user may not write. Waiting changes nothing, as for a role of PostgreSQL."""
+    def _require_usable_file(self, *, writes: bool) -> None:
+        """Refuse what waiting does not change: a folder in place of the SQLite file, or a file not to be written."""
         path = self.sqlite_path
         if path is None:
             return
-        for needed in (path, path.parent):  # SQLite writes its journal beside the file
+        if os.path.isdir(path):  # Docker makes one where it is to mount a file that is missing
+            raise DatabaseNotReadyError(f"the production database cannot be used: {path} is a folder")
+        for needed in (path, path.parent) if writes else ():  # SQLite writes its journal beside the file
             if os.path.exists(needed) and not os.access(needed, os.W_OK):
                 raise DatabaseNotReadyError(f"the production database cannot be used: no right to write {needed}")
 

@@ -91,11 +91,19 @@ class TestTheUrl:
 
         assert "s3cret" not in str(refused.value)
 
-    @pytest.mark.parametrize("password", ["pa@s3cret", "s3cret/word", "pa@s3cret:word", "pa@word,s3cret@"])
-    def test_a_password_that_is_not_encoded_is_said_to_be(self, password: str) -> None:
-        """What follows its first `@` or `/` is read as a host or a port: one that never answers, which errors name."""
-        with pytest.raises(DatabaseNotReadyError, match="special characters of the password encoded"):
-            Database(f"postgresql://pixano:{password}@db:5432/pixano")
+    @pytest.mark.parametrize("scheme", ["postgresql", "postgres"])
+    @pytest.mark.parametrize(
+        "password",
+        [
+            *("pa@s3cret", "s3cret/word", "pa@s3cret:word", "pa@word,s3cret@", "s3cret@", "s3cret%"),
+            *("pa@s3cret/word", "pa@s3cret?word", "2026/s3cret", "2026/s3cret?word", "/s3cret"),
+        ],
+    )
+    def test_a_password_that_is_not_encoded_is_said_to_be(self, password: str, scheme: str) -> None:
+        """What follows its first `@` or `/` is read as a host, a port or a name: errors would show it."""
+        with pytest.raises(DatabaseNotReadyError, match="special characters of the password encoded") as refused:
+            Database(f"{scheme}://pixano:{password}@db:5432/pixano")
+        assert "s3cret" not in str(refused.value)
 
         Database(f"postgresql://pixano:{quote(password, safe='')}@db:5432/pixano")
 
@@ -105,8 +113,11 @@ class TestTheUrl:
             "postgresql:///pixano",
             "postgresql:///pixano?host=@socket",
             "postgresql:///pixano?host=/run/postgresql",
+            "postgresql:///pixano?host=/tmp/a@b&user=pixano@corp",
+            "postgresql://pixano:pa:s?#s,w=rd@db/pixano",
             "postgresql://pixano@one:5432,two:,[::1]:5434/pixano",
             "host=one,two port=5432 user=pixano@corp password=s3cret@",
+            "host=/tmp/a@b port='5432 ' dbname=pixano@corp",
         ],
     )
     def test_every_other_way_to_name_a_server_is_read(self, url: str) -> None:
@@ -188,6 +199,17 @@ class TestAFileThatThisUserMayNotWrite:
     def test_a_read_is_served(self, database: Database) -> None:
         with database.read() as connection:
             assert connection.execute(text("SELECT * FROM t")).all() == []
+
+
+@pytest.mark.parametrize("create", [False, True], ids=["the server", "`pixano init`"])
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_a_folder_in_place_of_the_file_is_refused(tmp_path: Path, create: bool, kind: str) -> None:
+    """Docker makes one where it is to mount a file that is missing. Waiting changes nothing."""
+    database = Database(default_database_url(tmp_path), create=create)
+    database.sqlite_path.mkdir(parents=True)
+
+    with pytest.raises(DatabaseNotReadyError, match="is a folder"), getattr(database, kind)():
+        pass
 
 
 class TestAFileThatIsReplaced:
@@ -308,6 +330,24 @@ def test_the_connections_left_behind_have_a_maximum(monkeypatch: pytest.MonkeyPa
         assert len(asked) == 2
     finally:
         end.set()
+
+
+def test_nor_does_one_that_no_thread_could_make_take_a_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = threading.Thread.start
+
+    def refuse(thread: threading.Thread) -> None:
+        if thread.name == "pixano-database-connect":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(hosts, "_ATTEMPTS", threading.BoundedSemaphore(1))
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", refuse)
+        with pytest.raises(psycopg.OperationalError, match="can't start new thread"):
+            fetch_value("postgresql://127.0.0.1:1/pixano", "SELECT 1", timeout_s=1)
+
+    with pytest.raises(psycopg.OperationalError, match="refused"):
+        fetch_value("postgresql://127.0.0.1:1/pixano", "SELECT 1", timeout_s=1)
 
 
 def test_a_value_that_is_locked_leaves_nothing_on_the_server(postgresql_url: str) -> None:

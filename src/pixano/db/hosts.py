@@ -103,12 +103,16 @@ class Connecting:
 
     def _start(self, conninfo: str) -> None:
         slots = _ATTEMPTS
-        if slots.acquire(blocking=False):
+        if not slots.acquire(blocking=False):
+            self._outcomes.put(psycopg.OperationalError("too many connections are still being made"))
+            return
+        try:
             threading.Thread(
                 target=self._attempt, args=(conninfo, slots), name="pixano-database-connect", daemon=True
             ).start()
-        else:
-            self._outcomes.put(psycopg.OperationalError("too many connections are still being made"))
+        except RuntimeError as error:
+            slots.release()
+            self._outcomes.put(psycopg.OperationalError(str(error)))
 
     def _attempt(self, conninfo: str, slots: threading.BoundedSemaphore) -> None:
         outcome: psycopg.Connection | list[str] | BaseException
