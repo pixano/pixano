@@ -29,6 +29,7 @@ from concurrent.futures import Future
 from concurrent.futures import wait as wait_for
 from contextlib import contextmanager
 from functools import partial
+from typing import Any
 
 from pixano.api.settings import Settings
 from pixano.db import (
@@ -214,7 +215,7 @@ class DatabaseStartup:
         """
         until = time.monotonic() + FIRST_CHECK_S
         self._check = _Check(self._settings)
-        wait_for([self._check.result], timeout=FIRST_CHECK_S)
+        _wait_until(until, self._check.result)
         if not self._check.result.done():
             self._tell_waiting(f"no answer within {FIRST_CHECK_S:g} s")
             return
@@ -225,7 +226,7 @@ class DatabaseStartup:
             return
         preparing = self._begin_to_prepare(self._check)
         self._check = None
-        wait_for([preparing], timeout=max(0.0, until - time.monotonic()))
+        _wait_until(until, preparing)
         if not preparing.done():
             self._tell_waiting(f"no answer within {FIRST_CHECK_S:g} s")
         elif self._is_prepared(preparing):
@@ -363,6 +364,12 @@ class DatabaseStartup:
         if what != self._waiting_for:
             logger.warning("not ready, waiting for %s: %s", what, reason)
         self._waiting_for = what
+
+
+def _wait_until(until: float, work: Future[Any]) -> None:
+    """Wait for a work until a time, by short waits: a signal that comes just as one begins is seen when it ends."""
+    while not work.done() and (left := until - time.monotonic()) > 0:
+        wait_for([work], timeout=min(left, 0.5))
 
 
 def _run_into(result: Future[bool], work: Callable[[], bool]) -> None:

@@ -91,3 +91,21 @@ startup.check_schema = check
         server.terminate()
 
         assert server.wait(timeout=5) == -signal.SIGTERM
+
+
+def test_it_obeys_a_signal_that_comes_as_it_begins_to_wait(tmp_path: Path) -> None:
+    """Python sees that one when the wait ends, as it does one that another thread gets."""
+    changes = """
+import signal, time
+from pixano.api import startup
+def check(*_, **__):
+    time.sleep(0.5)
+    print("told", flush=True)
+    signal.raise_signal(signal.SIGTERM)
+    time.sleep(60)
+startup.check_schema = check
+"""
+    with _server(tmp_path, changes) as (server, _):
+        assert server.stdout.readline() == "told\n"
+
+        assert server.wait(timeout=2) == -signal.SIGTERM
