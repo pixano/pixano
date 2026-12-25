@@ -20,12 +20,12 @@ from typing import Any
 
 import pytest
 from lancedb.table import LanceTable
-from libraries import catalogue_of
 from pixano_worker.reader import JobReader
 from pixano_worker.writer import JobWriter, ModelIdentity, derive_id
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.datasets.utils.errors import DatasetAccessError, DatasetReplacedError
 from pixano.schemas import Record
 
@@ -399,7 +399,7 @@ class TestAgainstRealLance:
         from pixano.schemas.annotations.classification import Classification
         from pixano.schemas.records import Record
 
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp_path / "toy",
             DatasetInfo(id="toy", name="Toy", record=Record, classification=Classification),
         )
@@ -575,7 +575,7 @@ class TestAgainstRealLance:
         from pixano.schemas.annotations.classification import Classification
         from pixano.schemas.records import Record
 
-        other = Dataset.create(
+        other = create_dataset(
             tmp_path / "other",
             DatasetInfo(id="other", name="Other", record=Record, classification=Classification),
         )
@@ -613,7 +613,7 @@ class TestDetectedObjects:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas import BBox, CompressedRLE, Entity, EntityDynamicState, Image, Record, Tracklet
 
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp_path / "scene",
             DatasetInfo(
                 id="scene",
@@ -1180,7 +1180,7 @@ class TestAnnotationTableForAKind:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas import BBox, Entity, Image, Record
 
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp_path / "boxes-only",
             DatasetInfo(
                 id="boxes-only", name="Boxes only", record=Record, entity=Entity, bbox=BBox, views={"image": Image}
@@ -1213,19 +1213,19 @@ class TestAnnotationTableForAKind:
     def test_a_dataset_without_the_slot_gains_its_table(self, path) -> None:
         from pixano.datasets import Dataset
 
-        dataset = Dataset(path)
+        dataset = open_dataset(path)
 
         assert self._writer(dataset).ensure_table("mask") == "masks"
 
         assert "masks" in dataset.info.tables
-        reopened = Dataset(path)
+        reopened = open_dataset(path)
         assert reopened.info.mask is not None and "masks" in reopened.info.tables
 
     def test_ensuring_again_changes_nothing(self, path) -> None:
         """Called by `prepare` and again by every write: the table and what it holds stay as they are."""
         from pixano.datasets import Dataset
 
-        dataset = Dataset(path)
+        dataset = open_dataset(path)
         writer = self._writer(dataset)
         writer.ensure_table("mask")
         self._add_a_mask(dataset)
@@ -1240,8 +1240,8 @@ class TestAnnotationTableForAKind:
         """The worker caches its dataset; the API, or another worker, created the table since."""
         from pixano.datasets import Dataset
 
-        stale = Dataset(path)
-        elsewhere = Dataset(path)
+        stale = open_dataset(path)
+        elsewhere = open_dataset(path)
         elsewhere.ensure_annotation_table("mask")
         self._add_a_mask(elsewhere)
 
@@ -1253,7 +1253,7 @@ class TestAnnotationTableForAKind:
         from pixano.datasets import Dataset
 
         with pytest.raises(ValueError, match="entity"):
-            self._writer(Dataset(path)).ensure_table("entity")
+            self._writer(open_dataset(path)).ensure_table("entity")
 
     def test_a_table_already_there_is_found_while_someone_else_writes_the_dataset(self, path, writing) -> None:
         """Every job of a kind that writes masks ensures its table at planning. Taking the
@@ -1262,8 +1262,8 @@ class TestAnnotationTableForAKind:
         from pixano.datasets import Dataset
         from pixano.datasets.locking import mutation_token
 
-        Dataset(path).ensure_annotation_table("mask")
-        dataset = Dataset(path)
+        open_dataset(path).ensure_annotation_table("mask")
+        dataset = open_dataset(path)
         modified = mutation_token(path)
 
         with writing(path):
@@ -1277,12 +1277,12 @@ class TestAnnotationTableForAKind:
         from pixano.datasets import Dataset
         from pixano.datasets.utils.errors import DatasetBusyError
 
-        dataset = Dataset(path)
+        dataset = open_dataset(path)
 
         with writing(path), pytest.raises(DatasetBusyError):
             self._writer(dataset).ensure_table("mask")
 
-        assert "masks" not in Dataset(path).info.tables
+        assert "masks" not in open_dataset(path).info.tables
 
 
 class TestMediaEmbeddings:
@@ -1442,7 +1442,7 @@ class TestCompaction:
 
         monkeypatch.setattr(writer_module, "COMPACT_EVERY_WRITES", 10)
         monkeypatch.setattr(writer_module, "KEEP_OLD_VERSIONS_FOR", timedelta(0))
-        toy = Dataset.create(
+        toy = create_dataset(
             tmp_path / "toy", DatasetInfo(id="toy", name="Toy", record=Record, classification=Classification)
         )
         toy.add_data("records", [Record(id=f"task-{n}") for n in range(40)])
@@ -1464,9 +1464,9 @@ class TestEmbeddingSpaceCreatedElsewhere:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas.records import Record
 
-        dataset = Dataset.create(tmp_path / "shared", DatasetInfo(id="shared", name="Shared", record=Record))
+        dataset = create_dataset(tmp_path / "shared", DatasetInfo(id="shared", name="Shared", record=Record))
         dataset.add_data("records", [Record(id="r1"), Record(id="r2")])
-        stale = Dataset(dataset.path)
+        stale = open_dataset(dataset.path)
         JobWriter(lambda: dataset, "embeddings", "job-1").write_media_embeddings(
             ["r1"], ["v-r1"], [[0.1, 0.2]], model="clip", checkpoint="ckpt-a"
         )
@@ -1475,7 +1475,7 @@ class TestEmbeddingSpaceCreatedElsewhere:
             ["r2"], ["v-r2"], [[0.3, 0.4]], model="clip", checkpoint="ckpt-a"
         )
 
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         (space,) = reopened.record_embedding_spaces()
         assert reopened.open_table(space["table"]).count_rows() == 2
 
@@ -1487,21 +1487,21 @@ class TestEmbeddingSpaceCreatedElsewhere:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas.records import Record
 
-        dataset = Dataset.create(tmp_path / "shared", DatasetInfo(id="shared", name="Shared", record=Record))
+        dataset = create_dataset(tmp_path / "shared", DatasetInfo(id="shared", name="Shared", record=Record))
         dataset.add_data("records", [Record(id="r1"), Record(id="r2")])
         JobWriter(lambda: dataset, "embeddings", "job-1").write_media_embeddings(
             ["r1"], ["v-r1"], [[0.1, 0.2]], model="clip", checkpoint="ckpt-a"
         )
-        stale = Dataset(dataset.path)
+        stale = open_dataset(dataset.path)
         # Deleted from the application, as a person can.
-        other = Dataset(dataset.path)
+        other = open_dataset(dataset.path)
         other.drop_record_embeddings(_space(other, "clip")["id"])
 
         JobWriter(lambda: stale, "embeddings", "job-2").write_media_embeddings(
             ["r2"], ["v-r2"], [[0.3, 0.4]], model="clip", checkpoint="ckpt-a"
         )
 
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         (space,) = reopened.record_embedding_spaces()
         assert reopened.open_table(space["table"]).count_rows() == 1
 
@@ -1520,7 +1520,7 @@ class TestIndexingEmbeddings:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas.records import Record
 
-        dataset = Dataset.create(tmp_path / "embedded", DatasetInfo(id="embedded", name="Embedded", record=Record))
+        dataset = create_dataset(tmp_path / "embedded", DatasetInfo(id="embedded", name="Embedded", record=Record))
         dataset.add_data("records", [Record(id=f"rec-{n}") for n in range(vectors)] + [Record(id="rec-new")])
         writer = JobWriter(lambda: dataset, "embeddings", "job-1")
         rng = np.random.default_rng(3)
@@ -1615,7 +1615,7 @@ class TestIndexingEmbeddings:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas.records import Record
 
-        dataset = Dataset.create(tmp_path / "bare", DatasetInfo(id="bare", name="Bare", record=Record))
+        dataset = create_dataset(tmp_path / "bare", DatasetInfo(id="bare", name="Bare", record=Record))
 
         assert JobWriter(lambda: dataset, "embeddings", "job-1").index_embeddings("clip", min_rows=1) == []
 

@@ -29,7 +29,6 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from PIL import UnidentifiedImageError
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
@@ -45,6 +44,7 @@ from pixano_worker.writer import ENTITY_TABLE, MODEL_SOURCE, JobWriter, derive_i
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset
 from pixano.inference.media import bytes_to_data_uri
 from pixano.schemas import BBox, Entity, Image, Record
 
@@ -293,7 +293,7 @@ def _make_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uri_of: Callabl
     media_root = tmp_path / "media"
     media_root.mkdir()
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Street", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )

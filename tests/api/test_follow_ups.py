@@ -38,6 +38,7 @@ from pixano.api.jobs.follow_ups import (
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.jobs import FollowUp
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.statistic_choices import default_statistics
 from pixano.datasets.utils.errors import DatasetNotFoundError
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame, Text, Video
@@ -55,7 +56,7 @@ DEFAULT_EMBEDDINGS = FollowUp(kind=EMBEDDINGS_KIND, params={"model": "clip"}, de
 
 def _dataset(data_dir: Path, views: dict) -> Dataset:
     """A dataset as an import leaves it, with the views given."""
-    return Dataset.create(
+    return create_dataset(
         data_dir / "library" / "photos", DatasetInfo(id="photos", name="Photos", record=Record, views=views)
     )
 
@@ -384,7 +385,7 @@ def _annotated(data_dir: Path) -> Dataset:
         mask=CompressedRLE,
         views={"image": Image},
     )
-    dataset = Dataset.create(data_dir / "library" / "photos", info)
+    dataset = create_dataset(data_dir / "library" / "photos", info)
     dataset.add_records({"records": [Record(id="r1")]})
     dataset.add_data("entities", [Entity(id="e1", record_id="r1")], raise_or_warn="none")
     box = BBox(id="b1", record_id="r1", entity_id="e1", coords=[0, 0, 1, 1], format="xywh", is_normalized=True)

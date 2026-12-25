@@ -19,8 +19,8 @@ from PIL import Image as PILImage
 
 from pixano.api.routers.inference import MAX_TRACKING_FRAMES, ConnectInferenceServerRequest
 from pixano.api.settings import Settings, get_settings
-from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.inference.exceptions import InferenceRequestError
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
@@ -43,7 +43,7 @@ from pixano.inference.types import (
     VLMResult,
 )
 from pixano.schemas import Image, Record, SequenceFrame
-from tests.fixtures.deployment import deploy, put_in_library
+from tests.fixtures.deployment import deploy
 
 
 # A made-up key: the tests check where it travels, and that it is never sent back.
@@ -111,7 +111,7 @@ def _png_bytes(color: tuple[int, int, int]) -> bytes:
 
 def _create_dataset_with_embedded_views(client: TestClient) -> tuple[str, str, str, bytes]:
     catalogue = client.app.state.catalogue
-    dataset = Dataset.create(
+    dataset = create_dataset(
         catalogue.library_dir / "inference-fixture",
         DatasetInfo(
             name="inference-fixture",
@@ -162,7 +162,6 @@ def _create_dataset_with_embedded_views(client: TestClient) -> tuple[str, str, s
         ),
     ]
     dataset.add_records({"records": record, "images": image, "sequence_frames": frames})
-    put_in_library(catalogue, "inference-fixture")
     return dataset.info.id, record.id, image.id, image.raw_bytes
 
 

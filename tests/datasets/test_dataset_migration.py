@@ -13,13 +13,14 @@ from threading import Event
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock, mutation_token
 from pixano.schemas import BBox, Entity, Image, Record, Video
 
 
 def _make_video_dataset(path: Path) -> Dataset:
     info = DatasetInfo(name="video_ds", record=Record, views={"video": Video})
-    dataset = Dataset.create(path, info)
+    dataset = create_dataset(path, info)
     dataset.add_records(
         {
             "records": Record(id="rec1"),
@@ -43,7 +44,7 @@ def _make_video_dataset(path: Path) -> Dataset:
 
 def _downgrade_to_spec_version_1(path: Path) -> None:
     """Rewrite a freshly built dataset into the pre-window, pre-spec_version layout."""
-    dataset = Dataset(path)
+    dataset = open_dataset(path)
     dataset.open_table("videos").drop_columns(["from_timestamp", "to_timestamp"])
     info_file = path / Dataset._INFO_FILE
     info_json = json.loads(info_file.read_text(encoding="utf-8"))
@@ -62,7 +63,7 @@ def _open_dataset(path_str: str) -> None:
 
     from pixano.datasets import Dataset  # noqa: PLC0415 (spawned process)
 
-    dataset = Dataset(Path(path_str))
+    dataset = open_dataset(Path(path_str))
     assert "from_timestamp" in dataset.open_table("videos").schema.names
     # Skip interpreter finalization: lance's native background threads can crash
     # CPython teardown (PyGILState_Release) in short-lived spawned workers.
@@ -75,7 +76,7 @@ class TestSpecVersion2Migration:
         _make_video_dataset(dataset_path)
         _downgrade_to_spec_version_1(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
 
         assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         schema_names = dataset.open_table("videos").schema.names
@@ -95,9 +96,9 @@ class TestSpecVersion2Migration:
         _make_video_dataset(dataset_path)
         _downgrade_to_spec_version_1(dataset_path)
 
-        Dataset(dataset_path)
+        open_dataset(dataset_path)
         first_pass = (dataset_path / Dataset._INFO_FILE).read_text(encoding="utf-8")
-        Dataset(dataset_path)
+        open_dataset(dataset_path)
         second_pass = (dataset_path / Dataset._INFO_FILE).read_text(encoding="utf-8")
 
         assert first_pass == second_pass
@@ -107,7 +108,7 @@ class TestSpecVersion2Migration:
         _make_video_dataset(dataset_path)
         _downgrade_to_spec_version_1(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         dataset.add_data(
             "videos",
             [
@@ -135,7 +136,7 @@ class TestSpecVersion2Migration:
         dataset_path = tmp_path / "video_ds"
         _make_video_dataset(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert not (dataset_path / (Dataset._INFO_FILE + ".tmp")).exists()
 
@@ -152,7 +153,7 @@ class TestSpecVersion2Migration:
             worker.join(timeout=120)
 
         assert all(worker.exitcode == 0 for worker in workers)
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert "from_timestamp" in dataset.open_table("videos").schema.names
 
@@ -174,7 +175,7 @@ class TestSpecVersion2Migration:
                 waiting = pool.submit(Dataset, dataset_path)
                 assert connected.wait(timeout=5)
                 assert not waiting.done()
-                Dataset(dataset_path)
+                open_dataset(dataset_path)
                 completed_token = mutation_token(dataset_path)
             dataset = waiting.result(timeout=10)
 
@@ -185,7 +186,7 @@ class TestSpecVersion2Migration:
 
 def _make_bbox_dataset(path: Path) -> Dataset:
     info = DatasetInfo(name="bbox_ds", record=Record, views={"image": Image}, bbox=BBox)
-    dataset = Dataset.create(path, info)
+    dataset = create_dataset(path, info)
     dataset.add_records(
         {
             "records": Record(id="rec1"),
@@ -201,7 +202,7 @@ def _make_bbox_dataset(path: Path) -> Dataset:
 
 def _downgrade_to_spec_version_2(path: Path) -> None:
     """Rewrite a fresh dataset into the layout before review_status existed."""
-    dataset = Dataset(path)
+    dataset = open_dataset(path)
     dataset.open_table("bboxes").drop_columns(["review_status"])
     info_file = path / Dataset._INFO_FILE
     info_json = json.loads(info_file.read_text(encoding="utf-8"))
@@ -217,7 +218,7 @@ class TestSpecVersion3Migration:
         _make_bbox_dataset(dataset_path)
         _downgrade_to_spec_version_2(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
 
         assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert "review_status" in dataset.open_table("bboxes").schema.names
@@ -228,7 +229,7 @@ class TestSpecVersion3Migration:
         _make_video_dataset(dataset_path)
         _downgrade_to_spec_version_1(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
 
         assert dataset.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert "from_timestamp" in dataset.open_table("videos").schema.names
@@ -239,7 +240,7 @@ class TestSpecVersion3Migration:
         _make_bbox_dataset(dataset_path)
         _downgrade_to_spec_version_2(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         dataset.add_data(
             "bboxes",
             [
@@ -269,7 +270,7 @@ class TestSpecVersion3Migration:
         dataset_path = tmp_path / "bbox_ds"
         _make_bbox_dataset(dataset_path)
         _downgrade_to_spec_version_2(dataset_path)
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         dataset.create_scalar_indexes()
 
         def edit(box_id: str, size: float) -> None:
@@ -307,7 +308,7 @@ def _open_with_a_failed_migration(path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     with monkeypatch.context() as patch:
         patch.setattr(Dataset, "_migrate_storage", interrupted)
-        dataset = Dataset(path)
+        dataset = open_dataset(path)
     assert dataset.info.spec_version == 2
     assert "review_status" not in dataset.open_table("bboxes").schema.names
     return dataset
@@ -361,18 +362,18 @@ class TestWritesNamingAColumnTheTableLacks:
     def test_an_upsert_leaves_a_column_its_rows_lack_as_stored(self, tmp_path: Path):
         """A handle that read the entities before another process gave their table a column does not erase it."""
         dataset_path = tmp_path / "entity_ds"
-        stale = Dataset.create(dataset_path, DatasetInfo(name="entity_ds", record=Record, entity=Entity))
+        stale = create_dataset(dataset_path, DatasetInfo(name="entity_ds", record=Record, entity=Entity))
         stale.add_records(
             {
                 "records": Record(id="rec1"),
                 "entities": [Entity(id="ent0", record_id="rec1"), Entity(id="ent1", record_id="rec1")],
             }
         )
-        Dataset(dataset_path).open_table("entities").add_columns({"category": "'car'"})
+        open_dataset(dataset_path).open_table("entities").add_columns({"category": "'car'"})
 
         stale.merge_records({"entities": [Entity(id="ent1", record_id="rec1", parent_id="ent0")]})
 
-        stored = Dataset(dataset_path).open_table("entities").to_arrow().to_pylist()
+        stored = open_dataset(dataset_path).open_table("entities").to_arrow().to_pylist()
         assert {(row["id"], row["parent_id"], row["category"]) for row in stored} == {
             ("ent0", "", "car"),
             ("ent1", "ent0", "car"),
@@ -408,7 +409,7 @@ def _make_version_3_video_dataset(path: Path) -> None:
         ],
         raise_or_warn="none",
     )
-    table = Dataset(path).open_table("videos")
+    table = open_dataset(path).open_table("videos")
     table.drop_columns(["to_timestamp"])
     table.add_columns({"to_timestamp": "-1.0"})
     table.update(where="id = 'vid3'", values_sql={"to_timestamp": "1.2"})
@@ -426,7 +427,7 @@ class TestSpecVersion4Migration:
         dataset_path = tmp_path / "video_ds"
         _make_version_3_video_dataset(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
 
         assert dataset.info.spec_version == 4
         info_json = json.loads((dataset_path / Dataset._INFO_FILE).read_text(encoding="utf-8"))
@@ -442,7 +443,7 @@ class TestSpecVersion4Migration:
     def test_the_step_is_idempotent(self, tmp_path: Path):
         dataset_path = tmp_path / "video_ds"
         _make_version_3_video_dataset(dataset_path)
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         migrated = _stored_windows(dataset)
 
         dataset._end_open_video_windows()
@@ -453,7 +454,7 @@ class TestSpecVersion4Migration:
         dataset_path = tmp_path / "video_ds"
         _make_version_3_video_dataset(dataset_path)
 
-        dataset = Dataset(dataset_path)
+        dataset = open_dataset(dataset_path)
         dataset.add_data("videos", [_video("vid5", duration=0.0)], raise_or_warn="none")
 
         assert _stored_windows(dataset)["vid5"] == (0.0, None)

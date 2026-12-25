@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.schemas import BBox, Entity, Image, Record
 
 
@@ -25,7 +26,7 @@ SHARED_PERMISSIONS = 0o644
 
 def _dataset() -> Dataset:
     target = Path(tempfile.mkdtemp()) / "ds"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         target, DatasetInfo(name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
     )
     dataset.add_records({"records": [Record(id="r1")]})
@@ -46,7 +47,7 @@ def _with_unreadable_view(dataset: Dataset) -> Dataset:
     info_json = _info_json(dataset)
     info_json["views"][UNREADABLE_VIEW_NAME] = UNREADABLE_VIEW
     _write_info_json(dataset, info_json)
-    reopened = Dataset(dataset.path)
+    reopened = open_dataset(dataset.path)
     assert UNREADABLE_VIEW_NAME not in reopened.info.views  # dropped on read, the premise
     return reopened
 
@@ -70,7 +71,7 @@ class TestStorageMigrationPatch:
         _write_info_json(dataset, info_json)
         _outdated(dataset)
 
-        migrated = Dataset(dataset.path)
+        migrated = open_dataset(dataset.path)
 
         assert UNREADABLE_VIEW_NAME not in migrated.info.views  # dropped on read, the premise
         assert migrated.info.spec_version == Dataset._CURRENT_SPEC_VERSION
@@ -85,7 +86,7 @@ class TestStorageMigrationPatch:
         _outdated(dataset)
         dataset._info_file.chmod(SHARED_PERMISSIONS)
 
-        migrated = Dataset(dataset.path)
+        migrated = open_dataset(dataset.path)
 
         assert migrated.info.spec_version == Dataset._CURRENT_SPEC_VERSION
         assert stat.S_IMODE(migrated._info_file.stat().st_mode) == SHARED_PERMISSIONS

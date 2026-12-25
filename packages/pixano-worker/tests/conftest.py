@@ -18,7 +18,7 @@ import pytest
 from pixano_worker import runner
 from pixano_worker.schema import SCHEMA_NAME, ensure_schema
 
-from pixano.datasets import Dataset
+from pixano.datasets.io.testing import open_dataset
 from pixano.schemas import canonical_table_name_for_slot
 
 
@@ -103,11 +103,11 @@ def _writing(path: Path, dataset_id: str | None = None) -> Iterator[threading.Ev
 
     def write() -> None:
         if dataset_id is None:
-            with Dataset(path).write_lock():
+            with open_dataset(path).write_lock():
                 holding.set()
                 done.wait(LOCK_HANDOVER_TIMEOUT_S)
             return
-        with runner._write_lock(dataset_id), Dataset(path).write_lock():
+        with runner._write_lock(dataset_id), open_dataset(path).write_lock():
             holding.set()
             done.wait(LOCK_HANDOVER_TIMEOUT_S)
 
@@ -133,7 +133,7 @@ def _drop_tables(path: Path, *slots: str) -> None:
     An older Pixano made datasets without the tables their schema did not declare, and a job gives
     such a dataset those it writes into.
     """
-    dataset = Dataset(path)
+    dataset = open_dataset(path)
     with dataset.write_lock():
         for slot in slots:
             dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))

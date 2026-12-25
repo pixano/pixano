@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 
 from pixano.cli import app as cli
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io import engine, export_dataset, import_dataset
+from pixano.datasets.io import engine, export_dataset
 from pixano.datasets.io.engine import ImportEngine
 from pixano.datasets.io.errors import SpecValidationError
 from pixano.datasets.io.formats.coco import exporter as coco
@@ -27,8 +27,9 @@ from pixano.datasets.io.formats.pixano_jsonl import exporter as jsonl
 from pixano.datasets.io.jobs import JobRunner, JobStore
 from pixano.datasets.io.manifest import ImportManifest
 from pixano.datasets.io.reader import RecordBundleReader
+from pixano.datasets.io.testing import import_dataset, import_engine, open_dataset
 from pixano.datasets.queries import TableQueryBuilder
-from pixano.datasets.utils.errors import DatasetReplacedError, LibraryMissingError
+from pixano.datasets.utils.errors import DatasetNotFoundError, DatasetReplacedError, LibraryMissingError
 from pixano.db import Catalogue
 from tests.cli.test_data import _prepare_source
 from tests.datasets.io._toy_importer import ToyImporter
@@ -90,7 +91,7 @@ def lose(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]
 def _import(data_dir: Path, source: Path, mode: str = "add") -> None:
     spec = _spec("new" if mode == "create" else "ds", mode=mode, namespace="second")
     # As the command line and the server run it.
-    engine_ = ImportEngine(data_dir, create_library=False, catalogue=catalogue_of(data_dir))
+    engine_ = import_engine(data_dir, create_library=False, catalogue=catalogue_of(data_dir))
     import_dataset(source, data_dir, spec, importer=ToyImporter(num_records=2), engine=engine_)
 
 
@@ -163,11 +164,11 @@ def test_so_does_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     ids=lambda step: step[1],
 )
 def test_a_rollback_says_so_and_makes_nothing(data_dir: Path, lose, step: tuple[object, str]) -> None:
-    dataset = Dataset(data_dir / "library" / "ds")
+    dataset = open_dataset(data_dir / "library" / "ds")
     lose(*step)
 
     with pytest.raises(LibraryMissingError):
-        ImportEngine(data_dir).rollback(dataset, "added")
+        import_engine(data_dir).rollback(dataset, "added")
 
     assert not (data_dir / "library").exists()
 
@@ -209,7 +210,7 @@ def test_nothing_is_added_to_a_dataset_that_was_replaced_meanwhile(data_dir: Pat
 def test_nor_is_anything_taken_out_of_one(data_dir: Path, monkeypatch: pytest.MonkeyPatch, overwrite) -> None:
     monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
     (entry,) = catalogue_of(data_dir).list_datasets()
-    manifest = data_dir / "library" / "ds" / "imports" / "added.manifest.json"
+    manifest = data_dir / "library" / entry.rel_path / "imports" / "added.manifest.json"
     store = JobStore.for_data_dir(data_dir)
     job = store.create_job("import", entry.id)
     store.update_job(job.id, id="added", status="done", manifest_path=str(manifest))
@@ -226,7 +227,7 @@ def test_an_export_into_the_library_does_not_make_it_again(tmp_path: Path, forma
     """Before each line of the exporter that it goes through."""
     library, lost, exports = tmp_path / "library", tmp_path / "lost", tmp_path / "library" / "exports"
     import_dataset(tmp_path / "source", tmp_path, _spec("ds"), importer=ToyImporter(num_records=1))
-    dataset = Dataset(library / "ds")
+    dataset = open_dataset(library / "ds")
 
     for step in itertools.count(1):
         if not run_until(exporter, step, lambda: library.rename(lost), export_dataset, dataset, exports / "x", format):
@@ -244,7 +245,7 @@ def test_an_export_says_so_too(data_dir: Path, lose, format: str) -> None:
     lose(RecordBundleReader, "iter_bundles")
 
     with pytest.raises(LibraryMissingError):
-        export_dataset(data_dir / "library" / "ds", data_dir / "library" / "exports" / "x", format)
+        export_dataset(open_dataset(data_dir / "library" / "ds"), data_dir / "library" / "exports" / "x", format)
 
     assert not (data_dir / "library").exists()
 
@@ -278,7 +279,7 @@ def test_so_does_its_command(data_dir: Path, monkeypatch: pytest.MonkeyPatch, lo
 
 def test_a_query_makes_nothing(data_dir: Path) -> None:
     """One that is given no connection opens its own."""
-    table = Dataset(data_dir / "library" / "ds").open_table("records")
+    table = open_dataset(data_dir / "library" / "ds").open_table("records")
     shutil.rmtree(data_dir / "library")
 
     with pytest.raises(Exception):  # noqa: B017 - whatever LanceDB fails with
@@ -289,5 +290,5 @@ def test_a_query_makes_nothing(data_dir: Path) -> None:
 
 def test_an_import_that_fails_for_another_reason_says_which(data_dir: Path, tmp_path: Path) -> None:
     """A script may import into a library that is still to be made: that one was not lost."""
-    with pytest.raises(SpecValidationError):
+    with pytest.raises(DatasetNotFoundError):
         import_dataset(tmp_path / "s", tmp_path / "new", _spec("ds", mode="add"), importer=ToyImporter(num_records=1))

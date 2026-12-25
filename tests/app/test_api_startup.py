@@ -28,8 +28,7 @@ from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import DATABASE_NOT_CHECKED_YET, STORAGE_NOT_PREPARED_YET
 from pixano.cli import app as cli
-from pixano.datasets import Dataset
-from pixano.datasets.io import import_dataset
+from pixano.datasets import io
 from pixano.datasets.utils.errors import LIBRARY_MISSING
 from pixano.db import (
     Database,
@@ -41,6 +40,7 @@ from pixano.db import (
 )
 from tests.datasets.io import test_hardening as hardening
 from tests.fixtures.deployment import deploy
+from tests.fixtures.storage import count_stored
 
 
 UNREACHABLE_DATABASE_URL = "postgresql://pixano@127.0.0.1:1/pixano"
@@ -716,7 +716,7 @@ class TestStorageBeforeTheDatabaseIsChecked:
         """Work for a server that starts, and for one that is read: a crashed overwrite, an old layout."""
         data_dir = tmp_path / "data"
         # First: an import finishes the overwrite that it finds.
-        import_dataset(
+        io.import_dataset(
             tmp_path / "s2", data_dir, hardening._spec("old"), importer=hardening.ToyImporter(num_records=1)
         )
         target, _, trash, _ = hardening.TestOverwriteSwapCrashCells()._seed(tmp_path)
@@ -769,7 +769,7 @@ class TestStorageBeforeTheDatabaseIsChecked:
             down["on"] = False
             _until(lambda: client.get("/datasets").status_code == 200)
 
-            assert Dataset(data_dir / "library" / "ds").open_table("records").count_rows() == 5
+            assert count_stored(data_dir / "library" / "ds", "records") == 5
             assert list((data_dir / ".pixano" / "journal").iterdir()) == []
 
 

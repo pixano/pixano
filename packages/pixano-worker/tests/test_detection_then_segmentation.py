@@ -26,7 +26,6 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import SyncPixanoInferenceClient
 from pixano_inference.schemas import NDArrayFloat
@@ -40,6 +39,7 @@ from pixano.api.resources import BBOX_RESOURCE, ENTITY_RESOURCE, MASK_RESOURCE
 from pixano.api.service import BaseService
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, label_field_of
 
 
@@ -202,7 +202,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Cal
     media_root.mkdir()
     PILImage.new("RGB", (WIDTH, HEIGHT)).save(media_root / IMAGE_FILE)
     library = tmp_path / "library"
-    created = Dataset.create(
+    created = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Shapes", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -308,7 +308,7 @@ def _content(row: Any) -> dict[str, Any]:
 
 def _objects(deployment: _Deployment) -> dict[str, _Object]:
     """Every object of the dataset with its boxes and masks, read through a newly opened instance."""
-    dataset = Dataset(deployment.path)
+    dataset = open_dataset(deployment.path)
     assert dataset.info.entity is not None
     field = label_field_of(dataset.info.entity)
     assert field is not None

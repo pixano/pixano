@@ -22,11 +22,10 @@ from pixano.datasets.io import (
     SourceRef,
     ffmpeg_available,
     ffprobe_available,
-    import_dataset,
 )
-from pixano.datasets.io.engine import ImportEngine
 from pixano.datasets.io.formats.lerobot import LeRobotImporter
 from pixano.datasets.io.formats.lerobot.layout import parse_episode_selection, parse_layout
+from pixano.datasets.io.testing import import_dataset, import_engine, open_dataset
 from tests.assets.sample_data.metadata import VIDEO_MP4_ASSET_URL, VIDEO_MP4_METADATA
 
 
@@ -186,14 +185,14 @@ class TestLeRobotResume:
                 spec,
                 importer=FailsAfterFirstEpisode(),
                 job_id="lrjob",
-                engine=ImportEngine(
+                engine=import_engine(
                     data_dir, flush_rows=1, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))
                 ),
             )
         assert checkpoints == [{"episode_ordinal": 1}]
         resumed = import_dataset(source, data_dir, spec, job_id="lrjob", resume_cursor=checkpoints[-1])
         control = import_dataset(source, tmp_path / "control", spec)
-        resumed_dataset, control_dataset = Dataset(resumed.dataset_path), Dataset(control.dataset_path)
+        resumed_dataset, control_dataset = open_dataset(resumed.dataset_path), open_dataset(control.dataset_path)
         assert resumed_dataset.open_table("records").count_rows() == 3
         for name in control_dataset.info.tables:
             expected = sorted(
@@ -237,7 +236,7 @@ class TestLeRobotImport:
         source = make_v21_dataset(tmp_path / "ds")
         spec = _spec("lr_v21", max_frames_per_episode=8)
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
 
         assert dataset.open_table("records").count_rows() == 2
         assert dataset.open_table("sequence_frames").count_rows() == 16  # 8 per episode (capped)
@@ -259,7 +258,7 @@ class TestLeRobotImport:
         source = make_v3_dataset(tmp_path / "ds")
         spec = _spec("lr_v3", max_frames_per_episode=6)
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
 
         assert dataset.open_table("records").count_rows() == 2
         assert dataset.open_table("sequence_frames").count_rows() == 12
@@ -280,7 +279,7 @@ class TestLeRobotImport:
         source = make_v21_dataset(tmp_path / "ds")
         spec = _spec("lr_subset", episodes=[1], max_frames_per_episode=4)
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
         assert dataset.open_table("records").count_rows() == 1
         assert dataset.get_data("records")[0].episode_index == 1
 
@@ -294,7 +293,7 @@ class TestLeRobotImport:
         source = make_v21_dataset(tmp_path / "ds")
         spec = _spec("lr_v21_ref", frames="reference")
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
 
         videos = dataset.open_table("videos").search().select(["from_timestamp", "to_timestamp", "duration"]).to_list()
         assert len(videos) == 2
@@ -308,7 +307,7 @@ class TestLeRobotImport:
         source = make_v3_dataset(tmp_path / "ds")
         spec = _spec("lr_ref", frames="reference")
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
 
         assert dataset.open_table("records").count_rows() == 2
         videos = sorted(
@@ -381,7 +380,7 @@ class TestHubSource:
         assert fake_hub["files"] == [
             ["data/chunk-000/episode_000001.parquet", f"videos/chunk-000/{CAMERA_KEY}/episode_000001.mp4"]
         ]
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
         assert dataset.open_table("records").count_rows() == 1
         assert dataset.get_data("records")[0].episode_index == 1
 
@@ -426,7 +425,7 @@ class TestWorkspaceDefault:
         source = make_v21_dataset(tmp_path / "ds")
         spec = ImportSpec.model_validate({"format": "lerobot", "options": {"max_frames_per_episode": 2}})
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        assert Dataset(result.dataset_path).info.workspace == WorkspaceType.VIDEO
+        assert open_dataset(result.dataset_path).info.workspace == WorkspaceType.VIDEO
 
     def test_explicit_workspace_wins(self, tmp_path: Path):
         from pixano.datasets.io import SourceRef
@@ -444,7 +443,7 @@ class TestRowAlignedSampling:
         source = make_v3_dataset(tmp_path / "ds")
         spec = _spec("lr_align")  # no cap: every row becomes a frame
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
 
         # 85 + 100 rows -> exactly that many frames ("sample every frame").
         assert dataset.open_table("sequence_frames").count_rows() == 185
@@ -482,7 +481,7 @@ class TestTimeSeriesTable:
         source = make_v3_dataset(tmp_path / "ds")
         spec = _spec("lr_ts", max_frames_per_episode=10)
         result = import_dataset(source, tmp_path / "data", spec, importer=LeRobotImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
 
         assert dataset.open_table("timeseries").count_rows() == 20  # 10 per episode
         rows = (
@@ -517,7 +516,7 @@ class TestTimeSeriesTable:
         result = import_dataset(
             source, tmp_path / "data", _spec("lr_reopen", max_frames_per_episode=4), importer=LeRobotImporter()
         )
-        reopened = Dataset(result.dataset_path)  # info.json manifest round-trip
+        reopened = open_dataset(result.dataset_path)  # info.json manifest round-trip
         fields = reopened.info.tables["timeseries"].model_fields
         assert "action" in fields and "observation_state" in fields
 
@@ -538,7 +537,7 @@ class TestTimeSeriesTable:
         app.dependency_overrides[get_settings] = lambda: settings
         client = TestClient(app)
 
-        dataset_id = Dataset(result.dataset_path).info.id
+        dataset_id = open_dataset(result.dataset_path).info.id
         response = client.get(f"/datasets/{dataset_id}/timeseries")
         assert response.status_code == 200
         items = response.json()["items"]
@@ -707,7 +706,7 @@ class TestLeRobotCustomSchema:
             }
         )
         result = import_dataset(source, tmp_path / "data", spec)
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
         assert set(dataset.info.views) == {"top"}
         assert set(dataset.info.entity.model_fields) >= {"category", "is_difficult"}
         records = sorted(dataset.get_data("records"), key=lambda row: row.episode_index)
@@ -720,4 +719,4 @@ class TestLeRobotCustomSchema:
         assert set(dataset.info.timeseries.model_fields) >= {"action", "observation_state"}
         entity = dataset.info.entity(id="block-entity", record_id=records[0].id, category="block", is_difficult=True)
         dataset.add_data("entities", [entity])
-        assert Dataset(result.dataset_path).get_data("entities")[0].category == "block"
+        assert open_dataset(result.dataset_path).get_data("entities")[0].category == "block"

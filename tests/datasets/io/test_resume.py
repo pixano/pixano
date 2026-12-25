@@ -14,10 +14,11 @@ from pathlib import Path
 import pytest
 
 from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec, import_dataset
-from pixano.datasets.io.engine import ImportEngine, state_dir
+from pixano.datasets.io import ImportSpec
+from pixano.datasets.io.engine import state_dir
 from pixano.datasets.io.errors import ResumeError
 from pixano.datasets.io.jobs import JobRunner, JobStore
+from pixano.datasets.io.testing import import_dataset, import_engine, open_dataset
 from tests.datasets.io._toy_importer import ToyImporter
 
 
@@ -40,7 +41,7 @@ class TestEngineResume:
         # Control: uninterrupted import of the same source.
         control = ToyImporter(num_records=60, batch_size=5)
         result = import_dataset(tmp_path / "src", tmp_path / "control", _spec("ds"), importer=control)
-        control_ids = _sorted_ids(Dataset(result.dataset_path))
+        control_ids = _sorted_ids(open_dataset(result.dataset_path))
 
         # Failing run: importer dies mid-stream after some flushes committed.
         class DiesAt(ToyImporter):
@@ -51,7 +52,7 @@ class TestEngineResume:
                     yield bundle
 
         cursors: list[dict] = []
-        engine = ImportEngine(tmp_path / "data", flush_rows=16, checkpoint=lambda c, n: cursors.append(dict(c)))
+        engine = import_engine(tmp_path / "data", flush_rows=16, checkpoint=lambda c, n: cursors.append(dict(c)))
         with pytest.raises(RuntimeError, match="simulated crash"):
             import_dataset(
                 tmp_path / "src",
@@ -66,7 +67,7 @@ class TestEngineResume:
         assert staging.exists() and cursors, "staging must survive a crash after committed flushes"
 
         # Resume from the last committed cursor; boundary bundles replay as upserts.
-        engine2 = ImportEngine(tmp_path / "data", flush_rows=16)
+        engine2 = import_engine(tmp_path / "data", flush_rows=16)
         resumed = import_dataset(
             tmp_path / "src",
             tmp_path / "data",
@@ -77,7 +78,7 @@ class TestEngineResume:
             resume_cursor=cursors[-1],
         )
         assert not staging.exists()  # promoted
-        resumed_ids = _sorted_ids(Dataset(resumed.dataset_path))
+        resumed_ids = _sorted_ids(open_dataset(resumed.dataset_path))
         assert resumed_ids == control_ids  # zero duplicates, zero gaps
 
     def test_resume_without_staging_is_a_typed_error(self, tmp_path: Path):
@@ -108,7 +109,7 @@ class TestEngineResume:
     def test_add_mode_resume_preserves_manifest_anchor(self, tmp_path: Path):
         base = ToyImporter(num_records=10, batch_size=5)
         first = import_dataset(tmp_path / "src", tmp_path / "data", _spec("ds4"), importer=base)
-        dataset = Dataset(first.dataset_path)
+        dataset = open_dataset(first.dataset_path)
         pre_versions = {n: dataset.open_table(n).version for n in dataset.info.tables}
 
         # Interrupted add: manifest written, some rows in.
@@ -120,7 +121,7 @@ class TestEngineResume:
                     yield bundle
 
         cursors: list[dict] = []
-        engine = ImportEngine(tmp_path / "data", flush_rows=8, checkpoint=lambda c, n: cursors.append(dict(c)))
+        engine = import_engine(tmp_path / "data", flush_rows=8, checkpoint=lambda c, n: cursors.append(dict(c)))
         with pytest.raises(RuntimeError):
             import_dataset(
                 tmp_path / "src",
@@ -137,7 +138,7 @@ class TestEngineResume:
             tmp_path / "data",
             _spec("ds4", mode="add"),
             importer=ToyImporter(num_records=40, batch_size=5),
-            engine=ImportEngine(tmp_path / "data", flush_rows=8),
+            engine=import_engine(tmp_path / "data", flush_rows=8),
             job_id="addjob",
             resume_cursor=cursors[-1],
         )
@@ -145,7 +146,7 @@ class TestEngineResume:
 
         manifest = ImportManifest.load(Path(resumed.manifest_path))
         assert manifest.pre_import_versions == pre_versions  # rollback anchor survives the resume
-        assert Dataset(resumed.dataset_path).open_table("records").count_rows() == 40
+        assert open_dataset(resumed.dataset_path).open_table("records").count_rows() == 40
 
 
 class TestKill9Resume:
@@ -154,7 +155,7 @@ class TestKill9Resume:
         control = import_dataset(
             tmp_path / "src", tmp_path / "control", _spec("k9"), importer=ToyImporter(num_records=80, batch_size=4)
         )
-        control_ids = _sorted_ids(Dataset(control.dataset_path))
+        control_ids = _sorted_ids(open_dataset(control.dataset_path))
 
         # Victim run in a subprocess through the JOB RUNNER (cursor persisted in the store).
         data_dir = tmp_path / "data"
@@ -163,9 +164,9 @@ class TestKill9Resume:
 import sys
 sys.path.insert(0, {str(REPO_ROOT)!r})
 from pathlib import Path
-from pixano.datasets.io import ImportSpec, import_dataset
-from pixano.datasets.io.engine import ImportEngine
+from pixano.datasets.io import ImportSpec
 from pixano.datasets.io.jobs import JobStore
+from pixano.datasets.io.testing import import_dataset, import_engine
 from tests.datasets.io._toy_importer import ToyImporter
 import time
 
@@ -181,7 +182,7 @@ class Slow(ToyImporter):
             time.sleep(0.02)
             yield bundle
 
-engine = ImportEngine(data_dir, flush_rows=8,
+engine = import_engine(data_dir, flush_rows=8,
                       checkpoint=lambda c, n: store.update_job(job.id, cursor=dict(c)))
 import_dataset({str(tmp_path / "src")!r}, data_dir,
                ImportSpec.model_validate({{"dataset": {{"name": "k9", "workspace": "image"}}, "mode": "create"}}),
@@ -216,8 +217,8 @@ import_dataset({str(tmp_path / "src")!r}, data_dir,
             data_dir,
             _spec("k9"),
             importer=ToyImporter(num_records=80, batch_size=4),
-            engine=ImportEngine(data_dir, flush_rows=8),
+            engine=import_engine(data_dir, flush_rows=8),
             job_id=job_id,
             resume_cursor=dict(job.cursor),
         )
-        assert _sorted_ids(Dataset(resumed.dataset_path)) == control_ids
+        assert _sorted_ids(open_dataset(resumed.dataset_path)) == control_ids

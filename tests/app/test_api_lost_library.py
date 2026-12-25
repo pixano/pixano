@@ -28,11 +28,12 @@ from sqlalchemy import delete, update
 from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.utils import lance
 from pixano.db import Catalogue
 from pixano.db.tables import DatasetRow, IncarnationRow
 from pixano.features import BBox, Entity, Image, Record
-from tests.fixtures.deployment import deploy, put_in_library
+from tests.fixtures.deployment import deploy
 from tests.fixtures.storage import cut
 
 
@@ -105,11 +106,14 @@ REQUESTS = {
 }
 
 
+def _info(id: str) -> DatasetInfo:
+    return DatasetInfo(id=id, name=id, record=Record, entity=Labelled, bbox=BBox, views={"image": Image})
+
+
 @pytest.fixture
 def library(tmp_path: Path) -> Path:
     library = tmp_path / "library"
-    info = DatasetInfo(id="ds", name="ds", record=Record, entity=Labelled, bbox=BBox, views={"image": Image})
-    dataset = Dataset.create(library / "ds", info)
+    dataset = create_dataset(library / "ds", _info("ds"))
     dataset.add_records({"records": [Record(id="r1")]})
     dataset.add_data("entities", [Labelled(id=id, record_id="r1") for id in ("e0", "e1")], raise_or_warn="none")
     return library
@@ -248,7 +252,7 @@ def test_a_dataset_that_is_replaced_before_a_request_writes_gets_nothing_of_it(
 
 def test_a_dataset_that_was_replaced_is_read_as_it_now_is(library: Path, client: TestClient) -> None:
     assert len(client.get(ENTITIES).json()["items"]) == 2
-    Dataset(_replace(client, library)).delete_data("entities", ["e1"])
+    open_dataset(_replace(client, library)).delete_data("entities", ["e1"])
 
     assert [entity["id"] for entity in client.get(ENTITIES).json()["items"]] == ["e0"]
 
@@ -384,17 +388,16 @@ def test_the_datasets_that_are_visited_and_written_leave_no_file_open(
 ) -> None:
     """The app keeps every dataset that it opened."""
     for number in range(100):
-        dataset = tmp_path / "far" / str(number) / "ds" if linked else library / f"ds{number}"
-        shutil.copytree(library / "ds", dataset)
+        folder = tmp_path / "far" / str(number) / "ds" if linked else library / f"ds{number}"
+        dataset = Dataset.create(folder, _info(f"ds{number}"))
+        dataset.add_records({"records": Record(id="r1")})
         if linked:
-            (library / f"ds{number}").symlink_to(dataset)
-        info = dataset / "info.json"
-        info.write_text(json.dumps({**json.loads(info.read_text()), "id": f"ds{number}", "name": f"ds{number}"}))
+            (library / f"ds{number}").symlink_to(folder)
+        with client.app.state.catalogue.adding(dataset, f"ds{number}"):
+            pass
     entity = {"id": "e2", "record_id": "r1", "parent_id": ""}
     assert client.post(ENTITIES, json=entity).is_success
     before = len(os.listdir("/proc/self/fd"))
-
-    put_in_library(client.app.state.catalogue)
 
     for number in range(100):
         assert client.get(f"/datasets/ds{number}/stats").is_success

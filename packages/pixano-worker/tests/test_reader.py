@@ -13,14 +13,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_worker import runner
 from pixano_worker.media import MediaResolver
 from pixano_worker.reader import JobReader
 
-from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset
 from pixano.schemas import BBox, Entity, Image, Record
 
 
@@ -55,7 +54,7 @@ def reader(tmp_path: Path, media_root: Path, monkeypatch: pytest.MonkeyPatch) ->
     # The runner caches the datasets it opened, module-wide: an empty cache keeps tests apart.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Sizes", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )

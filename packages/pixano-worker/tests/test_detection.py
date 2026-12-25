@@ -20,6 +20,7 @@ from pixano_worker.kinds import MODEL_TASK_MARKER, DetectionKind, TransientError
 from pixano_worker.media import ResolvedMedia
 from pixano_worker.writer import JobWriter, ModelIdentity
 
+from pixano.datasets.io.testing import create_dataset
 from pixano.schemas import Entity
 
 
@@ -226,7 +227,7 @@ class TestFailures:
         media = tmp_path / "media"
         media.mkdir()
         (media / "a.png").write_bytes(_png(WIDTH, HEIGHT))
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp_path / "ds",
             DatasetInfo(id="ds", name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
         )
@@ -352,7 +353,7 @@ class TestAgainstRealLance:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas import BBox, Entity, Image, Record
 
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp_path / "scene",
             DatasetInfo(id="scene", name="Scene", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
         )
@@ -557,7 +558,7 @@ class TestAPersonsWorkOnADetectedObject:
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas import BBox, CompressedRLE, Entity, Image, KeyPoints, Record
 
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp_path / "scene",
             DatasetInfo(
                 id="scene",

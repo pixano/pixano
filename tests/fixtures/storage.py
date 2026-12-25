@@ -4,14 +4,20 @@
 # License: CECILL-C
 # =====================================
 
-"""A storage that stops answering, where the folder that it was mounted on is still there."""
+"""The storage under a dataset: what LanceDB keeps in it, and one that stops answering."""
 
 import errno
 import os
 from collections.abc import Callable
 from pathlib import Path
 
+import lancedb
 import pytest
+
+
+def count_stored(folder: Path, table: str) -> int:
+    """The rows of a table in the folder of a dataset, whether a library holds it or an import still builds it."""
+    return lancedb.connect(folder / "db").open_table(table).count_rows()
 
 
 def cut(monkeypatch: pytest.MonkeyPatch, folder: Path) -> None:

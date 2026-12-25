@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import add_to_library
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features import Entity, Image, Message, Record
 from tests.fixtures.deployment import deploy
@@ -100,7 +101,7 @@ def message_dataset() -> Dataset:
         workspace=WorkspaceType.IMAGE_VQA,
     )
     builder = MessageDatasetBuilder(target_dir=target, info=info)
-    return builder.build(mode="overwrite", check_integrity="none")
+    return add_to_library(builder.build(mode="overwrite", check_integrity="none"))
 
 
 @pytest.fixture(scope="module")

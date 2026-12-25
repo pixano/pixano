@@ -23,6 +23,7 @@ from pixano.datasets.dataset import _UNREAD, Dataset, _file_stamp
 from pixano.datasets.dataset_features_values import DatasetFeaturesValues
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.embedding_spaces import FORMAT_VERSION, LEGACY_TABLE, TABLE_PREFIX, AmbiguousModelError
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.utils.errors import DatasetAccessError
 from pixano.features import Image, Record
 
@@ -38,7 +39,7 @@ def _image(image_id: str, record_id: str, name: str = "image") -> Image:
 @pytest.fixture()
 def dataset_with_embeddings() -> Dataset:
     tmp = Path(tempfile.mkdtemp()) / "ds"
-    dataset = Dataset.create(tmp, DatasetInfo(name="emb", description="d", record=Record, views={"image": Image}))
+    dataset = create_dataset(tmp, DatasetInfo(name="emb", description="d", record=Record, views={"image": Image}))
     dataset.add_records({"records": [Record(id=f"r{i}") for i in range(20)]})
     dataset.add_data("images", [_image(f"img-r{i}", f"r{i}") for i in range(20)], raise_or_warn="none")
     dataset.create_record_embedding_table(dim=8, model_id="test-clip", metric="cosine")
@@ -77,14 +78,14 @@ class TestRecordEmbeddingStorage:
         assert dataset_with_embeddings.search_records(_bit_vector(5), k=5, record_id_filter=[]) == ([], [])
 
     def test_sidecar_persists_across_reopen(self, dataset_with_embeddings: Dataset):
-        reopened = Dataset(dataset_with_embeddings.path)
+        reopened = open_dataset(dataset_with_embeddings.path)
         assert reopened.has_record_embeddings()
         records, _ = reopened.search_records(_bit_vector(5), k=1)
         assert records[0].id == "r5"
 
     def test_search_without_embeddings_raises(self):
         tmp = Path(tempfile.mkdtemp()) / "empty"
-        dataset = Dataset.create(
+        dataset = create_dataset(
             tmp, DatasetInfo(name="empty", description="d", record=Record, views={"image": Image})
         )
         assert not dataset.has_record_embeddings()
@@ -106,7 +107,7 @@ class TestRecordEmbeddingHealth:
 
     def test_absent_without_sidecar(self):
         tmp = Path(tempfile.mkdtemp()) / "none"
-        dataset = Dataset.create(tmp, DatasetInfo(name="none", description="d", record=Record, views={"image": Image}))
+        dataset = create_dataset(tmp, DatasetInfo(name="none", description="d", record=Record, views={"image": Image}))
         assert dataset.record_embedding_health()["status"] == "absent"
 
     def test_partial_when_some_media_have_no_vector(self, dataset_with_embeddings: Dataset):
@@ -125,7 +126,7 @@ class TestRecordEmbeddingHealth:
     def test_missing_table_detected(self, dataset_with_embeddings: Dataset):
         # Sidecar remains but the physical table is gone (crashed job / external delete).
         shutil.rmtree(_embeddings_table_dir(dataset_with_embeddings))
-        reopened = Dataset(dataset_with_embeddings.path)
+        reopened = open_dataset(dataset_with_embeddings.path)
         assert reopened.has_record_embeddings()  # sidecar still advertises...
         assert reopened.record_embedding_health()["status"] == "missing_table"  # ...health does not
 
@@ -134,12 +135,12 @@ class TestRecordEmbeddingHealth:
         document = json.loads(sidecar.read_text())
         document["spaces"][0]["dim"] = 16  # stored vectors are dim 8
         sidecar.write_text(json.dumps(document))
-        reopened = Dataset(dataset_with_embeddings.path)
+        reopened = open_dataset(dataset_with_embeddings.path)
         assert reopened.record_embedding_health()["status"] == "dim_mismatch"
 
     def test_empty_table_detected(self):
         tmp = Path(tempfile.mkdtemp()) / "empty_table"
-        dataset = Dataset.create(tmp, DatasetInfo(name="e", description="d", record=Record, views={"image": Image}))
+        dataset = create_dataset(tmp, DatasetInfo(name="e", description="d", record=Record, views={"image": Image}))
         dataset.add_records({"records": [Record(id="r0")]})
         dataset.create_record_embedding_table(dim=8, model_id="m")
         assert dataset.record_embedding_health()["status"] == "empty"
@@ -149,7 +150,7 @@ class TestRecordEmbeddingHealth:
         document = json.loads(sidecar.read_text())
         document["spaces"][0]["dim"] = 0  # previously raised out of Dataset.__init__ → 500 on EVERY endpoint
         sidecar.write_text(json.dumps(document))
-        reopened = Dataset(dataset_with_embeddings.path)
+        reopened = open_dataset(dataset_with_embeddings.path)
         assert not reopened.has_record_embeddings()
         # Broken rather than absent: no computation may rewrite the file, a recomputation from nothing does.
         assert reopened.record_embedding_health()["status"] == "corrupt"
@@ -187,7 +188,7 @@ class TestMultiMediaRecords:
     @pytest.fixture()
     def six_cameras(self) -> Dataset:
         tmp = Path(tempfile.mkdtemp()) / "cams"
-        dataset = Dataset.create(tmp, DatasetInfo(name="cams", description="d", record=Record, views={"image": Image}))
+        dataset = create_dataset(tmp, DatasetInfo(name="cams", description="d", record=Record, views={"image": Image}))
         dataset.add_records({"records": [Record(id=f"r{i}") for i in range(10)]})
         cameras = [_image(f"r{i}-cam{c}", f"r{i}", f"cam{c}") for i in range(10) for c in range(6)]
         dataset.add_data("images", cameras, raise_or_warn="none")
@@ -274,7 +275,7 @@ def indexed_dataset() -> tuple[Dataset, np.ndarray]:
     vectors = directions[rng.integers(0, 20, INDEXED_RECORDS)] + rng.normal(0.0, 0.3, (INDEXED_RECORDS, INDEXED_DIM))
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     tmp = Path(tempfile.mkdtemp()) / "indexed"
-    dataset = Dataset.create(tmp, DatasetInfo(name="indexed", description="d", record=Record, views={"image": Image}))
+    dataset = create_dataset(tmp, DatasetInfo(name="indexed", description="d", record=Record, views={"image": Image}))
     dataset.add_records({"records": [Record(id=f"r{i}") for i in range(INDEXED_RECORDS)]})
     dataset.create_record_embedding_table(dim=INDEXED_DIM, model_id="test-clip", metric="cosine")
     dataset.add_record_embeddings(
@@ -319,7 +320,7 @@ def _two_model_dataset() -> tuple[Dataset, dict[str, Any], dict[str, Any]]:
         The dataset, and its two spaces: clip's, the default, then siglip's.
     """
     tmp = Path(tempfile.mkdtemp()) / "two_models"
-    dataset = Dataset.create(tmp, DatasetInfo(name="two", description="d", record=Record, views={"image": Image}))
+    dataset = create_dataset(tmp, DatasetInfo(name="two", description="d", record=Record, views={"image": Image}))
     dataset.add_records({"records": [Record(id=f"r{i}") for i in range(20)]})
     dataset.add_data("images", [_image(f"img-r{i}", f"r{i}") for i in range(20)], raise_or_warn="none")
     clip = dataset.ensure_record_embedding_space("test-clip", "ckpt-a", dim=8)
@@ -344,7 +345,7 @@ def _rewrite(dataset: Dataset, change: Callable[[dict[str, Any]], None]) -> Data
     document = json.loads(sidecar.read_text())
     change(document)
     sidecar.write_text(json.dumps(document))
-    return Dataset(dataset.path)
+    return open_dataset(dataset.path)
 
 
 class TestSeveralModels:
@@ -434,7 +435,7 @@ class TestSeveralModels:
         dataset.drop_record_embeddings(clip["id"])
 
         assert clip["table"] not in dataset._db_connection.list_tables().tables
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         assert [space["model_id"] for space in reopened.record_embedding_spaces()] == ["test-siglip"]
         assert reopened.record_embedding_space()["model_id"] == "test-siglip"
 
@@ -445,7 +446,7 @@ class TestSeveralModels:
         emptied = dataset.empty_model_record_embeddings("test-siglip", "ckpt-b", index_type="IVF_SQ")
 
         assert (emptied["id"], emptied["table"], emptied["index_type"]) == (siglip["id"], siglip["table"], "IVF_SQ")
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         assert [space["id"] for space in reopened.record_embedding_spaces()] == [clip["id"], siglip["id"]]
         assert reopened.record_embedding_space()["id"] == clip["id"]
         assert reopened.open_table(siglip["table"]).count_rows() == 0
@@ -462,14 +463,14 @@ class TestSeveralModels:
         )
 
         assert (emptied["id"], emptied["dim"]) == (clip["id"], 8)
-        assert Dataset(dataset.path).record_embedding_health(clip["id"])["status"] == "partial"
+        assert open_dataset(dataset.path).record_embedding_health(clip["id"])["status"] == "partial"
 
     def test_emptying_the_default_model_leaves_it_the_default(self):
         dataset, clip, _ = _two_model_dataset()
 
         dataset.empty_model_record_embeddings("test-clip", "ckpt-a")
 
-        assert Dataset(dataset.path).record_embedding_space()["id"] == clip["id"]
+        assert open_dataset(dataset.path).record_embedding_space()["id"] == clip["id"]
 
     def test_a_model_that_does_not_tell_its_checkpoint_never_empties_a_space_that_records_one(self):
         """The weights served now may not be those: the space recorded with its checkpoint is left as it is."""
@@ -495,7 +496,7 @@ class TestSeveralModels:
 
     def test_a_model_a_process_recorded_meanwhile_is_found_and_emptied(self):
         dataset, _, _ = _two_model_dataset()
-        Dataset(dataset.path).upsert_record_embeddings(
+        open_dataset(dataset.path).upsert_record_embeddings(
             "test-dinov2", "vitb14", [{"id": "d1", "record_id": "r1", "view_id": "img-r1", "vector": _bit_vector(1)}]
         )
 
@@ -529,7 +530,7 @@ class TestSeveralModels:
     def test_dropping_every_model_drops_the_tables_a_broken_description_no_longer_names(self):
         dataset, _, _ = _two_model_dataset()
         (dataset.path / "embeddings.json").write_text("{")
-        broken = Dataset(dataset.path)
+        broken = open_dataset(dataset.path)
         assert not broken.has_record_embeddings()
 
         broken.drop_record_embeddings()
@@ -557,14 +558,14 @@ class TestSeveralModels:
 
         dataset.drop_record_embeddings(clip["id"])
 
-        assert [space["model_id"] for space in Dataset(dataset.path).record_embedding_spaces()] == ["test-siglip"]
+        assert [space["model_id"] for space in open_dataset(dataset.path).record_embedding_spaces()] == ["test-siglip"]
 
     def test_another_model_can_be_the_default(self):
         dataset, _, siglip = _two_model_dataset()
 
         dataset.set_default_record_embedding_space(siglip["id"])
 
-        assert Dataset(dataset.path).record_embedding_space()["model_id"] == "test-siglip"
+        assert open_dataset(dataset.path).record_embedding_space()["model_id"] == "test-siglip"
         assert not dataset.is_stale()
 
     def test_health_is_each_models(self):
@@ -584,27 +585,27 @@ class TestSeveralModels:
         dataset, _, _ = _two_model_dataset()
         assert not dataset.is_stale()
 
-        Dataset(dataset.path).ensure_record_embedding_space("test-dinov2", "vitb14", dim=8)
+        open_dataset(dataset.path).ensure_record_embedding_space("test-dinov2", "vitb14", dim=8)
 
         assert dataset.is_stale()
-        assert len(Dataset(dataset.path).record_embedding_spaces()) == 3
+        assert len(open_dataset(dataset.path).record_embedding_spaces()) == 3
 
     def test_the_last_models_embeddings_another_process_drops_make_the_dataset_stale(self):
         dataset, _, _ = _two_model_dataset()
 
-        Dataset(dataset.path).drop_record_embeddings()
+        open_dataset(dataset.path).drop_record_embeddings()
 
         assert dataset.is_stale()
 
     def test_a_write_keeps_the_spaces_another_process_added_meanwhile(self):
         dataset, clip, _ = _two_model_dataset()
-        Dataset(dataset.path).ensure_record_embedding_space("test-dinov2", "vitb14", dim=8)
+        open_dataset(dataset.path).ensure_record_embedding_space("test-dinov2", "vitb14", dim=8)
 
         # This instance still holds two spaces: its writes start from the file, not from them.
         dataset.ensure_record_embedding_space("test-other", "v1", dim=8)
         dataset.drop_record_embeddings(clip["id"])
 
-        assert [space["model_id"] for space in Dataset(dataset.path).record_embedding_spaces()] == [
+        assert [space["model_id"] for space in open_dataset(dataset.path).record_embedding_spaces()] == [
             "test-siglip",
             "test-dinov2",
             "test-other",
@@ -612,7 +613,7 @@ class TestSeveralModels:
 
     def test_a_write_after_info_json_changed_never_hides_the_embeddings_tables_from_a_reader(self, mocker):
         dataset, clip, siglip = _two_model_dataset()
-        other = Dataset(dataset.path)
+        other = open_dataset(dataset.path)
         with other.write_lock():
             other._patch_info_json({"description": "changed by another process"})
         declared_meanwhile: list[bool] = []
@@ -672,24 +673,24 @@ class TestWritingAModelsVectors:
     def test_a_space_another_process_deleted_is_created_again_not_written_from_what_was_read(self):
         """The writer's instance still holds the space: written into from it, the rows would land nowhere."""
         dataset, _, siglip = _two_model_dataset()
-        Dataset(dataset.path).drop_record_embeddings(siglip["id"])
+        open_dataset(dataset.path).drop_record_embeddings(siglip["id"])
 
         space = dataset.upsert_record_embeddings("test-siglip", "ckpt-b", self._rows(1, dim=SIGLIP_DIM))
 
         assert dataset.open_table(space["table"]).count_rows() == 1
-        assert [s["model_id"] for s in Dataset(dataset.path).record_embedding_spaces()] == [
+        assert [s["model_id"] for s in open_dataset(dataset.path).record_embedding_spaces()] == [
             "test-clip",
             "test-siglip",
         ]
 
     def test_a_space_another_process_created_is_written_into_not_created_twice(self):
         dataset, _, _ = _two_model_dataset()
-        Dataset(dataset.path).upsert_record_embeddings("test-dinov2", "vitb14", self._rows(1))
+        open_dataset(dataset.path).upsert_record_embeddings("test-dinov2", "vitb14", self._rows(1))
 
         space = dataset.upsert_record_embeddings("test-dinov2", "vitb14", self._rows(2))
 
         assert dataset.open_table(space["table"]).count_rows() == 2
-        assert len(Dataset(dataset.path).record_embedding_spaces()) == 3
+        assert len(open_dataset(dataset.path).record_embedding_spaces()) == 3
 
     def test_a_writer_that_does_not_tell_its_checkpoint_never_guesses_between_two(self):
         dataset, _, _ = _two_model_dataset()
@@ -732,7 +733,7 @@ class TestTheEmbeddingsFile:
 
     def test_written_for_the_first_time_it_gets_the_permissions_of_any_new_file(self):
         tmp = Path(tempfile.mkdtemp()) / "fresh"
-        dataset = Dataset.create(tmp, DatasetInfo(name="f", description="d", record=Record, views={"image": Image}))
+        dataset = create_dataset(tmp, DatasetInfo(name="f", description="d", record=Record, views={"image": Image}))
         # Not those of another file of the dataset: a file narrowed to its owner stays so.
         dataset._info_file.chmod(OWNER_ONLY_PERMISSIONS)
         probe = dataset.path / "probe"
@@ -820,7 +821,7 @@ class TestADescriptionThisBuildCannotReadEntirely:
         dataset.drop_record_embeddings()
         dataset.ensure_record_embedding_space("test-dinov2", "vitb14", dim=8)
 
-        assert [space["model_id"] for space in Dataset(dataset.path).record_embedding_spaces()] == ["test-dinov2"]
+        assert [space["model_id"] for space in open_dataset(dataset.path).record_embedding_spaces()] == ["test-dinov2"]
 
     def test_one_of_a_later_version_is_read_and_not_rewritten(self):
         dataset, _, _ = _two_model_dataset()
@@ -856,7 +857,7 @@ class TestADescriptionThisBuildCannotReadEntirely:
         dataset, _, _ = _two_model_dataset()
         (dataset.path / "embeddings.json").write_bytes(b"\xff\xfe{")
 
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
 
         assert not reopened.has_record_embeddings()
         assert not reopened.record_embeddings_fully_read()
@@ -902,7 +903,7 @@ class TestEmbeddingsWrittenBeforeSeveralModels:
                 }
             )
         )
-        return Dataset(dataset_with_embeddings.path)
+        return open_dataset(dataset_with_embeddings.path)
 
     def test_serves_the_callers_of_one_model_as_it_did(self, legacy: Dataset):
         records, _ = legacy.search_records(_bit_vector(5), k=1)
@@ -929,7 +930,7 @@ class TestEmbeddingsWrittenBeforeSeveralModels:
         (space,) = document["spaces"]
         assert (document["version"], space["table"], space["checkpoint"]) == (FORMAT_VERSION, LEGACY_TABLE, "ckpt-a")
         assert legacy.open_table(LEGACY_TABLE).count_rows() == 20
-        assert Dataset(legacy.path).record_embedding_space()["table"] == LEGACY_TABLE
+        assert open_dataset(legacy.path).record_embedding_space()["table"] == LEGACY_TABLE
 
     def test_its_model_emptied_keeps_its_table(self, legacy: Dataset):
         """What the worker's replacement and the API's forced computation do to it."""
@@ -937,7 +938,7 @@ class TestEmbeddingsWrittenBeforeSeveralModels:
 
         assert emptied is not None and emptied["table"] == LEGACY_TABLE
         assert legacy.open_table(LEGACY_TABLE).count_rows() == 0
-        reopened = Dataset(legacy.path).record_embedding_space()
+        reopened = open_dataset(legacy.path).record_embedding_space()
         assert (reopened["table"], reopened["checkpoint"], reopened["index_type"]) == (
             LEGACY_TABLE,
             "ckpt-a",
@@ -948,7 +949,7 @@ class TestEmbeddingsWrittenBeforeSeveralModels:
         created = legacy.create_record_embedding_table(dim=8, model_id="test-clip")
 
         assert created["table"] == f"{TABLE_PREFIX}{created['id']}"
-        assert [space["id"] for space in Dataset(legacy.path).record_embedding_spaces()] == [created["id"]]
+        assert [space["id"] for space in open_dataset(legacy.path).record_embedding_spaces()] == [created["id"]]
         assert LEGACY_TABLE not in legacy._db_connection.list_tables().tables
 
     def test_another_model_beside_it_rewrites_the_file_in_the_new_format(self, legacy: Dataset):
@@ -965,7 +966,7 @@ class TestEmbeddingsWrittenBeforeSeveralModels:
         other = legacy.ensure_record_embedding_space("test-clip", "ViT-L-14", dim=16)
 
         assert other["table"] != LEGACY_TABLE
-        assert len(Dataset(legacy.path).record_embedding_spaces()) == 2
+        assert len(open_dataset(legacy.path).record_embedding_spaces()) == 2
         assert legacy.open_table(LEGACY_TABLE).count_rows() == 20
 
     def test_its_name_at_another_dimension_recomputed_from_nothing_never_takes_its_id(self, legacy: Dataset):

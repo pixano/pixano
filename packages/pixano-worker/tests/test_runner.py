@@ -18,7 +18,6 @@ from pathlib import Path
 import psycopg
 import psycopg_pool
 import pytest
-from libraries import catalogue_of
 from pixano_worker import queue, runner
 from pixano_worker.kinds import Chunk, FakeKind, Outcome, Registry, TransientError, default_registry
 from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME
@@ -27,6 +26,7 @@ from pixano_worker.writer import ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
     DatasetNotFoundError,
@@ -175,7 +175,7 @@ class TestPlanning:
 def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A library of one dataset, that the worker has not opened."""
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
-    Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    create_dataset(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
     return tmp_path / "library"
 
 

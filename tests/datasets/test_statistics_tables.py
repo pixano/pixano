@@ -20,6 +20,7 @@ from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import ImportSpec, SpecValidationError, resolve_dataset_info
 from pixano.datasets.io.reader import RecordBundleReader
 from pixano.datasets.io.spec import SchemaSpec
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.schemas import BBox, Entity, EntityStatistics, Image, Record, RecordStatistics
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
@@ -32,7 +33,7 @@ ENTITY_TABLE = "entity_statistics"
 
 def _dataset(tmp_path: Path) -> Dataset:
     target = tmp_path / "ds"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         target, DatasetInfo(id="ds", name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
     )
     dataset.add_records({"records": [Record(id="r1"), Record(id="r2")]})
@@ -82,7 +83,7 @@ class TestEnsureStatisticColumns:
 
         assert dataset.info.record_statistics is RecordStatistics
         assert _info_json(dataset)["record_statistics"] == {"base": "RecordStatistics", "fields": {}}
-        assert Dataset(dataset.path).info.tables[RECORD_TABLE] is RecordStatistics
+        assert open_dataset(dataset.path).info.tables[RECORD_TABLE] is RecordStatistics
 
     def test_a_column_per_statistic_typed_as_its_values_and_nullable(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
@@ -113,9 +114,9 @@ class TestEnsureStatisticColumns:
         """To be called by every chunk of a job: a rewrite of info.json would make the API reopen the dataset."""
         dataset = _dataset(tmp_path)
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
-        held = Dataset(dataset.path)
+        held = open_dataset(dataset.path)
 
-        Dataset(dataset.path).ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
+        open_dataset(dataset.path).ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
 
         assert not held.is_stale()
 
@@ -248,7 +249,7 @@ class TestRecordComputedStatistics:
 
         dataset.record_computed_statistics([computed])
 
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         assert reopened.info.statistics == [computed]
         assert _info_json(dataset)["statistics"][0]["computed_at"] == "2026-11-04T00:00:00Z"
 
@@ -259,7 +260,7 @@ class TestRecordComputedStatistics:
         dataset.record_computed_statistics([_computed("bbox", "job-2")])
 
         assert [
-            (statistic.definition.name, statistic.job_id) for statistic in Dataset(dataset.path).info.statistics
+            (statistic.definition.name, statistic.job_id) for statistic in open_dataset(dataset.path).info.statistics
         ] == [
             ("entity_count", "job-1"),
             ("bbox_count", "job-2"),
@@ -296,7 +297,7 @@ class TestRecordComputedStatistics:
         (dataset.path / "info.json").write_text(json.dumps(info), encoding="utf-8")
 
         with caplog.at_level(logging.WARNING, logger="pixano.datasets.dataset_info"):
-            reopened = Dataset(dataset.path)
+            reopened = open_dataset(dataset.path)
 
         assert [statistic.definition.name for statistic in reopened.info.statistics] == ["bbox_count"]
         assert any("no longer reads" in record.getMessage() for record in caplog.records)
@@ -317,7 +318,7 @@ class TestStatisticsStayWithTheDataset:
         dataset = _dataset(tmp_path)
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
 
-        spec = SchemaSpec.from_dataset_info(Dataset(dataset.path).info)
+        spec = SchemaSpec.from_dataset_info(open_dataset(dataset.path).info)
 
         assert "bbox" in spec.annotations
         assert {RECORD_TABLE, ENTITY_TABLE}.isdisjoint(spec.annotations)
@@ -329,7 +330,7 @@ class TestStatisticsStayWithTheDataset:
             pa.table({"id": ["r1"], "record_id": ["r1"], "bbox_count": pa.array([1], pa.int64())})
         )
 
-        bundles = list(RecordBundleReader().iter_bundles(Dataset(dataset.path)))
+        bundles = list(RecordBundleReader().iter_bundles(open_dataset(dataset.path)))
 
         assert all(RECORD_TABLE not in bundle.components for bundle in bundles)
 

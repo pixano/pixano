@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import add_to_library
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features import Entity, Image, Record
 from tests.fixtures.deployment import deploy
@@ -112,7 +113,8 @@ def client() -> TestClient:
         description="dataset for explorer query tests",
         workspace=WorkspaceType.IMAGE,
     )
-    dataset = QueryBuilder(target_dir=target, info=info).build(mode="overwrite", check_integrity="none")
+    builder = QueryBuilder(target_dir=target, info=info)
+    dataset = add_to_library(builder.build(mode="overwrite", check_integrity="none"))
     dataset.create_scalar_indexes()  # index id/split/status like a real import
     return _make_client(dataset)
 

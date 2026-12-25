@@ -4,7 +4,8 @@
 # License: CECILL-C
 # =====================================
 
-from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets import DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.utils.integrity import (
     IntegrityCheck,
     check_dataset_integrity,
@@ -72,4 +73,4 @@ def test_check_dataset_integrity_reports_invalid_rows(dataset_multi_view_trackin
 
 
 def test_check_dataset_integrity_of_empty_tables(tmp_path):
-    assert check_dataset_integrity(Dataset.create(tmp_path / "ds", DatasetInfo(name="ds", record=Record))) == []
+    assert check_dataset_integrity(create_dataset(tmp_path / "ds", DatasetInfo(name="ds", record=Record))) == []

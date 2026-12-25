@@ -28,6 +28,7 @@ from fastapi.testclient import TestClient
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import add_to_library
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features import BBox, CompressedRLE, Entity, Image, Record, SchemaGroup, SequenceFrame
 from pixano.schemas.annotations.tracklet import Tracklet
@@ -158,7 +159,7 @@ def static_image_dataset() -> Dataset:
         workspace=WorkspaceType.IMAGE,
     )
     builder = StaticImageBuilder(target_dir=target, info=info)
-    return builder.build(mode="overwrite", check_integrity="none")
+    return add_to_library(builder.build(mode="overwrite", check_integrity="none"))
 
 
 @pytest.fixture(scope="module")
@@ -1043,7 +1044,7 @@ def multi_view_image_dataset() -> Dataset:
         workspace=WorkspaceType.IMAGE,
     )
     builder = MultiViewImageBuilder(target_dir=target, info=info)
-    return builder.build(mode="overwrite", check_integrity="none")
+    return add_to_library(builder.build(mode="overwrite", check_integrity="none"))
 
 
 @pytest.fixture(scope="module")
@@ -1217,7 +1218,7 @@ def video_dataset() -> Dataset:
         workspace=WorkspaceType.VIDEO,
     )
     builder = VideoBuilder(target_dir=target, info=info)
-    return builder.build(mode="overwrite", check_integrity="none")
+    return add_to_library(builder.build(mode="overwrite", check_integrity="none"))
 
 
 @pytest.fixture(scope="module")
@@ -1512,7 +1513,7 @@ def multi_view_video_dataset() -> Dataset:
         workspace=WorkspaceType.VIDEO,
     )
     builder = MultiViewVideoBuilder(target_dir=target, info=info)
-    return builder.build(mode="overwrite", check_integrity="none")
+    return add_to_library(builder.build(mode="overwrite", check_integrity="none"))
 
 
 @pytest.fixture(scope="module")
@@ -1797,7 +1798,7 @@ def category_entity_dataset() -> Dataset:
         workspace=WorkspaceType.IMAGE,
     )
     builder = CategoryEntityBuilder(target_dir=target, info=info)
-    return builder.build(mode="overwrite", check_integrity="none")
+    return add_to_library(builder.build(mode="overwrite", check_integrity="none"))
 
 
 @pytest.fixture(scope="module")

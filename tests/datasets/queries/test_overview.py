@@ -12,6 +12,7 @@ import pytest
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.queries.computed_columns import ComputedFilter, CrossFilter
 from pixano.datasets.queries.overview import BARS, OverviewCard, dataset_overview
 from pixano.datasets.statistic_choices import default_statistics
@@ -66,7 +67,7 @@ def _count_at(card: OverviewCard, value: float) -> int:
 def _dataset_of(tmp_path: Path, record: type[Record], records: list[Record], **tables: type) -> Dataset:
     """A dataset of these records, with these tables declared."""
     info = DatasetInfo(id="other", name="other", record=record, **tables)
-    dataset = Dataset.create(tmp_path / "other", info)
+    dataset = create_dataset(tmp_path / "other", info)
     if records:
         dataset.add_records({"records": records})
     return dataset

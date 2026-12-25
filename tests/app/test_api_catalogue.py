@@ -20,6 +20,7 @@ from sqlalchemy import event, update
 
 from pixano.api.settings import Settings
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.db.tables import IncarnationRow
 from pixano.schemas import Image, Record
@@ -32,13 +33,13 @@ def library(tmp_path: Path) -> Path:
     library = tmp_path / "data" / "library"
     library.mkdir(parents=True)
     for id, name in (("ds1", "my-pets"), ("ds2", "my_pets")):
-        dataset = Dataset.create(library / id, DatasetInfo(id=id, name=name, record=Record, views={"image": Image}))
+        dataset = create_dataset(library / id, DatasetInfo(id=id, name=name, record=Record, views={"image": Image}))
         dataset.add_data("records", [Record(id="r1")])
     encoded = io.BytesIO()
     PIL.Image.new("RGB", (40, 20), "red").save(encoded, "JPEG")
     image = Image(id="i1", record_id="r1", logical_name="image", width=40, height=20, format="JPEG")
     image.raw_bytes = encoded.getvalue()
-    Dataset(library / "ds1").add_data("images", [image])
+    open_dataset(library / "ds1").add_data("images", [image])
     return library
 
 

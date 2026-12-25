@@ -24,6 +24,7 @@ from pixano.cli import app, data
 from pixano.cli.data import _echo_follow_ups
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp, JobStore
+from pixano.datasets.io.testing import open_dataset
 from pixano.db import Catalogue, Database, default_database_url
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
@@ -32,8 +33,8 @@ from tests.datasets.io._review_fixture import (
     build_review_dataset,
 )
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
-from tests.fixtures.deployment import put_in_library
 from tests.fixtures.job_queue import queued_jobs
+from tests.fixtures.storage import count_stored
 
 
 runner = CliRunner()
@@ -268,7 +269,6 @@ class TestExportCommand:
     def _data_dir_with_review_dataset(tmp_path: Path) -> Path:
         data_dir = _init(tmp_path / "data")
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
-        put_in_library(_catalogue(data_dir))
         return data_dir
 
     @pytest.mark.parametrize(
@@ -767,7 +767,7 @@ class TestJobsCliRecovery:
         assert job.status == "error" and job.cursor
         assert job.spec["__source"] == str(source.resolve())
         staged = state_dir(data_dir) / "staging" / f"ds-{job.id}"
-        assert Dataset(staged).open_table("records").count_rows() == 1
+        assert count_stored(staged, "records") == 1
         boot_recover(data_dir)
         assert staged.exists()
 

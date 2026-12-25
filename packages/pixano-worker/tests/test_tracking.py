@@ -24,7 +24,6 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -46,6 +45,7 @@ from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset
 from pixano.schemas import (
     NOT_REVIEWED_STATUSES,
     BBox,
@@ -208,7 +208,7 @@ def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     media_root = tmp_path / "media"
     media_root.mkdir()
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(
             id=DATASET_ID,
@@ -439,7 +439,7 @@ class TestPlan:
     def test_a_dataset_of_images_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
         library = tmp_path / "images"
-        Dataset.create(
+        create_dataset(
             library / DATASET_ID, DatasetInfo(id=DATASET_ID, name="Images", record=Record, views={"image": Image})
         )
         kind = TrackingKind("http://inference")

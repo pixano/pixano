@@ -12,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.db import Catalogue
 from pixano.schemas import BBox, Entity, Image, Record
@@ -19,7 +20,7 @@ from pixano.schemas import BBox, Entity, Image, Record
 
 def _make_dataset(path: Path) -> Dataset:
     info = DatasetInfo(name="merge_ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
-    return Dataset.create(path, info)
+    return create_dataset(path, info)
 
 
 def _payload() -> dict:

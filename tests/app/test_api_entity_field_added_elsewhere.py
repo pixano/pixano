@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.features import BBox, Entity, Image, Record
 from tests.fixtures.deployment import deploy
 
@@ -32,7 +33,7 @@ BASE = f"/datasets/{DATASET_ID}"
 @pytest.fixture
 def dataset() -> Dataset:
     target = Path(tempfile.mkdtemp()) / DATASET_ID
-    created = Dataset.create(
+    created = create_dataset(
         target,
         DatasetInfo(id=DATASET_ID, name=DATASET_ID, record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -61,7 +62,7 @@ def _worker_adds_the_field(dataset: Dataset) -> None:
     hooks = Dataset._cache_invalidation_hooks
     Dataset._cache_invalidation_hooks = []
     try:
-        Dataset(dataset.path).ensure_entity_text_field("category")
+        open_dataset(dataset.path).ensure_entity_text_field("category")
     finally:
         Dataset._cache_invalidation_hooks = hooks
 
@@ -71,8 +72,8 @@ class TestEntityFieldAddedElsewhere:
         assert client.get(f"{BASE}/entities").status_code == 200  # the API now holds the dataset
 
         _worker_adds_the_field(dataset)
-        Dataset(dataset.path).update_data(
-            "entities", [Dataset(dataset.path).info.entity(id="e1", record_id="r1", category="car")]
+        open_dataset(dataset.path).update_data(
+            "entities", [open_dataset(dataset.path).info.entity(id="e1", record_id="r1", category="car")]
         )
 
         items = client.get(f"{BASE}/entities").json()["items"]
@@ -86,7 +87,7 @@ class TestEntityFieldAddedElsewhere:
         resp = client.post(f"{BASE}/entities", json={"id": "e2", "record_id": "r1", "category": "dog"})
 
         assert resp.status_code in (200, 201), resp.text
-        assert {entity.id: entity.category for entity in Dataset(dataset.path).get_data("entities")} == {
+        assert {entity.id: entity.category for entity in open_dataset(dataset.path).get_data("entities")} == {
             "e1": "",
             "e2": "dog",
         }
@@ -98,4 +99,4 @@ class TestEntityFieldAddedElsewhere:
         resp = client.put(f"{BASE}/entities/e1", json={"category": "cat"})
 
         assert resp.status_code == 200, resp.text
-        assert Dataset(dataset.path).get_data("entities", ids=["e1"])[0].category == "cat"
+        assert open_dataset(dataset.path).get_data("entities", ids=["e1"])[0].category == "cat"

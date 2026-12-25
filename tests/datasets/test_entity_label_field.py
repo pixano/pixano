@@ -10,12 +10,13 @@ from pathlib import Path
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.schemas import BBox, Entity, Image, Record, label_field_of
 
 
 def _dataset(entity: type[Entity]) -> Dataset:
     target = Path(tempfile.mkdtemp()) / "ds"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         target, DatasetInfo(name="ds", record=Record, entity=entity, views={"image": Image}, bbox=BBox)
     )
     dataset.add_records({"records": [Record(id="r1")]})
@@ -49,7 +50,7 @@ class TestEnsureEntityTextField:
 
         assert "category" in dataset.open_table("entities").schema.names
         assert label_field_of(dataset.info.entity) == "category"
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         assert label_field_of(reopened.info.entity) == "category"
         assert [entity.category for entity in reopened.get_data("entities")] == [""]
 
@@ -61,7 +62,7 @@ class TestEnsureEntityTextField:
             "entities", [dataset.info.entity(id="e2", record_id="r1", category="cat")], raise_or_warn="none"
         )
 
-        classes = {entity.id: entity.category for entity in Dataset(dataset.path).get_data("entities")}
+        classes = {entity.id: entity.category for entity in open_dataset(dataset.path).get_data("entities")}
         assert classes == {"e1": "", "e2": "cat"}
 
     def test_is_idempotent_and_keeps_an_existing_field(self) -> None:
@@ -72,15 +73,15 @@ class TestEnsureEntityTextField:
         dataset.ensure_entity_text_field("category")
 
         assert dataset.open_table("entities").schema.names.count("category") == 1
-        assert Dataset(dataset.path).info.entity.__name__ == "VocEntity"
+        assert open_dataset(dataset.path).info.entity.__name__ == "VocEntity"
 
     def test_a_field_already_there_writes_nothing(self) -> None:
         """A job calls it once per chunk: a rewrite of info.json would make the API reopen the dataset each time."""
         held = _dataset(Entity)
-        Dataset(held.path).ensure_entity_text_field("category")
-        held = Dataset(held.path)
+        open_dataset(held.path).ensure_entity_text_field("category")
+        held = open_dataset(held.path)
 
-        Dataset(held.path).ensure_entity_text_field("category")
+        open_dataset(held.path).ensure_entity_text_field("category")
 
         assert not held.is_stale()
 
@@ -103,7 +104,7 @@ class TestIsStale:
     def test_a_field_added_by_another_process_makes_it_stale(self) -> None:
         held = _dataset(Entity)
 
-        Dataset(held.path).ensure_entity_text_field("category")
+        open_dataset(held.path).ensure_entity_text_field("category")
 
         assert held.is_stale()
-        assert not Dataset(held.path).is_stale()
+        assert not open_dataset(held.path).is_stale()

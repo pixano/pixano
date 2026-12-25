@@ -16,7 +16,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-from libraries import catalogue_of
 from pixano_worker import runner
 from pixano_worker.kinds import OWN_FORM_MARKER, StatisticsKind
 from pixano_worker.media import MediaResolver
@@ -24,6 +23,7 @@ from pydantic import ValidationError, create_model
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.computed import ComputedStatistic
@@ -107,7 +107,7 @@ def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay apart.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Shapes", record=Record, entity=VocEntity, bbox=BBox, views={"image": Image}),
     )
@@ -525,7 +525,7 @@ class TestVideo:
     def test_a_box_on_a_frame_is_measured_against_the_frame(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
         library = tmp_path / "library"
-        dataset = Dataset.create(
+        dataset = create_dataset(
             library / "clips",
             DatasetInfo(
                 id="clips", name="Clips", record=Record, entity=Entity, bbox=BBox, views={"video": SequenceFrame}
@@ -561,7 +561,7 @@ class TestVideo:
         info = DatasetInfo(
             id="clips", name="Clips", record=Record, entity=Entity, bbox=BBox, views={"video": SequenceFrame}
         )
-        dataset = Dataset.create(library / "clips", info)
+        dataset = create_dataset(library / "clips", info)
         dataset.add_records({"records": [Record(id="r1")]})
         frames = [
             SequenceFrame(

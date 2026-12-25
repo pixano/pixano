@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from libraries import catalogue_of
 from pixano_worker import queue, runner
 from pixano_worker.kinds import FakeKind, Registry
 from pixano_worker.kinds.fake import FakeParams
@@ -38,8 +37,8 @@ from pixano_worker.schema import SCHEMA_NAME
 from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import JobWriter
 
-from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.db import Catalogue, DatabaseUnreachableError
 from pixano.schemas import BBox, Entity, Image, Record
 
@@ -208,7 +207,7 @@ class _SplitTimesOut(FakeKind):
 
 
 def _boxes_dataset(library: Path, dataset_id: str) -> None:
-    Dataset.create(
+    create_dataset(
         library / dataset_id,
         DatasetInfo(id=dataset_id, name=dataset_id, record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -251,7 +250,7 @@ def _planning(kind: FakeKind) -> tuple[Registry, _JobsTable]:
 
 def _tables(library: Path) -> set[str]:
     """The tables the dataset declares, as an instance opened now reads them."""
-    return set(Dataset(library / DATASET_ID).info.tables)
+    return set(open_dataset(library / DATASET_ID).info.tables)
 
 
 async def test_prepare_waits_for_a_chunk_of_another_job_writing_the_same_dataset(
@@ -278,7 +277,7 @@ async def test_prepare_waits_for_a_chunk_of_another_job_writing_the_same_dataset
 async def test_a_table_already_there_is_ensured_while_a_person_saves(library: Path, writing: Writing) -> None:
     """A second job writing masks, planned while a person saves: the table is already there,
     nothing to create, so nothing to wait for, and the job is planned at once."""
-    Dataset(library / DATASET_ID).ensure_annotation_table("mask")
+    open_dataset(library / DATASET_ID).ensure_annotation_table("mask")
     kind = _AddsTheMasksTable()
     registry, jobs = _planning(kind)
 

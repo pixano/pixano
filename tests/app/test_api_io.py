@@ -31,6 +31,7 @@ from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
 from pixano.datasets.io import api as io_api
 from pixano.datasets.io.jobs import JobStore
+from pixano.datasets.io.testing import create_dataset
 from pixano.inference.types import InferenceTask, ModelInfo
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
@@ -40,7 +41,7 @@ from tests.datasets.io._review_fixture import (
 )
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset, needs_ffmpeg
-from tests.fixtures.deployment import deploy, put_in_library
+from tests.fixtures.deployment import deploy
 from tests.fixtures.job_queue import queued_jobs
 
 
@@ -770,7 +771,6 @@ class TestExportByReviewStatus:
     ):
         client, data_dir, _ = client_and_dirs
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
-        put_in_library(client.app.state.catalogue)
 
         started = self._start(client, tmp_path / "out", review_statuses=requested)
 
@@ -784,7 +784,6 @@ class TestExportByReviewStatus:
     def test_an_export_job_without_selection_exports_everything(self, client_and_dirs, tmp_path: Path):
         client, data_dir, _ = client_and_dirs
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
-        put_in_library(client.app.state.catalogue)
 
         started = self._start(client, tmp_path / "out")
 
@@ -807,7 +806,6 @@ class TestExportByReviewStatus:
     def test_an_invalid_selection_is_refused_without_a_job(self, client_and_dirs, tmp_path: Path, fields: dict):
         client, data_dir, _ = client_and_dirs
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
-        put_in_library(client.app.state.catalogue)
 
         response = self._start(client, tmp_path / "out", **fields)
 
@@ -831,7 +829,7 @@ class TestTimeSeriesDatasetSerialization:
             timeseries=create_timeseries_schema({"action": 3, "observation_state": 3}),
             views={"top": SequenceFrame},
         )
-        Dataset.create(library / "robo", info)
+        create_dataset(library / "robo", info)
 
         settings = Settings(library_dir=str(library))
         app = deploy(settings)
@@ -862,7 +860,7 @@ class TestSframeBatchPagination:
         library = tmp_path / "lib" / "library"
         library.mkdir(parents=True)
         info = DatasetInfo(name="clips", record=Record, views={"cam": SequenceFrame})
-        dataset = Dataset.create(library / "clips", info)
+        dataset = create_dataset(library / "clips", info)
 
         jpeg = PIL.Image.new("RGB", (4, 4), (5, 6, 7))
         buffer = io.BytesIO()
@@ -914,7 +912,7 @@ class TestSframeBatchPagination:
         library = tmp_path / "lib2" / "library"
         library.mkdir(parents=True)
         info = DatasetInfo(name="ents", record=Record, entity=Entity)
-        dataset = Dataset.create(library / "ents", info)
+        dataset = create_dataset(library / "ents", info)
         for record_index in range(3):
             record = Record(id=f"rec{record_index}", split="train")
             entities = [Entity(id=f"r{record_index}e{i}", record_id=record.id) for i in range(120)]

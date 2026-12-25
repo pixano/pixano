@@ -14,11 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec, import_dataset
+from pixano.datasets import Dataset, io
+from pixano.datasets.io import ImportSpec
 from pixano.datasets.io.engine import ImportEngine, replay_journals, state_dir
 from pixano.datasets.io.errors import UnsupportedStorageError
 from pixano.datasets.io.jobs import JobStore, boot_recover
+from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.storage import cut
@@ -29,7 +30,7 @@ def _spec(name: str, mode: str = "create") -> ImportSpec:
 
 
 def _tree_ids(dataset_dir: Path) -> dict[str, list[str]]:
-    dataset = Dataset(dataset_dir)
+    dataset = open_dataset(dataset_dir)
     return {
         name: sorted(r["id"] for r in dataset.open_table(name).search().select(["id"]).limit(None).to_list())
         for name in dataset.info.tables
@@ -40,7 +41,7 @@ class TestOverwriteSwapCrashCells:
     """Crash between each journaled step of the overwrite swap -> replay converges."""
 
     def _seed(self, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-        import_dataset(tmp_path / "s1", tmp_path / "data", _spec("ds"), importer=ToyImporter(num_records=3))
+        io.import_dataset(tmp_path / "s1", tmp_path / "data", _spec("ds"), importer=ToyImporter(num_records=3))
         target = tmp_path / "data" / "library" / "ds"
         # Build a fresh staging as an overwrite candidate (5 records).
         staging = state_dir(tmp_path / "data") / "staging" / "ds-jobX"
@@ -101,7 +102,7 @@ class TestWindowsRenameRetry:
             tmp_path / "src", tmp_path / "data", _spec("winds"), importer=ToyImporter(num_records=2)
         )
         assert calls["n"] >= 3  # two failures + the successful attempt
-        assert Dataset(result.dataset_path).open_table("records").count_rows() == 2
+        assert open_dataset(result.dataset_path).open_table("records").count_rows() == 2
 
     def test_retry_exhaustion_raises(self, tmp_path: Path, monkeypatch):
         import pixano.datasets.io.engine as engine_module
@@ -161,11 +162,11 @@ class TestBootGc:
             data_dir,
             _spec("ds"),
             importer=ToyImporter(num_records=6, batch_size=2),
-            engine=ImportEngine(data_dir, flush_rows=1, checkpoint=run_gc_between_flushes),
+            engine=import_engine(data_dir, flush_rows=1, checkpoint=run_gc_between_flushes),
             job_id="python-job",
         )
         assert checkpoints
-        assert Dataset(result.dataset_path).open_table("records").count_rows() == 6
+        assert open_dataset(result.dataset_path).open_table("records").count_rows() == 6
 
     def test_trash_and_dead_staging_reclaimed_resumable_kept(self, tmp_path: Path):
         data_dir = tmp_path / "data"

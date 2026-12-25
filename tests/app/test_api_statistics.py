@@ -18,6 +18,7 @@ from pydantic import create_model
 from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.features import BBox, Classification, Entity, Image, Record
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.computed import ComputedStatistic
@@ -43,7 +44,7 @@ MASK_AREA = {"level": "record", "element": "mask", "measure": "area", "aggregati
 @pytest.fixture
 def library(tmp_path: Path) -> Path:
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(
             id=DATASET_ID, name=DATASET_ID, record=Record, entity=VocEntity, bbox=BBox, views={"image": Image}
@@ -157,7 +158,7 @@ class TestDatasetStatistics:
 
         # As a job would: another instance of the dataset, in another process.
         label = Classification(id="c1", record_id="r1", entity_id="e1", labels=["dog"], confidences=[1.0])
-        Dataset(library / DATASET_ID).add_data("classifications", [label], raise_or_warn="none")
+        open_dataset(library / DATASET_ID).add_data("classifications", [label], raise_or_warn="none")
 
         assert offered() == (["entity", "bbox", "classification"], ["classification_count"])
 
@@ -171,7 +172,7 @@ class TestDatasetStatistics:
         per_object = client.post("/statistics/definitions", json={"choices": BOX_COUNT | {"level": "entity"}})
         assert per_object.status_code == 201
         # As a job would: another instance of the dataset, in another process.
-        Dataset(library / DATASET_ID).record_computed_statistics(
+        open_dataset(library / DATASET_ID).record_computed_statistics(
             [
                 ComputedStatistic(
                     definition=StatisticDefinition.model_validate(boxes),
@@ -237,7 +238,7 @@ class TestComputedStatistics:
         definition = define_statistic(
             StatisticChoices(level=StatisticLevel.RECORD, element="bbox", measure=StatisticMeasure.COUNT)
         )
-        Dataset(library / DATASET_ID).record_computed_statistics(
+        open_dataset(library / DATASET_ID).record_computed_statistics(
             [
                 ComputedStatistic(
                     definition=definition, job_id="job-1", computed_at=datetime(2026, 11, 4, tzinfo=timezone.utc)
@@ -258,7 +259,7 @@ class TestComputedStatistics:
         )
 
         # As a job would: another instance of the dataset, in another process.
-        Dataset(library / DATASET_ID).record_computed_statistics(
+        open_dataset(library / DATASET_ID).record_computed_statistics(
             [ComputedStatistic(definition=definition, job_id="job-2", computed_at=datetime.now(timezone.utc))]
         )
 
@@ -270,7 +271,7 @@ class TestTheDatasetRoutesLeaveThemOut:
 
     @pytest.fixture(autouse=True)
     def _computed(self, library: Path) -> None:
-        dataset = Dataset(library / DATASET_ID)
+        dataset = open_dataset(library / DATASET_ID)
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
         dataset.ensure_statistic_columns(StatisticLevel.ENTITY, {"bbox_count": "int"})
         definition = define_statistic(

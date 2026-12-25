@@ -20,8 +20,9 @@ from pathlib import Path
 import pytest
 
 from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec, import_dataset
+from pixano.datasets.io import ImportSpec
 from pixano.datasets.io.reader import RecordBundleReader
+from pixano.datasets.io.testing import import_dataset, open_dataset
 from tests.datasets.io._toy_importer import ToyImporter
 
 
@@ -40,7 +41,7 @@ def _spec(name: str) -> ImportSpec:
 def _import_toy(tmp_path: Path, name: str, num_records: int, image_kb: int = 8) -> Dataset:
     importer = ToyImporter(num_records=num_records, batch_size=256, image_bytes=b"x" * (image_kb * 1024))
     result = import_dataset(tmp_path / "src", tmp_path / f"data_{name}", _spec(name), importer=importer)
-    return Dataset(result.dataset_path)
+    return open_dataset(result.dataset_path)
 
 
 class TestImportMemoryBounds:

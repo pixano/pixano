@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.features import BBox, CompressedRLE, Entity, Image, Record
 from tests.fixtures.datasets.older import drop_tables
 from tests.fixtures.deployment import deploy
@@ -43,7 +44,7 @@ API_CREATION_LOG = "Auto-creating"
 def dataset() -> Dataset:
     """Boxes on one image."""
     target = Path(tempfile.mkdtemp()) / DATASET_ID
-    created = Dataset.create(
+    created = create_dataset(
         target,
         DatasetInfo(id=DATASET_ID, name=DATASET_ID, record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -129,7 +130,7 @@ class TestMaskTableAddedElsewhere:
     ) -> None:
         assert client.get(f"{BASE}/bboxes").status_code == 200  # the API now holds the dataset
 
-        _as_the_worker(Dataset(dataset.path))
+        _as_the_worker(open_dataset(dataset.path))
         after_the_job = _info_json_identity(dataset)
         with caplog.at_level(logging.WARNING):
             resp = client.get(f"{BASE}/masks")
@@ -145,18 +146,18 @@ class TestMaskTableAddedElsewhere:
     def test_the_worker_s_mask_can_be_reviewed(self, dataset: Dataset, client: TestClient) -> None:
         assert client.get(f"{BASE}/bboxes").status_code == 200
 
-        _as_the_worker(Dataset(dataset.path))
+        _as_the_worker(open_dataset(dataset.path))
         resp = client.put(f"{BASE}/masks/m1", json={"review_status": "accepted"})
 
         assert resp.status_code == 200, resp.text
-        assert Dataset(dataset.path).get_data(MASK_TABLE, ids=["m1"])[0].review_status == "accepted"
+        assert open_dataset(dataset.path).get_data(MASK_TABLE, ids=["m1"])[0].review_status == "accepted"
 
     def test_a_table_the_api_created_first_is_not_created_again(
         self, dataset: Dataset, client: TestClient, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A record opened before the job wrote: the API creates the table, the worker's dataset
         predates it."""
-        worker = Dataset(dataset.path)
+        worker = open_dataset(dataset.path)
         with caplog.at_level(logging.WARNING):
             assert client.get(f"{BASE}/masks").json()["items"] == []
         assert API_CREATION_LOG in caplog.text  # the premise: the API made the table
@@ -165,5 +166,5 @@ class TestMaskTableAddedElsewhere:
         _as_the_worker(worker)
 
         assert _info_json_identity(dataset) == after_the_api
-        masks = Dataset(dataset.path).get_data(MASK_TABLE)
+        masks = open_dataset(dataset.path).get_data(MASK_TABLE)
         assert [(mask.id, mask.entity_id) for mask in masks] == [("m1", "e1")]

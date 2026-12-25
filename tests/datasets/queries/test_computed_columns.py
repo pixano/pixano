@@ -15,6 +15,7 @@ import pytest
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.queries.computed_columns import (
     ComputedFilter,
     InvalidRecordFilter,
@@ -49,7 +50,7 @@ def folder(tmp_path: Path) -> Path:
 
 
 def _dataset(folder: Path, with_statistics: bool = True) -> Dataset:
-    dataset = Dataset.create(folder, DatasetInfo(id="ds", name="ds", record=SplitRecord, views={"image": Image}))
+    dataset = create_dataset(folder, DatasetInfo(id="ds", name="ds", record=SplitRecord, views={"image": Image}))
     dataset.add_records({"records": [SplitRecord(id=record, rank=rank) for record, rank in RECORDS.items()]})
     if with_statistics:
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, COLUMNS)
@@ -233,7 +234,7 @@ class TestRobustness:
         """Another process writes and compacts the table while the application holds the dataset open."""
         dataset = _dataset(folder)
         assert ordered_record_ids(dataset, None, None, _by("bbox_count"))[0][0] == "r2"
-        writer = Dataset(folder)
+        writer = open_dataset(folder)
         writer.write_statistic_values(
             StatisticLevel.RECORD, [{"record_id": "r2", "bbox_count": 9}], {"bbox_count": "int"}
         )
@@ -259,7 +260,7 @@ class TestRobustness:
 def _random_dataset(folder: Path, seed: int) -> Dataset:
     """Forty records, ranked at random among few ranks; their statistic among few values, or none."""
     generator = random.Random(seed)
-    dataset = Dataset.create(folder, DatasetInfo(id="ds", name="ds", record=SplitRecord, views={"image": Image}))
+    dataset = create_dataset(folder, DatasetInfo(id="ds", name="ds", record=SplitRecord, views={"image": Image}))
     records = [SplitRecord(id=f"r{index:02d}", rank=generator.randint(0, 3)) for index in range(40)]
     dataset.add_records({"records": records})
     dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})

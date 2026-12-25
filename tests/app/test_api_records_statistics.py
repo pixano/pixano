@@ -18,6 +18,7 @@ from pydantic import create_model
 from pixano.api.routers.explorer import _prefilter_record_ids
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.features import BBox, Image, Record
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import (
@@ -72,7 +73,7 @@ def _computed(definition) -> ComputedStatistic:  # noqa: ANN001 - a StatisticDef
 @pytest.fixture
 def library(tmp_path: Path) -> Path:
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name=DATASET_ID, record=SplitRecord, bbox=BBox, views={"image": Image}),
     )
@@ -85,7 +86,7 @@ def library(tmp_path: Path) -> Path:
 @pytest.fixture
 def computed(library: Path) -> Dataset:
     """The dataset once it computed the number of boxes and their mean area per record."""
-    dataset = Dataset(library / DATASET_ID)
+    dataset = open_dataset(library / DATASET_ID)
     columns = {BOX_COUNT.name: "int", MEAN_BOX_AREA.name: "float"}
     dataset.ensure_statistic_columns(StatisticLevel.RECORD, columns)
     dataset.write_statistic_values(
@@ -160,7 +161,7 @@ class TestColumns:
     def test_a_statistic_recorded_whose_column_is_missing_is_no_column(
         self, library: Path, client: TestClient
     ) -> None:
-        Dataset(library / DATASET_ID).record_computed_statistics([_computed(MODEL_BOX_COUNT)])
+        open_dataset(library / DATASET_ID).record_computed_statistics([_computed(MODEL_BOX_COUNT)])
 
         columns = client.get(f"/datasets/{DATASET_ID}/filters").json()["columns"]
 
@@ -268,7 +269,7 @@ class TestNeighbors:
 @pytest.mark.usefixtures("computed")
 class TestSearchPrefilter:
     def test_a_statistic_narrows_the_records_searched(self, library: Path) -> None:
-        dataset = Dataset(library / DATASET_ID)
+        dataset = open_dataset(library / DATASET_ID)
 
         assert _prefilter_record_ids(dataset, [f"{COUNT}:gte:2"], None) == ["r1", "r3"]
         assert _prefilter_record_ids(dataset, [f"{COUNT}:gte:1"], "split = 'train'") == ["r1", "r2"]

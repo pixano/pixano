@@ -14,6 +14,7 @@ import pytest
 from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import DatasetBusyError
 from pixano.datasets.workspaces import WorkspaceType
@@ -27,7 +28,7 @@ TABLES_OF_EVERY_DATASET = {family.table_name for family in FAMILIES_OF_EVERY_DAT
 
 class TestDatasetBuilder:
     def test_overwrite_cannot_delete_dataset_locked_by_another_writer(self, tmp_path):
-        dataset = Dataset.create(tmp_path / "ds", DatasetInfo(record=Record))
+        dataset = create_dataset(tmp_path / "ds", DatasetInfo(record=Record))
         dataset.add_records({"records": Record(id="original")})
 
         class Builder(DatasetBuilder):
@@ -39,10 +40,10 @@ class TestDatasetBuilder:
             future = pool.submit(builder.build, mode="overwrite")
             with pytest.raises(DatasetBusyError):
                 future.result(timeout=10)
-        assert Dataset(dataset.path).get_records(ids="original") is not None
+        assert open_dataset(dataset.path).get_records(ids="original") is not None
 
     def test_builder_holds_write_lock_between_flushes(self, tmp_path):
-        dataset = Dataset.create(tmp_path / "ds", DatasetInfo(record=Record))
+        dataset = create_dataset(tmp_path / "ds", DatasetInfo(record=Record))
         attempts = []
 
         class Builder(DatasetBuilder):

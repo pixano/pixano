@@ -22,6 +22,7 @@ import pytest
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 from tests.fixtures.datasets.older import create_older_dataset
 
@@ -80,7 +81,7 @@ def _with_unreadable_view(dataset: Dataset) -> Dataset:
     info_json = _info_json(dataset)
     info_json["views"][UNREADABLE_VIEW_NAME] = UNREADABLE_VIEW
     _write_info_json(dataset, info_json)
-    reopened = Dataset(dataset.path)
+    reopened = open_dataset(dataset.path)
     assert UNREADABLE_VIEW_NAME not in reopened.info.views  # dropped on read, the premise
     return reopened
 
@@ -112,7 +113,7 @@ class TestEnsureAnnotationTable:
         dataset = _dataset()
         dataset.ensure_annotation_table(MASK_SLOT)
 
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
 
         assert reopened.info.mask is CompressedRLE
         assert MASK_TABLE in reopened.info.tables
@@ -123,7 +124,7 @@ class TestEnsureAnnotationTable:
 
         dataset.add_data(MASK_TABLE, [_mask()], raise_or_warn="none")
 
-        masks = Dataset(dataset.path).get_data(MASK_TABLE)
+        masks = open_dataset(dataset.path).get_data(MASK_TABLE)
         assert [(mask.id, mask.entity_id, mask.size) for mask in masks] == [("m1", "e1", [IMAGE_HEIGHT, IMAGE_WIDTH])]
 
     def test_is_idempotent_and_does_not_rewrite_info_json(self) -> None:
@@ -136,13 +137,13 @@ class TestEnsureAnnotationTable:
         assert dataset.ensure_annotation_table(MASK_SLOT) == MASK_TABLE
 
         assert _file_identity(dataset) == before
-        assert [mask.id for mask in Dataset(dataset.path).get_data(MASK_TABLE)] == ["m1"]
+        assert [mask.id for mask in open_dataset(dataset.path).get_data(MASK_TABLE)] == ["m1"]
 
     def test_leaves_a_slot_declared_with_its_own_schema_as_it_is(self) -> None:
         """VOC declares its masks with a schema of its own."""
         voc_mask = create_model("VocMask", __base__=CompressedRLE, difficult=(bool, False))
         target = Path(tempfile.mkdtemp()) / "voc"
-        dataset = Dataset.create(
+        dataset = create_dataset(
             target, DatasetInfo(name="voc", record=Record, entity=Entity, mask=voc_mask, views={"image": Image})
         )
         before = _file_identity(dataset)
@@ -150,7 +151,7 @@ class TestEnsureAnnotationTable:
         assert dataset.ensure_annotation_table(MASK_SLOT) == MASK_TABLE
 
         assert _file_identity(dataset) == before
-        assert Dataset(dataset.path).info.mask.__name__ == "VocMask"
+        assert open_dataset(dataset.path).info.mask.__name__ == "VocMask"
 
     def test_keeps_views_this_build_cannot_deserialize(self) -> None:
         dataset = _with_unreadable_view(_dataset())
@@ -192,7 +193,7 @@ class TestEnsureAnnotationTable:
         assert dataset.ensure_annotation_table(MASK_SLOT) == MASK_TABLE
 
         dataset.add_data(MASK_TABLE, [_mask()], raise_or_warn="none")
-        assert [mask.id for mask in Dataset(dataset.path).get_data(MASK_TABLE)] == ["m1"]
+        assert [mask.id for mask in open_dataset(dataset.path).get_data(MASK_TABLE)] == ["m1"]
 
 
 class TestAnotherInstance:
@@ -200,20 +201,20 @@ class TestAnotherInstance:
 
     def test_a_stale_instance_finds_the_table_another_created(self) -> None:
         held = _dataset()
-        Dataset(held.path).ensure_annotation_table(MASK_SLOT)
+        open_dataset(held.path).ensure_annotation_table(MASK_SLOT)
         after_creation = _file_identity(held)
 
         assert held.ensure_annotation_table(MASK_SLOT) == MASK_TABLE
 
         assert _file_identity(held) == after_creation
         held.add_data(MASK_TABLE, [_mask()], raise_or_warn="none")
-        assert [mask.id for mask in Dataset(held.path).get_data(MASK_TABLE)] == ["m1"]
+        assert [mask.id for mask in open_dataset(held.path).get_data(MASK_TABLE)] == ["m1"]
 
     def test_a_stale_instance_finds_the_table_the_api_created(self) -> None:
         """The API creates a missing annotation table when a record is opened: `create_table`, then
         the slot set and `info.json` re-serialized, as `BaseService.resolve_table` does."""
         held = _dataset()
-        api = Dataset(held.path)
+        api = open_dataset(held.path)
         api.create_table(MASK_TABLE, CompressedRLE, exist_ok=True)
         api.info.mask = CompressedRLE
         api.info.to_json(api._info_file)
@@ -227,7 +228,7 @@ class TestAnotherInstance:
         """How the API's cache learns of the new table."""
         held = _dataset()
 
-        Dataset(held.path).ensure_annotation_table(MASK_SLOT)
+        open_dataset(held.path).ensure_annotation_table(MASK_SLOT)
 
         assert held.is_stale()
 
@@ -241,7 +242,7 @@ class TestAnotherInstance:
     def test_a_call_that_finds_the_table_does_not_make_another_holder_stale(self) -> None:
         dataset = _dataset()
         dataset.ensure_annotation_table(MASK_SLOT)
-        held = Dataset(dataset.path)
+        held = open_dataset(dataset.path)
 
         dataset.ensure_annotation_table(MASK_SLOT)
 

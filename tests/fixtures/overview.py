@@ -15,6 +15,7 @@ from pathlib import Path
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.statistic_choices import default_statistics
 from pixano.schemas import BBox, Entity, Image, Record
 from pixano.statistics.computed import ComputedStatistic
@@ -71,7 +72,7 @@ def build_overview_dataset(library: Path) -> Dataset:
         bbox=BBox,
         views={"image": Image},
     )
-    dataset = Dataset.create(library / OVERVIEW_DATASET_ID, info)
+    dataset = create_dataset(library / OVERVIEW_DATASET_ID, info)
     dataset.add_records({"records": RECORDS, "images": IMAGES})
     dataset.add_data("entities", OBJECTS, raise_or_warn="none")
     dataset.add_data("bboxes", BOXES, raise_or_warn="none")

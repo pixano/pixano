@@ -8,6 +8,7 @@ from pathlib import Path
 
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.schemas import PDF, Entity, Image, Record, SequenceFrame, Text
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
@@ -41,7 +42,7 @@ def build_dataset_info(
     )
 
 
-def create_dataset(
+def make_dataset(
     dataset_path: Path,
     *,
     entity_schema: type[Entity] = Entity,
@@ -49,13 +50,13 @@ def create_dataset(
     extra_views: dict[str, type[Image | SequenceFrame | Text | PDF]] | None = None,
 ) -> Dataset:
     info = build_dataset_info(entity_schema=entity_schema, view_schema=view_schema, extra_views=extra_views)
-    return Dataset.create(dataset_path, info)
+    return create_dataset(dataset_path, info)
 
 
 def test_create_initializes_base_tables_and_files(tmp_path: Path):
     dataset_path = tmp_path / "base-dataset"
 
-    dataset = create_dataset(dataset_path)
+    dataset = make_dataset(dataset_path)
 
     assert dataset.path == dataset_path
     assert dataset.info.id != ""
@@ -69,7 +70,7 @@ def test_create_initializes_base_tables_and_files(tmp_path: Path):
 
 
 def test_add_records_inserts_base_rows_in_dependency_order(tmp_path: Path):
-    dataset = create_dataset(tmp_path / "base-add-records")
+    dataset = make_dataset(tmp_path / "base-add-records")
     assert dataset.num_rows == 0
 
     record = Record(id="record-1", split="train")
@@ -115,7 +116,7 @@ def test_add_records_inserts_base_rows_in_dependency_order(tmp_path: Path):
 
 
 def test_create_preserves_custom_component_schema_fields(tmp_path: Path):
-    dataset = create_dataset(
+    dataset = make_dataset(
         tmp_path / "custom-create",
         entity_schema=CustomEntity,
         view_schema=CustomImage,
@@ -133,7 +134,7 @@ def test_create_preserves_custom_component_schema_fields(tmp_path: Path):
 
 
 def test_add_records_persists_custom_component_fields(tmp_path: Path):
-    dataset = create_dataset(
+    dataset = make_dataset(
         tmp_path / "custom-add-records",
         entity_schema=CustomEntity,
         view_schema=CustomImage,
@@ -177,7 +178,7 @@ def test_add_records_persists_custom_component_fields(tmp_path: Path):
 
 
 def test_add_records_batch_persists_multiple_view_types(tmp_path: Path):
-    dataset = create_dataset(
+    dataset = make_dataset(
         tmp_path / "batch-multi-view-records",
         extra_views={
             "document_image": Image,
