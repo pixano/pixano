@@ -26,6 +26,7 @@ from lancedb.permutation import Permutation
 from lancedb.table import LanceTable
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets import dataset as dataset_module
 from pixano.datasets.utils import lance
 from pixano.datasets.utils.errors import DatasetReplacedError
 from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
@@ -79,7 +80,7 @@ def library(tmp_path: Path) -> Path:
 
 def _open(library: Path, *, itself: bool = False) -> tuple[lancedb.DBConnection, LanceTable]:
     """A database of the library, by the folder of the library, or by its own."""
-    db = connect_in_library(library, "ds/db")
+    db = connect_in_library(library, "ds/db", create=True)
     if itself:
         db = connect_to(library / "ds" / "db")
     table = db.create_table("rows", data=pa.table({"id": ["a"], "v": [1]}))
@@ -172,20 +173,28 @@ def test_so_is_a_database_that_takes_the_place_of_one_that_is_written(
         assert _rows(library / "ds" / "db") == OTHERS
 
 
-def test_a_library_that_is_missing_is_not_made(tmp_path: Path) -> None:
+@pytest.mark.parametrize("there", ["", "library", "library/ds"])
+def test_what_is_missing_is_not_made(tmp_path: Path, there: str) -> None:
+    """Neither a library, nor a dataset, nor the database that a backup is about to replace."""
+    (tmp_path / there).mkdir(parents=True, exist_ok=True)
+    before = sorted(tmp_path.rglob("*"))
+
     with pytest.raises(FileNotFoundError):
         connect_in_library(tmp_path / "library", "ds/db")
     with pytest.raises(FileNotFoundError):
         connect_to(tmp_path / "library" / "ds" / "db")
+    if there != "library/ds":
+        with pytest.raises(FileNotFoundError):
+            connect_in_library(tmp_path / "library", "ds/db", create=True)
 
-    assert list(tmp_path.iterdir()) == []
+    assert sorted(tmp_path.rglob("*")) == before
 
 
 def test_nor_is_one_that_goes_as_it_is_opened(tmp_path: Path) -> None:
     """Before each line: a library that is gone must not look like a system that has no path for it."""
 
     def write(library: Path) -> None:
-        connect_in_library(library, "ds/db").create_table("rows", data=ROWS)
+        connect_in_library(library, "ds/db", create=True).create_table("rows", data=ROWS)
 
     steps = 0
     for steps in itertools.count(1):
@@ -201,7 +210,7 @@ def test_a_folder_named_from_the_current_one_stays_the_same(
     tmp_path: Path, library: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(library)
-    db = connect_in_library(Path("."), "ds/db")
+    db = connect_in_library(Path("."), "ds/db", create=True)
     monkeypatch.chdir(tmp_path)
 
     db.create_table("rows", data=ROWS)
@@ -221,7 +230,7 @@ def test_a_table_goes_on_without_the_connection_that_opened_it(library: Path) ->
 
 def test_so_does_a_stream_whatever_is_opened_meanwhile(tmp_path: Path, library: Path) -> None:
     """`for batch in Dataset(path).open_table(name).search().to_batches()` keeps nothing else."""
-    db = connect_in_library(library, "ds/db")
+    db = connect_in_library(library, "ds/db", create=True)
     table = db.create_table("rows", data=_noise(0))
     for part in range(1, 20):
         table.add(_noise(part))
@@ -233,7 +242,7 @@ def test_so_does_a_stream_whatever_is_opened_meanwhile(tmp_path: Path, library: 
         other = tmp_path / f"library{number}"
         for near in (library, other):
             (near / str(number)).mkdir(parents=True)
-            connect_in_library(near, f"{number}/db")
+            connect_in_library(near, f"{number}/db", create=True)
     gc.collect()
 
     assert read + sum(batch.num_rows for batch in batches) == 20 * 1500
@@ -289,10 +298,10 @@ def test_a_library_takes_one_file_until_nothing_uses_it(tmp_path: Path, library:
     kept: list[object] = []
     for number in range(50):
         (library / str(number)).mkdir()
-        kept.append(connect_in_library(library, f"{number}/db"))
+        kept.append(connect_in_library(library, f"{number}/db", create=True))
     other = tmp_path / "other"
     (other / "ds").mkdir(parents=True)
-    kept.append(connect_in_library(other, "ds/db"))
+    kept.append(connect_in_library(other, "ds/db", create=True))
     assert _held(tmp_path) == 2
 
     kept.clear()
@@ -465,7 +474,9 @@ def test_a_system_without_such_a_path_gets_the_folder(
     with monkeypatch.context() as patched:
         patched.setattr(sys, "platform", platform)
         patched.setattr(os.path, "isdir", lambda path: not str(path).startswith(("/proc", "/.vol")) and isdir(path))
-        db = connect_in_library(library, "ds/db")
+        with pytest.raises(FileNotFoundError):
+            connect_in_library(library, "ds/db")
+        db = connect_in_library(library, "ds/db", create=True)
 
     assert folder_of(db) == library / "ds" / "db"
     db.create_table("rows", data=ROWS)
@@ -512,3 +523,33 @@ def test_a_database_restored_in_place_is_read_and_written_as_it_is(tmp_path: Pat
     else:
         with pytest.raises(DatasetReplacedError):
             dataset.add_records({"records": [Record(id="r3")]})
+
+
+def test_a_dataset_is_opened_from_one_of_its_own_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LanceDB reads `..` as text, and the path that names a folder itself has another folder above it."""
+    (tmp_path / "library").mkdir()
+    path = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record)).path
+    monkeypatch.chdir(path / "db")
+
+    dataset = Dataset(Path(".."))
+    dataset.add_records({"records": [Record(id="r1")]})
+
+    assert [row.id for row in dataset.get_data("records")] == ["r1"]
+    assert [row.id for row in Dataset(path).get_data("records")] == ["r1"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
+def test_the_folder_that_is_compared_is_held_meanwhile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another thread may connect again right then: the number of the folder would be closed, or another file's."""
+    (tmp_path / "library").mkdir()
+    dataset = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    stamp, find = dataset._db_stamp, dataset_module.folder_of
+
+    def then_let_go(connection: lancedb.DBConnection) -> Path:
+        folder = find(connection)
+        monkeypatch.setattr(dataset, "_reading", None)
+        return folder
+
+    monkeypatch.setattr(dataset_module, "folder_of", then_let_go)
+
+    assert dataset._database_stamp() == stamp

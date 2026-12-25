@@ -182,7 +182,7 @@ class StatisticRegistry:
         """A connection to the registry's folder, which is made if it is missing, in the library that is there."""
         if not isinstance(self._store_dir, S3Path):
             # Not kept: it would stay with a library that was replaced since.
-            return connect_in_library(self._library_dir, LIBRARY_STORE_DIR)
+            return connect_in_library(self._library_dir, LIBRARY_STORE_DIR, create=True)
         if self._db is None:
             self._db = lancedb.connect(self._store_dir.as_uri())
         return self._db

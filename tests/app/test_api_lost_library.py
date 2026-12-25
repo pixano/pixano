@@ -392,6 +392,23 @@ def test_a_database_restored_between_two_requests_is_the_one_that_answers(
     assert read() == sorted([*at_first, "later"])
 
 
+def test_a_request_that_comes_as_a_backup_is_put_back_makes_no_database(
+    tmp_path: Path, library: Path, client: TestClient
+) -> None:
+    """`rm -r db; cp -r backup db`: an empty folder made in between would take the copy inside it."""
+    db = library / "ds" / "db"
+    at_first = client.get(ENTITIES).json()
+    shutil.copytree(db, tmp_path / "backup")
+    shutil.rmtree(db)
+
+    assert client.get(ENTITIES).status_code == 404
+    assert client.post(ENTITIES, json={"id": "new", "record_id": "r1", "parent_id": ""}).status_code == 404
+    assert not db.exists()
+
+    shutil.copytree(tmp_path / "backup", db)
+    assert client.get(ENTITIES).json() == at_first
+
+
 def test_the_values_offered_are_those_of_the_database_that_was_restored(
     tmp_path: Path, library: Path, client: TestClient
 ) -> None:

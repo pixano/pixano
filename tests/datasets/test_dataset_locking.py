@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import shutil
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -390,11 +391,11 @@ def test_a_database_replaced_as_it_is_connected_to_again_is_noticed(library, mon
     os.utime(place)  # it changed since
     connect = dataset_module.connect_in_library
 
-    def late(*args):
+    def late(*args, **options):
         if other.exists():
             place.rename(library / "ds" / "old")
             other.rename(place)
-        return connect(*args)
+        return connect(*args, **options)
 
     monkeypatch.setattr(dataset_module, "connect_in_library", late)
 
@@ -425,6 +426,60 @@ def test_a_write_does_not_go_through_a_table_that_a_reader_opened_before(tmp_pat
         dataset.add_records({"records": Record(id="r1")})
 
     assert (_ids(library), _ids(first)) == (["r1"], [])
+
+
+@pytest.mark.parametrize("ends", ["during the write", "after it"])
+def test_a_reader_that_is_slow_leaves_an_older_table_to_nobody(library, monkeypatch, ends):
+    """What a write reads after it wrote decides what it does next: whether an entity still has a box, say."""
+    dataset = Dataset(library / "ds")
+    dataset.add_records({"records": Record(id="r1")})
+    kind = type(dataset._db_connection)
+    open_table, opened, go_on = kind.open_table, threading.Event(), threading.Event()
+
+    def slow(connection, name, **options):
+        table = open_table(connection, name, **options)
+        if threading.current_thread() is not threading.main_thread():
+            opened.set()
+            assert go_on.wait(15)
+        return table
+
+    monkeypatch.setattr(kind, "open_table", slow)
+    with ThreadPoolExecutor(1) as reader:
+        with dataset.write_lock():
+            table = reader.submit(dataset.open_table, "records")
+            assert opened.wait(15)
+            dataset.delete_data("records", ["r1"])
+            if ends == "during the write":
+                go_on.set()
+                table.result(15)
+                assert dataset.open_table("records").count_rows() == 0
+        go_on.set()
+        table.result(15)
+
+    assert dataset.open_table("records").count_rows() == 0
+
+
+def test_nothing_is_written_once_a_dataset_was_replaced_as_its_table_was_opened(tmp_path, library, monkeypatch):
+    """On Linux, LanceDB finds the last version of a table in the folder itself, then reads it by its ordinary name."""
+    dataset = Dataset(library / "ds")
+    shutil.copytree(library / "ds", tmp_path / "other")
+    kind = type(dataset._db_connection)
+    open_table = kind.open_table
+
+    def replaced(connection, name, **options):
+        table = open_table(connection, name, **options)
+        if (tmp_path / "other").exists():
+            (library / "ds").rename(tmp_path / "moved")
+            (tmp_path / "other").rename(library / "ds")
+        return table
+
+    monkeypatch.setattr(kind, "open_table", replaced)
+
+    with pytest.raises(DatasetReplacedError):
+        dataset.add_records({"records": Record(id="r1")})
+
+    shutil.copytree(tmp_path / "moved", tmp_path / "found" / "ds")
+    assert (_ids(library), _ids(tmp_path / "found")) == ([], [])
 
 
 def test_a_library_replaced_as_it_is_written_is_the_reason_given(tmp_path, library):

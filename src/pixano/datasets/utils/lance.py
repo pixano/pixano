@@ -70,8 +70,8 @@ _LOOK_FROM = 64
 _look_at = _LOOK_FROM
 
 
-def connect_in_library(library_dir: Path | S3Path, name: str) -> lancedb.DBConnection:
-    """Open a LanceDB database of a library. Its folder is made if it is missing, but never those above it.
+def connect_in_library(library_dir: Path | S3Path, name: str, *, create: bool = False) -> lancedb.DBConnection:
+    """Open a LanceDB database of a library. LanceDB would make its folder, and those above it, when they are missing.
 
     Neither this nor a later write through the connection makes the library again (ARCH-63), but where the
     system has no path for it: on Windows, on a volume of macOS that does not find a file by its identity (a
@@ -80,13 +80,15 @@ def connect_in_library(library_dir: Path | S3Path, name: str) -> lancedb.DBConne
     Args:
         library_dir: The library's folder, local or on S3.
         name: The database's folder, from there.
+        create: Make the database's folder when it is missing, but never those above it.
 
     Raises:
-        FileNotFoundError: The library is missing, or the dataset that holds the database.
+        FileNotFoundError: The library is missing, or the dataset that holds the database, or the database itself
+            unless it is to be created: a backup that is put back must not find an empty one.
     """
     if isinstance(library_dir, S3Path):
         return lancedb.connect(library_dir / name)
-    return _connect(Path(library_dir).absolute(), name)
+    return _connect(Path(library_dir).absolute(), name, create=create)
 
 
 def connect_to(folder: Path) -> lancedb.DBConnection:
@@ -98,29 +100,32 @@ def connect_to(folder: Path) -> lancedb.DBConnection:
     return _connect(folder.absolute(), ".")
 
 
-def _connect(held: Path, name: str) -> lancedb.DBConnection:
+def _connect(held: Path, name: str, *, create: bool = False) -> lancedb.DBConnection:
     """Open a database by a path that names the folder above it, or its own, and nothing above that one."""
+
+    def database(path: Path) -> Path:
+        if create:
+            path.mkdir(exist_ok=True)
+        elif not path.is_dir():
+            raise FileNotFoundError(f"there is no database {held / name}")
+        return path
+
     # Whether the system has such paths is asked of the system alone: a folder that is lost meanwhile must not
     # look like a system without them.
     if sys.platform == "linux" and os.path.isdir("/proc/self/fd"):
         folder = _hold(held)
-        return _Connection(_made(Path(f"/proc/self/fd/{folder.number}") / name), held / name, folder)
+        return _Connection(database(Path(f"/proc/self/fd/{folder.number}") / name), held / name, folder)
     if sys.platform == "darwin":
         found = os.stat(held)
         volume = Path(f"/.vol/{found.st_dev}")
         if os.path.isdir(volume / "2"):  # the root of a volume, always
-            return _Connection(_made(volume / str(found.st_ino) / name), held / name)
-    return lancedb.connect(_made(held / name))
+            return _Connection(database(volume / str(found.st_ino) / name), held / name)
+    return lancedb.connect(database(held / name))
 
 
 def folder_of(connection: lancedb.DBConnection) -> Path:
     """The folder that a connection of this module leads to, whatever has its name by now."""
     return connection.path if isinstance(connection, _Connection) else Path(connection.uri)
-
-
-def _made(folder: Path) -> Path:
-    folder.mkdir(exist_ok=True)
-    return folder
 
 
 def _hold(folder: Path) -> _Folder:

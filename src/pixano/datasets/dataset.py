@@ -13,12 +13,13 @@ import logging
 import os
 import re
 import stat
+import threading
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, List, Literal, Sequence, Union, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, List, Literal, NamedTuple, Sequence, Union, cast, overload
 
 import lancedb
 import numpy as np
@@ -158,6 +159,14 @@ def _file_stamp(path: Path) -> object:
     return (status.st_ino, status.st_mtime_ns, status.st_size)
 
 
+class _Writing(NamedTuple):
+    """What the thread that writes a dataset uses for that time, and no other."""
+
+    thread: int
+    connection: lancedb.DBConnection
+    tables: dict[str, LanceTable]
+
+
 def _folder_stamp(folder: Path) -> tuple[int, ...]:
     """What tells a folder from another one put in its place — its device, inode and last change —; empty when missing.
 
@@ -240,7 +249,8 @@ class Dataset:
         self.path = path
 
         self._info_file = self.path / self._INFO_FILE
-        self._table_handles: dict[str, LanceTable] = {}
+        self._tables: dict[str, LanceTable] = {}
+        self._writing: _Writing | None = None
         self._features_values_file = self.path / self._FEATURES_VALUES_FILE
         self._embeddings_file = self.path / self._EMBEDDINGS_FILE
         self._embedding_spaces = EmbeddingSpaces()
@@ -272,9 +282,9 @@ class Dataset:
         self.thumbnail = self._thumb_file
         self.previews_path = self.path / self._PREVIEWS_PATH
 
-        self._db_connection = self._connect()
+        self._reading = self._connect()
         # What the folder that it leads to was then, whatever has its name by now.
-        self._db_stamp = () if isinstance(self.path, S3Path) else _folder_stamp(folder_of(self._db_connection))
+        self._db_stamp = () if isinstance(self.path, S3Path) else _folder_stamp(folder_of(self._reading))
         # The device and the inode, which no later connection changes: another folder is another database.
         self._db_identity = self._db_stamp[:2]
         if self.info.spec_version < self._CURRENT_SPEC_VERSION:
@@ -375,15 +385,32 @@ class Dataset:
         # In this order: what the connection is made to is what is then checked.
         self._follow_database()
         self._require_same_dataset()
-        reading, self._db_connection = self._db_connection, connect_to(self._db_path)
-        self._table_handles = {}
+        self._writing = _Writing(threading.get_ident(), connect_to(self._db_path), {})
         try:
             self._require_same_dataset()
             yield
         finally:
-            self._db_connection, self._table_handles = reading, {}
+            # Another dict, not this one emptied: a reader that is still opening a table keeps the older one.
+            self._writing, self._tables = None, {}
             self._follow_database()
             self._require_same_dataset()
+
+    def _own_write(self) -> _Writing | None:
+        """What this thread writes with, when it is the one that writes."""
+        writing = self._writing
+        return writing if writing and writing.thread == threading.get_ident() else None
+
+    @property
+    def _db_connection(self) -> lancedb.DBConnection:
+        """The connection of this thread: the one that all read by, or that of its own write."""
+        writing = self._own_write()
+        return writing.connection if writing else self._reading
+
+    @property
+    def _table_handles(self) -> dict[str, LanceTable]:
+        """The tables that this thread has open. A reader's may be older than what this thread wrote."""
+        writing = self._own_write()
+        return writing.tables if writing else self._tables
 
     def _database_stamp(self) -> tuple[int, ...]:
         """The stamp of the database's folder. Empty when it is missing, or when the connection leads elsewhere.
@@ -392,8 +419,9 @@ class Dataset:
         dataset is back under its name in another one.
         """
         stamp = _folder_stamp(self._db_path)
+        connection = self._db_connection  # held meanwhile, and the folder that its path names with it
         try:
-            reached = _folder_stamp(folder_of(self._db_connection))
+            reached = _folder_stamp(folder_of(connection))
         except OSError:  # a network storage that was cut, and is back
             reached = ()
         return stamp if reached[:2] == stamp[:2] else ()
@@ -411,7 +439,7 @@ class Dataset:
             connection = self._connect()
             stamp = _folder_stamp(folder_of(connection))
             if stamp[:2] == self._db_identity:
-                self._db_connection, self._db_stamp, self._table_handles = connection, stamp, {}
+                self._reading, self._db_stamp, self._tables = connection, stamp, {}
 
     def _require_same_dataset(self) -> None:
         """Refuse a dataset, or a database, that another one replaced."""
@@ -881,7 +909,7 @@ class Dataset:
         DatasetFeaturesValues().to_json(features_values_file)
 
         # Create LanceDB database and tables
-        db = cls._connect_to(path)
+        db = cls._connect_to(path, create=True)
 
         for table_name, schema in info.tables.items():
             # Override blob/raw_bytes columns to large_binary
@@ -1024,12 +1052,18 @@ class Dataset:
         return self._connect_to(self.path)
 
     @classmethod
-    def _connect_to(cls, path: Path) -> lancedb.db.DBConnection:
-        """Connect to the database of the dataset of this folder, in the folder that holds it: its library."""
+    def _connect_to(cls, path: Path, *, create: bool = False) -> lancedb.db.DBConnection:
+        """Connect to the database of the dataset of this folder, in the folder that holds it: its library.
+
+        Raises:
+            FileNotFoundError: The database is missing, and not to be created.
+        """
         if not isinstance(path, S3Path):
             # Not `resolve`: a dataset that is a link is reached through the library that holds the link.
             path = Path(path).absolute()
-        return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}")
+            if path.name == "..":  # no name in the folder above it
+                path = path.resolve()
+        return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}", create=create)
 
     @dataset_write
     def create_table(
@@ -1150,13 +1184,17 @@ class Dataset:
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
 
-        # Those of now, and before the connection: a write that begins meanwhile gets others, and must not find there
-        # a table of the connection that it left.
+        # Those of now, and before the table is opened: the end of a write replaces them, and must not find there a
+        # table that was opened before it.
         handles = self._table_handles
         cached = handles.get(name)
         if cached is not None:
             return cached
         table = self._db_connection.open_table(name)
+        if self._own_write():
+            # On Linux, LanceDB reads the last version of the table by its ordinary name: that of another dataset, if
+            # one took the place of this one right then.
+            self._require_same_dataset()
 
         schema_table = self.info.tables[name]
         if is_view_embedding(schema_table):
