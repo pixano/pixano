@@ -779,8 +779,10 @@ class Dataset:
         Args:
             bookmark: The bookmark, one of `BOOKMARK_TYPES`.
         """
-        bookmarks = [other for other in self.info.bookmarks if other != bookmark]
-        if bookmarks == self.info.bookmarks:
+        # From the file, whatever its time says: a coarse clock gives one time to two writes in a row.
+        before = DatasetInfo.from_json(self._info_file).bookmarks
+        bookmarks = [other for other in before if other != bookmark]
+        if bookmarks == before:
             bookmarks.append(bookmark)
         self._patch_info_json({"bookmarks": bookmarks})
         self.info.bookmarks = bookmarks

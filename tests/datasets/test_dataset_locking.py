@@ -466,6 +466,18 @@ def test_a_dataset_that_is_deleted_as_a_write_connects_to_it_is_refused_too(libr
     assert not (library / "ds").exists()
 
 
+def test_a_bookmark_set_at_the_same_instant_by_another_is_kept(library):
+    """The clock of a file system may give one time to two writes in a row."""
+    dataset, info = Dataset(library / "ds"), library / "ds" / "info.json"
+    at = info.stat().st_mtime_ns
+    Dataset(library / "ds").toggle_bookmark("NEW")
+    os.utime(info, ns=(at, at))
+
+    dataset.toggle_bookmark("TODO")
+
+    assert dataset.info.bookmarks == DatasetInfo.from_json(info).bookmarks == ["NEW", "TODO"]
+
+
 def test_a_count_made_during_a_write_is_not_kept(library):
     """The reader has the table as it was before, until the write is over."""
     dataset = Dataset(library / "ds")
