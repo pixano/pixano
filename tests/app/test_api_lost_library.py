@@ -401,8 +401,10 @@ def test_a_request_that_comes_as_a_backup_is_put_back_makes_no_database(
     shutil.copytree(db, tmp_path / "backup")
     shutil.rmtree(db)
 
-    assert client.get(ENTITIES).status_code == 404
+    for path in (ENTITIES, "/datasets/ds", "/datasets/ds/info"):
+        assert client.get(path).status_code == 404
     assert client.post(ENTITIES, json={"id": "new", "record_id": "r1", "parent_id": ""}).status_code == 404
+    assert client.get("/datasets").json() == []
     assert not db.exists()
 
     shutil.copytree(tmp_path / "backup", db)

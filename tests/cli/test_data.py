@@ -283,6 +283,27 @@ def test_dataset_maintenance_reports_busy_writer(tmp_path: Path, command: str):
         thread.join(timeout=10)
 
 
+@pytest.mark.parametrize("command", ["optimize", "export", "import"])
+def test_a_dataset_without_its_database_is_the_reason_given(tmp_path: Path, command: str):
+    """A backup is being put back, say. An empty database made in its place would be in the way."""
+    data_dir, source = _prepare_source(tmp_path)
+    imported = ["data", "import", str(data_dir), str(source), "--yes"]
+    assert runner.invoke(app, imported).exit_code == 0
+    db = data_dir / "library" / "voc_like" / "db"
+    db.rename(tmp_path / "backup")
+    commands = {
+        "optimize": ["data", "optimize", str(data_dir), "voc_like"],
+        "export": ["data", "export", str(data_dir), "voc_like", str(tmp_path / "out")],
+        "import": [*imported, "--mode", "add"],
+    }
+
+    result = runner.invoke(app, commands[command])
+
+    assert result.exit_code == 1, result.output
+    assert f"there is no database {db}" in result.output
+    assert not db.exists()
+
+
 @pytest.mark.parametrize("command", ["optimize", "export"])
 def test_a_library_that_is_missing_is_the_reason_given(tmp_path: Path, command: str):
     """Not that the dataset does not exist: its storage is lost, or not mounted."""

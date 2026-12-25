@@ -72,13 +72,12 @@ def get_dataset_info(
     """
     try:
         info, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
+        return DatasetInfoResponse.from_dataset_info(info, path)
     except FileNotFoundError:
         raise HTTPException(
             status_code=404,
             detail=f"Dataset {id} not found in {settings.library_dir.absolute()}.",
         )
-
-    return DatasetInfoResponse.from_dataset_info(info, path)
 
 
 @router.get("/{id}/stats", response_model=dict[str, dict[str, int]], operation_id="get_dataset_stats")

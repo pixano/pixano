@@ -532,7 +532,7 @@ def optimize_dataset(
                 for name in ds.info.tables:
                     ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
-    except (PixanoDataError, DatasetBusyError, LibraryMissingError) as error:
+    except (PixanoDataError, DatasetBusyError, FileNotFoundError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")

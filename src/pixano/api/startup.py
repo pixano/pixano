@@ -63,7 +63,7 @@ stall for good while a new one is answered."""
 STUCK_CHECKS = 4
 """How many checks that were given up, and that nothing could end, may be left behind at once."""
 
-_FOR_GOOD = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOTDIR)
+_FOR_GOOD = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOTDIR, errno.EEXIST)
 """What the making of a folder fails with when waiting changes nothing. Any other error may be that of a storage
 which is not there yet."""
 
@@ -148,9 +148,10 @@ class _Check:
         try:
             set_up_default_library(self.database, library_dir, wait_s=LOCK_WAIT_S, making=self._still_wanted)
         except OSError as error:
-            # `mkdir` finds that a link exists which leads nowhere: to a volume that is not mounted yet, say.
-            a_file = error.errno == errno.EEXIST and not os.path.islink(error.filename)
-            refused = DatabaseNotReadyError if a_file or error.errno in _FOR_GOOD else _StorageUnreachableError
+            if error.errno == errno.EEXIST and os.path.islink(error.filename):
+                # To a volume that is not mounted yet, say.
+                raise _StorageUnreachableError(f"{error.filename} is a link that leads to no folder") from error
+            refused = DatabaseNotReadyError if error.errno in _FOR_GOOD else _StorageUnreachableError
             raise refused(f"the folder of the library cannot be made: {error}") from error
 
     @contextmanager

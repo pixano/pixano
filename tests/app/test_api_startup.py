@@ -832,14 +832,18 @@ class TestAFirstStartWithoutItsStorage:
             assert client.get("/datasets").status_code == 200
 
     @pytest.mark.parametrize("link", ["library", "."], ids=["the library", "the data directory"])
-    def test_so_is_one_whose_volume_is_not_mounted_yet(self, settings: Settings, tmp_path: Path, link: str) -> None:
-        """`mkdir` says that a link that leads nowhere exists."""
+    def test_so_is_one_whose_volume_is_not_mounted_yet(
+        self, settings: Settings, tmp_path: Path, link: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """`mkdir` says no more than that a link exists, wherever it leads."""
         data_dir, volume = tmp_path / "data", tmp_path / "volume"
         settings = Settings(data_dir=data_dir, PIXANO_DATABASE_URL=settings.database_url)
         (data_dir / link).parent.mkdir(exist_ok=True)
         (data_dir / link).symlink_to(volume, target_is_directory=True)
         with _client_of(settings, create_app) as client:
             self._is_live_and_waits_for_the_storage(client)
+            told = [record.message for record in caplog.records if "waiting for" in record.message]
+            assert told == [f"not ready, waiting for the storage: {data_dir / link} is a link that leads to no folder"]
 
             volume.mkdir()
             _until(lambda: client.get("/health/ready").status_code == 200)
