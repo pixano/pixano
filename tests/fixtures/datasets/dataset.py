@@ -99,9 +99,8 @@ def dataset_multi_view_tracking_and_image(
 
 def copy_dataset(dataset_id: str) -> Dataset:
     new_id = shortuuid.uuid()
-    source = Dataset.find(dataset_id, LIBRARY_DIR)
     temp_folder = Path(tempfile.mkdtemp()) / dataset_id
-    shutil.copytree(source.path, temp_folder)
+    shutil.copytree(LIBRARY_DIR / dataset_id, temp_folder)
     dataset = Dataset(temp_folder)
     dataset.info.id = new_id
     dataset.info.to_json(dataset._info_file)

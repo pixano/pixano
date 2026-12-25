@@ -15,11 +15,13 @@ ARCH-7, ARCH-60 and ARCH-63).
 - `schema`: its migrations, which `pixano init` alone applies, and the check a server makes.
 - `settings`: which database a deployment configures.
 - `library`: the record that the default library was set up.
+- `catalogue`: the datasets that the library holds.
 
 One thing is out of the layer so far: the queue of jobs. The worker owns its tables, and the app and
 the worker reach them with SQL of their own.
 """
 
+from .catalogue import Catalogue, CatalogueEntry, ListedDataset
 from .engine import (
     DATABASE_URL_VARIABLE,
     Database,
@@ -35,11 +37,14 @@ from .settings import DatabaseSettings, deployment_database_url
 
 
 __all__ = [
+    "Catalogue",
+    "CatalogueEntry",
     "DATABASE_URL_VARIABLE",
     "Database",
     "DatabaseNotReadyError",
     "DatabaseSettings",
     "DatabaseUnreachableError",
+    "ListedDataset",
     "MigrationInterruptedError",
     "ProductionDatabaseError",
     "check_schema",

@@ -295,6 +295,10 @@ class Dataset:
                     exc,
                 )
 
+    def read_description(self) -> dict[str, Any]:
+        """Read `info.json` as it is written, with what this build cannot read of it."""
+        return json.loads(self._info_file.read_text(encoding="utf-8"))
+
     def is_stale(self) -> bool:
         """Whether another process changed this dataset's metadata since it was read here.
 
