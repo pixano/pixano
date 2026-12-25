@@ -26,6 +26,7 @@ from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
     DatasetNotFoundError,
+    DatasetSpecVersionError,
     LibraryMissingError,
     NameTakenError,
     make_folder,
@@ -185,6 +186,11 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
     @app.exception_handler(DatasetNotFoundError)
     async def dataset_not_found_handler(_request, error: DatasetNotFoundError):
         return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    # Whatever route meets it: the request is not at fault, the dataset is to be imported again (DATA-65, API-4).
+    @app.exception_handler(DatasetSpecVersionError)
+    async def dataset_spec_version_handler(_request, error: DatasetSpecVersionError):
+        return JSONResponse(status_code=409, content={"detail": str(error)})
 
     @app.exception_handler(ProductionDatabaseError)
     async def database_handler(_request, error: ProductionDatabaseError):

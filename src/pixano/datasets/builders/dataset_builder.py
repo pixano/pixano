@@ -27,11 +27,12 @@ class DatasetBuilder(ABC):
     """Abstract base class for dataset builders.
 
     To build a dataset, inherit from this class, implement the ``generate_data``
-    method and launch the ``build`` method.
+    method and launch the ``build`` method. The dataset is not in a library yet: the
+    catalogue puts it there (`pixano.db.Catalogue.adding`), and nothing opens it again
+    before (DATA-36).
 
     Attributes:
         target_dir: The target directory for the dataset.
-        previews_path: The path to the previews directory.
         info: Dataset information (including table→schema mapping).
         schemas: The schemas of the dataset tables (alias for info.tables).
     """
@@ -54,7 +55,6 @@ class DatasetBuilder(ABC):
             stacklevel=2,
         )
         self.target_dir: Path = Path(target_dir)
-        self.previews_path: Path = self.target_dir / Dataset._PREVIEWS_PATH
 
         self.info: DatasetInfo = info
         self.schemas: dict[str, type[LanceModel]] = self.info.tables
@@ -72,19 +72,19 @@ class DatasetBuilder(ABC):
 
     def build(
         self,
-        mode: Literal["add", "create", "overwrite"] = "create",
+        mode: Literal["create", "overwrite"] = "create",
         flush_every_n_samples: int = 1024,
         compact_every_n_transactions: int | None = None,
         check_integrity: Literal["raise", "warn", "none"] = "raise",
     ) -> Dataset:
         """Build the dataset.
 
-        For ``"create"`` and ``"overwrite"`` modes the dataset is initialised
-        via :meth:`Dataset.create`. Data is then inserted in batches via
-        :meth:`Dataset.add_records`.
+        The dataset is initialised via :meth:`Dataset.create`. Data is then inserted
+        in batches via :meth:`Dataset.add_records`, which also adds to a dataset of the
+        library, opened through its catalogue.
 
         Args:
-            mode: The mode for creating the tables ("create", "overwrite" or "add").
+            mode: The mode for creating the tables ("create" or "overwrite").
             flush_every_n_samples: Samples accumulated before flushing. Defaults to 1024.
             compact_every_n_transactions: Deprecated and ignored. Dataset storage
                 maintenance is delegated to :class:`Dataset`.
@@ -93,8 +93,8 @@ class DatasetBuilder(ABC):
         Returns:
             The built dataset.
         """
-        if mode not in ["add", "create", "overwrite"]:
-            raise ValueError(f"mode should be 'add', 'create' or 'overwrite' but got {mode}")
+        if mode not in ["create", "overwrite"]:
+            raise ValueError(f"mode should be 'create' or 'overwrite' but got {mode}")
         if check_integrity not in ["raise", "warn", "none"]:
             raise ValueError(f"check_integrity should be 'raise', 'warn' or 'none' but got {check_integrity}")
         if flush_every_n_samples <= 0:
@@ -124,14 +124,8 @@ class DatasetBuilder(ABC):
             logger.info("Dataset %s built in %s with id %s", self.info.name, self.target_dir, self.info.id)
             return dataset
 
-    def _prepare_dataset(self, mode: Literal["add", "create", "overwrite"]) -> Dataset:
-        """Open or create the target dataset for the requested build mode."""
-        if mode == "add":
-            dataset = Dataset(self.target_dir)
-            if not self.info.id:
-                self.info.id = dataset.info.id
-            return dataset
-
+    def _prepare_dataset(self, mode: Literal["create", "overwrite"]) -> Dataset:
+        """Create the target dataset for the requested build mode."""
         if mode == "overwrite" and self.target_dir.exists():
             shutil.rmtree(self.target_dir)
 

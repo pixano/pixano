@@ -17,7 +17,6 @@ import pytest
 from pixano.api.jobs import follow_ups as follow_ups_module
 from pixano.api.jobs.follow_ups import (
     EMBEDDINGS_KIND,
-    EMBEDDINGS_UNREADABLE,
     FITTING_FAILED,
     NO_IMAGE,
     NO_MODEL,
@@ -267,21 +266,6 @@ class TestStartingTheEmbeddings:
         [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [DEFAULT_EMBEDDINGS])
 
         assert outcome.params == {"model": "clip"} and outcome.job_id
-
-    def test_a_description_that_cannot_be_read_entirely_takes_no_job(
-        self, embeddings_declared: str, tmp_path: Path
-    ) -> None:
-        """The worker would refuse each, one failed job per model for one cause."""
-        dataset = _dataset(tmp_path, {"image": Image})
-        dataset.create_record_embedding_table(dim=4, model_id="siglip")
-        sidecar = dataset.path / "embeddings.json"
-        document = json.loads(sidecar.read_text())
-        sidecar.write_text(json.dumps({**document, "version": 99}))
-
-        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
-
-        assert outcome.error == f"not queued: {EMBEDDINGS_UNREADABLE}"
-        assert queued_jobs(embeddings_declared) == []
 
     @pytest.mark.parametrize(
         "views", [{"text": Text}, {"video": Video, "frames": SequenceFrame}], ids=["text", "a video's frames"]

@@ -26,6 +26,7 @@ from typing import Any
 from pydantic import ConfigDict, Field, field_validator
 
 from pixano.datasets.statistic_choices import computed_statistics, measurable_tables, statistic_computable
+from pixano.schemas import statistics_slot
 from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.statistics.compute import RecordContent, compute_values, drawn_on
 from pixano.statistics.definitions import (
@@ -97,7 +98,7 @@ class StatisticsKind(JobKind[StatisticsParams]):
     def plan(self, reader: JobReader, params: StatisticsParams) -> Iterable[Chunk]:
         """Split the records into chunks, once every statistic is known to be computable as composed.
 
-        A statistic the dataset recorded as computed under the same name and choices, as `info.json` says
+        A statistic the dataset recorded as computed under the same name and choices, as its description says
         when planning opens it, is computed again whatever its tables hold now (`statistic_computable`):
         once what it measures is gone, its values become those of nothing kept — 0 for a count or a sum, no
         value for a mean, a minimum or a maximum —, and the rows of the objects gone go.
@@ -107,10 +108,15 @@ class StatisticsKind(JobKind[StatisticsParams]):
                 would land in the column of the previous computation; or it measures a mask's area or
                 its share of its image, not measured yet; or, unless the dataset computed it before
                 under the same name and choices, it measures what the dataset does not hold, or
-                filters on an attribute its objects lack — named in the message.
+                filters on an attribute its objects lack — named in the message. Or the dataset has
+                no table to hold them.
         """
         _refuse_outdated(params.statistics)
         _refuse_mask_areas(params.statistics)
+        for level in columns_by_level(params.statistics):
+            table = canonical_table_name_for_slot(statistics_slot(level.value))
+            if table not in reader.dataset.info.tables:
+                raise ValueError(f"this dataset has no '{table}' table to write statistics into")
         elements = {statistic.choices.element for statistic in params.statistics}
         if _needs_objects(params):
             elements.add(ENTITY_ELEMENT)
@@ -133,7 +139,7 @@ class StatisticsKind(JobKind[StatisticsParams]):
             yield Chunk(payload={"record_ids": batch}, task_count=len(batch))
 
     def prepare(self, writer: JobWriter, params: StatisticsParams) -> None:
-        """Give the dataset the tables and columns of the statistics, empty where they are new."""
+        """Give the dataset's tables the columns of the statistics, empty where they are new."""
         writer.ensure_statistics(params.statistics)
 
     def process(self, reader: JobReader, payload: dict[str, Any], params: StatisticsParams) -> dict[str, Any]:

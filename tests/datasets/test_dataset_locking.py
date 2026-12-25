@@ -27,10 +27,17 @@ from s3path import S3Path
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets import dataset as dataset_module
 from pixano.datasets.contents import Contents, Incarnation
-from pixano.datasets.dataset_features_values import DatasetFeaturesValues
+from pixano.datasets.description import Description, Draft
 from pixano.datasets.io import ImportEngine, ImportSpec
-from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
-from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
+from pixano.datasets.io.testing import (
+    catalogue_of,
+    create_dataset,
+    import_dataset,
+    import_engine,
+    is_outdated,
+    open_dataset,
+)
+from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, LibraryMissingError
 from pixano.schemas import Record
 from tests.datasets.io._toy_importer import ToyImporter
@@ -176,18 +183,19 @@ def test_add_holds_lock_between_flushes(tmp_path):
     assert open_dataset(first.dataset_path).get_records(ids="interleaved") is None
 
 
-def test_overwrite_promotion_uses_live_dataset_lock(tmp_path):
-    info = DatasetInfo(record=Record)
-    live = create_dataset(tmp_path / "live", info)
-    staged = Dataset.create(tmp_path / "staged", DatasetInfo(record=Record))
-    with _other_process_lock(live.path):
-        with pytest.raises(DatasetBusyError):
-            import_engine(tmp_path)._promote(staged.path, live.path, "overwrite")
-    assert live.path.is_dir() and staged.path.is_dir()
+def test_an_overwrite_waits_for_no_writer_of_the_dataset_that_it_replaces(tmp_path):
+    spec = ImportSpec.model_validate({"dataset": {"name": "ds", "workspace": "image"}})
+    live = import_dataset(tmp_path / "source", tmp_path, spec, importer=ToyImporter(num_records=2)).dataset_path
+    overwrite = spec.model_copy(update={"mode": "overwrite"})
+
+    with _other_process_lock(live), pytest.raises(DatasetBusyError):
+        import_dataset(tmp_path / "source", tmp_path, overwrite, importer=ToyImporter(num_records=5))
+
+    assert open_dataset(live).num_rows == 2
 
 
-def test_create_cannot_claim_a_target_reserved_for_promotion(tmp_path):
-    target = tmp_path / "between-trash-and-promotion"
+def test_create_cannot_claim_a_folder_that_another_process_holds(tmp_path):
+    target = tmp_path / "held"
     with _other_process_lock(target):
         with pytest.raises(DatasetBusyError):
             create_dataset(target, DatasetInfo(record=Record))
@@ -207,24 +215,22 @@ def test_cached_constraint_updates_preserve_other_writers(tmp_path):
     }
 
 
-def test_remote_dataset_does_not_use_local_stat_or_lock_paths(mocker):
-    from pixano.datasets.dataset_features_values import DatasetFeaturesValues
+def test_remote_dataset_does_not_use_local_stat_or_lock_paths(tmp_path, mocker):
     from pixano.datasets.io.errors import UnsupportedStorageError
 
     path = S3Path("/bucket/dataset")
     mocker.patch.object(S3Path, "stat", side_effect=AssertionError("local inode assumptions"))
     mocker.patch.object(S3Path, "resolve", side_effect=AssertionError("local path conversion"))
-    mocker.patch.object(S3Path, "is_file", return_value=False)
-    mocker.patch.object(DatasetInfo, "from_json", return_value=DatasetInfo(id="remote", record=Record))
-    mocker.patch.object(DatasetFeaturesValues, "from_json", return_value=DatasetFeaturesValues())
     mocker.patch.object(Dataset, "_connect")
-    mocker.patch.object(Dataset, "_load_record_embedding_spaces")
-    dataset = Dataset(path)
+    dataset = Dataset(path, Draft(Description(DatasetInfo(id="remote", record=Record))))
+
     with dataset_mutation_lock(path), dataset.write_lock():
-        mark_dataset_mutated(path)
+        dataset.add_constraint("records", "status", ["new"])
+
     assert dataset.path is path
+    assert dataset.description.revision == 1
     with pytest.raises(UnsupportedStorageError):
-        ImportEngine(path)
+        ImportEngine(path, catalogue_of(tmp_path))
 
 
 def test_a_remote_dataset_of_the_catalogue_asks_its_row_too(tmp_path, mocker):
@@ -235,37 +241,34 @@ def test_a_remote_dataset_of_the_catalogue_asks_its_row_too(tmp_path, mocker):
         replaced = False
         kept: ClassVar[list[Contents]] = []
 
-        def preview_images(self):
+        def read(self):
+            return local.description
+
+        def begin_write(self, revision):
             if self.replaced:
                 raise DatasetReplacedError()
-            return ()
+            return (), None
 
         def update(self, contents):
-            self.kept.append(contents)
+            self.kept.append(contents())
 
-    info = DatasetInfo(id="remote", record=Record)
-    local = Dataset.create(tmp_path / "local", info)
+    local = Dataset.create(tmp_path / "local", DatasetInfo(id="remote", record=Record))
     mocker.patch.object(S3Path, "stat", side_effect=AssertionError("an object store has no stat"))
-    mocker.patch.object(S3Path, "is_file", return_value=False)
-    mocker.patch.object(S3Path, "read_text", return_value=local._info_file.read_text())
-    mocker.patch.object(DatasetInfo, "from_json", return_value=info)
-    mocker.patch.object(DatasetFeaturesValues, "from_json", return_value=DatasetFeaturesValues())
     mocker.patch.object(Dataset, "_connect", return_value=lancedb.connect(tmp_path / "local" / "db"))
-    mocker.patch.object(Dataset, "_load_record_embedding_spaces")
     row = Row()
     dataset = Dataset(S3Path("/bucket/remote"), registration=row)
 
     with dataset.write_lock():
         dataset.add_data("records", [Record(id="r1")])
         dataset.add_data("records", [Record(id="r2")])
-    assert [(contents.num_records, contents.description["id"]) for contents in row.kept] == [(2, "remote")]
+    assert [contents.num_records for contents in row.kept] == [2]
 
     row.replaced = True
     with pytest.raises(DatasetReplacedError):
         dataset.add_data("records", [Record(id="r3")])
     with pytest.raises(DatasetReplacedError), dataset.table_to_maintain("records"):
         pytest.fail("it must not be written")
-    assert Dataset(tmp_path / "local")._db_path.is_dir()
+    assert local._db_path.is_dir()
     assert lancedb.connect(tmp_path / "local" / "db").open_table("records").count_rows() == 2
 
 
@@ -273,14 +276,13 @@ def test_a_library_lost_as_a_dataset_is_opened_is_not_made_again(tmp_path, monke
     """LanceDB makes the folder that it opens, and those above it (ARCH-63)."""
     library = tmp_path / "library"
     create_dataset(library / "ds", DatasetInfo(record=Record))
-    from_json = DatasetFeaturesValues.from_json
+    hold = Dataset._hold
 
-    def then_lost(path):
-        values = from_json(path)
+    def then_lost(dataset, description):
+        hold(dataset, description)
         library.rename(tmp_path / "lost")
-        return values
 
-    monkeypatch.setattr(DatasetFeaturesValues, "from_json", then_lost)
+    monkeypatch.setattr(Dataset, "_hold", then_lost)
 
     with pytest.raises(LibraryMissingError):
         open_dataset(library / "ds")
@@ -372,7 +374,7 @@ def test_a_table_that_another_process_makes_is_no_replacement(library):
     dataset, other = open_dataset(library / "ds"), open_dataset(library / "ds")
     other.ensure_record_embedding_space("clip", "", 4)
 
-    assert dataset.is_stale()
+    assert is_outdated(dataset)
     with dataset.table_to_maintain("records") as table:
         table.create_scalar_index("split")
     dataset.add_records({"records": Record(id="r1")})

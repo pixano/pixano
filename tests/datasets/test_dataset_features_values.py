@@ -5,151 +5,38 @@
 # =====================================
 
 
-import tempfile
-from pathlib import Path
+import pytest
 
-from pixano.datasets.dataset_features_values import Constraint, ConstraintDict, DatasetFeaturesValues, TableName
+from pixano.datasets.dataset_features_values import Constraint, DatasetFeaturesValues
 
 
-class TestDatasetFeaturesValues:
-    def test_init(self):
-        fv = DatasetFeaturesValues()
-        assert DatasetFeaturesValues(item={}, views={}, entities={}, annotations={}) == fv
+STATUS = Constraint("status", True, ["new", "done"])
+SPLIT = Constraint("split", False, ["train"])
+LABEL = Constraint("label", True, ["car", 3, 0.5, True])
 
-        fv = DatasetFeaturesValues(
-            item={"item1": [Constraint("field_i1", True, ["value1", "value2"])]},
-            views={},
-            entities={
-                "entity1": [
-                    Constraint("field_e1", True, ["value1", "value2"]),
-                    Constraint("field_e2", False, ["value1", "value2"]),
-                ]
-            },
-            annotations={"annotation1": []},
-        )
-        assert set(type(fv).model_fields.keys()) == {
-            "item",
-            "records",
-            "views",
-            "entities",
-            "entity_dynamic_states",
-            "annotations",
-            "embeddings",
-        }
 
-    def test_to_json(self):
-        fv = DatasetFeaturesValues(
-            item={"item1": [Constraint("field_i1", True, ["value1", "value2"])]},
-            views={},
-            entities={
-                "entity1": [
-                    Constraint("field_e1", True, ["value1", "value2"]),
-                    Constraint("field_e2", False, ["value1", "value2"]),
-                ]
-            },
-            annotations={"annotation1": []},
-        )
-        temp_file = Path(tempfile.NamedTemporaryFile(suffix=".json").name)
-        fv.to_json(temp_file)
-        assert (
-            Path(temp_file).read_text()
-            == """{
-    "item": {
-        "item1": [
-            {
-                "name": "field_i1",
-                "restricted": true,
-                "values": [
-                    "value1",
-                    "value2"
-                ]
-            }
-        ]
-    },
-    "records": {},
-    "views": {},
-    "entities": {
-        "entity1": [
-            {
-                "name": "field_e1",
-                "restricted": true,
-                "values": [
-                    "value1",
-                    "value2"
-                ]
-            },
-            {
-                "name": "field_e2",
-                "restricted": false,
-                "values": [
-                    "value1",
-                    "value2"
-                ]
-            }
-        ]
-    },
-    "entity_dynamic_states": {},
-    "annotations": {
-        "annotation1": []
-    },
-    "embeddings": {}
-}"""
-        )
+def test_the_constraints_of_each_table_are_under_its_group() -> None:
+    values = DatasetFeaturesValues.by_group(
+        {"records": [STATUS, SPLIT], "bboxes": [LABEL], "gone": [STATUS]},
+        {"records": "records", "bboxes": "annotations"},
+    )
 
-    def test_from_json(self):
-        temp_file = Path(tempfile.NamedTemporaryFile(suffix=".json").name)
-        temp_file.write_text(
-            """{
-    "item": {
-        "item1": [
-            {
-                "name": "field_i1",
-                "restricted": true,
-                "values": [
-                    "value1",
-                    "value2"
-                ]
-            }
-        ]
-    },
-    "views": {},
-    "entities": {
-        "entity1": [
-            {
-                "name": "field_e1",
-                "restricted": true,
-                "values": [
-                    "value1",
-                    "value2"
-                ]
-            },
-            {
-                "name": "field_e2",
-                "restricted": false,
-                "values": [
-                    "value1",
-                    "value2"
-                ]
-            }
-        ]
-    },
-    "annotations": {
-        "annotation1": []
+    assert values == DatasetFeaturesValues(records={"records": [STATUS, SPLIT]}, annotations={"bboxes": [LABEL]})
+    assert values.by_table() == {"records": [STATUS, SPLIT], "bboxes": [LABEL]}
+
+
+def test_a_constraint_takes_the_place_of_that_of_its_field_and_leaves_the_others_as_they_were() -> None:
+    before = DatasetFeaturesValues(records={"records": [STATUS, SPLIT]})
+    replaced = Constraint("status", False, ["new"])
+
+    assert before.constraining("records", "records", replaced).by_table() == {"records": [replaced, SPLIT]}
+    assert before.constraining("annotations", "bboxes", LABEL).by_table() == {
+        "records": [STATUS, SPLIT],
+        "bboxes": [LABEL],
     }
-}"""
-        )
-        fv = DatasetFeaturesValues.from_json(temp_file)
-        assert (
-            DatasetFeaturesValues(
-                item={"item1": [Constraint("field_i1", True, ["value1", "value2"])]},
-                views={},
-                entities={
-                    "entity1": [
-                        Constraint("field_e1", True, ["value1", "value2"]),
-                        Constraint("field_e2", False, ["value1", "value2"]),
-                    ]
-                },
-                annotations={"annotation1": []},
-            )
-            == fv
-        )
+    assert before.by_table() == {"records": [STATUS, SPLIT]}
+
+
+def test_a_group_that_takes_none_is_refused() -> None:
+    with pytest.raises(ValueError, match="record_statistics takes no constraint"):
+        DatasetFeaturesValues().constraining("statistics", "record_statistics", STATUS)

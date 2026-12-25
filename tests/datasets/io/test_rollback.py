@@ -4,13 +4,14 @@
 # License: CECILL-C
 # =====================================
 
-import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from pixano.datasets import Dataset
+from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.io import ImportSpec
 from pixano.datasets.io.errors import JobStateError
 from pixano.datasets.io.testing import import_dataset, import_engine, open_dataset
@@ -35,6 +36,13 @@ def _spec(name: str, mode: str = "create", namespace: str = "") -> ImportSpec:
 
 def _counts(dataset: Dataset) -> dict[str, int]:
     return {name: dataset.open_table(name).count_rows() for name in dataset.info.tables}
+
+
+def _imported(dataset: Dataset, job_id: str) -> ImportRecord:
+    """What an import left in a dataset."""
+    record = catalogue_of(dataset.path.parent.parent).find_import(dataset.incarnation, job_id)
+    assert record is not None
+    return record
 
 
 @pytest.fixture()
@@ -62,7 +70,27 @@ class TestRollback:
         removed = import_engine(tmp_path / "data").rollback(open_dataset(result.dataset_path), "addjob")
         assert removed == {}  # fast path: version restore
         assert _counts(open_dataset(result.dataset_path)) == before
-        assert not (result.dataset_path / "imports" / "addjob.manifest.json").exists()
+
+    def test_the_record_of_an_import_stays_after_its_rollback_which_happens_once(self, base_dataset):
+        """What the import was is still known (IO-60); the versions that it began from are not to be restored again."""
+        tmp_path, _ = base_dataset
+        result = import_dataset(
+            tmp_path / "src2",
+            tmp_path / "data",
+            _spec("ds", mode="add", namespace="added"),
+            importer=ToyImporter(num_records=7),
+            job_id="addjob",
+        )
+        dataset = open_dataset(result.dataset_path)
+        before = _imported(dataset, "addjob")
+
+        import_engine(tmp_path / "data").rollback(dataset, "addjob")
+
+        after = _imported(dataset, "addjob")
+        assert after == replace(before, versions_before=None, versions_after=None, revision_after=None)
+        assert (after.table_counts["records"], after.named_namespace) == (7, "added")
+        with pytest.raises(JobStateError, match="Nothing to restore"):
+            import_engine(tmp_path / "data").rollback(open_dataset(result.dataset_path), "addjob")
 
     def test_rollback_of_a_dataset_of_more_tables_than_a_listing_page(self, base_dataset):
         """LanceDB lists ten tables unless told otherwise; a dataset of more must still roll back."""
@@ -108,9 +136,9 @@ class TestRollback:
         assert after.open_table("records").count_rows() == before["records"] + 8
         assert after.get_data("records", ids="user_manual_row") is not None  # edit survives
         assert {name: after.open_table(name).version for name in after.info.tables} == versions
-        assert result.manifest_path.exists()
+        assert _imported(after, "addjob2").versions_before is not None
 
-    @pytest.mark.parametrize("invalid_anchor", ["legacy", "missing_table", "missing_version", "later_version"])
+    @pytest.mark.parametrize("invalid_anchor", ["unfinished", "missing_table", "missing_version", "later_version"])
     def test_prevalidates_every_table_before_restoring(self, base_dataset, invalid_anchor):
         tmp_path, _ = base_dataset
         result = import_dataset(
@@ -120,24 +148,51 @@ class TestRollback:
             importer=ToyImporter(num_records=3),
             job_id="guarded",
         )
-        manifest = json.loads(result.manifest_path.read_text())
         dataset = open_dataset(result.dataset_path)
-        if invalid_anchor == "legacy":
-            manifest.pop("rollback_safe")
+        record = _imported(dataset, "guarded")
+        if invalid_anchor == "unfinished":
+            record = replace(record, versions_after=None, revision_after=None)
         elif invalid_anchor == "missing_table":
             with dataset.write_lock():
                 dataset._db_connection.drop_table("images")
         elif invalid_anchor == "missing_version":
-            manifest["pre_import_versions"]["images"] = 999999
+            record = replace(record, versions_before={**record.versions_before, "images": 999999})
         else:
-            # Even a raw Lance write that bypasses Pixano's token is detected.
+            # Even a raw Lance write, of which the catalogue knows nothing, is detected.
             dataset.open_table("images").delete("id = 'missing'")
-        result.manifest_path.write_text(json.dumps(manifest))
+        catalogue_of(tmp_path / "data").save_import(dataset.incarnation, record)
         names = [name for name in dataset.info.tables if name != "images" or invalid_anchor != "missing_table"]
         versions = {name: open_dataset(result.dataset_path).open_table(name).version for name in names}
         with pytest.raises(JobStateError):
             import_engine(tmp_path / "data").rollback(open_dataset(result.dataset_path), "guarded")
         assert {name: open_dataset(result.dataset_path).open_table(name).version for name in names} == versions
+
+    @pytest.mark.parametrize("change", ["another space", "the same model again", "the description alone"])
+    def test_a_change_of_the_embeddings_or_the_description_refuses_it(self, base_dataset, change: str):
+        """IO-65: a space may hold vectors of the records that the import added."""
+        tmp_path, _ = base_dataset
+        dataset = open_dataset(tmp_path / "data" / "library" / "ds")
+        dataset.ensure_record_embedding_space("clip", "", dim=EMBEDDING_DIM)
+        result = import_dataset(
+            tmp_path / "src2",
+            tmp_path / "data",
+            _spec("ds", "add", "added"),
+            importer=ToyImporter(num_records=3),
+            job_id="embedded",
+        )
+        dataset = open_dataset(result.dataset_path)
+        if change == "another space":
+            dataset.ensure_record_embedding_space("siglip", "", dim=EMBEDDING_DIM)
+        elif change == "the same model again":
+            dataset.empty_model_record_embeddings("clip")
+        else:
+            dataset.set_storage_mode("mixed" if dataset.info.storage_mode != "mixed" else "embedded")
+        held = _counts(open_dataset(result.dataset_path))
+
+        with pytest.raises(JobStateError, match="changed since"):
+            import_engine(tmp_path / "data").rollback(open_dataset(result.dataset_path), "embedded")
+
+        assert _counts(open_dataset(result.dataset_path)) == held
 
     def test_rollback_holds_lock_through_restore(self, base_dataset, monkeypatch):
         from lancedb.table import LanceTable
@@ -204,9 +259,9 @@ class TestRollback:
             import_engine(tmp_path / "data").rollback(open_dataset(result.dataset_path), "resumed")
         assert open_dataset(result.dataset_path).get_data("records", ids="during_gap") is not None
 
-    def test_rollback_without_manifest_is_a_typed_error(self, base_dataset):
+    def test_rollback_of_an_import_that_added_nothing_here_is_a_typed_error(self, base_dataset):
         tmp_path, _ = base_dataset
-        with pytest.raises(JobStateError, match="manifest"):
+        with pytest.raises(JobStateError, match="Nothing to restore"):
             import_engine(tmp_path / "data").rollback(open_dataset(tmp_path / "data" / "library" / "ds"), "ghost")
 
     def test_runner_rollback_flips_job_status(self, base_dataset):
@@ -230,12 +285,7 @@ class TestRollback:
                 importer=ToyImporter(num_records=3),
                 job_id=job.id,
             )
-            store.update_job(
-                job.id,
-                status="done",
-                dataset=imported.dataset_id,
-                manifest_path=str(imported.manifest_path),
-            )
+            store.update_job(job.id, status="done", dataset=imported.dataset_id)
 
         runner.rollback(job.id)
         assert store.get_job(job.id).status == "rolled_back"

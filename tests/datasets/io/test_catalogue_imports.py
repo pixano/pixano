@@ -45,7 +45,7 @@ def _import(
         }
     )
     data_dir = catalogue.library_dir.parent
-    engine = ImportEngine(data_dir, create_library=False, catalogue=catalogue)
+    engine = ImportEngine(data_dir, catalogue, create_library=False)
     return import_dataset("unused-source", data_dir, spec, importer=ToyImporter(num_records=records), engine=engine)
 
 
@@ -243,7 +243,6 @@ class TestCrash:
         with monkeypatch.context() as patch:
             patch.setattr(catalogue, "find", unreachable)
             replay_journals(catalogue.library_dir.parent, catalogue)
-        replay_journals(catalogue.library_dir.parent)
         assert _left(catalogue) == left
 
         replay_journals(catalogue.library_dir.parent, catalogue)
@@ -307,12 +306,12 @@ def test_an_add_that_is_resumed_writes_nothing_into_the_dataset_that_replaced_it
             "ids": {"namespace": "more"},
         }
     )
-    options = {"create_library": False, "catalogue": catalogue, "flush_rows": 4}
+    options = {"create_library": False, "flush_rows": 4}
     with pytest.raises(_Crash):
-        engine = ImportEngine(data_dir, checkpoint=crash, **options)
+        engine = ImportEngine(data_dir, catalogue, checkpoint=crash, **options)
         import_dataset("unused-source", data_dir, spec, importer=ToyImporter(12), engine=engine, job_id="job-1")
     new = _import(catalogue, "pets", mode="overwrite", records=3)
-    before = Dataset(new.dataset_path).open_table("records").version
+    before = catalogue.open(new.dataset_id).open_table("records").version
 
     with pytest.raises(ResumeError):
         import_dataset(
@@ -320,11 +319,10 @@ def test_an_add_that_is_resumed_writes_nothing_into_the_dataset_that_replaced_it
             data_dir,
             spec,
             importer=ToyImporter(12),
-            engine=ImportEngine(data_dir, **options),
+            engine=ImportEngine(data_dir, catalogue, **options),
             job_id="job-1",
             resume_cursor=cursors[0],
         )
 
-    records = Dataset(new.dataset_path).open_table("records")
+    records = catalogue.open(new.dataset_id).open_table("records")
     assert (records.count_rows(), records.version) == (3, before)
-    assert json.loads((new.dataset_path / "info.json").read_text())["id"] == new.dataset_id

@@ -28,7 +28,7 @@ from sqlalchemy import insert, select
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.db import Catalogue, Database, default_database_url, set_up_database
-from pixano.db.tables import Base, DefaultLibrary
+from pixano.db.tables import Base, DefaultLibrary, IncarnationRow
 
 from . import api
 from .engine import ImportEngine, ImportResult
@@ -127,15 +127,18 @@ def open_dataset(path: Path) -> Dataset:
         DatasetNotFoundError: The library holds no such dataset.
     """
     catalogue = catalogue_of(path.parent)
-    for entry in catalogue.list_datasets():
-        if entry.rel_path == path.name:
-            return catalogue.open(entry)
-    return catalogue.open(catalogue.resolve(path.name))
+    entry = catalogue._first(IncarnationRow.rel_path == path.name)  # noqa: SLF001
+    return catalogue.open(entry or catalogue.resolve(path.name))
+
+
+def is_outdated(dataset: Dataset) -> bool:
+    """Whether another process changed or replaced a dataset since it was opened: who keeps it opens it again."""
+    return catalogue_of(dataset.path.parent).current(dataset.id, dataset) is not dataset
 
 
 def import_engine(data_dir: Path, **options: Any) -> ImportEngine:
     """An engine that imports into the library of a data directory, with its catalogue and these other options."""
-    return ImportEngine(data_dir, **{"catalogue": catalogue_of(data_dir / "library"), **options})
+    return ImportEngine(data_dir, catalogue_of(data_dir / "library"), **options)
 
 
 def import_dataset(

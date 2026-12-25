@@ -531,50 +531,32 @@ def _open_dataset(catalogue: Catalogue, dataset_id: str) -> Dataset:
     """Open a dataset, once; serve it from the cache afterwards, while it is the same and unchanged.
 
     The catalogue is asked each time, in one query: it alone says whether the dataset is in the library, and
-    whether another took its place (DATA-32, DATA-67). A dataset another process changed since — its schema
-    in `info.json`, its embeddings spaces in `embeddings.json`: another worker's job, the application — is
-    opened again too (`Dataset.is_stale`, two `stat` calls), as the application's cache does: a chunk must
-    not read a space another worker created, or write into one it deleted, from what this worker read before.
+    whether another took its place (DATA-32, DATA-67). A dataset whose description another process changed
+    since — another worker's job, the application — is opened again too, as the application's cache does (JOB-93):
+    a chunk must not read an embeddings space another worker created, or write into one it deleted, from what
+    this worker read before.
 
     Raises:
         DatasetNotFoundError: The library holds no dataset of this ID.
+        DatasetSpecVersionError: The dataset is of another layout version than this release's.
         LibraryMissingError: The folder of the library, or that of the dataset, is missing.
         DatabaseUnreachableError: The production database does not answer.
     """
     key = (catalogue, dataset_id)
-    entry = catalogue.find(dataset_id)
-    if entry is None:
-        with _open_datasets_guard:
-            _open_datasets.pop(key, None)
-        raise DatasetNotFoundError(dataset_id)
     with _open_datasets_guard:
         cached = _open_datasets.get(key)
-    if cached is not None and cached.incarnation == entry.incarnation and not _changed_since_opened(cached):
+    try:
+        current = catalogue.current(dataset_id, cached)
+    except DatasetNotFoundError:
         with _open_datasets_guard:
-            if _open_datasets.get(key) is cached:
-                _open_datasets.move_to_end(key)
-        return cached
-    opened = catalogue.open(entry)
+            _open_datasets.pop(key, None)
+        raise
     with _open_datasets_guard:
-        _open_datasets[key] = opened
+        _open_datasets[key] = current
         _open_datasets.move_to_end(key)
         while len(_open_datasets) > _OPEN_DATASETS_MAX:
             _open_datasets.popitem(last=False)
-    return opened
-
-
-def _changed_since_opened(dataset: Dataset) -> bool:
-    """Whether another process changed a cached dataset since it was opened (`Dataset.is_stale`).
-
-    A dataset its files cannot be examined of — a storage that stopped answering a `stat` — is
-    served as it was opened: reopening it would fail the same way, and the chunk would fail on it
-    where the dataset it holds may serve it.
-    """
-    try:
-        return dataset.is_stale()
-    except OSError as error:
-        log.warning("dataset %s: cannot tell whether it changed (%s), served as it was opened", dataset.path, error)
-        return False
+    return current
 
 
 def _reopen_dataset(catalogue: Catalogue, dataset_id: str) -> Dataset:

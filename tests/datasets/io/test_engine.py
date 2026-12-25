@@ -40,7 +40,6 @@ class TestFreshBuild:
 
         assert result.table_counts == {"records": 10, "images": 10, "entities": 10}
         assert result.storage_mode == "embedded"
-        assert result.manifest_path is None
 
         dataset = open_dataset(result.dataset_path)
         assert dataset.open_table("records").count_rows() == 10
@@ -48,9 +47,10 @@ class TestFreshBuild:
         record_indices = {c for index in dataset.open_table("records").list_indices() for c in index.columns}
         assert "id" in record_indices
 
-        provenance = json.loads((result.dataset_path / "imports" / f"{result.job_id}.json").read_text())
-        assert provenance["format"] == "toy"
-        assert provenance["table_counts"]["records"] == 10
+        record = catalogue_of(tmp_path / "library").find_import(dataset.incarnation, result.job_id)
+        assert record is not None
+        assert (record.format, record.table_counts, record.versions_before) == ("toy", result.table_counts, None)
+        assert {path.name for path in result.dataset_path.iterdir()} <= {"db", "media"}, "no file describes it"
 
         # No staging/ledger leftovers.
         assert not any((state_dir(tmp_path) / "staging").glob("*")), "staging must be empty after promotion"
@@ -106,31 +106,6 @@ class TestOverwrite:
         assert not any((state_dir(tmp_path) / "trash").glob("*")), "trash must be emptied after the swap"
         assert not any((state_dir(tmp_path) / "journal").glob("*.json")), "journal must be cleared"
 
-    def test_replay_completes_interrupted_swap(self, tmp_path: Path):
-        # Build a dataset, then simulate a crash between old->trash and staging->target.
-        result = io.import_dataset("unused-source", tmp_path, _spec(), importer=ToyImporter(num_records=4))
-        target = result.dataset_path
-
-        staging = state_dir(tmp_path) / "staging" / "toy_ds-crashjob"
-        trash = state_dir(tmp_path) / "trash" / "toy_ds-crashjob"
-        journal_dir = state_dir(tmp_path) / "journal"
-        journal_dir.mkdir(parents=True, exist_ok=True)
-        target.rename(trash.parent.mkdir(parents=True, exist_ok=True) or trash)  # old -> trash
-        # The "new" dataset sits fully built in staging.
-        # Rebuilt directly into the library.
-        io.import_dataset("unused-source", tmp_path, _spec(), importer=ToyImporter(num_records=2))
-        (tmp_path / "library" / "toy_ds").rename(staging.parent.mkdir(parents=True, exist_ok=True) or staging)
-        (journal_dir / "crashjob.json").write_text(
-            json.dumps({"target": str(target), "staging": str(staging), "trash": str(trash)})
-        )
-
-        replay_journals(tmp_path)
-
-        assert target.exists(), "swap must be completed from the journal"
-        assert Dataset(target).open_table("records").count_rows() == 2
-        assert not trash.exists()
-        assert not (journal_dir / "crashjob.json").exists()
-
 
 class TestAddMode:
     def test_add_is_idempotent_and_journaled(self, tmp_path: Path):
@@ -141,11 +116,12 @@ class TestAddMode:
 
         dataset = open_dataset(first.dataset_path)
         assert dataset.open_table("records").count_rows() == 6  # re-running converges, never duplicates
-        assert first.manifest_path is not None and first.manifest_path.exists()
 
-        manifest = json.loads(second.manifest_path.read_text())
-        assert manifest["pre_import_versions"]["records"] >= 1
-        assert manifest["post_import_versions"] is not None
+        catalogue = catalogue_of(tmp_path / "library")
+        for result in (first, second):
+            record = catalogue.find_import(dataset.incarnation, result.job_id)
+            assert record is not None and record.versions_before is not None and record.versions_after is not None
+            assert record.versions_before["records"] >= 1
 
     def test_add_requires_existing_dataset(self, tmp_path: Path):
         with pytest.raises(DatasetNotFoundError, match="toy_ds"):
@@ -174,7 +150,6 @@ class TestConcurrencyOptimizations:
 
         import PIL.Image
 
-        from pixano.datasets import Dataset
         from pixano.datasets.io.engine import _stamp_image_previews
         from pixano.schemas import Record, SequenceFrame
 

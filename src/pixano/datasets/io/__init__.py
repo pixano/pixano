@@ -26,7 +26,6 @@ from .errors import (
 )
 from .ids import IdLedger, namespace_prefix, stable_id
 from .importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from .manifest import ImportManifest
 from .media import (
     MediaResolver,
     ResolvedMedia,
@@ -60,7 +59,6 @@ __all__ = [
     "FormatRegistry",
     "IdLedger",
     "IdPolicy",
-    "ImportManifest",
     "ImportPlan",
     "ImportSpec",
     "JobStateError",

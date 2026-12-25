@@ -15,9 +15,9 @@ Responsibilities the format importers never carry:
 - atomicity: ``create``/``overwrite`` build in ``<data_dir>/.pixano/staging/``
   and atomically rename into ``library/``, in the transaction that puts the dataset
   in the catalogue (a journal says what to finish or to undo after a crash, see
-  :func:`replay_journals`); ``add`` writes an
-  :class:`~pixano.datasets.io.manifest.ImportManifest` *before* the first
-  write and routes every flush through the upserting
+  :func:`replay_journals`); ``add`` keeps an
+  :class:`~pixano.datasets.import_record.ImportRecord` in the catalogue *before*
+  the first write and routes every flush through the upserting
   :meth:`~pixano.datasets.dataset.Dataset.merge_records`;
 - the media-storage census stamping ``DatasetInfo.storage_mode``;
 - scalar indexes, provenance stamps, cache invalidation, and progress events
@@ -35,9 +35,8 @@ import time
 import unicodedata
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, Sequence
 
@@ -50,9 +49,15 @@ from s3path import S3Path
 
 from pixano.datasets.contents import Incarnation
 from pixano.datasets.dataset import Dataset
-from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
-from pixano.datasets.utils.errors import DatasetNotFoundError, NameTakenError, unless_library_lost
+from pixano.datasets.dataset_info import LAYOUT_VERSION, DatasetInfo
+from pixano.datasets.import_record import ImportRecord
+from pixano.datasets.locking import dataset_mutation_lock
+from pixano.datasets.utils.errors import (
+    DatasetNotFoundError,
+    DatasetSpecVersionError,
+    NameTakenError,
+    unless_library_lost,
+)
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -61,7 +66,6 @@ from pixano.utils import to_snake_case
 from .errors import JobStateError, PlanMismatchError, ResumeError, SpecValidationError, UnsupportedStorageError
 from .ids import IdLedger
 from .importer import Cursor, DatasetImporter, SourceRef
-from .manifest import ImportManifest
 from .plan import ImportPlan
 from .progress import ProgressEvent, ProgressSink
 from .source_fingerprint import verify_import_source
@@ -105,7 +109,6 @@ class ImportResult:
     dataset_path: Path
     table_counts: dict[str, int]
     job_id: str
-    manifest_path: Path | None
     duration_s: float
     storage_mode: str
 
@@ -183,6 +186,8 @@ def find_target(catalogue: Catalogue, name: str, mode: str) -> CatalogueEntry | 
         SpecValidationError: It is no name: it is empty, or holds a control character.
         NameTakenError: A `create`, and a dataset has this name.
         DatasetNotFoundError: An `add`, and no dataset has it.
+        DatasetSpecVersionError: An `add`, and the layout of the dataset is of another version than the one that
+            this release opens. An `overwrite` replaces it all the same (DATA-65).
     """
     _require_a_name(name)
     found = catalogue.find_by_name(name)
@@ -190,15 +195,17 @@ def find_target(catalogue: Catalogue, name: str, mode: str) -> CatalogueEntry | 
         raise NameTakenError(name)
     if mode == "add" and found is None:
         raise DatasetNotFoundError(name)
+    if mode == "add" and found is not None and found.spec_version != LAYOUT_VERSION:
+        raise DatasetSpecVersionError(name, found.spec_version, LAYOUT_VERSION)
     return found
 
 
-def replay_journals(data_dir: Path, catalogue: Catalogue | None = None) -> None:
+def replay_journals(data_dir: Path, catalogue: Catalogue) -> None:
     """Finish what a crash cut off as a dataset was put in the library (idempotent; run at engine and server start).
 
     Args:
         data_dir: The Pixano data directory.
-        catalogue: The catalogue of its library. Without it, the journals of the imports that had one wait.
+        catalogue: The catalogue of its library.
     """
     journal_dir = state_dir(data_dir) / "journal"
     if not journal_dir.is_dir():
@@ -206,21 +213,7 @@ def replay_journals(data_dir: Path, catalogue: Catalogue | None = None) -> None:
     for journal_file in sorted(journal_dir.glob("*.json")):
         try:
             journal = json.loads(journal_file.read_text(encoding="utf-8"))
-            if "dataset_id" in journal:
-                if catalogue is not None:
-                    _Publication.of_journal(journal_file, journal, catalogue).settle()
-                continue
-            target = Path(journal["target"])
-            staging = Path(journal["staging"])
-            trash = Path(journal["trash"])
-            with dataset_mutation_lock(target):
-                if staging.exists() and not target.exists():
-                    # Crashed between old→trash and staging→target: finish the swap.
-                    os.rename(staging, target)
-                if target.exists() and trash.exists():
-                    shutil.rmtree(trash, ignore_errors=True)
-                if target.exists() and not staging.exists():
-                    journal_file.unlink(missing_ok=True)
+            _Publication.of_journal(journal_file, journal, catalogue).settle()
         except Exception as exc:
             logger.warning("Could not replay import journal %s: %s", journal_file, exc)
 
@@ -273,11 +266,12 @@ class _Publication:
         }
         _write_journal(self.journal_file, journal)
 
-    def run(self, dataset: Dataset, replacing: Incarnation | None) -> None:
+    def run(self, dataset: Dataset, imported: ImportRecord, replacing: Incarnation | None) -> None:
         """Move the dataset into the library, or leave everything as it was.
 
         Args:
             dataset: The dataset, open in its staging.
+            imported: What the import leaves in it.
             replacing: The one that it replaces.
 
         Raises:
@@ -287,7 +281,7 @@ class _Publication:
         with dataset_mutation_lock(self.target), self._replaced_lock():
             self._write_journal()
             try:
-                with self.catalogue.adding(dataset, self.target.name, replacing=replacing):
+                with self.catalogue.adding(dataset, self.target.name, replacing=replacing, imported=imported):
                     if self.replaced is not None and self.replaced.exists():
                         self.trash.parent.mkdir(parents=True, exist_ok=True)
                         _rename_with_retry(self.replaced, self.trash)
@@ -332,29 +326,28 @@ class ImportEngine:
     def __init__(
         self,
         data_dir: Path,
+        catalogue: Catalogue,
         flush_rows: int = DEFAULT_FLUSH_ROWS,
         flush_bytes: int = DEFAULT_FLUSH_BYTES,
         checkpoint: Callable[[Cursor, dict[str, int]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         create_library: bool = True,
-        catalogue: Catalogue | None = None,
     ):
         """Initialize the engine for a data directory.
 
         Args:
             data_dir: The Pixano data directory (holds ``library/`` and ``.pixano/``).
+            catalogue: The catalogue of the library. It finds the dataset of a name, letter for letter,
+                and gets the rows of each one that an import makes, in a folder named after its ID
+                (DATA-32, DATA-67): without them, nothing could open the dataset (DATA-36).
             flush_rows: Row threshold triggering a buffer flush.
             flush_bytes: Approximate byte threshold triggering a buffer flush.
             checkpoint: Called after each committed flush with (cursor, table_counts).
             cancel_check: Polled at flush boundaries; True aborts the job.
-            create_library: Create ``library/`` when it is missing, as an import called from Python
-                does. The server and the ``pixano data`` commands say no: they set the library up
-                once, with a record in the production database, and one that is missing after that
-                was lost (ARCH-63). The import is then refused.
-            catalogue: The catalogue of the library, which the server and the commands give: it finds
-                the dataset of a name, letter for letter, and gets a row for each one that an import
-                makes, in a folder named after its ID (DATA-32, DATA-67). Without it, an import called from
-                Python makes the folder ``library/<name>``, which no catalogue knows.
+            create_library: Create ``library/`` when it is missing. The server and the ``pixano data``
+                commands say no: they set the library up once, with a record in the production
+                database, and one that is missing after that was lost (ARCH-63). The import is then
+                refused.
         """
         if not isinstance(data_dir, Path) or isinstance(data_dir, S3Path):
             raise UnsupportedStorageError("Import jobs require a local filesystem data directory.")
@@ -411,8 +404,6 @@ class ImportEngine:
                 "(needs supports_resume and deterministic ids); restart the import instead."
             )
         name = spec.dataset.name or info.name
-        if self.catalogue is None and not to_snake_case(name):  # which is then the name of its folder
-            raise SpecValidationError("dataset.name must contain at least one alphanumeric character.")
 
         if (
             source.path is not None
@@ -510,13 +501,7 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
-        target_dir = self.library_dir / to_snake_case(name)
-        if self.catalogue is not None:
-            find_target(self.catalogue, name, spec.mode)
-        elif spec.mode == "create" and target_dir.exists() and resume_cursor is None:
-            raise SpecValidationError(
-                f"Dataset '{target_dir.name}' already exists at '{target_dir}'. Use mode 'overwrite' or 'add'."
-            )
+        find_target(self.catalogue, name, spec.mode)
 
         staging_dir = _staging_of(self.data_dir, name, job_id)
         staging_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -529,18 +514,19 @@ class ImportEngine:
             raise ResumeError(
                 f"No staging directory for job '{job_id}' — the build cannot resume; restart the import."
             )
+        # Pixano chooses the ID, whatever the source or the caller gives, and says when it was created: the two
+        # name this incarnation for good (DATA-67).
+        info.id = shortuuid.uuid()
+        info.name = name
+        info.creation_date = datetime.now(timezone.utc).isoformat()
         if resuming:
             # Continue inside the never-promoted staging dataset; boundary
             # flushes upsert, so the last (possibly replayed) bundle converges.
-            dataset = Dataset(staging_dir)
+            # What it is comes from the source and the spec, which are those of its first run
+            # (`verify_import_source`): nothing on disk says it, and no catalogue knew it.
+            dataset = Dataset.open_draft(staging_dir, info)
             dataset.create_scalar_indexes()
         else:
-            if self.catalogue is not None:
-                # Pixano chooses the ID, whatever the source or the caller gives, and says when it was created:
-                # the two name this incarnation for good (DATA-67).
-                info.id = ""
-                info.name = name
-                info.creation_date = datetime.now(timezone.utc).isoformat()
             dataset = Dataset.create(staging_dir, info)
         ledger = IdLedger(spill_dir=staging_dir / ".ledger")
         table_counts: dict[str, int] = {}
@@ -563,7 +549,7 @@ class ImportEngine:
                 if self.checkpoint is not None:
                     self.checkpoint(cursor, dict(table_counts))
                 self._check_cancelled()
-            self._finalize(dataset, spec, plan, importer, job_id, table_counts, census, sinks, add_mode=False)
+            self._finalize(dataset, plan, table_counts, census, sinks, add_mode=False)
         except _CancelledImport:
             ledger.close()
             shutil.rmtree(staging_dir, ignore_errors=True)  # cancel = deliberate: drop staging
@@ -576,10 +562,12 @@ class ImportEngine:
         ledger.close()
         shutil.rmtree(staging_dir / ".ledger", ignore_errors=True)
 
-        if self.catalogue is None:
-            self._promote(staging_dir, target_dir, job_id, overwrite=spec.mode == "overwrite")
-        else:
-            target_dir = self._publish(self.catalogue, dataset, job_id, overwrite=spec.mode == "overwrite")
+        imported = replace(
+            self._record_of(importer, source, spec, plan, job_id),
+            table_counts=dict(table_counts),
+            resumed=resume_cursor is not None,
+        )
+        target_dir = self._publish(dataset, imported, overwrite=spec.mode == "overwrite")
         Dataset.invalidate_caches(dataset.info.id)
 
         return ImportResult(
@@ -587,57 +575,50 @@ class ImportEngine:
             dataset_path=target_dir,
             table_counts=dict(table_counts),
             job_id=job_id,
-            manifest_path=None,
             duration_s=time.monotonic() - started_at,
             storage_mode=dataset.info.storage_mode,
         )
 
-    def _publish(self, catalogue: Catalogue, dataset: Dataset, job_id: str, overwrite: bool) -> Path:
+    @staticmethod
+    def _record_of(
+        importer: DatasetImporter, source: SourceRef, spec: ImportSpec, plan: ImportPlan, job_id: str
+    ) -> ImportRecord:
+        """What an import leaves in the catalogue as it begins (IO-54, IO-60)."""
+        return ImportRecord(
+            job_id=job_id,
+            format=plan.format,
+            importer_version=importer.importer_version,
+            spec_fingerprint=spec.fingerprint(),
+            plan_fingerprint=plan.plan_fingerprint,
+            named_namespace=spec.ids.namespace or "",
+            id_namespace=importer.effective_namespace(spec, source),
+        )
+
+    def _publish(self, dataset: Dataset, imported: ImportRecord, overwrite: bool) -> Path:
         """Put the staged dataset in the library, with its row; return its folder.
 
         An overwrite replaces the dataset that has its name now, if any. The new one has an ID of its own: it
         keeps the one of what it replaces once DATA-70 is reached.
         """
-        replaced = catalogue.find_by_name(dataset.info.name) if overwrite else None
-        folder = catalogue.folder_of(replaced) if replaced else None
+        replaced = self.catalogue.find_by_name(dataset.info.name) if overwrite else None
+        folder = self.catalogue.folder_of(replaced) if replaced else None
         state = state_dir(self.data_dir)
         target = self.library_dir / dataset.id
         _Publication(
-            catalogue,
+            self.catalogue,
             dataset_id=dataset.id,
             staging=dataset.path,
             target=target,
             replaced=folder,
-            trash=state / "trash" / f"{folder.name if folder else dataset.id}-{job_id}",
-            journal_file=state / "journal" / f"{job_id}.json",
-        ).run(dataset, replaced.incarnation if replaced else None)
+            trash=state / "trash" / f"{folder.name if folder else dataset.id}-{imported.job_id}",
+            journal_file=state / "journal" / f"{imported.job_id}.json",
+        ).run(dataset, imported, replaced.incarnation if replaced else None)
         if replaced:
             Dataset.invalidate_caches(replaced.id)
         return target
 
-    def _promote(self, staging_dir: Path, target_dir: Path, job_id: str, overwrite: bool = True) -> None:
-        """Atomically move the staged dataset into a library without a catalogue (journaled for overwrite)."""
-        with dataset_mutation_lock(target_dir):
-            if not overwrite and target_dir.exists():
-                raise SpecValidationError(f"Dataset '{target_dir.name}' already exists; nothing was overwritten.")
-            self._promote_locked(staging_dir, target_dir, job_id)
-
-    def _promote_locked(self, staging_dir: Path, target_dir: Path, job_id: str) -> None:
-        if not target_dir.exists():
-            _rename_with_retry(staging_dir, target_dir)
-            return
-
-        trash_dir = state_dir(self.data_dir) / "trash" / f"{target_dir.name}-{job_id}"
-        trash_dir.parent.mkdir(parents=True, exist_ok=True)
-        journal_file = state_dir(self.data_dir) / "journal" / f"{job_id}.json"
-        _write_journal(journal_file, {"target": str(target_dir), "staging": str(staging_dir), "trash": str(trash_dir)})
-        _rename_with_retry(target_dir, trash_dir)
-        _rename_with_retry(staging_dir, target_dir)
-        shutil.rmtree(trash_dir, ignore_errors=True)
-        journal_file.unlink(missing_ok=True)
-
     # ------------------------------------------------------------------
-    # add: manifest + upserting flushes
+    # add: import record + upserting flushes
     # ------------------------------------------------------------------
 
     def _run_add(
@@ -654,20 +635,12 @@ class ImportEngine:
     ) -> ImportResult:
         if self.create_library:
             self.library_dir.mkdir(parents=True, exist_ok=True)
-        open_dataset: Callable[[], Dataset]
-        if self.catalogue is None:
-            target_dir = self.library_dir / to_snake_case(name)
-            if not target_dir.exists():
-                raise SpecValidationError(f"Dataset '{target_dir.name}' does not exist; use mode 'create'.")
-            open_dataset = partial(Dataset, target_dir)
-        else:
-            entry = find_target(self.catalogue, name, "add")
-            assert entry is not None
-            target_dir = self.catalogue.folder_of(entry)
-            open_dataset = partial(self.catalogue.open, entry)
-        with dataset_mutation_lock(target_dir):
+        entry = find_target(self.catalogue, name, "add")
+        assert entry is not None
+        with dataset_mutation_lock(self.catalogue.folder_of(entry)):
+            dataset = self.catalogue.open(entry)
             return self._run_add_locked(
-                importer, source, spec, plan, job_id, open_dataset(), sinks, started_at, resume_cursor
+                importer, source, spec, plan, job_id, dataset, sinks, started_at, resume_cursor
             )
 
     def _run_add_locked(
@@ -682,36 +655,25 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
-        target_dir = dataset.path
-        manifest_path = target_dir / "imports" / f"{job_id}.manifest.json"
-        if manifest_path.is_file():
-            # Resume: keep the original manifest so pre-import versions (the
-            # rollback anchor) still describe the state before the FIRST run.
-            manifest = ImportManifest.load(manifest_path)
-            # The lock was released during interruption. The original anchor
-            # cannot distinguish user edits made before this resumed attempt.
-            manifest.rollback_safe = False
-        elif resume_cursor is not None:
-            # The manifest is written before anything else: this is not the dataset that the import began on.
-            raise ResumeError(
-                f"The dataset that job '{job_id}' was adding to was replaced since: nothing more was written. "
-                "Start the import again to add its source to the new one."
-            )
-        else:
-            manifest = ImportManifest(
-                job_id=job_id,
-                dataset_id=dataset.info.id,
-                creation_date=dataset.info.creation_date,
-                spec_fingerprint=spec.fingerprint(),
-                plan_fingerprint=plan.plan_fingerprint,
-                id_namespace=importer.effective_namespace(spec, source),
-                importer_version=importer.importer_version,
-                rollback_safe=True,
-                pre_import_versions={name: dataset.open_table(name).version for name in dataset.info.tables},
-            )
-        # Its first write: refused when the dataset was replaced since it was found (IO-54).
+        # What undoes the import is written before its first row, and refused when the dataset was replaced since it
+        # was found (IO-54).
         with dataset.write_lock():
-            manifest.save(manifest_path)
+            before = self.catalogue.find_import(dataset.incarnation, job_id)
+            if before is not None:
+                # Resume: the versions before the FIRST run are still what a rollback restores. But the lock was
+                # released in between, and nothing tells the edits made meanwhile from the rows of the import.
+                imported = replace(before, resumed=True)
+            elif resume_cursor is not None:
+                # It is written before anything else: this is not the dataset that the import began on.
+                raise ResumeError(
+                    f"The dataset that job '{job_id}' was adding to was replaced since: nothing more was written. "
+                    "Start the import again to add its source to the new one."
+                )
+            else:
+                imported = replace(
+                    self._record_of(importer, source, spec, plan, job_id), versions_before=_table_versions(dataset)
+                )
+            self.catalogue.save_import(dataset.incarnation, imported)
 
         # Indexes make the upserting merge path scale past full-table scans.
         dataset.create_scalar_indexes()
@@ -736,22 +698,25 @@ class ImportEngine:
                 if self.checkpoint is not None:
                     self.checkpoint(cursor, dict(table_counts))
                 self._check_cancelled()
-            self._finalize(dataset, spec, plan, importer, job_id, table_counts, census, sinks, add_mode=True)
+            self._finalize(dataset, plan, table_counts, census, sinks, add_mode=True)
         finally:
             ledger.close()
 
         with dataset.write_lock():
-            manifest.post_import_versions = {name: dataset.open_table(name).version for name in dataset.info.tables}
-            manifest.post_mutation_token = mutation_token(target_dir)
-            manifest.save(manifest_path)
+            imported = replace(
+                imported,
+                table_counts=dict(table_counts),
+                versions_after=_table_versions(dataset),
+                revision_after=dataset.description.revision,
+            )
+            self.catalogue.save_import(dataset.incarnation, imported)
         Dataset.invalidate_caches(dataset.info.id)
 
         return ImportResult(
             dataset_id=dataset.info.id,
-            dataset_path=target_dir,
+            dataset_path=dataset.path,
             table_counts=dict(table_counts),
             job_id=job_id,
-            manifest_path=manifest_path,
             duration_s=time.monotonic() - started_at,
             storage_mode=dataset.info.storage_mode,
         )
@@ -922,10 +887,7 @@ class ImportEngine:
     def _finalize(
         self,
         dataset: Dataset,
-        spec: ImportSpec,
         plan: ImportPlan,
-        importer: DatasetImporter,
-        job_id: str,
         table_counts: dict[str, int],
         census: "_MediaCensus",
         sinks: Sequence[ProgressSink],
@@ -941,27 +903,7 @@ class ImportEngine:
 
             storage_mode = census.storage_mode(existing=dataset.info.storage_mode if add_mode else None)
             if storage_mode is not None:
-                dataset.info.storage_mode = storage_mode
-                dataset.info.to_json(dataset._info_file)
-
-        provenance_file = dataset.path / "imports" / f"{job_id}.json"
-        # Never the folders above it: a library that was lost stays so (ARCH-63).
-        provenance_file.parent.mkdir(exist_ok=True)
-        provenance_file.write_text(
-            json.dumps(
-                {
-                    "job_id": job_id,
-                    "format": plan.format,
-                    "importer_version": importer.importer_version,
-                    "spec_fingerprint": spec.fingerprint(),
-                    "plan_fingerprint": plan.plan_fingerprint,
-                    "id_namespace": spec.ids.namespace or "",
-                    "table_counts": table_counts,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+                dataset.set_storage_mode(storage_mode)
 
         total = plan.totals.records
         done = table_counts.get(SchemaGroup.RECORD.value, 0)
@@ -1002,29 +944,25 @@ class ImportEngine:
         return {}
 
     def _rollback_locked(self, dataset: Dataset, job_id: str) -> None:
-        target_dir = dataset.path
-        manifest_path = target_dir / "imports" / f"{job_id}.manifest.json"
-        if not manifest_path.is_file():
-            raise JobStateError(f"No import manifest for job '{job_id}' — only add-mode imports roll back.")
-        manifest = ImportManifest.load(manifest_path)
-        if not manifest.rollback_safe:
+        imported = self.catalogue.find_import(dataset.incarnation, job_id)
+        if imported is None or imported.versions_before is None:
+            raise JobStateError(f"Nothing to restore for job '{job_id}' — only add-mode imports roll back, once.")
+        if imported.resumed:
             raise JobStateError(
-                f"Job '{job_id}' cannot be rolled back safely: legacy or resumed imports may include other edits."
+                f"Job '{job_id}' cannot be rolled back safely: resumed imports may include other edits."
             )
-        if not manifest.post_import_versions:
+        if imported.versions_after is None:
             raise JobStateError(f"Job '{job_id}' did not complete; rollback is unavailable.")
-        expected_tables = set(manifest.post_import_versions)
+        expected_tables = set(imported.versions_after)
         if (
-            (dataset.info.id, dataset.info.creation_date) != (manifest.dataset_id, manifest.creation_date)
-            or set(manifest.pre_import_versions) != expected_tables
+            set(imported.versions_before) != expected_tables
             or set(dataset.info.tables) != expected_tables
             or set(dataset._db_connection.list_tables().tables) != expected_tables
-            or not manifest.post_mutation_token
-            or mutation_token(target_dir) != manifest.post_mutation_token
+            or dataset.description.revision != imported.revision_after
         ):
             raise JobStateError(f"Dataset changed since job '{job_id}'; rollback refused without changing any data.")
         tables = {}
-        for name, version in manifest.post_import_versions.items():
+        for name, version in imported.versions_after.items():
             table = dataset.open_table(name)
             table.checkout_latest()
             if table.version != version:
@@ -1036,17 +974,19 @@ class ImportEngine:
         # an expired/missing anchor cannot leave a partially restored dataset.
         for name, table in tables.items():
             try:
-                table.checkout(manifest.pre_import_versions[name])
+                table.checkout(imported.versions_before[name])
             except Exception as error:
                 raise JobStateError(
                     f"Rollback version for table '{name}' is unavailable; no data was changed."
                 ) from error
-        mark_dataset_mutated(target_dir)
         for name, table in tables.items():
             table.restore()
             dataset.wrote(name)
         self._restamp_storage_mode(dataset)
-        manifest_path.unlink(missing_ok=True)
+        # The record stays, without what would undo the import again.
+        self.catalogue.save_import(
+            dataset.incarnation, replace(imported, versions_before=None, versions_after=None, revision_after=None)
+        )
 
     def _restamp_storage_mode(self, dataset: Dataset) -> None:
         """Re-derive storage_mode from the remaining view rows (cheap count pushdowns)."""
@@ -1061,12 +1001,11 @@ class ImportEngine:
                 if table.count_rows("uri != ''"):
                     has_uri = True
         if has_embedded and has_uri:
-            dataset.info.storage_mode = "mixed"
+            dataset.set_storage_mode("mixed")
         elif has_uri:
-            dataset.info.storage_mode = "filesystem"
+            dataset.set_storage_mode("filesystem")
         elif has_embedded:
-            dataset.info.storage_mode = "embedded"
-        dataset.info.to_json(dataset._info_file)
+            dataset.set_storage_mode("embedded")
 
     def _check_cancelled(self) -> None:
         if self.cancel_check is not None and self.cancel_check():
@@ -1078,6 +1017,11 @@ class ImportEngine:
                 "The staging area (<data_dir>/.pixano) and library/ must be on the same filesystem "
                 "for atomic dataset promotion."
             )
+
+
+def _table_versions(dataset: Dataset) -> dict[str, int]:
+    """The version of each table of a dataset."""
+    return {name: dataset.open_table(name).version for name in dataset.info.tables}
 
 
 def ledger_spilled(ledger: IdLedger) -> bool:

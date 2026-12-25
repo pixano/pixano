@@ -4,25 +4,34 @@
 # License: CECILL-C
 # =====================================
 
-"""Datasets as Pixano made them before each one held the tables of every family (DATA-54)."""
+"""Datasets that lack what every dataset made today has, or that another release made."""
 
 from pathlib import Path
 
-from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io.testing import create_dataset, open_dataset
-from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET, canonical_table_name_for_slot
+from sqlalchemy import update
+
+from pixano.datasets import Dataset
+from pixano.datasets.io.testing import catalogue_of, open_dataset
+from pixano.db.tables import IncarnationRow
+from pixano.schemas.table_names import canonical_table_name_for_slot
 
 
 def drop_tables(dataset: Dataset, *slots: str) -> Dataset:
     """Take the tables of these slots from a dataset, and their declaration; the dataset, opened again."""
+    names = {canonical_table_name_for_slot(slot) for slot in slots}
     with dataset.write_lock():
-        for slot in slots:
-            dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
-        dataset._patch_info_json(dict.fromkeys(slots))
+        for name in names:
+            dataset._db_connection.drop_table(name)
+        info = dataset.description.info
+        kept = {name: schema for name, schema in info.tables.items() if name not in names}
+        dataset._redescribe(info=info.model_copy(update={**dict.fromkeys(slots), "tables": kept}))
     return open_dataset(dataset.path)
 
 
-def create_older_dataset(path: Path, info: DatasetInfo) -> Dataset:
-    """Create a dataset holding the tables its description declares, and no other."""
-    undeclared = [family.slot_name for family in FAMILIES_OF_EVERY_DATASET if getattr(info, family.slot_name) is None]
-    return drop_tables(create_dataset(path, info), *undeclared)
+def give_layout_version(path: Path, version: int) -> None:
+    """Say of the dataset of this folder that its layout is of another version."""
+    with catalogue_of(path.parent)._database.write() as connection:
+        changed = connection.execute(
+            update(IncarnationRow).where(IncarnationRow.rel_path == path.name).values(spec_version=version)
+        )
+        assert changed.rowcount == 1

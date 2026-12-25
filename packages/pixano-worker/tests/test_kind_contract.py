@@ -35,7 +35,7 @@ from pydantic import BaseModel, create_model
 
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
 from pixano.schemas import BBox, Entity, Image, Record, SchemaGroup, SequenceFrame, statistics_slot
-from pixano.schemas.table_names import canonical_family_spec_for_slot
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET, canonical_family_spec_for_slot
 from pixano.statistics.definitions import (
     StatisticAggregation,
     StatisticChoices,
@@ -150,6 +150,10 @@ def _condition(clause: str) -> Any:
     return lambda row: getattr(row, among.group(1), None) in values
 
 
+#: The tables that every dataset has from its creation, which no job makes (JOB-162).
+TABLES_OF_EVERY_DATASET = {family.table_name: family.base_schema for family in FAMILIES_OF_EVERY_DATASET}
+
+
 class _Target:
     """A write target that behaves like LanceDB on the three operations used.
 
@@ -173,7 +177,7 @@ class _Target:
         }
         # The embeddings spaces, kept by the real description: the double decides nothing of its own.
         self.spaces = EmbeddingSpaces()
-        self.info = SimpleNamespace(tables={"bboxes": BBox, "entities": Entity}, entity=Entity)
+        self.info = SimpleNamespace(tables=dict(TABLES_OF_EVERY_DATASET), entity=Entity)
         # The statistic columns of each statistics table, and what the dataset records it computed.
         self.statistic_columns: dict[str, dict[str, str]] = {}
         self.computed_statistics: dict[tuple[Any, str], Any] = {}
@@ -216,16 +220,8 @@ class _Target:
     def get_data(self, table_name: str, ids: list[str] | None = None, *, where: str | None = None) -> list[Any]:
         return _matching(self.tables.get(table_name, {}), ids, where)
 
-    def ensure_annotation_table(self, slot: str) -> str:
-        family = canonical_family_spec_for_slot(slot)
-        if family.schema_group is not SchemaGroup.ANNOTATION:
-            raise ValueError(f"Slot '{slot}' holds no annotations, so a job cannot add its table.")
-        self.info.tables.setdefault(family.table_name, family.base_schema)
-        return family.table_name
-
     def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> str:
         family = canonical_family_spec_for_slot(statistics_slot(level.value))
-        self.info.tables.setdefault(family.table_name, family.base_schema)
         self.statistic_columns.setdefault(family.table_name, {}).update(columns)
         return family.table_name
 
@@ -252,7 +248,7 @@ class _Target:
         return [row[own] for row in rows]
 
     def record_computed_statistics(self, computed: list[Any]) -> None:
-        """Kept beside the tables, as `info.json` holds it beside the dataset's rows."""
+        """Kept beside the tables, as the description holds it beside the dataset's rows."""
         for statistic in computed:
             self.computed_statistics[(statistic.definition.level, statistic.definition.name)] = statistic
 
@@ -476,8 +472,7 @@ class _Source:
             "records": Record,
             "images": Image,
             "sequence_frames": SequenceFrame,
-            "bboxes": BBox,
-            "entities": Entity,
+            **TABLES_OF_EVERY_DATASET,
         },
         statistics=[],
     )
@@ -496,9 +491,6 @@ class _Source:
 
     def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
         return None
-
-    def record_embeddings_fully_read(self) -> bool:
-        return True
 
     def record_embedding_spaces(self) -> list[dict[str, Any]]:
         return []
@@ -519,6 +511,8 @@ class _Source:
             return [_Row(i, record_id=f"rec-{i.removeprefix('img-')}", uri=f"/medias/{i}.jpg") for i in ids]
         if table_name in self._seeded:
             return _matching(self._seeded[table_name], ids, where)
+        if table_name in TABLES_OF_EVERY_DATASET:
+            return []
         if table_name == "sequence_frames":
             return _matching(self._frames, ids, where)
         end = CONTRACT_RECORDS if limit is None else min(skip + limit, CONTRACT_RECORDS)
@@ -699,7 +693,7 @@ class TestProvenance:
         target = _Target()
         _execute(kind, target, "job-1")
         # Embedding rows carry no provenance fields: their model and checkpoint name the space
-        # they are written to, in the dataset's embeddings.json (backend-processing §12).
+        # they are written to, in the description of the dataset (backend-processing §12).
         with_provenance = [row for row in target.rows.values() if hasattr(row, "source_metadata")]
         if not with_provenance:
             pytest.skip(f"'{kind.name}' writes no row that carries provenance with its example")

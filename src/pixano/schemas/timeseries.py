@@ -45,7 +45,7 @@ def create_timeseries_schema(vector_fields: dict[str, int]) -> type[TimeSeries]:
 
     Returns:
         The dynamically created schema class (named ``TimeSeries`` so the
-        info.json manifest resolves its canonical base).
+        document that a schema is stored as names its canonical base).
     """
     fields: dict[str, Any] = {name: (Vector(dim), ...) for name, dim in vector_fields.items()}
     return create_model("TimeSeries", __base__=TimeSeries, **fields)

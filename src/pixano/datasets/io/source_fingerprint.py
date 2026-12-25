@@ -13,7 +13,9 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 
-from .errors import PlanMismatchError
+from pixano.datasets.dataset_info import LAYOUT_VERSION
+
+from .errors import PlanMismatchError, ResumeError
 
 
 def local_source_fingerprint(root: Path, dependencies: Iterable[Path] = ()) -> str:
@@ -70,13 +72,19 @@ def verify_import_source(
     importer_version: str,
     resume: bool,
 ) -> None:
-    """Bind a cursor to its original inputs before the engine opens any dataset."""
+    """Bind a cursor to its original inputs, and to the layout of its rows, before the engine opens any dataset.
+
+    Raises:
+        PlanMismatchError: The source, the spec or the importer changed since, or cannot be verified.
+        ResumeError: A release of another layout version began the import (DATA-65).
+    """
     path = state_dir / "sources" / f"{job_id}.json"
     expected = {
         "source_fingerprint": source_fingerprint,
         "spec_fingerprint": spec_fingerprint,
         "importer": importer,
         "importer_version": importer_version,
+        "layout_version": LAYOUT_VERSION,
     }
     if resume or path.exists():
         try:
@@ -87,6 +95,12 @@ def verify_import_source(
             ) from None
         if not source_fingerprint or not isinstance(original, dict) or not original.get("source_fingerprint"):
             raise PlanMismatchError("This import's source cannot be verified; restart the import instead of resuming.")
+        if original.get("layout_version") != LAYOUT_VERSION:
+            began = original.get("layout_version") or "of an older release"
+            raise ResumeError(
+                f"Job '{job_id}' began at layout version {began}, and this release of Pixano opens only version "
+                f"{LAYOUT_VERSION}: the import cannot resume. Import it again with this release, from its source."
+            )
         if original != expected:
             raise PlanMismatchError(
                 "The source, import settings, or importer changed after this job started; "

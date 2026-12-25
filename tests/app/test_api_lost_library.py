@@ -205,13 +205,14 @@ def test_another_library_in_its_place_is_told_from_the_one_of_a_statistic(
 
 def _replace(client: TestClient, library: Path) -> Path:
     """Give the dataset another incarnation, in a folder of its own, as something else would. Return the folder."""
-    now = datetime.now(timezone.utc)
     other = library / "other"
     shutil.copytree(library / "ds", other)
-    info = other / "info.json"
-    info.write_text(json.dumps({**json.loads(info.read_text()), "creation_date": now.isoformat()}))
-    with client.app.state.database.write() as connection:
-        connection.execute(update(IncarnationRow).values(created_at=now, rel_path=other.name))
+    catalogue = Catalogue(client.app.state.database, library)
+    old = catalogue.open("ds")
+    now = datetime.now(timezone.utc).isoformat()
+    new = Dataset.open_draft(other, old.info.model_copy(update={"creation_date": now}))
+    with catalogue.adding(new, other.name, replacing=old.incarnation):
+        pass
     return other
 
 
@@ -258,11 +259,8 @@ def test_a_dataset_that_was_replaced_is_read_as_it_now_is(library: Path, client:
 
 
 def test_a_folder_that_the_catalogue_does_not_name_is_no_dataset(library: Path, client: TestClient) -> None:
-    """Whatever its `info.json` says (DATA-32)."""
-    stray = library / "stray"
-    shutil.copytree(library / "ds", stray)
-    info = stray / "info.json"
-    info.write_text(json.dumps({**json.loads(info.read_text()), "id": "stray", "name": "stray"}))
+    """Whatever is in it (DATA-32)."""
+    shutil.copytree(library / "ds", library / "stray")
 
     assert [dataset["id"] for dataset in client.get("/datasets").json()] == ["ds"]
     assert client.get("/datasets/stray").status_code == 404

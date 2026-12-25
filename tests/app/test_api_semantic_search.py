@@ -33,6 +33,7 @@ from pixano.datasets.locking import dataset_mutation_lock
 from pixano.features import Image, Record
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.types import EmbeddingInput, EmbeddingOutput, EmbeddingResult, ModelInfo, NDArrayData
+from tests.fixtures.datasets.embeddings import give_dimension
 from tests.fixtures.deployment import deploy
 
 
@@ -291,11 +292,7 @@ class TestEmbeddingCorruption:
         return dataset
 
     def _corrupt_dim(self, dataset: Dataset) -> Dataset:
-        sidecar = dataset.path / "embeddings.json"
-        document = json.loads(sidecar.read_text())
-        document["spaces"][0]["dim"] = 16  # stored vectors are DIM=8
-        sidecar.write_text(json.dumps(document))
-        return dataset
+        return give_dimension(dataset, dataset.record_embedding_space()["id"], 16)  # stored vectors are DIM=8
 
     def test_filters_report_missing_table_and_stop_advertising_semantic(self):
         dataset = self._corrupt_missing_table(_build_dataset(with_embeddings=True))
@@ -368,20 +365,6 @@ class TestEmbeddingCorruption:
         assert job["status"] == "done", job
         (space,) = client.get(f"{BASE}/embedding-spaces").json()
         assert (space["id"], space["dim"], space["default"], space["status"]) == (held["id"], DIM, True, "ready")
-
-    def test_a_description_that_cannot_be_read_entirely_is_computed_again_with_force_only(self):
-        dataset = _build_dataset(with_embeddings=True)
-        (dataset.path / "embeddings.json").write_text("{")
-        client = _make_client(dataset, _make_provider())
-
-        refused = client.post(f"{BASE}/embeddings/compute", json={"model": "mock-clip"})
-        search = client.get(f"{BASE}/filters").json()["search"]
-        job = _computed(client, "mock-clip", force=True)
-
-        assert refused.status_code == 409 and "deletes every model's embeddings" in refused.json()["detail"]
-        assert (search["fully_read"], search["status"]) == (False, "corrupt")
-        assert job["status"] == "done", job
-        assert [space["model_id"] for space in client.get(f"{BASE}/embedding-spaces").json()] == ["mock-clip"]
 
 
 class TestComputeJob:
@@ -572,20 +555,6 @@ class TestSeveralModels:
             resp = client.put(f"{BASE}/embedding-spaces/default", json={"space_id": siglip["id"]})
 
         assert (resp.status_code, resp.json()["detail"]["code"]) == (409, "dataset_busy")
-
-    def test_a_description_that_cannot_be_read_entirely_changes_through_force_only(self):
-        dataset = _build_dataset(with_embeddings=True)
-        siglip = _with_a_second_model(dataset)
-        sidecar = dataset.path / "embeddings.json"
-        document = json.loads(sidecar.read_text())
-        document["version"] = 99
-        sidecar.write_text(json.dumps(document))
-        client = _make_client(dataset)
-
-        resp = client.put(f"{BASE}/embedding-spaces/default", json={"space_id": siglip["id"]})
-
-        assert resp.status_code == 409
-        assert "force=true" in resp.json()["detail"]
 
     def test_a_text_search_is_refused_when_the_inference_serves_other_weights(self):
         """Embedded by other weights than the stored vectors, the query would rank them by nothing."""

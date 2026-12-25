@@ -24,7 +24,7 @@ from pixano.cli import app, data
 from pixano.cli.data import _echo_follow_ups
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp, JobStore
-from pixano.datasets.io.testing import open_dataset
+from pixano.datasets.io.testing import catalogue_of, open_dataset
 from pixano.db import Catalogue, Database, default_database_url
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
@@ -768,7 +768,7 @@ class TestJobsCliRecovery:
         assert job.spec["__source"] == str(source.resolve())
         staged = state_dir(data_dir) / "staging" / f"ds-{job.id}"
         assert count_stored(staged, "records") == 1
-        boot_recover(data_dir)
+        boot_recover(data_dir, catalogue_of(data_dir / "library"))
         assert staged.exists()
 
         elsewhere = tmp_path / "elsewhere"

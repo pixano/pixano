@@ -239,7 +239,7 @@ def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
 
 @pytest.fixture
 def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
-    """A video annotated with boxes alone, in an older dataset: it has no table of masks."""
+    """A video annotated with boxes alone, in a dataset that has no table of masks."""
     scene = _scene(tmp_path, monkeypatch)
     drop_tables(scene.library / DATASET_ID, "mask")
     return scene
@@ -247,7 +247,7 @@ def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Cal
 
 @pytest.fixture
 def masks_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
-    """A video annotated with masks alone, in an older dataset: it has no table of boxes."""
+    """A video annotated with masks alone, in a dataset that has no table of boxes."""
     scene = _scene(tmp_path, monkeypatch)
     drop_tables(scene.library / DATASET_ID, "bbox")
     return scene
@@ -902,7 +902,7 @@ class TestBoxes:
         identifiers = [tracklet.id, *(mask.id for mask in masks), *(box.id for box in boxes)]
         assert len(set(identifiers)) == len(identifiers)
 
-    def test_boxes_alone_add_no_table_of_masks_to_a_video_of_boxes(self, boxes_only: _Scene) -> None:
+    def test_boxes_alone_need_no_table_of_masks(self, boxes_only: _Scene) -> None:
         _annotate(boxes_only)
 
         boxes_only.run(_params(objects=[_target()], output="boxes"))
@@ -912,21 +912,21 @@ class TestBoxes:
         [tracklet] = boxes_only.dataset().get_data("tracklets", where="entity_id = 'car'")
         assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
 
-    def test_boxes_add_their_table_to_a_video_of_masks(self, masks_only: _Scene) -> None:
+    @pytest.mark.parametrize("output", ["boxes", "both"])
+    def test_a_dataset_without_a_table_of_boxes_is_refused_when_they_are_asked_for(
+        self, masks_only: _Scene, output: str
+    ) -> None:
+        """No job makes a table (JOB-162)."""
         _annotate(masks_only, as_mask=True)
 
-        masks_only.run(_params(objects=[_target()], output="boxes"))
+        with pytest.raises(ValueError, match="no 'bboxes' table to write tracks into"):
+            masks_only.run(_params(objects=[_target()], output=output))
 
-        assert "bboxes" in masks_only.dataset().info.tables
-        assert [box.frame_index for box in masks_only.boxes()] == list(range(1, 7))
-
-    def test_masks_add_their_table_to_a_video_of_boxes(self, boxes_only: _Scene) -> None:
+    def test_one_without_a_table_of_masks_is_refused_when_they_are(self, boxes_only: _Scene) -> None:
         _annotate(boxes_only)
 
-        boxes_only.run(_params(objects=[_target()]))
-
-        assert "masks" in boxes_only.dataset().info.tables
-        assert boxes_only.boxes() == []
+        with pytest.raises(ValueError, match="no 'masks' table to write tracks into"):
+            boxes_only.run(_params(objects=[_target()]))
 
     def test_a_frame_holding_a_persons_box_gets_no_model_box(self, scene: _Scene) -> None:
         _annotate(scene)

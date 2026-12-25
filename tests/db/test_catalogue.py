@@ -21,6 +21,7 @@ from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from pixano.datasets import Dataset, DatasetInfo, contents
+from pixano.datasets import dataset as dataset_module
 from pixano.datasets.contents import Incarnation, Preview, make_preview
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import (
@@ -33,6 +34,7 @@ from pixano.datasets.utils.errors import (
 )
 from pixano.db import Catalogue, CatalogueEntry, Database, set_up_database
 from pixano.schemas import Entity, Image, Record
+from tests.fixtures.storage import count_stored
 
 
 @pytest.fixture
@@ -114,22 +116,25 @@ def test_a_dataset_is_found_by_its_id_and_by_its_exact_name(catalogue: Catalogue
     assert dashed.created_at.tzinfo is not None
 
 
-def test_the_library_is_listed_by_one_query_that_opens_no_dataset(catalogue: Catalogue, database: Database) -> None:
-    for name in ("b", "a", "É", "Z"):
-        _add(catalogue, name)
-    before = sorted(catalogue.library_dir.rglob("*"))
-    shutil.move(catalogue.library_dir, catalogue.library_dir.with_name("away"))
+def test_the_library_is_listed_without_opening_a_dataset(catalogue: Catalogue, database: Database) -> None:
+    """By as many queries, however many datasets it holds."""
     queries: list[str] = []
     event.listen(database.engine, "before_cursor_execute", lambda *args: queries.append(args[2]))
+    _add(catalogue, "b")
+    queries.clear()
+    catalogue.list_datasets()
+    for_one = len(queries)
+    for name in ("a", "É", "Z"):
+        _add(catalogue, name)
+    shutil.move(catalogue.library_dir, catalogue.library_dir.with_name("away"))
+    queries.clear()
 
     listed = catalogue.list_datasets()
 
+    assert len(queries) == for_one
     assert [dataset.name for dataset in listed] == ["Z", "a", "b", "É"]  # the same on every engine
-    assert len([query for query in queries if query.startswith("SELECT") and "datasets" in query]) == 1
-    assert listed[0].num_records == 0
-    assert listed[0].description["name"] == "Z"
-    shutil.move(catalogue.library_dir.with_name("away"), catalogue.library_dir)
-    assert sorted(catalogue.library_dir.rglob("*")) == before
+    assert (listed[0].num_records, listed[0].info.views) == (0, {"image": Image})
+    assert not catalogue.library_dir.exists()
 
 
 def test_a_folder_that_no_row_names_is_no_dataset(catalogue: Catalogue) -> None:
@@ -223,7 +228,7 @@ def test_a_dataset_that_is_replaced_is_refused_by_its_row_alone(catalogue: Catal
         opened.add_data("records", [Record(id="r")])
     with pytest.raises(DatasetReplacedError), opened.table_to_maintain("records"):
         pytest.fail("it must not be written")
-    assert Dataset(opened.path).num_rows == 0
+    assert count_stored(opened.path, "records") == 0
     with pytest.raises(DatasetNotFoundError):
         catalogue.current("one", opened)
     with pytest.raises(DatasetReplacedError), _adding(catalogue, new, old.incarnation):
@@ -340,7 +345,7 @@ def test_bookmarks_put_on_at_once_are_all_kept(catalogue: Catalogue, database: D
 
 def test_a_dataset_that_is_being_written_takes_a_bookmark(catalogue: Catalogue) -> None:
     entry = _add(catalogue, "pets", "one")
-    opened = Dataset(catalogue.folder_of(entry))
+    opened = catalogue.open(entry)
     with ThreadPoolExecutor() as pool, dataset_mutation_lock(opened.path):
         with pytest.raises(DatasetBusyError):
             pool.submit(opened.add_data, "records", [Record(id="r")]).result()
@@ -369,9 +374,20 @@ def test_the_library_shows_the_first_images_of_a_dataset(catalogue: Catalogue) -
     listed = catalogue.describe("one")
 
     assert listed is not None and listed.num_records == 6
-    assert listed.description == dataset.read_description()
+    assert listed.info.views == {"image": Image}
     assert PIL.Image.open(io.BytesIO(listed.preview or b"")).size == contents.PREVIEW_SIZE
     assert _shown_by(dataset) == {"i0", "i1", "i2", "i3"}
+
+
+def test_a_dataset_that_is_being_built_makes_no_preview(catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An import writes many times before anything is shown: the preview is made once, as it ends."""
+
+    def refuse(_: object) -> None:
+        pytest.fail("nothing shows it yet")
+
+    monkeypatch.setattr(dataset_module, "make_preview", refuse)
+
+    _fill(_build(catalogue, "pets"), [_image(0)])
 
 
 def test_a_preview_shows_no_image_of_a_deleted_record(catalogue: Catalogue) -> None:
@@ -431,7 +447,7 @@ def _shown(catalogue: Catalogue, id: str) -> tuple[bytes | None, set[str]]:
     """The mosaic of a dataset, and the images that it shows."""
     listed = catalogue.describe(id)
     assert listed is not None
-    return listed.preview, {image.id for image in catalogue.open(id)._registration.preview_images()}  # type: ignore[union-attr]  # noqa: SLF001
+    return listed.preview, {image.id for image in catalogue.open(id)._registration.begin_write(0)[0]}  # noqa: SLF001
 
 
 def test_the_records_are_counted_by_the_writes(catalogue: Catalogue) -> None:
@@ -457,8 +473,7 @@ def test_the_description_follows_the_dataset(catalogue: Catalogue) -> None:
 
     listed = catalogue.describe("one")
     assert listed is not None
-    assert listed.description == dataset.read_description()
-    assert "category" in listed.description["entity"]["fields"]
+    assert listed.info.entity is not None and "category" in listed.info.entity.model_fields
 
 
 def test_a_write_that_fails_halfway_is_told_too(catalogue: Catalogue) -> None:

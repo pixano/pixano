@@ -14,12 +14,14 @@ from pathlib import Path
 import pytest
 
 from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec
+from pixano.datasets.dataset_info import LAYOUT_VERSION
+from pixano.datasets.io import ImportSpec, source_fingerprint
 from pixano.datasets.io.engine import state_dir
 from pixano.datasets.io.errors import ResumeError
 from pixano.datasets.io.jobs import JobRunner, JobStore
 from pixano.datasets.io.testing import import_dataset, import_engine, open_dataset
 from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.deployment import catalogue_of
 
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -106,13 +108,13 @@ class TestEngineResume:
                 resume_cursor={"ordinal": 1},
             )
 
-    def test_add_mode_resume_preserves_manifest_anchor(self, tmp_path: Path):
+    def test_add_mode_resume_preserves_the_rollback_anchor(self, tmp_path: Path):
         base = ToyImporter(num_records=10, batch_size=5)
         first = import_dataset(tmp_path / "src", tmp_path / "data", _spec("ds4"), importer=base)
         dataset = open_dataset(first.dataset_path)
         pre_versions = {n: dataset.open_table(n).version for n in dataset.info.tables}
 
-        # Interrupted add: manifest written, some rows in.
+        # Interrupted add: import record written, some rows in.
         class DiesAt(ToyImporter):
             def iter_batches(self, source, spec, plan, cursor=None):
                 for bundle in super().iter_batches(source, spec, plan, cursor=cursor):
@@ -142,11 +144,43 @@ class TestEngineResume:
             job_id="addjob",
             resume_cursor=cursors[-1],
         )
-        from pixano.datasets.io.manifest import ImportManifest
+        dataset = open_dataset(resumed.dataset_path)
+        imported = catalogue_of(tmp_path / "data").find_import(dataset.incarnation, "addjob")
+        assert imported is not None
+        assert (imported.versions_before, imported.resumed) == (pre_versions, True)  # the anchor survives the resume
+        assert dataset.open_table("records").count_rows() == 40
 
-        manifest = ImportManifest.load(Path(resumed.manifest_path))
-        assert manifest.pre_import_versions == pre_versions  # rollback anchor survives the resume
-        assert open_dataset(resumed.dataset_path).open_table("records").count_rows() == 40
+    def test_a_build_begun_at_another_layout_version_is_refused(self, tmp_path: Path, monkeypatch):
+        """DATA-65: its tables were made by another release, and nothing completes them."""
+
+        class DiesAtTheEnd(ToyImporter):
+            def iter_batches(self, source, spec, plan, cursor=None):
+                yield from super().iter_batches(source, spec, plan, cursor=cursor)
+                raise RuntimeError("boom")
+
+        cursors: list[dict] = []
+        engine = import_engine(tmp_path / "data", flush_rows=8, checkpoint=lambda c, n: cursors.append(dict(c)))
+        with monkeypatch.context() as older:
+            older.setattr(source_fingerprint, "LAYOUT_VERSION", LAYOUT_VERSION - 1)
+            with pytest.raises(RuntimeError):
+                import_dataset(
+                    tmp_path / "src",
+                    tmp_path / "data",
+                    _spec("ds5"),
+                    importer=DiesAtTheEnd(num_records=20, batch_size=5),
+                    engine=engine,
+                    job_id="older",
+                )
+
+        with pytest.raises(ResumeError, match=rf"layout version {LAYOUT_VERSION - 1}.* only version {LAYOUT_VERSION}"):
+            import_dataset(
+                tmp_path / "src",
+                tmp_path / "data",
+                _spec("ds5"),
+                importer=ToyImporter(num_records=20, batch_size=5),
+                job_id="older",
+                resume_cursor=cursors[-1],
+            )
 
 
 class TestKill9Resume:

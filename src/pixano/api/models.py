@@ -7,7 +7,6 @@
 """Lean API transport models derived from canonical Pixano schemas."""
 
 import base64
-from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from lancedb.pydantic import LanceModel
@@ -219,9 +218,6 @@ class SearchCapabilities(ResponseModel):
     # Embeddings belong to media: completeness is `embedded_rows` out of `total_media`.
     total_media: int = 0
     spaces: list[EmbeddingSpaceStatus] = Field(default_factory=list)
-    # Whether `embeddings.json` was read entirely: if not, no computation changes it, and only one
-    # with force — which deletes every model's embeddings — starts again.
-    fully_read: bool = True
 
 
 class FilterSchemaResponse(ResponseModel):
@@ -563,15 +559,8 @@ class DatasetInfoResponse(DatasetInfo):
         return {logical_name: _serialize_table_schema(schema_cls) for logical_name, schema_cls in views.items()}
 
     @classmethod
-    def from_catalogue(cls, listed: ListedDataset, info: DatasetInfo | None = None) -> "DatasetInfoResponse":
-        """Build a response from the row of a dataset, which is all that it takes.
-
-        Args:
-            listed: The dataset, as the catalogue describes it.
-            info: Its description, when the dataset is open anyway.
-        """
-        if info is None:
-            info = DatasetInfo.from_document(listed.description, f"the description of '{listed.id}'")
+    def from_catalogue(cls, listed: ListedDataset) -> "DatasetInfoResponse":
+        """Build a response from what the catalogue says of a dataset, which is not opened."""
         preview = ""
         if listed.preview is not None:
             preview = f"data:image/jpeg;base64,{base64.b64encode(listed.preview).decode('ascii')}"
@@ -579,7 +568,7 @@ class DatasetInfoResponse(DatasetInfo):
             num_records=listed.num_records,
             preview=preview,
             bookmarks=listed.bookmarks,
-            **info.model_dump(exclude={"tables"}),
+            **listed.info.model_dump(exclude={"tables"}),
         )
 
 
@@ -587,9 +576,6 @@ class DatasetResponse(BaseModel):
     """Full dataset metadata returned by dataset endpoints."""
 
     id: str
-    path: Path
-    previews_path: Path
-    thumbnail: Path
     tables: dict[str, Any]
     feature_values: DatasetFeaturesValues
     info: DatasetInfoResponse
@@ -598,7 +584,7 @@ class DatasetResponse(BaseModel):
     def from_dataset(cls, dataset: Dataset, listed: ListedDataset) -> "DatasetResponse":
         """Build a full dataset response from a Dataset instance, its statistics and embeddings tables left out.
 
-        A search reads a model's embeddings, through `embeddings.json`, and no client reads the rows of
+        A search reads a model's embeddings, through its space, and no client reads the rows of
         their tables; nor does a client tell such a table, which bears no schema of its own, from a view's.
         Nor does a client read rows of statistics, which are columns of the records.
         """
@@ -610,12 +596,9 @@ class DatasetResponse(BaseModel):
         }
         return cls(
             id=dataset.info.id,
-            path=dataset.path,
-            previews_path=dataset.previews_path,
-            thumbnail=dataset.thumbnail,
             tables=tables,
             feature_values=dataset.features_values,
-            info=DatasetInfoResponse.from_catalogue(listed, dataset.info),
+            info=DatasetInfoResponse.from_catalogue(listed),
         )
 
 

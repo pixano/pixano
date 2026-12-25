@@ -10,7 +10,7 @@ from pathlib import Path
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io.testing import create_dataset, open_dataset
+from pixano.datasets.io.testing import create_dataset, is_outdated, open_dataset
 from pixano.schemas import BBox, Entity, Image, Record, label_field_of
 
 
@@ -43,7 +43,7 @@ class TestLabelFieldOf:
 class TestEnsureEntityTextField:
     """A job writes a class on what it detects; a dataset without a field to hold it gets one."""
 
-    def test_adds_the_field_to_the_schema_the_table_and_info_json(self) -> None:
+    def test_adds_the_field_to_the_schema_the_table_and_the_description(self) -> None:
         dataset = _dataset(Entity)
 
         dataset.ensure_entity_text_field("category")
@@ -76,35 +76,35 @@ class TestEnsureEntityTextField:
         assert open_dataset(dataset.path).info.entity.__name__ == "VocEntity"
 
     def test_a_field_already_there_writes_nothing(self) -> None:
-        """A job calls it once per chunk: a rewrite of info.json would make the API reopen the dataset each time."""
+        """A job calls it once per chunk: a change of the description would make the API reopen the dataset."""
         held = _dataset(Entity)
         open_dataset(held.path).ensure_entity_text_field("category")
         held = open_dataset(held.path)
 
         open_dataset(held.path).ensure_entity_text_field("category")
 
-        assert not held.is_stale()
+        assert not is_outdated(held)
 
 
-class TestIsStale:
+class TestAnotherProcessChangesIt:
     """What a long-lived holder — the API's cache — asks before serving a request."""
 
-    def test_a_dataset_just_read_is_not_stale(self) -> None:
-        assert not _dataset(Entity).is_stale()
+    def test_a_dataset_just_read_is_up_to_date(self) -> None:
+        assert not is_outdated(_dataset(Entity))
 
-    def test_its_own_writes_do_not_make_it_stale(self) -> None:
+    def test_its_own_writes_do_not_make_it_outdated(self) -> None:
         """Otherwise the API would reopen a dataset after every edit it makes."""
         dataset = _dataset(Entity)
 
         dataset.ensure_entity_text_field("category")
         dataset.add_data("entities", [dataset.info.entity(id="e2", record_id="r1")], raise_or_warn="none")
 
-        assert not dataset.is_stale()
+        assert not is_outdated(dataset)
 
-    def test_a_field_added_by_another_process_makes_it_stale(self) -> None:
+    def test_a_field_added_by_another_process_makes_it_outdated(self) -> None:
         held = _dataset(Entity)
 
         open_dataset(held.path).ensure_entity_text_field("category")
 
-        assert held.is_stale()
-        assert not open_dataset(held.path).is_stale()
+        assert is_outdated(held)
+        assert not is_outdated(open_dataset(held.path))

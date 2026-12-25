@@ -4,9 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-from pathlib import Path
-
-from pixano.datasets.io import ImportManifest, ProgressEvent, ProgressSink, ThrottledSink
+from pixano.datasets.io import ProgressEvent, ProgressSink, ThrottledSink
 
 
 class _CollectingSink(ProgressSink):
@@ -36,25 +34,3 @@ class TestThrottledSink:
         for done in range(3):
             sink.emit(ProgressEvent(phase="analyze", done=done))
         assert len(inner.events) == 3
-
-
-class TestImportManifest:
-    def test_atomic_save_and_load(self, tmp_path: Path):
-        manifest = ImportManifest(
-            job_id="job1",
-            dataset_id="ds1",
-            id_namespace="voc2007",
-            ns8_prefix="AbCdEf12",
-            importer_version="1.0.0",
-            pre_import_versions={"records": 4, "bboxes": 7},
-        )
-        path = tmp_path / "imports" / "job1.manifest.json"
-        manifest.save(path)
-
-        loaded = ImportManifest.load(path)
-        assert loaded == manifest
-        assert not path.with_name(path.name + ".tmp").exists()
-
-        manifest.post_import_versions = {"records": 5, "bboxes": 9}
-        manifest.save(path)
-        assert ImportManifest.load(path).post_import_versions == {"records": 5, "bboxes": 9}

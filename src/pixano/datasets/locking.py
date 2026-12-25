@@ -12,7 +12,6 @@ from contextlib import contextmanager, suppress
 from errno import EAGAIN, ENOSYS, EWOULDBLOCK
 from functools import wraps
 from pathlib import Path
-from uuid import uuid4
 
 from filelock import FileLock, Timeout
 from s3path import S3Path
@@ -129,31 +128,12 @@ def dataset_mutation_lock(path: Path, *, timeout: float = 0):
         lock.release()
 
 
-def mutation_token(path: Path) -> str:
-    """Read the last cooperative mutation identity (empty for legacy datasets)."""
-    if isinstance(path, S3Path):
-        return ""
-    marker = Path(path) / ".pixano-mutation"
-    return marker.read_text(encoding="utf-8") if marker.is_file() else ""
-
-
-def mark_dataset_mutated(path: Path) -> None:
-    """Invalidate older rollback anchors before a write; caller must hold the lock."""
-    if isinstance(path, S3Path):
-        return
-    marker = Path(path) / ".pixano-mutation"
-    temporary = marker.with_suffix(".tmp")
-    temporary.write_text(uuid4().hex, encoding="utf-8")
-    temporary.replace(marker)
-
-
 def dataset_write(method):
     """Protect a Dataset mutation, including its integrity reads and metadata writes."""
 
     @wraps(method)
     def locked(self, *args, **kwargs):
         with self.write_lock():
-            mark_dataset_mutated(self.path)
             return method(self, *args, **kwargs)
 
     return locked

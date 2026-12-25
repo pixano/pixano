@@ -12,7 +12,7 @@ import pyarrow as pa
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io.testing import create_dataset
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.db import Catalogue
 from pixano.schemas import BBox, Entity, Image, Record
@@ -256,5 +256,5 @@ class TestFeaturesValuesBridges:
 
         constraints = dataset.features_values.records["records"]
         assert constraints[0].name == "status"
-        reloaded = type(dataset.features_values).from_json(tmp_path / "ds" / "features_values.json")
-        assert reloaded.records["records"][0].values == ["new", "validated"]
+        reopened = open_dataset(tmp_path / "ds")
+        assert reopened.features_values.records["records"][0].values == ["new", "validated"]

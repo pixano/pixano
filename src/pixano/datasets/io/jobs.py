@@ -40,6 +40,7 @@ from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
     DatasetNotFoundError,
+    DatasetSpecVersionError,
     LibraryMissingError,
     NameTakenError,
     require_library,
@@ -57,7 +58,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # What a job fails with that its message says entirely: no trace is kept of where it happened.
-_EXPLAINED = (PixanoDataError, LibraryMissingError, DatasetBusyError, DatasetNotFoundError, NameTakenError)
+_EXPLAINED = (
+    PixanoDataError,
+    LibraryMissingError,
+    DatasetBusyError,
+    DatasetNotFoundError,
+    DatasetSpecVersionError,
+    NameTakenError,
+)
 
 JOB_STATES = ("pending", "running", "interrupted", "done", "error", "cancelled", "rolled_back")
 _TERMINAL_STATES = frozenset({"done", "error", "cancelled", "rolled_back"})
@@ -72,7 +80,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     plan_id TEXT NOT NULL DEFAULT '',
     progress_json TEXT NOT NULL DEFAULT '{}',
     cursor_json TEXT NOT NULL DEFAULT '{}',
-    manifest_path TEXT NOT NULL DEFAULT '',
     error_json TEXT NOT NULL DEFAULT '{}',
     pid INTEGER NOT NULL DEFAULT 0,
     heartbeat REAL NOT NULL DEFAULT 0,
@@ -268,7 +275,6 @@ class JobRecord:
     plan_id: str = ""
     progress: dict[str, Any] = field(default_factory=dict)
     cursor: dict[str, Any] = field(default_factory=dict)
-    manifest_path: str = ""
     error: dict[str, Any] = field(default_factory=dict)
     pid: int = 0
     heartbeat: float = 0.0
@@ -287,7 +293,6 @@ def _decode(row: sqlite3.Row) -> JobRecord:
         plan_id=row["plan_id"],
         progress=json.loads(row["progress_json"] or "{}"),
         cursor=json.loads(row["cursor_json"] or "{}"),
-        manifest_path=row["manifest_path"],
         error=json.loads(row["error_json"] or "{}"),
         pid=row["pid"],
         heartbeat=row["heartbeat"],
@@ -634,10 +639,10 @@ class JobRunner:
                     source = source or plan_source
                 engine = ImportEngine(
                     self.data_dir,
+                    self.catalogue,
                     checkpoint=lambda cursor, counts: self.store.update_job(job_id, cursor=dict(cursor)),
                     cancel_check=lambda: self.store.cancel_requested(job_id),
                     create_library=False,
-                    catalogue=self.catalogue,
                 )
                 sink = JobSink(self.store, job_id)
                 result = import_dataset(
@@ -658,7 +663,6 @@ class JobRunner:
                     job_id,
                     status="done",
                     dataset=result.dataset_id,
-                    manifest_path=str(result.manifest_path or ""),
                     progress={"phase": "done", "table_counts": result.table_counts, "final": True},
                     follow_ups=follow_ups,
                 )
@@ -777,7 +781,7 @@ class JobRunner:
         if job.kind != "import" or job.status != "done":
             raise JobStateError(f"Job '{job_id}' is {job.status}; only completed imports roll back.")
         # Once an import is done, its job names the dataset by its ID.
-        removed = ImportEngine(self.data_dir).rollback(self.catalogue.open(job.dataset), job_id)
+        removed = ImportEngine(self.data_dir, self.catalogue).rollback(self.catalogue.open(job.dataset), job_id)
         self.store.update_job(job_id, status="rolled_back", progress={"phase": "rolled_back", "removed": removed})
         return removed
 
@@ -792,8 +796,7 @@ def _referenced_by_swap_journal(state: Path, artifact: Path) -> bool:
     for journal_file in (state / "journal").glob("*.json"):
         try:
             journal = json.loads(journal_file.read_text(encoding="utf-8"))
-            # A journal of an import that had a catalogue names what it replaces too, or None.
-            named = [journal[key] for key in ("target", "staging", "trash")] + [journal.get("replaced")]
+            named = [journal[key] for key in ("target", "staging", "trash", "replaced")]
             paths = {Path(path).resolve() for path in named if path is not None}
         except FileNotFoundError:
             continue  # another dataset's completed promotion removed its journal
@@ -816,12 +819,12 @@ def _lock_of(folder: Path) -> AbstractContextManager[None]:
     return dataset_mutation_lock(folder)
 
 
-def boot_recover(data_dir: Path, catalogue: Catalogue | None = None) -> Sequence[str]:
+def boot_recover(data_dir: Path, catalogue: Catalogue) -> Sequence[str]:
     """Server-boot hook: replay journals, mark orphaned jobs, reclaim dead state dirs.
 
     Args:
         data_dir: The Pixano data directory.
-        catalogue: The catalogue of its library, as for `replay_journals`.
+        catalogue: The catalogue of its library.
     """
     from .engine import replay_journals, state_dir
 
@@ -859,7 +862,7 @@ def boot_recover(data_dir: Path, catalogue: Catalogue | None = None) -> Sequence
     if library_is_there and staging_root.is_dir():
         for staged in staging_root.iterdir():
             label, _, job_id = staged.name.partition("-")
-            # The folder has this name when the import had no catalogue.
+            # Folders are named after IDs: only one that a person put there can have this name.
             target = data_dir / "library" / label
             try:
                 with dataset_mutation_lock(staged), _lock_of(target):

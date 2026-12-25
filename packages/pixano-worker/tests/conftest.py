@@ -128,19 +128,18 @@ def writing() -> Callable[..., AbstractContextManager[threading.Event]]:
 
 
 def _drop_tables(path: Path, *slots: str) -> None:
-    """Take the tables of these slots from the dataset at `path`, and their declaration.
-
-    An older Pixano made datasets without the tables their schema did not declare, and a job gives
-    such a dataset those it writes into.
-    """
+    """Take the tables of these slots from the dataset at `path`, and their declaration."""
     dataset = open_dataset(path)
+    names = {canonical_table_name_for_slot(slot) for slot in slots}
     with dataset.write_lock():
-        for slot in slots:
-            dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
-        dataset._patch_info_json(dict.fromkeys(slots))
+        for name in names:
+            dataset._db_connection.drop_table(name)
+        info = dataset.description.info
+        kept = {name: schema for name, schema in info.tables.items() if name not in names}
+        dataset._redescribe(info=info.model_copy(update={**dict.fromkeys(slots), "tables": kept}))
 
 
 @pytest.fixture
 def drop_tables() -> Callable[..., None]:
-    """Make a dataset one an older Pixano made, without the tables of some slots (`_drop_tables`)."""
+    """Take the tables of some slots from a dataset, which every dataset has (`_drop_tables`)."""
     return _drop_tables

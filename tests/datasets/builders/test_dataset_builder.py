@@ -14,7 +14,7 @@ import pytest
 from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.io.testing import create_dataset, open_dataset
+from pixano.datasets.io.testing import add_to_library, create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import DatasetBusyError
 from pixano.datasets.workspaces import WorkspaceType
@@ -43,23 +43,31 @@ class TestDatasetBuilder:
         assert open_dataset(dataset.path).get_records(ids="original") is not None
 
     def test_builder_holds_write_lock_between_flushes(self, tmp_path):
-        dataset = create_dataset(tmp_path / "ds", DatasetInfo(record=Record))
         attempts = []
+
+        def interleave() -> None:
+            with dataset_mutation_lock(tmp_path / "ds"):
+                pytest.fail("another writer got in")
 
         class Builder(DatasetBuilder):
             def generate_data(self):
                 for ordinal in range(3):
-                    with ThreadPoolExecutor(max_workers=1) as pool:
-                        future = pool.submit(dataset.add_records, {"records": Record(id="interleaved")})
-                        with pytest.raises(DatasetBusyError):
-                            future.result(timeout=10)
+                    with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(DatasetBusyError):
+                        pool.submit(interleave).result(timeout=10)
                     attempts.append(ordinal)
                     yield {"records": Record(id=f"record-{ordinal}")}
 
-        result = Builder(dataset.path, DatasetInfo(record=Record)).build(mode="add", flush_every_n_samples=1)
+        result = Builder(tmp_path / "ds", DatasetInfo(record=Record)).build(flush_every_n_samples=1)
         assert attempts == [0, 1, 2]
         assert result.num_rows == 3
-        assert result.get_records(ids="interleaved") is None
+
+    def test_what_it_built_is_opened_through_the_library_that_takes_it(
+        self, dataset_builder_image_bboxes_keypoint: DatasetBuilder
+    ) -> None:
+        built = dataset_builder_image_bboxes_keypoint.build()
+
+        assert add_to_library(built).num_rows == 5
+        assert open_dataset(built.path).info.description == "Description dataset_image_bboxes_keypoint."
 
     def test_init_str(
         self,
@@ -68,7 +76,6 @@ class TestDatasetBuilder:
         target_dir = str(Path(tempfile.mkdtemp()) / "dataset")
         builder = DatasetBuilderImageBboxesKeypoint(5, target_dir, info_dataset_image_bboxes_keypoint)
         assert builder.target_dir == Path(target_dir)
-        assert builder.previews_path == Path(target_dir) / Dataset._PREVIEWS_PATH
         assert builder.info == info_dataset_image_bboxes_keypoint
         assert set(builder.schemas.keys()) == {"images", "records", "entities", "bboxes"}
 
@@ -79,7 +86,6 @@ class TestDatasetBuilder:
         target_dir = Path(tempfile.mkdtemp()) / "dataset"
         builder = DatasetBuilderImageBboxesKeypoint(5, target_dir, info_dataset_image_bboxes_keypoint)
         assert builder.target_dir == target_dir
-        assert builder.previews_path == target_dir / Dataset._PREVIEWS_PATH
         assert builder.info == info_dataset_image_bboxes_keypoint
         assert set(builder.schemas.keys()) == {"images", "records", "entities", "bboxes"}
 
@@ -90,7 +96,6 @@ class TestDatasetBuilder:
         target_dir = str(Path(tempfile.mkdtemp()) / "dataset")
         builder = DatasetBuilderVQA(4, target_dir, info_dataset_vqa)
         assert builder.target_dir == Path(target_dir)
-        assert builder.previews_path == Path(target_dir) / Dataset._PREVIEWS_PATH
         assert builder.info == info_dataset_vqa
         assert set(builder.schemas.keys()) == {"images", "records", "messages"}
 
@@ -101,11 +106,10 @@ class TestDatasetBuilder:
         target_dir = Path(tempfile.mkdtemp()) / "dataset"
         builder = DatasetBuilderVQA(4, target_dir, info_dataset_vqa)
         assert builder.target_dir == target_dir
-        assert builder.previews_path == target_dir / Dataset._PREVIEWS_PATH
         assert builder.info == info_dataset_vqa
         assert set(builder.schemas.keys()) == {"images", "records", "messages"}
 
-    @pytest.mark.parametrize("mode", ["create", "overwrite", "add"])
+    @pytest.mark.parametrize("mode", ["create", "overwrite"])
     @pytest.mark.parametrize("flush_every_n_samples", [1, 3])
     @pytest.mark.parametrize("compact_every_n_transactions", [None, 2])
     @pytest.mark.parametrize("check_integrity", ["raise", "warn", "none"])
@@ -126,7 +130,10 @@ class TestDatasetBuilder:
         assert dataset_builder_image_bboxes_keypoint.info.description == "Description dataset_image_bboxes_keypoint."
         assert dataset_builder_image_bboxes_keypoint.info.workspace == WorkspaceType.IMAGE
 
-        assert (dataset_builder_image_bboxes_keypoint.target_dir / Dataset._INFO_FILE).exists()
+        beside_the_tables = [
+            path.name for path in dataset_builder_image_bboxes_keypoint.target_dir.iterdir() if path.name != "db"
+        ]
+        assert beside_the_tables == []
 
         assert isinstance(dataset, Dataset)
         assert dataset.info.name == dataset_builder_image_bboxes_keypoint.info.name
@@ -155,9 +162,9 @@ class TestDatasetBuilder:
             check_integrity="none",
         )
 
-        assert dataset.num_rows == 6 if mode == "overwrite" else 11
+        assert dataset.num_rows == 6
 
-    @pytest.mark.parametrize("mode", ["create", "overwrite", "add"])
+    @pytest.mark.parametrize("mode", ["create", "overwrite"])
     @pytest.mark.parametrize("flush_every_n_samples", [1, 3])
     @pytest.mark.parametrize("compact_every_n_transactions", [None, 2])
     @pytest.mark.parametrize("check_integrity", ["raise", "warn", "none"])
@@ -178,7 +185,8 @@ class TestDatasetBuilder:
         assert dataset_builder_vqa.info.description == "Description dataset_vqa."
         assert dataset_builder_vqa.info.workspace == WorkspaceType.IMAGE_VQA
 
-        assert (dataset_builder_vqa.target_dir / Dataset._INFO_FILE).exists()
+        beside_the_tables = [path.name for path in dataset_builder_vqa.target_dir.iterdir() if path.name != "db"]
+        assert beside_the_tables == []
 
         assert isinstance(dataset, Dataset)
         assert dataset.info.name == dataset_builder_vqa.info.name
@@ -207,7 +215,7 @@ class TestDatasetBuilder:
             check_integrity="none",
         )
 
-        assert dataset.num_rows == 5 if mode == "overwrite" else 9
+        assert dataset.num_rows == 5
 
     def test_build_error(self, dataset_builder_image_bboxes_keypoint):
         class WrongIdBuilder(DatasetBuilder):
@@ -232,7 +240,7 @@ class TestDatasetBuilder:
                 ),
             ).build()
 
-        with pytest.raises(ValueError, match="mode should be 'add', 'create' or 'overwrite' but got wrong_mode"):
+        with pytest.raises(ValueError, match="mode should be 'create' or 'overwrite' but got wrong_mode"):
             dataset_builder_image_bboxes_keypoint.build(mode="wrong_mode")
 
         with pytest.raises(

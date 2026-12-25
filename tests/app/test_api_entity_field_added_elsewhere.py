@@ -80,7 +80,7 @@ class TestEntityFieldAddedElsewhere:
         assert [item.get("category") for item in items] == ["car"]
 
     def test_an_entity_can_be_created_meanwhile(self, dataset: Dataset, client: TestClient) -> None:
-        """A write re-reads `info.json` under the dataset's write lock: the new field is accepted."""
+        """A write reads the description again under the dataset's write lock: the new field is accepted."""
         assert client.get(f"{BASE}/entities").status_code == 200
 
         _worker_adds_the_field(dataset)

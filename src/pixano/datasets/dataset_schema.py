@@ -8,7 +8,7 @@
 
 This module provides helpers to serialize and deserialize LanceModel-based
 table schemas to/from JSON-compatible dicts.  These are used by
-:class:`DatasetInfo` to persist the ``tables`` mapping in ``info.json``.
+:class:`DatasetInfo` to persist the schema of each table in the catalogue.
 """
 
 from base64 import b64decode, b64encode

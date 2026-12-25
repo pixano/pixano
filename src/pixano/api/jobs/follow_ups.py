@@ -72,12 +72,6 @@ NO_MODEL_SERVED = "no embeddings model — set PIXANO_EMBEDDINGS_MODEL, or serve
 NO_IMAGE = "the dataset has no image to embed"
 NO_STATISTICS_WORKER = NO_WORKER_FOR_KIND.format(kind=STATISTICS_KIND)
 NOTHING_TO_COUNT = "the dataset holds no objects, boxes nor masks to count"
-# As the worker words its own refusal of such a dataset, at a job's planning.
-EMBEDDINGS_UNREADABLE = (
-    "this dataset's description of its embeddings (embeddings.json) cannot be read entirely, so no job may "
-    "change it: submit the job again if it was a passing error; if it stays so, repair the file, or compute "
-    "every model's embeddings again from nothing from the explorer"
-)
 QUEUE_UNREADABLE = "the job queue cannot be read — the log of the process that asked says why"
 FITTING_FAILED = "it could not be fitted to the dataset written — the log of the process that asked says why"
 
@@ -302,8 +296,6 @@ def _fit_embeddings(dataset: Dataset, follow_up: FollowUp) -> list[FollowUp]:
     """The embeddings follow-up fitted to the dataset the import wrote: one per model name to compute.
 
     - A dataset with no still image has nothing for the job to embed.
-    - A dataset whose description of its embeddings cannot be read entirely takes no job: the
-      worker would refuse each.
     - Otherwise every model the dataset already holds is computed again — the media an import
       added are in none of their embeddings yet —, and so is the model the import named, first.
       A model the deployment chose instead stands in only for a dataset without embeddings: it
@@ -318,8 +310,6 @@ def _fit_embeddings(dataset: Dataset, follow_up: FollowUp) -> list[FollowUp]:
     """
     if not any(media_type_of(schema) == EMBEDDED_MEDIA for schema in dataset.info.tables.values()):
         return [replace(follow_up, error=f"not queued: {NO_IMAGE}")]
-    if not dataset.record_embeddings_fully_read():
-        return [replace(follow_up, error=f"not queued: {EMBEDDINGS_UNREADABLE}")]
     held = [space["model_id"] for space in dataset.record_embedding_spaces() if space["model_id"]]
     asked = follow_up.params.get("model")
     # A model no one named is not needed where the dataset holds some.

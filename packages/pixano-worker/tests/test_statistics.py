@@ -24,7 +24,16 @@ from pydantic import ValidationError, create_model
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.testing import catalogue_of, create_dataset
-from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame
+from pixano.schemas import (
+    BBox,
+    CompressedRLE,
+    Entity,
+    EntityStatistics,
+    Image,
+    Record,
+    RecordStatistics,
+    SequenceFrame,
+)
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.defaults import DEFAULT_STATISTIC_CHOICES
@@ -229,9 +238,9 @@ class TestValues:
             (StatisticLevel.RECORD, "bbox_count", "job-7"),
             (StatisticLevel.ENTITY, "bbox_count", "job-7"),
         ]
-        info = json.loads((library / DATASET_ID / "info.json").read_text())
-        assert info["record_statistics"] == {"base": "RecordStatistics", "fields": {}}
-        assert info["entity_statistics"] == {"base": "EntityStatistics", "fields": {}}
+        # The columns are the values' own: the schema that the dataset declares does not name them.
+        assert dataset.info.record_statistics is RecordStatistics
+        assert dataset.info.entity_statistics is EntityStatistics
 
 
 class TestRerun:
@@ -453,6 +462,16 @@ class TestRefused:
 
         with pytest.raises(ValueError, match="does not hold"):
             _run(library, [BOX_COUNT, MASK_COUNT])
+
+    @pytest.mark.parametrize("level", ["record", "entity"])
+    def test_a_dataset_without_a_table_to_hold_them(
+        self, library: Path, drop_tables: Callable[..., None], level: str
+    ) -> None:
+        """No job makes a table (JOB-162)."""
+        drop_tables(library / DATASET_ID, f"{level}_statistics")
+
+        with pytest.raises(ValueError, match=f"no '{level}_statistics' table to write statistics into"):
+            _run(library, [BOX_COUNT, BOXES_PER_OBJECT])
 
     def test_a_table_that_cannot_be_read_fails_what_measures_it_and_nothing_else(self, library: Path) -> None:
         shutil.rmtree(library / DATASET_ID / Dataset._DB_PATH / "masks.lance")

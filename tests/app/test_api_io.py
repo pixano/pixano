@@ -41,7 +41,7 @@ from tests.datasets.io._review_fixture import (
 )
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset, needs_ffmpeg
-from tests.fixtures.deployment import deploy
+from tests.fixtures.deployment import catalogue_of, deploy
 from tests.fixtures.job_queue import queued_jobs
 
 
@@ -640,7 +640,7 @@ class TestIoRoutes:
         two_days_ago = time.time() - 48 * 3600
         os.utime(stale, (two_days_ago, two_days_ago))
 
-        boot_recover(data_dir)
+        boot_recover(data_dir, catalogue_of(data_dir))
         assert not stale.exists()
         assert fresh.exists()
 

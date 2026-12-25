@@ -126,10 +126,6 @@ def _run_embedding_job(
     store.update_job(job_id, status="running", pid=os.getpid(), heartbeat=True)
     sink = JobSink(store, job_id)
     try:
-        if force and not dataset.record_embeddings_fully_read():
-            # A description this build cannot read entirely: only starting again from nothing,
-            # every model's embeddings deleted, repairs it.
-            dataset.drop_record_embeddings()
         checkpoint = _checkpoint_of(client, model)
         space = dataset.matching_record_embedding_space(model, checkpoint)
         if space is not None and not force:
@@ -189,7 +185,7 @@ def _run_embedding_job(
             indexed = space["id"]
             _past_busy(lambda: dataset.build_record_embedding_index(indexed))
 
-        # Drop the API's cached Dataset so the newly written embeddings sidecar is picked up —
+        # Drop the API's cached Dataset so the newly written embeddings are picked up —
         # before marking the job done, so a client that polls "done" then queries sees embeddings.
         Dataset.invalidate_caches(dataset.info.id)
         store.update_job(
@@ -222,9 +218,8 @@ def submit_embedding_job(
     """Create an embedding job and start it in a background daemon thread.
 
     The connected provider supplies the server URL/key; the job then talks to it through a fresh
-    synchronous client on its own thread. ``force`` empties the model's space first — to compute
-    it again from nothing, or to repair it —, or deletes every model's embeddings when the dataset's
-    `embeddings.json` cannot be read entirely.
+    synchronous client on its own thread. ``force`` empties the model's space first, to compute
+    it again from nothing or to repair it.
 
     Returns:
         The job id (poll via ``GET /io/jobs/{id}``).

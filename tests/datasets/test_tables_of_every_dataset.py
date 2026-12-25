@@ -30,7 +30,7 @@ from pixano.datasets.io.formats.lerobot import LeRobotImporter
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.importer import DatasetImporter
 from pixano.datasets.io.spec import workspace_preset
-from pixano.datasets.io.testing import create_dataset, import_dataset, open_dataset
+from pixano.datasets.io.testing import catalogue_of, create_dataset, import_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, BBox3D, CalibratedImage, CalibratedPointCloud, Entity, Image, Record
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
@@ -60,13 +60,13 @@ EACH_WORKSPACE = [
 
 
 def assert_holds_every_table(path: Path, declared: DatasetInfo) -> None:
-    """Every table is on disk and in its slot of `info.json`, with the schema declared, else its family's own."""
-    written = json.loads((path / Dataset._INFO_FILE).read_text(encoding="utf-8"))
+    """Every table is on disk and in its slot of the description, with the schema declared, else its family's own."""
     dataset = open_dataset(path)
     stored = set(dataset._db_connection.list_tables().tables)
     for family in FAMILIES_OF_EVERY_DATASET:
         schema = getattr(declared, family.slot_name) or family.base_schema
-        assert written[family.slot_name] == _serialize_table_schema(schema)
+        described = getattr(dataset.info, family.slot_name)
+        assert _serialize_table_schema(described) == _serialize_table_schema(schema)
         assert family.table_name in stored
         assert set(dataset.open_table(family.table_name).schema.names) == set(schema.model_fields)
 
@@ -109,13 +109,13 @@ class TestCreate:
         assert (declared.mask, declared.record_statistics) == (None, None)
 
     def test_a_creation_that_stops_halfway_leaves_no_dataset(self, tmp_path: Path, mocker) -> None:
-        """The library would list one whose tables are declared, and missing."""
+        """The library lists none whose tables are declared, and missing."""
         mocker.patch("lancedb.db.LanceDBConnection.create_table", side_effect=RuntimeError("stopped"))
 
         with pytest.raises(RuntimeError, match="stopped"):
             create_dataset(tmp_path / "ds", DatasetInfo(name="ds", record=Record))
 
-        assert not (tmp_path / "ds" / Dataset._INFO_FILE).exists()
+        assert catalogue_of(tmp_path).list_datasets() == []
 
 
 class TestImport:
@@ -203,8 +203,8 @@ def test_each_way_to_import(import_it: Callable[[Path, Path], None], tmp_path: P
     import_it(source, data_dir)
 
     declared = ImportSpec.from_yaml(source / "dataset.yaml").schema_.compile(WorkspaceType.IMAGE)
-    (made,) = (data_dir / "library").glob("[!.]*/info.json")
-    assert_holds_every_table(made.parent, declared)
+    (made,) = catalogue_of(data_dir / "library").list_datasets()
+    assert_holds_every_table(data_dir / "library" / made.info.id, declared)
 
 
 @pytest.mark.parametrize("mode", ["create", "add"])

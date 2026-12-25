@@ -53,16 +53,14 @@ def make_dataset(
     return create_dataset(dataset_path, info)
 
 
-def test_create_initializes_base_tables_and_files(tmp_path: Path):
+def test_create_initializes_base_tables_and_no_file_beside_them(tmp_path: Path):
     dataset_path = tmp_path / "base-dataset"
 
     dataset = make_dataset(dataset_path)
 
     assert dataset.path == dataset_path
     assert dataset.info.id != ""
-    assert (dataset_path / Dataset._INFO_FILE).is_file()
-    assert (dataset_path / Dataset._FEATURES_VALUES_FILE).is_file()
-    assert (dataset_path / Dataset._DB_PATH).is_dir()
+    assert [path.name for path in dataset_path.iterdir()] == ["db"]
     tables = dataset.open_tables()
     assert tables.keys() == {"records", "images", *(family.table_name for family in FAMILIES_OF_EVERY_DATASET)}
     assert [table.count_rows() for table in tables.values()] == [0] * len(tables)

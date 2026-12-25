@@ -71,9 +71,8 @@ log = logging.getLogger("pixano-worker")
 SEGMENTATION_TASK = InferenceTask.MASK_GENERATION
 SEGMENTATION_CAPABILITY = TASK_TO_CAPABILITY[SEGMENTATION_TASK]
 
-# The dataset slot masks are declared under, and the canonical tables this kind reads and writes.
-MASK_SLOT = "mask"
-MASK_TABLE = canonical_table_name_for_slot(MASK_SLOT)
+# The canonical tables this kind reads and writes.
+MASK_TABLE = canonical_table_name_for_slot("mask")
 BBOX_TABLE = canonical_table_name_for_slot("bbox")
 
 # One mask per box. Asked for several, SAM 2 answers three per box, and refuses any other count.
@@ -189,34 +188,32 @@ class SegmentationKind(JobKind[SegmentationParams]):
         return self.server.model_identity(params.model)
 
     def prepare(self, writer: JobWriter, params: SegmentationParams) -> None:
-        """Give the dataset a masks table if it has none, and clear the pending masks when asked.
+        """Clear the pending masks when asked.
 
-        A dataset built with boxes only has no table to hold masks; the job adds
-        the canonical one rather than refusing. Both steps are idempotent: the table is added
-        once, and a second clearing finds nothing left. Destructive only on the explicit
+        Idempotent: a second clearing finds nothing left. Destructive only on the explicit
         parameter, as the contract requires — and then only masks: the boxes and their objects
         belong to whoever made them.
         """
-        table = writer.ensure_table(MASK_SLOT)
         if params.replace_previous:
-            writer.drop_pending(table, with_entities=False)
+            writer.drop_pending(MASK_TABLE, with_entities=False)
 
     def plan(self, reader: JobReader, params: SegmentationParams) -> Iterable[Chunk]:
         """Split the chosen images into batches, after checking the job can run at all.
 
-        A dataset without a masks table is not refused: `prepare` gives it one. A dataset where no
-        box could prompt a mask is, unless the job only clears the previous masks — then there is
-        nothing to segment, and clearing is still what was asked.
+        A dataset where no box could prompt a mask is refused, unless the job only clears the
+        previous masks — then there is nothing to segment, and clearing is still what was asked.
 
         Raises:
             ValueError: A chosen media type cannot be processed, the dataset has no table of
-                boxes or objects, no box to segment, or the inference serves no such model.
+                boxes, objects or masks, no box to segment, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
         tables = reader.dataset.info.tables
         for table in (BBOX_TABLE, ENTITY_TABLE):
             if table not in tables:
                 raise ValueError(f"this dataset has no '{table}' table to take the boxes to segment from")
+        if MASK_TABLE not in tables:
+            raise ValueError(f"this dataset has no '{MASK_TABLE}' table to write masks into")
         if not params.replace_previous and not reader.count(BBOX_TABLE, "entity_id != ''"):
             raise ValueError(NO_BOX_TO_SEGMENT)
         self.server.require_served(params.model, SEGMENTATION_CAPABILITY)
@@ -243,9 +240,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
         quarantined = found.quarantined
         view_ids = [view.id for view, _ in found.media]
         boxes, _ = _prompting_boxes(reader.read, view_ids)
-        outlined = (
-            _persons_masks(reader.read, view_ids) if MASK_TABLE in reader.dataset.info.tables else defaultdict(list)
-        )
+        outlined = _persons_masks(reader.read, view_ids)
         skipped: list[dict[str, Any]] = []
         calls: list[tuple[Any, str, tuple[int, int], list[tuple[Any, list[int]]]]] = []
         for view, reference in found.media:
@@ -358,9 +353,7 @@ class SegmentationKind(JobKind[SegmentationParams]):
         an image whose only box a person deleted (or rejected) since goes with it.
         """
         started = time.perf_counter()
-        # Again here and not only at planning: a worker whose dataset was opened before the table
-        # was added holds metadata without it.
-        table = writer.ensure_table(MASK_SLOT)
+        table = MASK_TABLE
         schema = writer.table_schema(table)
         provenance = writer.provenance()
         field = label_field_of(writer.table_schema(ENTITY_TABLE))

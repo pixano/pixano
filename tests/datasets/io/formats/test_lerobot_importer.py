@@ -516,7 +516,7 @@ class TestTimeSeriesTable:
         result = import_dataset(
             source, tmp_path / "data", _spec("lr_reopen", max_frames_per_episode=4), importer=LeRobotImporter()
         )
-        reopened = open_dataset(result.dataset_path)  # info.json manifest round-trip
+        reopened = open_dataset(result.dataset_path)  # as the catalogue describes it
         fields = reopened.info.tables["timeseries"].model_fields
         assert "action" in fields and "observation_state" in fields
 

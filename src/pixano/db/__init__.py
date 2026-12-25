@@ -16,6 +16,7 @@ ARCH-7, ARCH-60 and ARCH-63).
 - `settings`: which database a deployment configures.
 - `library`: the record that the default library was set up.
 - `catalogue`: the datasets that the library holds.
+- `descriptions`: the rows that describe each of them.
 
 One thing is out of the layer so far: the queue of jobs. The worker owns its tables, and the app and
 the worker reach them with SQL of their own.

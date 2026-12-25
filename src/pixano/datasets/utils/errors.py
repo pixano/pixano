@@ -53,6 +53,34 @@ class DatasetReplacedError(DatasetBusyError):
         super().__init__(message)
 
 
+class DatasetSpecVersionError(Exception):
+    """The layout of a dataset is of another version than the one that this release opens (DATA-65).
+
+    Not a `ValueError`: a route that answers one as a bad request would answer this one so, and the request
+    is not at fault.
+
+    Attributes:
+        spec_version: The version of the layout of the dataset.
+        expected: The one that this release opens.
+    """
+
+    def __init__(self, dataset: str, spec_version: int, expected: int) -> None:
+        """Say what to do with the dataset, which nothing migrates.
+
+        Args:
+            dataset: Its name, and never its folder.
+            spec_version: The version of its layout.
+            expected: The one that this release opens.
+        """
+        self.spec_version = spec_version
+        self.expected = expected
+        super().__init__(
+            f"Dataset '{dataset}' is at layout version {spec_version}, and this release of Pixano opens only "
+            f"version {expected}. Import it again with this release: from its source, or from a pixano_jsonl "
+            f"export made by a release of Pixano that opens version {spec_version}."
+        )
+
+
 class DatasetNotFoundError(Exception):
     """The library holds no dataset of this ID, or of this name."""
 
