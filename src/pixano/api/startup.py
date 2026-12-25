@@ -18,7 +18,9 @@ whose server is down: the work holds back neither the server, which is live and 
 """
 
 import asyncio
+import errno
 import logging
+import os
 import signal
 import threading
 import time
@@ -61,6 +63,10 @@ stall for good while a new one is answered."""
 STUCK_CHECKS = 4
 """How many checks that were given up, and that nothing could end, may be left behind at once."""
 
+_FOR_GOOD = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOTDIR)
+"""What the making of a folder fails with when waiting changes nothing. Any other error may be that of a storage
+which is not there yet."""
+
 DATABASE_NOT_CHECKED_YET = (
     "the production database does not answer: the server waits for it, and nothing was read or written"
 )
@@ -72,6 +78,10 @@ STORAGE_NOT_PREPARED_YET = (
 def stop_process() -> None:
     """Stop this server the way its supervisor would: Uvicorn ends its requests, then the process."""
     signal.raise_signal(signal.SIGTERM)
+
+
+class _StorageUnreachableError(DatabaseUnreachableError):
+    """The database has passed, and the folder of the default library cannot be made yet."""
 
 
 class _Check:
@@ -138,7 +148,10 @@ class _Check:
         try:
             set_up_default_library(self.database, library_dir, wait_s=LOCK_WAIT_S, making=self._still_wanted)
         except OSError as error:
-            raise DatabaseNotReadyError(f"the folder of the library cannot be made: {error}") from error
+            # `mkdir` finds that a link exists which leads nowhere: to a volume that is not mounted yet, say.
+            a_file = error.errno == errno.EEXIST and not os.path.islink(error.filename)
+            refused = DatabaseNotReadyError if a_file or error.errno in _FOR_GOOD else _StorageUnreachableError
+            raise refused(f"the folder of the library cannot be made: {error}") from error
 
     @contextmanager
     def _still_wanted(self) -> Iterator[None]:
@@ -178,6 +191,7 @@ class DatabaseStartup:
         self._on_passed = on_passed
         self._waiting_for = ""
         self._check: _Check | None = None
+        self._no_library = False
         self._preparing: Future[bool] | None = None
         self._prepared = False
         self._stuck: list[_Check] = []
@@ -186,7 +200,7 @@ class DatabaseStartup:
     def at_the_storage(self) -> bool:
         """Whether the database has passed, and it is the storage that the server waits for."""
         check = self._check
-        return self._preparing is not None or (check is not None and check.makes_the_library)
+        return self._preparing is not None or self._no_library or (check is not None and check.makes_the_library)
 
     def start(self) -> None:
         """Check the database, then work on the storage, for a bounded time: `begin` and `wait` take over from there.
@@ -313,11 +327,12 @@ class DatabaseStartup:
 
     def _begin_to_prepare(self, check: _Check) -> Future[bool]:
         """`_prepare`, in a thread that nothing has to wait for: not even the end of the process."""
-        self._preparing = Future()
-        self._preparing.set_running_or_notify_cancel()
-        run = partial(_run_into, self._preparing, partial(self._prepare, check))
+        preparing: Future[bool] = Future()
+        preparing.set_running_or_notify_cancel()
+        run = partial(_run_into, preparing, partial(self._prepare, check))
         threading.Thread(target=run, name="pixano-storage-work", daemon=True).start()
-        return self._preparing
+        self._preparing, self._no_library = preparing, False
+        return preparing
 
     def _prepare(self, check: _Check) -> bool:
         """Do the work on the storage, once, if the database is still the one that was checked."""
@@ -342,6 +357,7 @@ class DatabaseStartup:
             logger.info("ready: the production database is up to date, and the storage answers")
 
     def _tell_waiting(self, reason: object) -> None:
+        self._no_library = isinstance(reason, _StorageUnreachableError)
         what = "the storage" if self.at_the_storage else "the production database"
         if what != self._waiting_for:
             logger.warning("not ready, waiting for %s: %s", what, reason)

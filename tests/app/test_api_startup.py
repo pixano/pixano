@@ -6,6 +6,7 @@
 
 """What a server does with its production database when it starts, and with a library that was lost."""
 
+import errno
 import json
 import os
 import shutil
@@ -438,6 +439,25 @@ class TestAStorageThatHangs:
 
         assert time.monotonic() - ending < 3
 
+    def test_its_work_there_is_begun_again_when_no_thread_could_do_it(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        start, refused = threading.Thread.start, []
+
+        def refuse(thread: threading.Thread) -> None:
+            if thread.name == "pixano-storage-work" and not refused:
+                refused.append(thread)
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", refuse)
+        with _locked(Database(settings.database_url).sqlite_path):
+            client = _client_of(settings, create_app)
+
+        with client:
+            _until(lambda: client.get("/health/ready").status_code == 200)
+        assert refused
+
     def test_the_server_ends_when_its_work_there_fails_meanwhile(
         self, settings: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -764,6 +784,81 @@ class TestTheDefaultLibrary:
 
         assert client.get("/health/ready").json()["missing"] == ["storage"]
         assert not named.exists() and not (tmp_path / "library").exists()
+
+
+class TestAFirstStartWithoutItsStorage:
+    """The folder of the library cannot be made yet."""
+
+    @pytest.fixture
+    def settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+        monkeypatch.setattr(startup, "RETRY_S", 0.01)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+        return settings
+
+    @staticmethod
+    def _fail(monkeypatch: pytest.MonkeyPatch, settings: Settings, code: int) -> dict[str, bool]:
+        """A switch: while it is on, the storage has no answer but an error."""
+        down, mkdir = {"on": True}, Path.mkdir
+
+        def fail(folder: Path, *args: Any, **options: Any) -> None:
+            if down["on"] and folder == settings.library_dir:
+                raise OSError(code, os.strerror(code), str(folder))
+            mkdir(folder, *args, **options)
+
+        monkeypatch.setattr(Path, "mkdir", fail)
+        return down
+
+    @staticmethod
+    def _is_live_and_waits_for_the_storage(client: TestClient) -> None:
+        assert client.get("/health/live").status_code == 200
+        for _ in range(20):  # it tries again meanwhile
+            assert client.get("/health/ready").json()["missing"] == ["storage"]
+            refused = client.get("/datasets")
+            assert (refused.status_code, refused.json()) == (503, {"detail": STORAGE_NOT_PREPARED_YET})
+
+    @pytest.mark.parametrize("code", [errno.ENOTCONN, errno.ETIMEDOUT, errno.EIO, errno.ENOSPC], ids=os.strerror)
+    def test_the_server_is_live_then_ready_once_it_answers(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch, code: int
+    ) -> None:
+        down = self._fail(monkeypatch, settings, code)
+        with _client_of(settings, create_app) as client:
+            self._is_live_and_waits_for_the_storage(client)
+
+            down["on"] = False
+            _until(lambda: client.get("/health/ready").status_code == 200)
+            assert client.get("/datasets").status_code == 200
+
+    @pytest.mark.parametrize("link", ["library", "."], ids=["the library", "the data directory"])
+    def test_so_is_one_whose_volume_is_not_mounted_yet(self, settings: Settings, tmp_path: Path, link: str) -> None:
+        """`mkdir` says that a link that leads nowhere exists."""
+        data_dir, volume = tmp_path / "data", tmp_path / "volume"
+        settings = Settings(data_dir=data_dir, PIXANO_DATABASE_URL=settings.database_url)
+        (data_dir / link).parent.mkdir(exist_ok=True)
+        (data_dir / link).symlink_to(volume, target_is_directory=True)
+        with _client_of(settings, create_app) as client:
+            self._is_live_and_waits_for_the_storage(client)
+
+            volume.mkdir()
+            _until(lambda: client.get("/health/ready").status_code == 200)
+        assert settings.library_dir.is_dir()
+
+    @pytest.mark.parametrize("code", [errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOTDIR], ids=os.strerror)
+    def test_what_waiting_does_not_change_ends_it(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch, code: int
+    ) -> None:
+        self._fail(monkeypatch, settings, code)
+
+        with pytest.raises(DatabaseNotReadyError, match="the folder of the library cannot be made"):
+            create_app(settings)
+
+    def test_so_does_a_file_in_its_place(self, settings: Settings) -> None:
+        settings.library_dir.touch()
+
+        with pytest.raises(DatabaseNotReadyError, match="the folder of the library cannot be made"):
+            create_app(settings)
 
 
 class TestAModelsFolderInTheLibrary:

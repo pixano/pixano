@@ -87,12 +87,14 @@ def _cut_off_by_signals() -> Iterator[None]:
 
 
 def _end_now() -> None:
-    typer.echo(
-        "Error: the migrations of the production database may not be finished, run `pixano init` again: "
-        "it was cut off, and the database does not answer",
-        err=True,
-    )
-    os._exit(1)
+    try:
+        typer.echo(
+            "Error: the migrations of the production database may not be finished, run `pixano init` again: "
+            "it was cut off, and the database does not answer",
+            err=True,
+        )
+    finally:  # who reads the messages may be gone
+        os._exit(1)
 
 
 def _database_url(data_dir: str) -> str:

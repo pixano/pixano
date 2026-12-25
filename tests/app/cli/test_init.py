@@ -4,17 +4,19 @@
 # License: CECILL-C
 # =====================================
 
+import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from pixano.cli import app
+from pixano.cli import app, init
 from pixano.db import expected_version
 
 
@@ -143,6 +145,22 @@ app(["init", sys.argv[1]])
         assert "Traceback" not in errors
         frozen.clear()
         assert "Initialized" in runner.invoke(app, ["init", str(tmp_path / "data")]).output
+
+    def test_one_whose_messages_nobody_reads_ends_all_the_same(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """`pixano init … 2>&1 | tee log`: Ctrl-C ends `tee` too, and a pipe without a reader takes no message."""
+        ended: list[int] = []
+        monkeypatch.setattr(os, "_exit", ended.append)
+        reader, writer = os.pipe()
+        os.close(reader)
+        nobody = os.fdopen(writer, "w")
+        monkeypatch.setattr(sys, "stderr", nobody)
+
+        with suppress(OSError):
+            init._end_now()
+
+        assert ended == [1]
+        with suppress(OSError):
+            nobody.close()
 
     @pytest.mark.parametrize(
         ("data_dir", "url", "reason"),

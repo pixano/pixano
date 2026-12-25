@@ -538,7 +538,7 @@ def test_a_dependency_that_hangs_holds_its_own_threads_and_no_more(
     The checks of the storage that hang keep the threads of the storage, two here. The calls that
     follow start none, and PostgreSQL, which answers, is still said to.
     """
-    threads = ThreadPoolExecutor(max_workers=2)
+    threads = health._Threads("storage", 2)
     back = threading.Event()
     hanging: list[Path] = []
 
@@ -566,7 +566,6 @@ def test_a_dependency_that_hangs_holds_its_own_threads_and_no_more(
         assert client.get("/health/ready").status_code == 200
     finally:
         back.set()
-        threads.shutdown()
 
 
 def test_every_dependency_that_does_not_answer_is_named(tmp_path: Path) -> None:

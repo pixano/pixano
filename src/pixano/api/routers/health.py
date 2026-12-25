@@ -23,7 +23,9 @@ nothing.
 
 import asyncio
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from collections import deque
+from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Awaitable, Callable, Literal
@@ -60,13 +62,59 @@ unless told otherwise, still gets its answer while the inference hangs."""
 PROBE_THREADS = 4
 """How many checks of one dependency run at once, for the probes that call at the same moment."""
 
-# The threads the blocking checks run in, a few per dependency and none shared with the data routes:
-# in the pool those fill, a check would wait for a thread past its time, and the readiness would
-# name a dependency that answers. A check that hangs — a stale network mount, a name that does not
-# resolve — keeps its thread until it ends, and no other: once a dependency holds all of its own,
-# the next calls find it silent without starting one more, and the other dependency is still asked.
-_STORAGE_THREADS = ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_prefix="pixano-ready-storage")
-_DATABASE_THREADS = ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_prefix="pixano-ready-database")
+
+class _Threads:
+    """The threads that the blocking checks of one dependency run in.
+
+    Python waits for those of a `ThreadPoolExecutor` when the process ends, and a check may hang for good:
+    nothing waits for these.
+    """
+
+    def __init__(self, name: str, maximum: int = PROBE_THREADS) -> None:
+        self._name = name
+        self._maximum = maximum
+        self._running = 0
+        self._checks: deque[tuple[Future[object], Callable[[], object]]] = deque()
+        self._lock = threading.Lock()
+
+    def submit(self, check: Callable[[], object]) -> Future[object]:
+        """Run a check as soon as a thread is free, unless it was cancelled by then."""
+        result: Future[object] = Future()
+        with self._lock:
+            self._checks.append((result, check))
+            if self._running == self._maximum:
+                return result
+            self._running += 1
+        try:
+            threading.Thread(target=self._run, name=f"pixano-ready-{self._name}", daemon=True).start()
+        except BaseException:
+            with self._lock:
+                self._running -= 1
+            result.cancel()
+            raise
+        return result
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if not self._checks:
+                    self._running -= 1
+                    return
+                result, check = self._checks.popleft()
+            if result.set_running_or_notify_cancel():
+                try:
+                    result.set_result(check())
+                except BaseException as error:  # noqa: BLE001 - for who asks for the result
+                    result.set_exception(error)
+
+
+# A few per dependency, and none shared with the data routes: in the pool those fill, a check would wait
+# for a thread past its time, and the readiness would name a dependency that answers. A check that hangs —
+# a stale network mount, a name that does not resolve — keeps its thread until it ends, and no other: once
+# a dependency holds all of its own, the next calls find it silent without starting one more, and the other
+# dependency is still asked.
+_STORAGE_THREADS = _Threads("storage")
+_DATABASE_THREADS = _Threads("database")
 
 # What a check that failed tells a client. The error itself goes to the log: a database's can name
 # its host, its user, even a password in a mistyped URL, and this route is open to every probe.
@@ -163,15 +211,13 @@ async def _checked(
     return DependencyCheck(status="ok")
 
 
-def _in_thread(
-    threads: ThreadPoolExecutor, probe: Callable[..., object], *args: object
-) -> Callable[[], Awaitable[object]]:
+def _in_thread(threads: _Threads, probe: Callable[..., object], *args: object) -> Callable[[], Awaitable[object]]:
     """A blocking probe, to run off the event loop, in a thread of its dependency.
 
     The thread is left to end on its own when the readiness gives up on it: waiting for it would
     hold the answer for as long as the dependency hangs.
     """
-    return lambda: asyncio.get_running_loop().run_in_executor(threads, partial(probe, *args))
+    return lambda: asyncio.wrap_future(threads.submit(partial(probe, *args)))
 
 
 def _library_directory_exists(library_dir: Path) -> None:
