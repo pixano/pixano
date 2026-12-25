@@ -241,10 +241,10 @@ def set_up_database(
                 applied.append(applying)
                 deadline = time.monotonic() + wait_s
             except Exception as error:
-                if _hides_ctrl_c(error):
-                    raise KeyboardInterrupt from error
                 if applying:
                     raise _interrupted(applying, error) from error
+                if _hides_ctrl_c(error):
+                    raise KeyboardInterrupt from error
                 now = time.monotonic()
                 if not isinstance(error, DatabaseUnreachableError) or now >= deadline:
                     if applied:
@@ -267,7 +267,7 @@ def _hides_ctrl_c(error: BaseException | None) -> bool:
     """Whether an error took the place of a Ctrl-C.
 
     psycopg catches the Ctrl-C that comes during a query, asks the server to cancel it, then waits for the
-    answer. From a connection that stalls comes an error instead, once it is ended.
+    answer. From a connection that stalls comes an error instead, once its time is up.
     """
     while error is not None:
         if isinstance(error, KeyboardInterrupt):

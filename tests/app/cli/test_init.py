@@ -83,17 +83,37 @@ app(["init", sys.argv[1]])
         assert "Traceback" not in errors
         assert "Initialized" in runner.invoke(app, ["init", str(tmp_path / "data")]).output
 
+    def test_a_signal_that_is_ignored_stays_so(self, tmp_path: Path) -> None:
+        """A shell has what a script leaves in the background ignore the Ctrl-C of its terminal."""
+        script = """
+import signal, sys
+from pixano.cli import app
+from pixano.db import schema
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+apply = schema._apply
+def signalled(*args):
+    signal.raise_signal(signal.SIGINT)
+    apply(*args)
+schema._apply = signalled
+app(["init", sys.argv[1]])
+"""
+        command = [sys.executable, "-c", script, str(tmp_path / "data")]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+
+        assert done.returncode == 0, done.stderr
+        assert "Initialized" in done.stdout
+
     @pytest.mark.parametrize("cut_off", [signal.SIGINT, signal.SIGTERM])
     def test_so_does_one_on_a_server_that_hangs(
         self, tmp_path: Path, monkeypatch, freezing_url: tuple[str, threading.Event], cut_off: signal.Signals
     ) -> None:
-        """psycopg asks it to stop, then would wait for the answer for as long as it takes."""
+        """psycopg asks it to stop, for 5 s, then waits for the answer for as long as it takes. A supervisor
+        does not: Docker was seen to kill a command 3 s after the signal, without a word."""
         url, frozen = freezing_url
         script = """
 import sys
 from pixano.cli import app
 from pixano.db import schema
-sys.modules["pixano.cli.init"].CUT_OFF_S = 0.5
 apply = schema._apply
 def then_ask(connection, *args):
     apply(connection, *args)
@@ -114,7 +134,7 @@ app(["init", sys.argv[1]])
                 process.stdin.flush()
                 time.sleep(0.5)  # it asks, and waits
                 process.send_signal(cut_off)
-                _, errors = process.communicate(timeout=8)
+                _, errors = process.communicate(timeout=3)
             finally:
                 process.kill()
 
