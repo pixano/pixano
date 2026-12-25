@@ -17,12 +17,6 @@ export function mapFeatureValues(rawFeatureValues: object, schema: DatasetSchema
   const feature_values = rawFeatureValues as BackFeatureValues;
   const frontFV: FeaturesValues = { main: {}, objects: {} };
 
-  if ("item" in feature_values && feature_values["item"] && feature_values["item"]["item"]) {
-    for (const feat of feature_values["item"]["item"]) {
-      const { name, ...fv } = feat;
-      frontFV.main[name] = fv;
-    }
-  }
   if (
     "entities" in feature_values &&
     feature_values["entities"] &&

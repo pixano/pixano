@@ -35,7 +35,7 @@ License: CECILL-C
     IoJobResponse,
   } from "$lib/api/restTypes";
   import type { SplitStatusCount } from "$lib/types/dataset";
-  import { ConfirmModal, Select } from "$lib/ui";
+  import { Select } from "$lib/ui";
   import { columnLabel, columnLabelOf } from "$lib/utils/columns";
   import type { EmbeddingsView } from "$lib/utils/embeddingSpaces";
   import type { ExplorerView } from "$lib/utils/explorerSearch";
@@ -135,9 +135,6 @@ License: CECILL-C
   const embeddingsDegraded = $derived(embeddings.degraded);
   const embeddedRows = $derived(embeddings.embeddedMedia);
   const totalMedia = $derived(embeddings.totalMedia);
-  const descriptionReadable = $derived(embeddings.descriptionReadable);
-  // Something to act on: the model searched to repair, or a description read in part.
-  const needsAttention = $derived(embeddingsDegraded || !descriptionReadable);
   const selectorItems = $derived(
     embeddings.choices.map((choice) => ({ value: choice.id, label: choice.label })),
   );
@@ -152,8 +149,6 @@ License: CECILL-C
 
   // Embedding-tools popover (grouped inside the search bar).
   let toolsOpen = $state(false);
-  // Starting again from nothing deletes every model's embeddings: asked first.
-  let confirmingStartAgain = $state(false);
 
   // Active filters, parsed from the URL-sourced tokens.
   const activeFilters = $derived(parseFilters(filters));
@@ -248,16 +243,6 @@ License: CECILL-C
   function openJobs() {
     toolsOpen = false;
     onOpenJobs?.();
-  }
-
-  function askToStartAgain() {
-    toolsOpen = false;
-    confirmingStartAgain = true;
-  }
-
-  function startAgain() {
-    confirmingStartAgain = false;
-    onCompute?.(true);
   }
 
   function chipLabel(filter: RecordFilter): string {
@@ -355,17 +340,17 @@ License: CECILL-C
             <!-- Every model of the dataset, its health, and what can be done with it. -->
             <Popover.Root bind:open={toolsOpen}>
               <Popover.Trigger
-                aria-label={needsAttention
+                aria-label={embeddingsDegraded
                   ? "Semantic search needs repair: embedding options"
                   : "Embedding options"}
-                title={needsAttention
+                title={embeddingsDegraded
                   ? embeddingsDetail || "Semantic search needs repair"
                   : "Embedding options"}
-                class={needsAttention || embeddingsStatus === "partial"
+                class={embeddingsDegraded || embeddingsStatus === "partial"
                   ? "inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-warning/50 bg-warning/10 text-[11px] font-bold text-warning tabular-nums hover:bg-warning/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   : "inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground/60 hover:text-foreground hover:bg-accent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"}
               >
-                {#if needsAttention}
+                {#if embeddingsDegraded}
                   <Warning size={12} />
                   <span class="uppercase tracking-wider">Repair</span>
                   <CaretDown size={10} />
@@ -442,26 +427,7 @@ License: CECILL-C
                   {#if spaceError}
                     <p class="mb-3 text-left text-xs text-destructive" role="alert">{spaceError}</p>
                   {/if}
-                  {#if !descriptionReadable}
-                    <!--
-                      No change of the description is allowed, the job's included, but starting
-                      again from nothing: the only way out the server leaves.
-                    -->
-                    <p class="mb-3 text-left text-xs text-warning">
-                      The description of this dataset's embeddings cannot be read entirely, so no
-                      model can be computed nor made the default. Starting again from nothing
-                      deletes every model's embeddings, then computes one model's again.
-                    </p>
-                    {#if onCompute}
-                      <button
-                        type="button"
-                        onclick={askToStartAgain}
-                        class="h-9 w-full rounded-lg border border-destructive/50 bg-destructive/10 text-xs font-bold uppercase tracking-wider text-destructive hover:bg-destructive/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        Start again from nothing
-                      </button>
-                    {/if}
-                  {:else if embeddingsByJob}
+                  {#if embeddingsByJob}
                     <!--
                       The search bar's own computation embeds one image per record: on records of
                       several images, a model's count would never fill up, whichever button is
@@ -887,13 +853,3 @@ License: CECILL-C
     {/key}
   {/if}
 </div>
-
-{#if confirmingStartAgain}
-  <ConfirmModal
-    message="Delete every model's embeddings?"
-    details="The description of this dataset's embeddings cannot be read entirely. Starting again from nothing deletes the embeddings of every model it holds, then computes the embeddings of the model searched — or of the first model the inference serves. This cannot be undone."
-    confirm="Delete and compute again"
-    onCancel={() => (confirmingStartAgain = false)}
-    onConfirm={startAgain}
-  />
-{/if}
