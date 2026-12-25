@@ -207,6 +207,52 @@ class TestBootGc:
         assert of_a.is_dir() and of_a_too.is_dir()  # they may be all that is left of it
         assert not of_b.exists() and not of_b_too.exists() and not upload.exists()
 
+    def test_it_leaves_no_lock_for_a_dataset_that_is_not_there(self, tmp_path: Path):
+        """The folder of a dataset has its ID, and not the name that its staging bears."""
+        library = tmp_path / "library"
+        library.mkdir()
+        left = self._left_behind(tmp_path)
+
+        boot_recover(tmp_path)
+
+        assert not any(folder.exists() for folder in left)
+        assert list(library.iterdir()) == []
+
+    @pytest.mark.parametrize("lost", ["cut", "unmounted"])
+    def test_nothing_goes_once_the_library_is_lost(self, tmp_path: Path, monkeypatch, lost: str):
+        """It was there when the server started to look, and what is left may be all that there is of a dataset."""
+        (tmp_path / "library").mkdir()
+        *of_datasets, _ = self._left_behind(tmp_path)
+        is_there = os.path.isdir
+
+        with monkeypatch.context() as patched:
+
+            def then_lost(path):
+                found = is_there(path)
+                if Path(path) == tmp_path / "library":
+                    if lost == "cut":
+                        cut(patched, tmp_path / "library")
+                    else:
+                        (tmp_path / "library").rename(tmp_path / "elsewhere")
+                return found
+
+            patched.setattr("pixano.datasets.io.jobs.os.path.isdir", then_lost)
+            boot_recover(tmp_path)
+
+        assert all(folder.is_dir() for folder in of_datasets)
+
+    def test_a_trash_waits_for_the_writer_of_a_dataset_whose_id_has_a_hyphen(self, tmp_path: Path):
+        trashed = state_dir(tmp_path) / "trash" / "my-id-job1"
+        trashed.mkdir(parents=True)
+        (tmp_path / "library" / "my-id").mkdir(parents=True)
+
+        with dataset_mutation_lock(tmp_path / "library" / "my-id"), ThreadPoolExecutor(1) as pool:
+            pool.submit(boot_recover, tmp_path).result(timeout=10)
+        assert trashed.is_dir()
+
+        boot_recover(tmp_path)
+        assert not trashed.exists()
+
     def test_nor_does_a_library_whose_storage_does_not_answer(self, tmp_path: Path, monkeypatch):
         (tmp_path / "library").mkdir()
         *of_datasets, upload = self._left_behind(tmp_path)

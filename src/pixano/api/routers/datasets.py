@@ -5,17 +5,16 @@
 # =====================================
 
 import logging
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from pixano.api.models import DatasetInfoResponse, DatasetResponse
-from pixano.api.routers._deps import get_dataset_dep
-from pixano.api.settings import Settings, get_settings
-from pixano.datasets import Dataset, DatasetInfo
+from pixano.api.routers._deps import catalogue_dep, get_dataset_dep
 from pixano.datasets.dataset_info import BOOKMARK_TYPES
 from pixano.datasets.dataset_stat import SplitStatusCount
+from pixano.datasets.utils.errors import DatasetNotFoundError
+from pixano.db import Catalogue, ListedDataset
 from pixano.schemas.schema_group import SchemaGroup
 
 
@@ -24,65 +23,55 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/datasets", tags=["Datasets"])
 
 
+def _described(catalogue: Catalogue, id: str) -> ListedDataset:
+    listed = catalogue.describe(id)
+    if listed is None:
+        raise DatasetNotFoundError(id)
+    return listed
+
+
 @router.get("", response_model=list[DatasetInfoResponse], operation_id="list_datasets_info")
 def get_datasets_info(
-    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> list[DatasetInfoResponse]:
-    """Load a list of dataset information.
+    """List the datasets of the library, by name.
 
     Args:
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
-        List of dataset info.
+        What the library shows of each dataset. One whose description this build cannot read is left out.
     """
-    try:
-        infos_and_paths: list[tuple[DatasetInfo, Path]] = DatasetInfo.load_directory(
-            directory=settings.library_dir,
-            return_path=True,
-        )
-    except FileNotFoundError:
-        return []
-
     result = []
-    for info, path in infos_and_paths:
+    for listed in catalogue.list_datasets():
         try:
-            result.append(DatasetInfoResponse.from_dataset_info(info, path))
-        except Exception:
-            logger.warning(f"Failed to load dataset info for {path}, skipping.")
-            continue
-
+            result.append(DatasetInfoResponse.from_catalogue(listed))
+        except Exception as error:  # noqa: BLE001 - one dataset must not hide the others
+            logger.warning("The description of the dataset '%s' cannot be read, left out: %s", listed.id, error)
     return result
 
 
 @router.get("/{id}/info", response_model=DatasetInfoResponse, operation_id="get_dataset_info")
 def get_dataset_info(
     id: str,
-    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> DatasetInfoResponse:
     """Load a single dataset information.
 
     Args:
         id: Dataset ID to load info from.
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
         The dataset info.
     """
-    try:
-        info, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
-        return DatasetInfoResponse.from_dataset_info(info, path)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Dataset {id} not found in {settings.library_dir.absolute()}.",
-        )
+    return DatasetInfoResponse.from_catalogue(_described(catalogue, id))
 
 
 @router.get("/{id}/stats", response_model=dict[str, dict[str, int]], operation_id="get_dataset_stats")
 def get_dataset_stats(
     id: str,
-    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> dict[str, dict[str, int]]:
     """Get aggregate row counts per table, grouped by schema group.
 
@@ -91,13 +80,13 @@ def get_dataset_stats(
 
     Args:
         id: Dataset ID.
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
         Dict of group_name -> {table_name: count}, without the tables that hold no row (API-13). A table
         that cannot be counted counts 0.
     """
-    dataset = get_dataset_dep(id, settings)
+    dataset = get_dataset_dep(id, catalogue)
     result: dict[str, dict[str, int]] = {}
     for group, tables in dataset.info.groups.items():
         # The statistics tables are no table a client reads rows of (backend-processing §22.3).
@@ -122,56 +111,52 @@ def get_dataset_stats(
 @router.get("/info/{id}/splits", response_model=list[SplitStatusCount], operation_id="get_dataset_splits")
 def get_dataset_splits(
     id: str,
-    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> list[SplitStatusCount]:
     """Get split/status record counts for a dataset.
 
     Args:
         id: Dataset ID.
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
         List of split-status-count entries.
     """
-    try:
-        dataset = Dataset.find(id, settings.library_dir)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Dataset '{id}' not found.") from exc
-    return dataset.get_splits_count()
+    return get_dataset_dep(id, catalogue).get_splits_count()
 
 
 @router.get("/{id}", response_model=DatasetResponse, operation_id="get_dataset")
 def get_dataset(
     id: str,
-    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> DatasetResponse:
     """Load dataset from ID.
 
     Args:
         id: Dataset ID to load.
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
         Dataset model.
     """
-    dataset = get_dataset_dep(id, settings)
-    return DatasetResponse.from_dataset(dataset)
+    return DatasetResponse.from_dataset(get_dataset_dep(id, catalogue), _described(catalogue, id))
 
 
 @router.patch("/info/{id}/bookmark", response_model=DatasetInfoResponse, operation_id="toggle_dataset_bookmark")
 def toggle_dataset_bookmark(
     id: str,
     bookmark: str,
-    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> DatasetInfoResponse:
     """Toggle a bookmark on a dataset.
 
-    If the bookmark is already present it is removed; otherwise it is added.
+    If the bookmark is already present it is removed; otherwise it is added. A dataset that an import or a job
+    is writing takes it too.
 
     Args:
         id: Dataset ID.
         bookmark: Bookmark type (must be one of TODO, NEW, FAVORITE).
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
         Updated dataset info.
@@ -181,14 +166,6 @@ def toggle_dataset_bookmark(
             status_code=422,
             detail=f"Invalid bookmark type '{bookmark}'. Must be one of {BOOKMARK_TYPES}.",
         )
-
-    try:
-        _, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
-        dataset = Dataset(path)
-        # What can fail comes first: asked for again after an error, a bookmark that was kept would be removed.
-        description = DatasetInfoResponse.from_dataset_info(dataset.info, path)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Dataset '{id}' not found.") from exc
-
-    dataset.toggle_bookmark(bookmark)
-    return description.model_copy(update={"bookmarks": dataset.info.bookmarks})
+    # What can fail comes first: asked for again after an error, a bookmark that was kept would be removed.
+    description = DatasetInfoResponse.from_catalogue(_described(catalogue, id))
+    return description.model_copy(update={"bookmarks": catalogue.toggle_bookmark(id, bookmark)})

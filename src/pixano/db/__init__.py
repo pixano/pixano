@@ -23,6 +23,7 @@ the worker reach them with SQL of their own.
 
 from .catalogue import Catalogue, CatalogueEntry, ListedDataset
 from .engine import (
+    DATABASE_FAILED,
     DATABASE_URL_VARIABLE,
     Database,
     DatabaseNotReadyError,
@@ -39,6 +40,7 @@ from .settings import DatabaseSettings, deployment_database_url
 __all__ = [
     "Catalogue",
     "CatalogueEntry",
+    "DATABASE_FAILED",
     "DATABASE_URL_VARIABLE",
     "Database",
     "DatabaseNotReadyError",

@@ -4,6 +4,8 @@
 # License: CECILL-C
 # =====================================
 
+import gc
+import weakref
 from pathlib import Path
 
 import pyarrow as pa
@@ -11,6 +13,7 @@ import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils.errors import DatasetIntegrityError
+from pixano.db import Catalogue
 from pixano.schemas import BBox, Entity, Image, Record
 
 
@@ -187,14 +190,25 @@ class TestCacheInvalidation:
     def test_api_dataset_cache_hook(self):
         from pixano.api.routers import _deps
 
-        _deps._dataset_cache["ds1:/library"] = object()  # type: ignore[assignment]
-        _deps._dataset_cache["ds2:/library"] = object()  # type: ignore[assignment]
+        catalogue = Catalogue(object(), Path("library"))  # type: ignore[arg-type]
+        opened = {"ds1": object(), "ds2": object()}
+        _deps._dataset_cache[catalogue] = opened  # type: ignore[assignment]
         try:
             Dataset.invalidate_caches("ds1")
-            assert "ds1:/library" not in _deps._dataset_cache
-            assert "ds2:/library" in _deps._dataset_cache
+            assert set(opened) == {"ds2"}
         finally:
             _deps._dataset_cache.clear()
+
+    def test_the_api_keeps_no_dataset_of_an_app_that_is_gone(self):
+        from pixano.api.routers import _deps
+
+        catalogue = Catalogue(object(), Path("library"))  # type: ignore[arg-type]
+        _deps._dataset_cache[catalogue] = {}
+        gone = weakref.ref(catalogue)
+        del catalogue
+        gc.collect()
+
+        assert gone() is None
 
 
 class TestValidateBatchFkLookup:

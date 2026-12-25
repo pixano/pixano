@@ -12,7 +12,7 @@ contract, and the import engine.
 """
 
 from .api import analyze, export_dataset, import_dataset
-from .engine import ImportEngine, ImportResult, replay_journals
+from .engine import ImportEngine, ImportResult, find_target, replay_journals
 from .errors import (
     FormatDetectionError,
     JobStateError,
@@ -91,6 +91,7 @@ __all__ = [
     "ffprobe_available",
     "analyze",
     "export_dataset",
+    "find_target",
     "import_dataset",
     "namespace_prefix",
     "probe_image",

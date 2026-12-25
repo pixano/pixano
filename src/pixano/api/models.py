@@ -6,6 +6,7 @@
 
 """Lean API transport models derived from canonical Pixano schemas."""
 
+import base64
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model, field_serialize
 
 from pixano.datasets import Dataset, DatasetFeaturesValues, DatasetInfo
 from pixano.datasets.dataset_schema import _serialize_table_schema
+from pixano.db import ListedDataset
 from pixano.schemas import (
     BBox,
     BBox3D,
@@ -521,13 +523,15 @@ TimeSeriesResponse = _create_transport_model("TimeSeriesResponse", TimeSeries)
 
 
 class DatasetInfoResponse(DatasetInfo):
-    """Dataset info plus the number of records.
+    """What the library shows of a dataset: its description, with what the catalogue keeps beside it.
 
     The statistics are left out: their tables are no table a client reads rows of, and what the
     dataset computed is answered apart (`GET /datasets/{id}/statistics`, backend-processing §22.3).
     """
 
     num_records: int
+    preview: str = Field(default="", description="The mosaic of its images, a `data:` URL. Empty without one.")
+    bookmarks: list[str] = Field(default_factory=list)
     record_statistics: type[RecordStatistics] | None = Field(default=None, exclude=True)
     entity_statistics: type[EntityStatistics] | None = Field(default=None, exclude=True)
     statistics: list[ComputedStatistic] = Field(default_factory=list, exclude=True)
@@ -559,11 +563,24 @@ class DatasetInfoResponse(DatasetInfo):
         return {logical_name: _serialize_table_schema(schema_cls) for logical_name, schema_cls in views.items()}
 
     @classmethod
-    def from_dataset_info(cls, info: DatasetInfo, dataset_dir: Path) -> "DatasetInfoResponse":
-        """Build a response from a DatasetInfo and its directory path."""
-        dataset = Dataset(dataset_dir)
-        num_records = dataset.num_rows
-        return cls(num_records=num_records, **info.model_dump(exclude={"tables"}))
+    def from_catalogue(cls, listed: ListedDataset, info: DatasetInfo | None = None) -> "DatasetInfoResponse":
+        """Build a response from the row of a dataset, which is all that it takes.
+
+        Args:
+            listed: The dataset, as the catalogue describes it.
+            info: Its description, when the dataset is open anyway.
+        """
+        if info is None:
+            info = DatasetInfo.from_document(listed.description, f"the description of '{listed.id}'")
+        preview = ""
+        if listed.preview is not None:
+            preview = f"data:image/jpeg;base64,{base64.b64encode(listed.preview).decode('ascii')}"
+        return cls(
+            num_records=listed.num_records,
+            preview=preview,
+            bookmarks=listed.bookmarks,
+            **info.model_dump(exclude={"tables"}),
+        )
 
 
 class DatasetResponse(BaseModel):
@@ -578,7 +595,7 @@ class DatasetResponse(BaseModel):
     info: DatasetInfoResponse
 
     @classmethod
-    def from_dataset(cls, dataset: Dataset) -> "DatasetResponse":
+    def from_dataset(cls, dataset: Dataset, listed: ListedDataset) -> "DatasetResponse":
         """Build a full dataset response from a Dataset instance, its statistics and embeddings tables left out.
 
         A search reads a model's embeddings, through `embeddings.json`, and no client reads the rows of
@@ -598,7 +615,7 @@ class DatasetResponse(BaseModel):
             thumbnail=dataset.thumbnail,
             tables=tables,
             feature_values=dataset.features_values,
-            info=DatasetInfoResponse.from_dataset_info(dataset.info, dataset.path),
+            info=DatasetInfoResponse.from_catalogue(listed, dataset.info),
         )
 
 

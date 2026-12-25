@@ -128,15 +128,20 @@ my_data/
 If `library/` goes missing later, Pixano does not make an empty one in its place: it says that the
 library was lost, or is not mounted.
 
-Each dataset inside `library/` has this layout:
+The database says which datasets the library holds, with their bookmarks and their preview. A folder
+that you copy into `library/` yourself is not a dataset: import it. Keep the database and the library
+together when you back them up or move them.
+
+The folder of a dataset is named after its ID, which the import prints. Two datasets cannot have the
+same name, and names are compared letter for letter: `my-pets` and `my_pets` are two datasets. Each
+dataset has this layout:
 
 ```text
-library/<dataset>/
+library/<dataset id>/
   info.json               # Name, description, workspace type, schema
   features_values.json    # Value constraints for fields
   stats.json              # Dataset statistics
   embeddings.json         # Semantic search: each embeddings model's table, and the default
-  previews/               # Generated thumbnails for the UI
   db/                     # LanceDB tables (one per schema)
 ```
 
@@ -147,7 +152,7 @@ from pathlib import Path
 from pixano.datasets import Dataset
 
 # Open a dataset
-ds = Dataset(Path("./my_data/library/my_dataset"))
+ds = Dataset(Path("./my_data/library/GCwbZ2F5CmKK3hf2qRvLJb"))
 
 # Read records
 records = ds.get_records(limit=20, skip=0)

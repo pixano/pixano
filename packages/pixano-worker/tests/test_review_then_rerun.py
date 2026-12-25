@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_worker import runner
 from pixano_worker.kinds import DetectionKind
@@ -193,12 +194,14 @@ def _run_detection(
     """
     library, media, kind = library or deployment.library, deployment.media, deployment.kind
     params = kind.validate_params(params or {"model": MODEL})
-    chunks = runner._plan_and_prepare(kind, library, dataset_id, media, job_id, params, threading.Event())
+    chunks = runner._plan_and_prepare(
+        kind, catalogue_of(library), dataset_id, media, job_id, params, threading.Event()
+    )
     found = []
     for chunk in chunks:
-        result = kind.process(runner._reader_for(library, dataset_id, media), chunk.payload, params)
+        result = kind.process(runner._reader_for(catalogue_of(library), dataset_id, media), chunk.payload, params)
         found += [len(medium["boxes"]) for medium in result["media"]]
-        writer = runner._writer_for(library, dataset_id, kind, job_id, params)
+        writer = runner._writer_for(catalogue_of(library), dataset_id, kind, job_id, params)
         kind.write(writer, result, chunk.payload, params)
     # Every run sees every object again, the reviewed ones included. What the writer then leaves
     # alone, it leaves by its own decision.
@@ -208,7 +211,7 @@ def _run_detection(
 
 def _open_as_the_application(library: Path) -> Dataset:
     """The dataset as the application opens it for a request (`get_dataset_dep`): an instance of its own."""
-    return Dataset.find(DATASET_ID, library)
+    return catalogue_of(library).open(DATASET_ID)
 
 
 def _save_box_edit(dataset: Dataset, box_id: str, body: dict[str, Any]) -> None:

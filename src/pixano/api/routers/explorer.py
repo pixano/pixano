@@ -494,5 +494,5 @@ def compute_record_embeddings(
         )
 
     store = JobStore.for_data_dir(_data_dir(settings))
-    job_id = submit_embedding_job(store, dataset.path, dataset_id, provider, body.model, force=body.force)
+    job_id = submit_embedding_job(store, dataset, provider, body.model, force=body.force)
     return ComputeEmbeddingsResponse(job_id=job_id)

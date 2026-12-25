@@ -29,6 +29,7 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from PIL import UnidentifiedImageError
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
@@ -253,7 +254,7 @@ class _Scene:
 
     def dataset(self) -> Dataset:
         """The dataset as the application opens it: an instance of its own."""
-        return Dataset.find(DATASET_ID, self.library)
+        return catalogue_of(self.library).open(DATASET_ID)
 
     def plan(self, kind: JobKind, params: Any, job_id: str = "job-1") -> list[Chunk]:
         """Plan a job as the runner does: split on the dataset reopened, then prepared under its write lock.
@@ -261,19 +262,21 @@ class _Scene:
         The loop waits for it all along, so it never abandons it.
         """
         return runner._plan_and_prepare(
-            kind, self.library, DATASET_ID, self.resolver, job_id, params, abandoned=threading.Event()
+            kind, catalogue_of(self.library), DATASET_ID, self.resolver, job_id, params, abandoned=threading.Event()
         )
 
     def process(self, kind: JobKind, params: Any) -> dict[str, Any]:
         """Process one chunk of every view, through the reader the runner gives a chunk."""
-        reader = runner._reader_for(self.library, DATASET_ID, self.resolver)
+        reader = runner._reader_for(catalogue_of(self.library), DATASET_ID, self.resolver)
         return kind.process(reader, {"table": IMAGES_TABLE, "view_ids": list(VIEWS)}, params)
 
     def run(self, kind: JobKind, params: Any, job_id: str) -> None:
         """One job, planned, processed and written as the runner does it, without the queue."""
         for chunk in self.plan(kind, params, job_id):
-            result = kind.process(runner._reader_for(self.library, DATASET_ID, self.resolver), chunk.payload, params)
-            writer = runner._writer_for(self.library, DATASET_ID, kind, job_id, params)
+            result = kind.process(
+                runner._reader_for(catalogue_of(self.library), DATASET_ID, self.resolver), chunk.payload, params
+            )
+            writer = runner._writer_for(catalogue_of(self.library), DATASET_ID, kind, job_id, params)
             kind.write(writer, result, chunk.payload, params)
 
 
@@ -645,7 +648,7 @@ class TestMediaDesignatedByUrl:
 
     def test_a_chunk_groups_its_media_by_designation(self, scene: _Scene) -> None:
         """Only a path is kept for resending: a URL is not one, whatever this worker could read."""
-        dataset = Dataset.find(DATASET_ID, scene.library)
+        dataset = catalogue_of(scene.library).open(DATASET_ID)
         dataset.add_records({"records": [Record(id="r3"), Record(id="r4")]})
         dataset.add_data(
             IMAGES_TABLE,
@@ -655,7 +658,7 @@ class TestMediaDesignatedByUrl:
             ],
             raise_or_warn="none",
         )
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.resolver, fresh=True)
+        reader = runner._reader_for(catalogue_of(scene.library), DATASET_ID, scene.resolver, fresh=True)
 
         found = chunk_media(reader, IMAGES_TABLE, ["v1", "by-url", "embedded"])
 
@@ -728,8 +731,10 @@ class TestTwoCheckpointsOfTheModel:
         kind = KINDS["embeddings"].make(API_KEY)
         params = _params(kind, KINDS["embeddings"])
         (chunk,) = scene.plan(kind, params)
-        result = kind.process(runner._reader_for(scene.library, DATASET_ID, scene.resolver), chunk.payload, params)
-        writer = runner._writer_for(scene.library, DATASET_ID, kind, "job-1", params)
+        result = kind.process(
+            runner._reader_for(catalogue_of(scene.library), DATASET_ID, scene.resolver), chunk.payload, params
+        )
+        writer = runner._writer_for(catalogue_of(scene.library), DATASET_ID, kind, "job-1", params)
 
         with pytest.raises(TransientError, match="no space to go to yet"):
             kind.write(writer, result, chunk.payload, params)
@@ -748,10 +753,10 @@ class TestTwoCheckpointsOfTheModel:
         # What the chunk's worker remembers of the model, from a job of before.
         writer_kind.server._checkpoints[CLIP] = self.OLDER
         result = writer_kind.process(
-            runner._reader_for(scene.library, DATASET_ID, scene.resolver), chunk.payload, params
+            runner._reader_for(catalogue_of(scene.library), DATASET_ID, scene.resolver), chunk.payload, params
         )
 
-        writer = runner._writer_for(scene.library, DATASET_ID, writer_kind, "job-1", params)
+        writer = runner._writer_for(catalogue_of(scene.library), DATASET_ID, writer_kind, "job-1", params)
 
         writer_kind.write(writer, result, chunk.payload, params)
 
@@ -769,8 +774,10 @@ class TestTwoCheckpointsOfTheModel:
             {**model, "modelPath": "ViT-L-14"} if model["name"] == CLIP else model for model in _Server.MODELS
         ]
         scene.server.models_answer = httpx.Response(200, json=redeployed)
-        result = kind.process(runner._reader_for(scene.library, DATASET_ID, scene.resolver), chunk.payload, params)
-        writer = runner._writer_for(scene.library, DATASET_ID, kind, "job-1", params)
+        result = kind.process(
+            runner._reader_for(catalogue_of(scene.library), DATASET_ID, scene.resolver), chunk.payload, params
+        )
+        writer = runner._writer_for(catalogue_of(scene.library), DATASET_ID, kind, "job-1", params)
 
         kind.write(writer, result, chunk.payload, params)
 

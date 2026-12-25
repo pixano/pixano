@@ -6,9 +6,9 @@
 
 """Pixano data import/export CLI (spec §9) — a thin shell over the shared io core."""
 
-import datetime
 import json
-import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -23,12 +23,29 @@ from pixano.datasets.io import (
     TqdmSink,
     analyze,
     export_dataset,
+    find_target,
     import_dataset,
 )
-from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
-from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError, require_library
+from pixano.datasets.io.api import name_of_import
+from pixano.datasets.io.engine import ImportEngine
+from pixano.datasets.io.importer import SourceRef
+from pixano.datasets.io.jobs import (
+    FollowUp,
+    FollowUpStarter,
+    JobRunner,
+    JobSink,
+    JobStore,
+    queue_import_follow_ups,
+)
+from pixano.datasets.utils.errors import (
+    DatasetBusyError,
+    DatasetNotFoundError,
+    LibraryMissingError,
+    NameTakenError,
+    unless_library_lost,
+)
 from pixano.datasets.workspaces import WorkspaceType
-from pixano.utils import to_snake_case
+from pixano.db import Catalogue, ProductionDatabaseError
 
 
 if TYPE_CHECKING:
@@ -213,7 +230,7 @@ def _statistics_follow_ups(deployment: "Settings", probe: "QueueProbe", compute:
     return decide_statistics(compute, default_on=deployment.statistics_after_import, unavailable=unavailable)
 
 
-def _follow_up_starter(data_dir: Path) -> FollowUpStarter:
+def _follow_up_starter(data_dir: Path, catalogue: Catalogue) -> FollowUpStarter:
     """What queues an import's follow-ups on the deployment's job queue, once the import is done.
 
     The deployment is read when it is called — only for an import with something to queue. The
@@ -226,26 +243,36 @@ def _follow_up_starter(data_dir: Path) -> FollowUpStarter:
         from pixano.api.settings import Settings
 
         queue_url = Settings(data_dir=data_dir).queue_url
-        return submit_follow_ups(queue_url, Path(data_dir) / "library", dataset_id, follow_ups)
+        return submit_follow_ups(queue_url, catalogue, dataset_id, follow_ups)
 
     return submit
 
 
 DATABASE_TIME_S = 15.0
-"""How long an import waits for the production database, before it gives up with nothing done."""
+"""How long a command waits for the production database, before it gives up with nothing done."""
+
+_REFUSED = (PixanoDataError, DatasetBusyError, DatasetNotFoundError, LibraryMissingError, ProductionDatabaseError)
+"""What a command that works on a dataset is refused with: the message says it all."""
 
 
-def _open_library(data_dir: Path) -> None:
-    """Have the library that an import writes into ready, or stop the command and say why (ARCH-63).
+@contextmanager
+def _open_library(
+    data_dir: Path, nothing: str = "Nothing was imported", *, to_import: bool = True
+) -> Iterator[Catalogue]:
+    """The catalogue of a deployment's library, while the command works, or stop the command and say why.
 
-    The production database remembers that the library was set up. The first import of a new
-    deployment creates it, when no server did, and a library that is missing after that was lost. No
-    other setting of the deployment is read, and the queue is asked nothing (IO-82).
+    No other setting of the deployment is read, and the queue is asked nothing (IO-82).
+
+    Args:
+        data_dir: The deployment's data directory.
+        nothing: What the command says it did not do, when the database does not answer.
+        to_import: Have the library ready to be written into (ARCH-63). The production database remembers
+            that it was set up: the first import of a new deployment creates it, when no server did, and a
+            library that is missing after that was lost.
     """
     from pixano.db import (
         Database,
         DatabaseUnreachableError,
-        ProductionDatabaseError,
         check_schema,
         deployment_database_url,
         is_sqlite,
@@ -254,14 +281,13 @@ def _open_library(data_dir: Path) -> None:
 
     library_dir = data_dir / "library"
     database_url = deployment_database_url(data_dir)
+    database = None
     try:
         database = Database(database_url)
-        try:
-            with database.time_limit(DATABASE_TIME_S):
-                check_schema(database, data_dir, wait_s=DATABASE_TIME_S)
+        with database.time_limit(DATABASE_TIME_S):
+            check_schema(database, data_dir, wait_s=DATABASE_TIME_S)
+            if to_import:
                 open_default_library(database, library_dir, wait_s=DATABASE_TIME_S)
-        finally:
-            database.close()
     except LibraryMissingError as error:
         typer.echo(f"Error: {error} ({library_dir}).", err=True)
         raise typer.Exit(code=1) from None
@@ -272,10 +298,28 @@ def _open_library(data_dir: Path) -> None:
             advice = "Try again, once no other process writes to it"
         else:
             advice = "Try again, once its file can be read"
-        typer.echo(f"Error: {error}. Nothing was imported. {advice}.", err=True)
+        typer.echo(f"Error: {error}. {nothing}. {advice}.", err=True)
         raise typer.Exit(code=1) from None
     except (ProductionDatabaseError, OSError) as error:
         typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    else:
+        yield Catalogue(database, library_dir)
+    finally:
+        if database is not None:
+            database.close()
+
+
+def _require_target(catalogue: Catalogue, name: str, mode: str) -> None:
+    """Stop an import whose name is taken, or that adds to a dataset that is not there, before it has a job."""
+    try:
+        find_target(catalogue, name, mode)
+    except NameTakenError as error:
+        advice = "Give another --name, or --mode add or overwrite"
+        typer.echo(f"Error: {error} Nothing was imported. {advice}.", err=True)
+        raise typer.Exit(code=1) from None
+    except (PixanoDataError, DatasetNotFoundError, ProductionDatabaseError) as error:
+        typer.echo(f"Error: {error} Nothing was imported.", err=True)
         raise typer.Exit(code=1) from None
 
 
@@ -391,59 +435,61 @@ def import_command(
     if not yes and not typer.confirm("Proceed with the import?", default=True):
         raise typer.Exit(code=0)
 
-    from pixano.datasets.io.engine import ImportEngine
-    from pixano.datasets.io.jobs import JobSink, JobStore
-
-    _open_library(data_dir)
-    follow_ups = _import_follow_ups(data_dir, embeddings, embeddings_model, statistics, plan)
-    store = JobStore.for_data_dir(data_dir)
-    job = store.create_job(
-        "import",
-        dataset=spec.dataset.name,
-        spec={**spec.model_dump(mode="json", by_alias=True), "__source": resolved_source},
-        follow_ups=follow_ups,
-    )
-    store.update_job(job.id, status="running")
-    sink = TqdmSink()
-    job_sink = JobSink(store, job.id)
-    # File-based Python escape hatches cannot be reconstructed by the job
-    # worker safely. They stay restart-only; registered formats can resume.
-    checkpoint = (
-        (lambda cursor, counts: store.update_job(job.id, cursor=dict(cursor)))
-        if importer_spec is None and info_py is None
-        else None
-    )
-    engine = ImportEngine(
-        data_dir,
-        checkpoint=checkpoint,
-        cancel_check=lambda: store.cancel_requested(job.id),
-        create_library=False,
-    )
-    try:
-        result = import_dataset(
-            resolved_source,
+    with _open_library(data_dir) as catalogue:
+        if info is None and importer is not None:
+            info = importer.resolve_info(spec, SourceRef.from_string(resolved_source))
+        name = name_of_import(resolved_source, spec, info)
+        _require_target(catalogue, name, spec.mode)
+        follow_ups = _import_follow_ups(data_dir, embeddings, embeddings_model, statistics, plan)
+        store = JobStore.for_data_dir(data_dir)
+        job = store.create_job(
+            "import",
+            dataset=spec.dataset.name,
+            spec={**spec.model_dump(mode="json", by_alias=True), "__source": resolved_source},
+            follow_ups=follow_ups,
+        )
+        store.update_job(job.id, status="running")
+        sink = TqdmSink()
+        job_sink = JobSink(store, job.id)
+        # File-based Python escape hatches cannot be reconstructed by the job
+        # worker safely. They stay restart-only; registered formats can resume.
+        checkpoint = (
+            (lambda cursor, counts: store.update_job(job.id, cursor=dict(cursor)))
+            if importer_spec is None and info_py is None
+            else None
+        )
+        engine = ImportEngine(
             data_dir,
-            spec,
-            plan=plan,
-            info=info,
-            importer=importer,
-            sinks=[sink, job_sink],
-            engine=engine,
-            job_id=job.id,
+            checkpoint=checkpoint,
+            cancel_check=lambda: store.cancel_requested(job.id),
+            create_library=False,
+            catalogue=catalogue,
         )
-    except Exception as error:
-        store.update_job(
-            job.id,
-            status="cancelled" if store.cancel_requested(job.id) else "error",
-            error={"type": type(error).__name__, "message": str(error)},
-        )
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(code=1) from None
-    finally:
-        sink.close()
-        job_sink.close()
-    # Queued before the job reads done, and recorded with it, as the server's runner does.
-    follow_ups = queue_import_follow_ups(store, job.id, _follow_up_starter(data_dir), result.dataset_id)
+        try:
+            result = import_dataset(
+                resolved_source,
+                data_dir,
+                spec,
+                plan=plan,
+                info=info,
+                importer=importer,
+                sinks=[sink, job_sink],
+                engine=engine,
+                job_id=job.id,
+            )
+        except Exception as error:
+            store.update_job(
+                job.id,
+                status="cancelled" if store.cancel_requested(job.id) else "error",
+                error={"type": type(error).__name__, "message": str(error)},
+            )
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(code=1) from None
+        finally:
+            sink.close()
+            job_sink.close()
+        # Queued before the job reads done, and recorded with it, as the server's runner does.
+        follow_ups = queue_import_follow_ups(store, job.id, _follow_up_starter(data_dir, catalogue), result.dataset_id)
     store.update_job(
         job.id,
         status="done",
@@ -454,8 +500,8 @@ def import_command(
     )
     records = result.table_counts.get("records", 0)
     typer.echo(
-        f"Dataset '{result.dataset_path.name}' imported successfully "
-        f"({records} record(s), storage: {result.storage_mode}, job {job.id})."
+        f"Dataset '{name}' imported successfully "
+        f"({records} record(s), storage: {result.storage_mode}, id: {result.dataset_id}, job {job.id})."
     )
     _echo_follow_ups(follow_ups)
 
@@ -481,18 +527,20 @@ def export_command(
     ),
 ) -> None:
     """Export a dataset from the library (JSONL v2 output re-imports identically)."""
-    library_dir = data_dir / "library"
-    dataset_dir = library_dir / to_snake_case(dataset)
-    try:
-        require_library(library_dir)
-        resolved = Dataset(dataset_dir) if dataset_dir.is_dir() else Dataset.find(dataset, library_dir)
-        options = {"include_record_fields": include_record_field} if include_record_field else None
-        exported = export_dataset(
-            resolved, destination, format=format, media=media, options=options, review_statuses=review_status
-        )
-    except (PixanoDataError, FileNotFoundError, LibraryMissingError) as error:
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(code=1) from None
+    options = {"include_record_fields": include_record_field} if include_record_field else None
+    with _open_library(data_dir, "Nothing was exported", to_import=False) as catalogue:
+        try:
+            exported = export_dataset(
+                catalogue.open(catalogue.resolve(dataset)),
+                destination,
+                format=format,
+                media=media,
+                options=options,
+                review_statuses=review_status,
+            )
+        except (*_REFUSED, FileNotFoundError) as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' exported to '{exported}'.")
 
 
@@ -512,29 +560,23 @@ def formats_command() -> None:
 @data_app.command(name="optimize")
 def optimize_dataset(
     data_dir: Path = typer.Argument(..., help="Pixano data directory."),
-    dataset: str = typer.Argument(..., help="Dataset name (library folder name)."),
+    dataset: str = typer.Argument(..., help="Dataset name or id in the library."),
 ) -> None:
     """Index the standard filter columns and compact a dataset (fast filtered pagination)."""
-    from pixano.datasets import Dataset
-    from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-    from pixano.datasets.utils.errors import unless_library_lost
+    from pixano.datasets.locking import mark_dataset_mutated
 
-    target = data_dir / "library" / dataset
-    try:
-        require_library(target.parent)
-        if not target.is_dir():
-            raise PixanoDataError(f"no dataset at '{target}'.")
-        with unless_library_lost(target.parent), dataset_mutation_lock(target):
-            ds = Dataset(target)
-            with ds.write_lock():
-                mark_dataset_mutated(target)
+    with _open_library(data_dir, "Nothing was changed", to_import=False) as catalogue:
+        try:
+            ds = catalogue.open(catalogue.resolve(dataset))
+            with unless_library_lost(catalogue.library_dir), ds.write_lock():
+                mark_dataset_mutated(ds.path)
                 ds.create_scalar_indexes()
                 for name in ds.info.tables:
                     ds.open_table(name).optimize()
-            Dataset.invalidate_caches(ds.info.id)
-    except (PixanoDataError, DatasetBusyError, FileNotFoundError, LibraryMissingError) as error:
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(code=1) from None
+        except (*_REFUSED, FileNotFoundError) as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(code=1) from None
+        Dataset.invalidate_caches(ds.info.id)
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")
 
 
@@ -545,8 +587,6 @@ def jobs_command(
     job_id: str = typer.Argument("", help="Job id (for show/cancel)."),
 ) -> None:
     """Inspect the shared import/export job store (the same one the GUI polls)."""
-    from pixano.datasets.io.jobs import JobStore
-
     store = JobStore.for_data_dir(data_dir)
     # CLI-side boot recovery: jobs whose process died flip to interrupted here
     # too, not only at server start — otherwise a killed import can't resume.
@@ -582,19 +622,19 @@ def jobs_command(
         typer.echo(f"Job '{job_id}' -> {job.status}.")
         return
     if action == "resume":
-        from pixano.datasets.io.jobs import JobRunner
-
-        _open_library(data_dir)
-        runner = JobRunner(store, data_dir, follow_up_starter=_follow_up_starter(data_dir))
-        try:
-            job = runner.submit_resume(job_id)
-        except PixanoDataError as error:
-            typer.echo(f"Error: {error}", err=True)
-            raise typer.Exit(code=1) from None
-        typer.echo(
-            f"Job '{job_id}' resuming (status: {job.status}). Poll with: pixano data jobs {data_dir} show {job_id}"
-        )
-        runner.join()
+        with _open_library(data_dir) as catalogue:
+            starter = _follow_up_starter(data_dir, catalogue)
+            runner = JobRunner(store, data_dir, catalogue, follow_up_starter=starter)
+            try:
+                job = runner.submit_resume(job_id)
+            except PixanoDataError as error:
+                typer.echo(f"Error: {error}", err=True)
+                raise typer.Exit(code=1) from None
+            typer.echo(
+                f"Job '{job_id}' resuming (status: {job.status}). "
+                f"Poll with: pixano data jobs {data_dir} show {job_id}"
+            )
+            runner.join()
         final = store.get_job(job_id)
         typer.echo(f"Job '{job_id}' -> {final.status if final else 'unknown'}.")
         if final is None or final.status != "done":
@@ -604,93 +644,13 @@ def jobs_command(
         _echo_follow_ups(final.follow_ups)
         return
     if action == "rollback":
-        from pixano.datasets.io.jobs import JobRunner
-
-        try:
-            removed = JobRunner(store, data_dir).rollback(job_id)
-        except (PixanoDataError, DatasetBusyError, LibraryMissingError) as error:
-            typer.echo(f"Error: {error}", err=True)
-            raise typer.Exit(code=1) from None
+        with _open_library(data_dir, "Nothing was changed", to_import=False) as catalogue:
+            try:
+                removed = JobRunner(store, data_dir, catalogue).rollback(job_id)
+            except _REFUSED as error:
+                typer.echo(f"Error: {error}", err=True)
+                raise typer.Exit(code=1) from None
         summary = ", ".join(f"{name}: -{count}" for name, count in removed.items()) or "version restore"
         typer.echo(f"Job '{job_id}' rolled back ({summary}).")
         return
     raise typer.BadParameter(f"Unknown action '{action}' (list, show, cancel, resume, rollback).")
-
-
-@data_app.command(name="fix-creation-dates")
-def fix_creation_dates(
-    data_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="Path to data directory."),
-) -> None:
-    """Fill empty ``creation_date`` fields of all datasets by using their oldest record timestamp."""
-    import os
-
-    from pixano.datasets.dataset import Dataset
-    from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-
-    library_dir = data_dir / "library"
-    if not library_dir.is_dir():
-        typer.echo(f"Error: Library directory not found at '{library_dir}'.", err=True)
-        raise typer.Exit(code=1)
-
-    updated = 0
-    skipped = 0
-
-    for info_json in sorted(library_dir.glob("*/info.json")):
-        dataset_name = info_json.parent.name
-        try:
-            with dataset_mutation_lock(info_json.parent):
-                raw_info = json.loads(info_json.read_text(encoding="utf-8"))
-                if raw_info.get("creation_date", ""):
-                    skipped += 1
-                    continue
-
-                dataset = Dataset(info_json.parent)
-                if "records" not in dataset.info.tables:
-                    typer.echo(f"Skipping '{dataset_name}': no records table.", err=True)
-                    skipped += 1
-                    continue
-
-                table = dataset.open_table("records")
-                if table.count_rows() == 0:
-                    typer.echo(f"Skipping '{dataset_name}': records table is empty.")
-                    skipped += 1
-                    continue
-
-                oldest_rows = dataset.get_data(
-                    table_name="records",
-                    sortcol="created_at",
-                    order="asc",
-                    limit=1,
-                )
-                if not oldest_rows:
-                    typer.echo(f"Skipping '{dataset_name}': no records found.")
-                    skipped += 1
-                    continue
-
-                # Naive timestamps were stamped in local time; astimezone converts
-                # (rather than relabels) them to UTC.
-                oldest_date = oldest_rows[0].created_at.astimezone(datetime.timezone.utc)
-
-                mark_dataset_mutated(info_json.parent)
-                backup_path = info_json.with_suffix(".json.bak")
-                shutil.copy2(info_json, backup_path)
-
-                # Patch the raw JSON without dropping unknown keys or schemas.
-                raw_info["creation_date"] = oldest_date.isoformat()
-                tmp_file = info_json.with_suffix(".json.tmp")
-                tmp_file.write_text(json.dumps(raw_info, indent=4), encoding="utf-8")
-                os.replace(tmp_file, info_json)
-                typer.echo(
-                    f"Updated '{dataset_name}': creation_date = {raw_info['creation_date']} "
-                    f"(backup saved to {backup_path.name})"
-                )
-                updated += 1
-
-        except DatasetBusyError as error:
-            typer.echo(f"Error processing '{dataset_name}': {error}", err=True)
-            raise typer.Exit(code=1) from None
-        except Exception as e:
-            typer.echo(f"Error processing '{dataset_name}': {e}", err=True)
-            skipped += 1
-
-    typer.echo(f"\nDone: {updated} dataset(s) updated, {skipped} skipped.")

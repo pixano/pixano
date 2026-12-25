@@ -20,11 +20,14 @@ from typing import Any
 
 import pytest
 from lancedb.table import LanceTable
+from libraries import catalogue_of
 from pixano_worker.reader import JobReader
 from pixano_worker.writer import JobWriter, ModelIdentity, derive_id
 
+from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
 from pixano.datasets.utils.errors import DatasetAccessError, DatasetReplacedError
+from pixano.schemas import Record
 
 
 class _Vector:
@@ -40,6 +43,10 @@ class _FakeRow:
     def __init__(self, payload: str) -> None:
         self.id = ""
         self.payload = payload
+
+
+# When a dataset that takes the place of another was created.
+LATER = "2099-01-01T00:00:00+00:00"
 
 
 def _matching(rows: dict[str, Any], ids: list[str] | None, where: str | None) -> list[Any]:
@@ -1551,33 +1558,30 @@ class TestIndexingEmbeddings:
         stats = dataset.open_table(_space(dataset, "clip")["table"]).index_stats("vector_idx")
         assert (stats.num_indexed_rows, stats.num_unindexed_rows) == (1_000, 0)
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
     @pytest.mark.parametrize("step", ["optimize", "create_scalar_index", "create_index"])
-    def test_a_backup_put_back_meanwhile_is_left_as_it_is(self, tmp_path, monkeypatch, step: str) -> None:
-        """It lacks the last vectors: a version of its table that counts them could not be read.
-
-        Nor is its table said to be indexed: the job tries again, with the dataset that is there.
-        """
-        dataset, writer = self._embedded(tmp_path, 1_000)
-        place, backup = tmp_path / "embedded", tmp_path / "backup"
-        shutil.copytree(place, backup)
-        writer.write_media_embeddings(["rec-new"], ["img-new"], [[0.5] * 16], model="clip")
-        files = {path.relative_to(backup) for path in backup.rglob("*")}
+    def test_a_dataset_replaced_meanwhile_is_not_said_to_be_indexed(self, tmp_path, monkeypatch, step: str) -> None:
+        """The job tries again, with the dataset that is there, which this one leaves as it is."""
+        library = tmp_path / "library"
+        self._embedded(library, 1_000)
+        catalogue = catalogue_of(library)
+        opened = catalogue.open("embedded")
+        info = DatasetInfo(id="embedded", name="Embedded", record=Record, creation_date=LATER)
+        other = Dataset.create(library / "other", info)
+        files = {path: path.stat().st_mtime_ns for path in other.path.rglob("*")}
         function = getattr(LanceTable, step)
 
         def late(*args: Any, **options: Any) -> Any:
-            if backup.exists():
-                place.rename(tmp_path / "moved")
-                backup.rename(place)
+            if catalogue.resolve("embedded").incarnation == opened.incarnation:
+                with catalogue.adding(other, "other", replacing=opened.incarnation):
+                    pass
             return function(*args, **options)
 
         monkeypatch.setattr(LanceTable, step, late)
 
         with pytest.raises(DatasetReplacedError):
-            writer.index_embeddings("clip", min_rows=1_000)
+            JobWriter(lambda: opened, "embeddings", "job-1").index_embeddings("clip", min_rows=1_000)
 
-        assert not backup.exists()
-        assert {path.relative_to(place) for path in place.rglob("*")} == files
+        assert {path: path.stat().st_mtime_ns for path in other.path.rglob("*")} == files
 
     def test_indexing_again_rebuilds_rather_than_stacks(self, tmp_path) -> None:
         """A final chunk run again, after its worker died, leaves the table as one run does."""

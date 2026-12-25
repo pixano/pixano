@@ -25,6 +25,7 @@ class ImportManifest(BaseModel):
 
     job_id: str
     dataset_id: str
+    creation_date: str = ""
     spec_fingerprint: str = ""
     plan_fingerprint: str = ""
     id_namespace: str = ""

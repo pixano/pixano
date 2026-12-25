@@ -336,7 +336,7 @@ class TestACheckThatTheServerGivesUp:
         file = Database(settings.database_url).sqlite_path
         begun, ended = threading.Event(), threading.Event()
 
-        def recover(settings: Settings) -> None:
+        def recover(*_: object) -> None:
             begun.set()
             time.sleep(0.3)
             ended.set()
@@ -370,7 +370,7 @@ class TestAStorageThatHangs:
         asked: list[bool] = []
         answers = threading.Event()
 
-        def recover(_: Settings) -> None:
+        def recover(*_: object) -> None:
             asked.append(True)
             assert answers.wait(20)
 
@@ -463,7 +463,7 @@ class TestAStorageThatHangs:
     ) -> None:
         begun = threading.Event()
 
-        def fail(_: Settings) -> None:
+        def fail(*_: object) -> None:
             begun.set()
             time.sleep(0.2)
             raise RuntimeError("Symlink loop")
@@ -526,7 +526,7 @@ class TestADatabaseThatIsReplaced:
 
     def test_while_the_imports_are_recovered(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
         stopped: list[bool] = []
-        monkeypatch.setattr(main, "_recover_imports", self._replace)
+        monkeypatch.setattr(main, "_recover_imports", lambda settings, _: self._replace(settings))
 
         self._is_refused(_client_of(settings, create_app, stop=lambda: stopped.append(True)), stopped)
 
@@ -547,7 +547,7 @@ class TestADatabaseThatIsReplaced:
         """What an old check found is not enough for the work on the storage either."""
         stopped: list[bool] = []
         prepared: list[Settings] = []
-        monkeypatch.setattr(main, "_recover_imports", prepared.append)
+        monkeypatch.setattr(main, "_recover_imports", lambda settings, _: prepared.append(settings))
         file = Database(settings.database_url).sqlite_path
         with _locked(file):
             client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
@@ -629,7 +629,7 @@ class TestADatabaseThatIsReplaced:
         """What a server does on the storage takes time: the last thing before it serves is a check."""
         stopped: list[bool] = []
         file = Database(settings.database_url).sqlite_path
-        monkeypatch.setattr(main, "_recover_imports", lambda _: self._empty(file))
+        monkeypatch.setattr(main, "_recover_imports", lambda *_: self._empty(file))
         client = _client_of(settings, create_app, stop=lambda: stopped.append(True))
         down["on"] = False
 

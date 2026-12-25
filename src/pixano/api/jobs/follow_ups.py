@@ -34,7 +34,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -42,6 +41,7 @@ import psycopg
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp
 from pixano.datasets.statistic_choices import default_statistics
+from pixano.db import Catalogue
 from pixano.schemas import media_type_of
 from pixano.statistics.registry import StatisticRegistry
 
@@ -222,7 +222,7 @@ def decide_statistics(wanted: bool | None, *, default_on: bool, unavailable: str
 
 
 def submit_follow_ups(
-    database_url: str | None, library_dir: Path, dataset_id: str, follow_ups: list[FollowUp]
+    database_url: str | None, catalogue: Catalogue, dataset_id: str, follow_ups: list[FollowUp]
 ) -> list[list[FollowUp]]:
     """Queue an import's pending follow-ups on the job queue; bound to a deployment, its `FollowUpStarter`.
 
@@ -233,7 +233,7 @@ def submit_follow_ups(
 
     Args:
         database_url: The job queue's database.
-        library_dir: The library the import wrote the dataset into.
+        catalogue: The catalogue of the library the import wrote the dataset into.
         dataset_id: The imported dataset.
         follow_ups: The pending follow-ups.
 
@@ -242,14 +242,14 @@ def submit_follow_ups(
         with the queued job's identifier or the reason it was not queued.
 
     Raises:
-        FileNotFoundError: The dataset is not in the library; `queue_follow_ups` turns it into a
+        DatasetNotFoundError: The dataset is not in the library; `queue_follow_ups` turns it into a
             reason for each.
     """
     fitters: dict[str, Callable[[Dataset, FollowUp], list[FollowUp]]] = {
         EMBEDDINGS_KIND: _fit_embeddings,
-        STATISTICS_KIND: partial(_fit_statistics, registry=StatisticRegistry(library_dir)),
+        STATISTICS_KIND: partial(_fit_statistics, registry=StatisticRegistry(catalogue.library_dir)),
     }
-    dataset = Dataset.find(dataset_id, library_dir) if any(f.kind in fitters for f in follow_ups) else None
+    dataset = catalogue.open(dataset_id) if any(f.kind in fitters for f in follow_ups) else None
     fitted = [
         _fitted(fitters[follow_up.kind], dataset, follow_up)
         if dataset is not None and follow_up.kind in fitters

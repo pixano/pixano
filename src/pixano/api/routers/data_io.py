@@ -46,15 +46,16 @@ from pixano.api.jobs.follow_ups import (
     plan_has_still_images,
     submit_follow_ups,
 )
-from pixano.api.routers._deps import library_dep
+from pixano.api.routers._deps import catalogue_dep, library_dep
 from pixano.api.settings import Settings, get_settings
-from pixano.datasets.io import FORMATS, ExportSpec, ImportSpec, PixanoDataError, analyze
+from pixano.datasets.io import FORMATS, ExportSpec, ImportSpec, PixanoDataError, analyze, find_target
+from pixano.datasets.io.api import name_of_import
 from pixano.datasets.io.errors import JobStateError, SpecValidationError
 from pixano.datasets.io.jobs import FollowUp, JobRecord, JobRunner, JobStore
 from pixano.datasets.io.media import VIDEO_EXTENSIONS
+from pixano.db import Catalogue
 from pixano.inference.types import InferenceTask
 from pixano.schemas import ReviewStatus
-from pixano.utils import to_snake_case
 
 
 logger = logging.getLogger(__name__)
@@ -93,16 +94,20 @@ def _spec_payload_for_source(source: str, overrides: dict[str, Any]) -> dict[str
     return payload
 
 
-def _runner(settings: Settings) -> tuple[JobStore, JobRunner]:
-    """The jobs of the data directory, which its servers share, and a runner bound to this one's job queue."""
+def _store(settings: Settings) -> JobStore:
+    """The jobs of the data directory, which its servers share."""
     data_dir = _data_dir(settings)
     key = str(data_dir)
     with _stores_lock:
         if key not in _stores:
             _stores[key] = JobStore.for_data_dir(data_dir)
-        store = _stores[key]
-    starter = partial(submit_follow_ups, settings.queue_url, settings.library_dir)
-    return store, JobRunner(store, data_dir, follow_up_starter=starter)
+        return _stores[key]
+
+
+def _runner(settings: Settings, catalogue: Catalogue) -> JobRunner:
+    """What runs the jobs of the data directory, bound to the catalogue and to the job queue of this server."""
+    starter = partial(submit_follow_ups, settings.queue_url, catalogue)
+    return JobRunner(_store(settings), _data_dir(settings), catalogue, follow_up_starter=starter)
 
 
 # How long an inference may take to say which embeddings models it serves. The answer is a short
@@ -371,7 +376,7 @@ def delete_upload_session(upload_id: str, settings: Annotated[Settings, Depends(
 @router.post("/analyze", operation_id="analyze_import_source")
 def analyze_source(request: AnalyzeRequest, settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, Any]:
     """Analyze a source; returns the plan JSON (and a plan_id for later execution)."""
-    store, _ = _runner(settings)
+    store = _store(settings)
     if "importer" in request.spec or "info_py" in request.spec:
         raise HTTPException(status_code=400, detail="The REST API does not execute user Python (CLI-only options).")
     try:
@@ -422,13 +427,19 @@ async def import_statistics_offer(settings: Annotated[Settings, Depends(get_sett
 
 
 @router.post("/imports", status_code=202, operation_id="start_import_job", dependencies=[Depends(library_dep)])
-async def start_import(request: ImportRequestIO, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
+async def start_import(
+    request: ImportRequestIO,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> JobResponse:
     """Queue an import job (202): from a saved plan_id, or a spec+source pair.
 
-    The request is checked first; then what the import queues once done is settled, which may ask
-    the inference for a model and the job queue whether it can run the job.
+    The request is checked first, its name against the library: no job is made for a `create` whose name
+    is taken (409, `name_taken`), nor for an `add` to a dataset that is not there (404). Then what the
+    import queues once done is settled, which may ask the inference for a model and the job queue whether
+    it can run the job.
     """
-    runner, source, spec_payload, has_images = await run_in_threadpool(_checked_import, request, settings)
+    runner, source, spec_payload, has_images = await run_in_threadpool(_checked_import, request, settings, catalogue)
     follow_ups = await _import_follow_ups(request, settings, has_images)
     job = await run_in_threadpool(
         partial(runner.submit_import, source, spec_payload, plan_id=request.plan_id, follow_ups=follow_ups)
@@ -437,13 +448,13 @@ async def start_import(request: ImportRequestIO, settings: Annotated[Settings, D
 
 
 def _checked_import(
-    request: ImportRequestIO, settings: Settings
+    request: ImportRequestIO, settings: Settings, catalogue: Catalogue
 ) -> tuple[JobRunner, str, dict[str, Any], bool | None]:
     """The runner, the import's source and spec, and whether its plan holds still images; or why it cannot start.
 
     Whether it holds still images is None when no plan was saved: the import analyses its source then.
     """
-    store, runner = _runner(settings)
+    store, runner = _store(settings), _runner(settings, catalogue)
     if not request.plan_id and not request.source:
         raise HTTPException(status_code=422, detail="Provide plan_id or source.")
     stored = store.get_plan(request.plan_id) if request.plan_id else None
@@ -461,6 +472,11 @@ def _checked_import(
                 status_code=422,
                 detail="Imports from a staged upload need dataset.name (the upload folder name is opaque).",
             )
+    try:
+        spec = ImportSpec.model_validate(spec_payload)
+        find_target(catalogue, name_of_import(source, spec), spec.mode)
+    except (ValidationError, PixanoDataError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
     return runner, source, spec_payload, plan_has_still_images(stored[0].inferred_schema) if stored else None
 
 
@@ -516,19 +532,20 @@ async def _embeddings_follow_ups(
 
 
 @router.post("/exports", status_code=202, operation_id="start_export_job")
-def start_export(request: ExportRequestIO, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
-    """Queue an export job (202)."""
-    store, runner = _runner(settings)
+def start_export(
+    request: ExportRequestIO,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> JobResponse:
+    """Queue an export job (202) of the dataset of this name, or of this ID."""
+    runner = _runner(settings, catalogue)
     try:
         # The same ExportSpec the CLI and the Python API build (spec §3).
         spec = ExportSpec.model_validate(request.model_dump(exclude={"dataset"}))
     except ValidationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
-    dataset_dir = settings.library_dir / to_snake_case(request.dataset)  # type: ignore[operator]
-    if not dataset_dir.is_dir():
-        raise HTTPException(status_code=404, detail=f"Dataset '{request.dataset}' not found in the library.")
     job = runner.submit_export(
-        str(dataset_dir),
+        catalogue.resolve(request.dataset).id,
         spec.destination,
         spec.format,
         spec.media,
@@ -541,14 +558,14 @@ def start_export(request: ExportRequestIO, settings: Annotated[Settings, Depends
 @router.get("/jobs", operation_id="list_io_jobs")
 def list_jobs(settings: Annotated[Settings, Depends(get_settings)], limit: int = 50) -> list[JobResponse]:
     """Most recent jobs first."""
-    store, _ = _runner(settings)
+    store = _store(settings)
     return [_job_response(job) for job in store.list_jobs(limit=limit)]
 
 
 @router.get("/jobs/{job_id}", operation_id="get_io_job")
 def get_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
     """One job by id."""
-    store, _ = _runner(settings)
+    store = _store(settings)
     job = store.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -558,7 +575,7 @@ def get_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -
 @router.post("/jobs/{job_id}/cancel", operation_id="cancel_io_job")
 def cancel_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
     """Request cooperative cancellation (observed at the next flush boundary)."""
-    store, _ = _runner(settings)
+    store = _store(settings)
     try:
         return _job_response(store.request_cancel(job_id))
     except JobStateError as error:
@@ -568,24 +585,31 @@ def cancel_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]
 @router.post(
     "/jobs/{job_id}/resume", status_code=202, operation_id="resume_io_job", dependencies=[Depends(library_dep)]
 )
-def resume_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
+def resume_job(
+    job_id: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> JobResponse:
     """Resume an interrupted/errored import from its last committed checkpoint."""
-    _, runner = _runner(settings)
     try:
-        return _job_response(runner.submit_resume(job_id))
+        return _job_response(_runner(settings, catalogue).submit_resume(job_id))
     except (JobStateError, PixanoDataError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from None
 
 
 @router.delete("/jobs/{job_id}", operation_id="rollback_io_job", dependencies=[Depends(library_dep)])
-def rollback_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> JobResponse:
+def rollback_job(
+    job_id: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> JobResponse:
     """Roll back a completed add import only when the dataset has no later mutations."""
-    store, runner = _runner(settings)
+    runner = _runner(settings, catalogue)
     try:
         runner.rollback(job_id)
     except (JobStateError, PixanoDataError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from None
-    job = store.get_job(job_id)
+    job = runner.store.get_job(job_id)
     assert job is not None
     return _job_response(job)
 
@@ -684,7 +708,9 @@ def _prepare_legacy_source(source_dir: Path, import_type: str, staging: Path) ->
     dependencies=[Depends(library_dep)],
 )
 def legacy_start_import(
-    request: ImportRequest, settings: Annotated[Settings, Depends(get_settings)]
+    request: ImportRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> ImportJobResponse:
     """Start a legacy import job from a local folder (deprecated alias)."""
     if request.import_type not in IMPORT_TYPES:
@@ -692,9 +718,10 @@ def legacy_start_import(
     source_dir = Path(request.source_dir)
     if not source_dir.is_dir():
         raise HTTPException(status_code=400, detail=f"Directory not found: {request.source_dir}")
-    store, runner = _runner(settings)
+    runner = _runner(settings, catalogue)
 
     name = request.dataset_name.strip() or source_dir.name
+    find_target(catalogue, name, "create")
     staging = Path(tempfile.mkdtemp(prefix="pixano-gui-import-"))
 
     def prepare() -> tuple[str, dict[str, Any]]:
@@ -712,7 +739,7 @@ def legacy_start_import(
 )
 def legacy_get_import_job(job_id: str, settings: Annotated[Settings, Depends(get_settings)]) -> ImportJobResponse:
     """Poll a legacy import job (deprecated alias)."""
-    store, _ = _runner(settings)
+    store = _store(settings)
     job = store.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Import job '{job_id}' not found.")

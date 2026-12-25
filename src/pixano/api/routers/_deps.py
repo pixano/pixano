@@ -8,61 +8,69 @@
 
 from collections.abc import Iterator
 from typing import Annotated
+from weakref import WeakKeyDictionary
 
 from fastapi import Depends, HTTPException, Query, Request
 
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import DATABASE_NOT_CHECKED_YET, STORAGE_NOT_PREPARED_YET
 from pixano.datasets import Dataset
-from pixano.datasets.utils.errors import unless_library_lost
+from pixano.datasets.utils.errors import DatasetNotFoundError, unless_library_lost
+from pixano.db import Catalogue
 
 
-# Dataset cache (reuses the same pattern as v1 utils.py)
-_dataset_cache: dict[str, Dataset] = {}
+# The datasets that are open, by their ID, for the catalogue that found them: of two apps in one process, each has
+# its own. They go with it, and so do its connections.
+_dataset_cache: WeakKeyDictionary[Catalogue, dict[str, Dataset]] = WeakKeyDictionary()
 
 
 def invalidate_dataset(dataset_id: str) -> None:
     """Drop cached `Dataset` instances for the given dataset id.
 
-    Registered as a `Dataset` cache-invalidation hook so that rebuilding or
-    overwriting a dataset on disk (e.g. an import job) is picked up by the API
-    without a server restart.
+    Registered as a `Dataset` cache-invalidation hook so that what a job of this process
+    changed (an import, say) is picked up by the API at once.
     """
-    prefix = f"{dataset_id}:"
-    for cache_key in [key for key in _dataset_cache if key.startswith(prefix)]:
-        _dataset_cache.pop(cache_key, None)
+    for reference in _dataset_cache.keyrefs():  # a list of its own: another thread may add an app meanwhile
+        catalogue = reference()
+        if catalogue is not None:
+            _dataset_cache.get(catalogue, {}).pop(dataset_id, None)
 
 
 Dataset.register_cache_invalidation_hook(invalidate_dataset)
 
 
+async def catalogue_dep(request: Request) -> Catalogue:
+    """FastAPI dependency to get the catalogue of the library. Asynchronous: it waits for no thread."""
+    return request.app.state.catalogue
+
+
 def get_dataset_dep(
     dataset_id: str,
-    settings: Settings = Depends(get_settings),
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> Dataset:
     """FastAPI dependency to get a dataset by ID.
 
+    The catalogue is asked each time, in one query: it alone says whether the dataset is there, and which
+    incarnation of it is the current one (DATA-32, DATA-67). The files that still describe the dataset are
+    looked at too: a worker changes them from another process, which no invalidation hook reaches (API-2).
+
     Args:
         dataset_id: Dataset ID from the URL path.
-        settings: App settings.
+        catalogue: The catalogue of the library.
 
     Returns:
         The dataset.
+
+    Raises:
+        DatasetNotFoundError: The library holds no dataset of this ID. Answered 404.
     """
-    cache_key = f"{dataset_id}:{settings.library_dir}"
-    cached = _dataset_cache.get(cache_key)
-    # A worker changes a dataset from another process, which no invalidation hook reaches: a job
-    # gives the entities a new field while this one is open. Reopened then.
-    if cached is not None and not cached.is_stale():
-        return cached
+    opened = _dataset_cache.setdefault(catalogue, {})
     try:
-        dataset = Dataset.find(dataset_id, settings.library_dir)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Dataset '{dataset_id}' not found.",
-        )
-    _dataset_cache[cache_key] = dataset
+        dataset = catalogue.current(dataset_id, opened.get(dataset_id))
+    except DatasetNotFoundError:
+        opened.pop(dataset_id, None)
+        raise
+    opened[dataset_id] = dataset
     return dataset
 
 
@@ -81,9 +89,8 @@ def database_checked_dep(request: Request) -> None:
 def library_dep(settings: Annotated[Settings, Depends(get_settings)]) -> Iterator[None]:
     """FastAPI dependency of a route that writes into the library: refuse while its folder is missing.
 
-    Answered 503. Without it, the library would hold no dataset, and the answer would be a 404 that
-    hides that its storage was lost. That holds until the route answers: whatever it fails with once the
-    library is gone, its dataset not found included, is that the library was lost.
+    Answered 503. That holds until the route answers: whatever it fails with once the library is gone is
+    that the library was lost.
     """
     with unless_library_lost(settings.library_dir, required=True):
         yield

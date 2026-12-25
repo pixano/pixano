@@ -30,6 +30,7 @@ from pixano.datasets.io.jobs import (
     queue_import_follow_ups,
 )
 from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.deployment import catalogue_of
 
 
 EMBEDDINGS = FollowUp(kind="embeddings", params={"model": "clip"})
@@ -135,8 +136,9 @@ class TestJobStore:
         interrupted = store.create_job("import")
         store.update_job(interrupted.id, status="interrupted", cursor={"ordinal": 1})
         assert store.request_cancel(interrupted.id).status == "cancelled"
+        data_dir = store.db_path.parent.parent
         with pytest.raises(JobStateError, match="only interrupted/errored"):
-            JobRunner(store, store.db_path.parent.parent).submit_resume(interrupted.id)
+            JobRunner(store, data_dir, catalogue_of(data_dir)).submit_resume(interrupted.id)
 
     def test_dead_cancelled_worker_becomes_cancelled_on_boot(self, store: JobStore):
         job = store.create_job("import")
@@ -364,7 +366,7 @@ class TestJobRunner:
     def test_import_job_end_to_end(self, tmp_path: Path):
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
-        runner = JobRunner(store, tmp_path)
+        runner = JobRunner(store, tmp_path, catalogue_of(tmp_path))
 
         job = runner.submit_import(str(_image_source(tmp_path)), IMAGE_SPEC)
         runner.join(timeout=60)
@@ -380,7 +382,7 @@ class TestJobRunner:
         job = store.create_job("import")
         store.update_job(job.id, status="cancelled")
         # A cancelled job never flips to running even if the worker picks it up.
-        runner = JobRunner(store, tmp_path)
+        runner = JobRunner(store, tmp_path, catalogue_of(tmp_path))
         uploaded_source = tmp_path / ".pixano" / "uploads" / "session"
         uploaded_source.mkdir(parents=True)
         runner._run_import(job.id, str(uploaded_source), {"format": "pixano_jsonl"}, "")
@@ -390,7 +392,7 @@ class TestJobRunner:
     def test_error_recorded(self, tmp_path: Path):
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
-        runner = JobRunner(store, tmp_path)
+        runner = JobRunner(store, tmp_path, catalogue_of(tmp_path))
         job = runner.submit_import(str(tmp_path / "missing_source"), {"format": "pixano_jsonl"})
         runner.join(timeout=30)
         final = store.get_job(job.id)
@@ -401,7 +403,7 @@ class TestJobRunner:
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
         starter = _Starter(store=store)
-        runner = JobRunner(store, tmp_path, follow_up_starter=starter)
+        runner = JobRunner(store, tmp_path, catalogue_of(tmp_path), follow_up_starter=starter)
 
         job = runner.submit_import(str(_image_source(tmp_path)), IMAGE_SPEC, follow_ups=[EMBEDDINGS])
         runner.join(timeout=60)
@@ -417,7 +419,9 @@ class TestJobRunner:
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
         siglip = FollowUp(kind="embeddings", params={"model": "siglip"})
-        runner = JobRunner(store, tmp_path, follow_up_starter=_Starter(store=store, also=(siglip,)))
+        runner = JobRunner(
+            store, tmp_path, catalogue_of(tmp_path), follow_up_starter=_Starter(store=store, also=(siglip,))
+        )
 
         job = runner.submit_import(str(_image_source(tmp_path)), IMAGE_SPEC, follow_ups=[EMBEDDINGS])
         runner.join(timeout=60)
@@ -430,7 +434,7 @@ class TestJobRunner:
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
         starter = _Starter()
-        runner = JobRunner(store, tmp_path, follow_up_starter=starter)
+        runner = JobRunner(store, tmp_path, catalogue_of(tmp_path), follow_up_starter=starter)
 
         job = runner.submit_import(
             str(tmp_path / "missing_source"), {"format": "pixano_jsonl"}, follow_ups=[EMBEDDINGS]
@@ -445,7 +449,12 @@ class TestJobRunner:
     def test_a_follow_up_that_cannot_be_queued_leaves_the_import_done(self, tmp_path: Path):
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
-        runner = JobRunner(store, tmp_path, follow_up_starter=_Starter(failure=RuntimeError("queue unreachable")))
+        runner = JobRunner(
+            store,
+            tmp_path,
+            catalogue_of(tmp_path),
+            follow_up_starter=_Starter(failure=RuntimeError("queue unreachable")),
+        )
 
         job = runner.submit_import(str(_image_source(tmp_path)), IMAGE_SPEC, follow_ups=[EMBEDDINGS])
         runner.join(timeout=60)
@@ -461,7 +470,7 @@ class TestJobRunner:
         job = store.create_job("import", dataset="jobds", follow_ups=[EMBEDDINGS])
         starter = _Starter()
 
-        JobRunner(store, tmp_path, follow_up_starter=starter)._run_import(
+        JobRunner(store, tmp_path, catalogue_of(tmp_path), follow_up_starter=starter)._run_import(
             job.id, str(_image_source(tmp_path)), IMAGE_SPEC, ""
         )
 
@@ -477,7 +486,7 @@ class TestJobRunner:
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
         starter = _Starter()
-        runner = JobRunner(store, tmp_path, follow_up_starter=starter)
+        runner = JobRunner(store, tmp_path, catalogue_of(tmp_path), follow_up_starter=starter)
         original_batches = PixanoJsonlImporter.iter_batches
 
         def fail_after_first(self, source, spec, plan, cursor=None):

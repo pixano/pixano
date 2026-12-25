@@ -6,8 +6,9 @@
 
 """The catalogue: which datasets the library holds, and what each one is (DATA-32).
 
-It is to say so alone. So far nothing fills it but the tests: the app, the commands and the worker still find a
-dataset by its folder.
+It alone says so. A folder of the library that it does not name is no dataset: nothing lists it, opens it
+or writes into it. The app, the commands and the worker find a dataset here, by its ID, or by its name where
+a person gives one.
 """
 
 from collections.abc import Iterator, Mapping
@@ -20,9 +21,15 @@ from typing import Any, TypeVar
 from sqlalchemy import ColumnElement, RowMapping, Select, and_, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from pixano.datasets.contents import Incarnation, Preview, make_preview
+from pixano.datasets.contents import Contents, Incarnation, Preview, ShownImage, make_preview
 from pixano.datasets.dataset import Dataset
-from pixano.datasets.utils.errors import DatasetNotFoundError, DatasetReplacedError, NameTakenError
+from pixano.datasets.utils.errors import (
+    DatasetFilesMissingError,
+    DatasetNotFoundError,
+    DatasetReplacedError,
+    NameTakenError,
+    require_library,
+)
 
 from .engine import Database
 from .tables import DatasetRow, IncarnationRow
@@ -146,12 +153,55 @@ class Catalogue:
         return None if row is None else kind(**row)
 
     # ------------------------------------------------------------------
-    # The folder of a dataset
+    # Opening a dataset
     # ------------------------------------------------------------------
 
     def folder_of(self, entry: CatalogueEntry) -> Path:
         """The folder of a dataset, which its row names."""
         return self.library_dir / entry.rel_path
+
+    def open(self, dataset: CatalogueEntry | str) -> Dataset:
+        """Open a dataset of the library. It then asks its row, before each write, whether it was replaced.
+
+        Args:
+            dataset: What `find` returned, or an ID.
+
+        Raises:
+            DatasetNotFoundError: The library holds no dataset of this ID.
+            DatasetReplacedError: It was replaced or deleted since `find` returned it.
+            LibraryMissingError: The folder of the library is missing.
+            DatasetFilesMissingError: The library is there, without the folder of this dataset.
+        """
+        entry = self.find(dataset) if isinstance(dataset, str) else dataset
+        if entry is None:
+            raise DatasetNotFoundError(str(dataset))
+        try:
+            return Dataset(self.folder_of(entry), registration=_RowOfDataset(self, entry.incarnation))
+        except FileNotFoundError as error:
+            require_library(self.library_dir)
+            now = self.find(entry.id)
+            if now is None or now.incarnation != entry.incarnation:
+                raise DatasetReplacedError() from error
+            raise DatasetFilesMissingError(entry.id) from error
+
+    def current(self, dataset_id: str, opened: Dataset | None) -> Dataset:
+        """The dataset of an ID as it is now: the one that was opened before, unless it changed since.
+
+        Args:
+            dataset_id: The dataset.
+            opened: What a cache holds for it, which this catalogue opened.
+
+        Raises:
+            DatasetNotFoundError: The library holds no dataset of this ID.
+            LibraryMissingError: The folder of the library is missing.
+            DatasetFilesMissingError: The library is there, without the folder of this dataset.
+        """
+        entry = self.find(dataset_id)
+        if entry is None:
+            raise DatasetNotFoundError(dataset_id)
+        if opened is not None and opened.incarnation == entry.incarnation and not opened.is_stale():
+            return opened
+        return self.open(entry)
 
     # ------------------------------------------------------------------
     # Putting a dataset in the library
@@ -230,6 +280,36 @@ class Catalogue:
                 bookmarks.append(bookmark)
             connection.execute(update(DatasetRow).where(this).values(bookmarks=bookmarks))
         return bookmarks
+
+
+class _RowOfDataset:
+    """The row of a dataset that the catalogue opened (`pixano.datasets.contents.Registration`)."""
+
+    def __init__(self, catalogue: Catalogue, incarnation: Incarnation) -> None:
+        self._database = catalogue._database
+        self.incarnation = incarnation
+
+    def preview_images(self) -> tuple[ShownImage, ...]:
+        with self._database.read() as connection:
+            shown = connection.scalar(select(IncarnationRow.preview_images).where(_is(self.incarnation)))
+        if shown is None:
+            raise DatasetReplacedError()
+        return tuple(ShownImage(**image) for image in shown)
+
+    def update(self, contents: Contents) -> None:
+        values: dict[str, Any] = {}
+        if contents.num_records is not None:
+            values["num_records"] = contents.num_records
+        if contents.description is not None:
+            values["description"] = contents.description
+            values["spec_version"] = contents.description["spec_version"]
+        if contents.preview is not None:
+            values.update(_columns_of(contents.preview))
+        if not values:
+            return
+        with self._database.write() as connection:
+            if not connection.execute(update(IncarnationRow).where(_is(self.incarnation)).values(values)).rowcount:
+                raise DatasetReplacedError()
 
 
 def _moment(written: str) -> datetime:

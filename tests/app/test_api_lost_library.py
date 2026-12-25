@@ -13,6 +13,7 @@ import shutil
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import lancedb
@@ -22,13 +23,16 @@ from httpx import Response
 from lancedb.db import LanceDBConnection
 from lancedb.merge import LanceMergeInsertBuilder
 from lancedb.table import LanceTable
+from sqlalchemy import delete, update
 
 from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.datasets.utils import lance
+from pixano.db import Catalogue
+from pixano.db.tables import DatasetRow, IncarnationRow
 from pixano.features import BBox, Entity, Image, Record
-from tests.fixtures.deployment import deploy
+from tests.fixtures.deployment import deploy, put_in_library
 from tests.fixtures.storage import cut
 
 
@@ -118,7 +122,7 @@ def client(library: Path, tmp_path: Path) -> TestClient:
     return TestClient(deploy(Settings(library_dir=str(library), models_dir=str(tmp_path / "models"))))
 
 
-@pytest.mark.parametrize("fate", ["moved", "deleted", "moved, and another in its place"])
+@pytest.mark.parametrize("fate", ["moved", "deleted"])
 @pytest.mark.parametrize(
     ("request_", "nth"),
     [(name, nth) for name, write in REQUESTS.items() for nth in range(1, write.writes + 1)],
@@ -144,8 +148,6 @@ def test_a_library_that_goes_as_a_request_writes(
                 library.rename(moved)
                 if fate == "deleted":
                     shutil.rmtree(moved)
-                elif fate != "moved":
-                    shutil.copytree(copy, library)
             return function(*args, **options)
 
         return write_without_library
@@ -157,17 +159,6 @@ def test_a_library_that_goes_as_a_request_writes(
 
     assert next(calls) > nth, "it did not write that often"
     assert not answer.is_success or write.is_done(moved)
-    if fate == "moved, and another in its place":
-        assert not write.is_done(library)
-        if request_ == "a statistic":  # it belongs to no dataset, and its library is gone
-            assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
-        else:
-            assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
-        # Whole: what was lost is another library, which this one owes nothing.
-        assert write.ask(client).is_success
-        assert write.is_done(library)
-        return
-
     assert not library.exists()
     assert client.get("/health/ready").status_code == 503
     if not answer.is_success:
@@ -185,111 +176,94 @@ def test_a_library_that_goes_as_a_request_writes(
     assert write.is_done(library)
 
 
-@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
-@pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "moved"])
-@pytest.mark.parametrize("of_the_day", [True, False], ids=["of the day before", "as it is"])
-def test_a_backup_put_back_as_a_request_writes_is_left_whole(
-    library: Path,
-    tmp_path: Path,
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    request_: str,
-    deleted: bool,
-    of_the_day: bool,
+def test_another_library_in_its_place_is_told_from_the_one_of_a_statistic(
+    library: Path, tmp_path: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Of the day before, it lacks the files of the last writes: a table that names them cannot be read."""
-    write, dataset = REQUESTS[request_], library / "ds"
-    shutil.copytree(dataset, tmp_path / "backup")
-    kept = {table: _column(library, table, "id") for table in ("records", "entities")}
-    assert client.get(f"{ENTITIES}/e1").is_success
-    if of_the_day:
-        assert client.post(ENTITIES, json={"id": "of the day", "record_id": "r1", "parent_id": ""}).is_success
-        assert client.put("/datasets/ds/records/r1", json={"split": "test"}).is_success
+    """A statistic belongs to no dataset, and what it was written in is gone."""
+    write, moved, copy = REQUESTS["a statistic"], tmp_path / "moved", tmp_path / "copy"
+    shutil.copytree(library, copy)
+    add = LanceTable.add
 
-    def late(function: Callable) -> Callable:
-        def write_late(*args: object, **options: object) -> object:
-            if (tmp_path / "backup").exists():
-                dataset.rename(tmp_path / "moved") if not deleted else shutil.rmtree(dataset)
-                shutil.copytree(tmp_path / "backup", dataset)
-                shutil.rmtree(tmp_path / "backup")
-            return function(*args, **options)
-
-        return write_late
+    def late(*args: object, **options: object) -> object:
+        library.rename(moved)
+        copy.rename(library)
+        return add(*args, **options)
 
     with monkeypatch.context() as patched:
-        for owner, name in MUTATIONS:
-            patched.setattr(owner, name, late(getattr(owner, name)))
+        patched.setattr(LanceTable, "add", late)
         answer = write.ask(client)
 
-    assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
-    assert {table: _column(library, table, "id") for table in kept} == kept
+    assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
     assert not write.is_done(library)
     assert write.ask(client).is_success
     assert write.is_done(library)
 
 
-@pytest.mark.parametrize("request_", [*(name for name in REQUESTS if name != "a statistic"), "a bookmark"])
-@pytest.mark.parametrize("replaced", ["ds", "ds/db"], ids=["the dataset", "its database"])
-def test_a_backup_put_back_before_a_request_writes_is_left_whole(
-    library: Path, tmp_path: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch, request_: str, replaced: str
+def _replace(client: TestClient, library: Path) -> Path:
+    """Give the dataset another incarnation, in a folder of its own, as something else would. Return the folder."""
+    now = datetime.now(timezone.utc)
+    other = library / "other"
+    shutil.copytree(library / "ds", other)
+    info = other / "info.json"
+    info.write_text(json.dumps({**json.loads(info.read_text()), "creation_date": now.isoformat()}))
+    with client.app.state.database.write() as connection:
+        connection.execute(update(IncarnationRow).values(created_at=now, rel_path=other.name))
+    return other
+
+
+def _files(folder: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
+@pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "replaced"])
+def test_a_dataset_that_is_replaced_before_a_request_writes_gets_nothing_of_it(
+    library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch, request_: str, deleted: bool
 ) -> None:
-    """The app has checked the dataset for this request, and does not hold its lock yet (API-34)."""
-    ask = REQUESTS[request_].ask if request_ in REQUESTS else _bookmark
-    shutil.copytree(library / replaced, tmp_path / "backup")
-    kept = {path: path.read_bytes() for path in (library / "ds").rglob("*") if path.is_file()}
-    assert client.get(f"{ENTITIES}/e1").is_success
-    write_lock = Dataset.write_lock
+    """The app has found the dataset for this request, and does not hold its lock yet (API-34)."""
+    write, write_lock = REQUESTS[request_], Dataset.write_lock
+    before = _files(library / "ds")
 
     def late(dataset: Dataset) -> object:
-        shutil.rmtree(library / replaced)
-        shutil.copytree(tmp_path / "backup", library / replaced)
+        if deleted:
+            with client.app.state.database.write() as connection:
+                connection.execute(delete(DatasetRow))
+        else:
+            _replace(client, library)
         return write_lock(dataset)
 
     with monkeypatch.context() as patched:
         patched.setattr(Dataset, "write_lock", late)
-        answer = ask(client)
+        answer = write.ask(client)
 
     assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
-    assert {path: path.read_bytes() for path in (library / "ds").rglob("*") if path.is_file()} == kept
-    assert ask(client).is_success
+    assert _files(library / "ds") == before
+    again = write.ask(client)
+    if deleted:
+        assert again.status_code == 404
+    else:
+        assert again.is_success, again.text
+        assert _files(library / "ds") == before
 
 
-def test_a_bookmark_is_not_kept_when_it_is_answered_that_it_failed(
-    library: Path, tmp_path: Path, client: TestClient
-) -> None:
-    """While the database of the dataset is taken away. Asked for again, it would be removed."""
-    before = (library / "ds" / "info.json").read_bytes()
-    (library / "ds" / "db").rename(tmp_path / "away")
+def test_a_dataset_that_was_replaced_is_read_as_it_now_is(library: Path, client: TestClient) -> None:
+    assert len(client.get(ENTITIES).json()["items"]) == 2
+    Dataset(_replace(client, library)).delete_data("entities", ["e1"])
 
-    assert _bookmark(client).status_code == 404
-    assert (library / "ds" / "info.json").read_bytes() == before
-
-    (tmp_path / "away").rename(library / "ds" / "db")
-    answers = [_bookmark(client) for _ in range(3)]
-    assert [answer.json()["bookmarks"] for answer in answers] == [["TODO"], [], ["TODO"]]
-    assert answers[0].json()["num_records"] == 1
-    assert client.get("/datasets/ds/info").json()["bookmarks"] == ["TODO"]
+    assert [entity["id"] for entity in client.get(ENTITIES).json()["items"]] == ["e0"]
 
 
-@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
-@pytest.mark.parametrize("backup", [True, False], ids=["a backup in the first", "none"])
-def test_a_dataset_that_changed_library_is_written_where_it_is(
-    library: Path, tmp_path: Path, client: TestClient, request_: str, backup: bool
-) -> None:
-    """The library is renamed, another is made, and the dataset goes there. The server had it open before."""
-    write, first = REQUESTS[request_], tmp_path / "first"
-    assert client.get(f"{ENTITIES}/e1").is_success
-    library.rename(first)
-    library.mkdir()
-    (first / "ds").rename(library / "ds")
-    if backup:
-        shutil.copytree(library / "ds", first / "ds")
+def test_a_folder_that_the_catalogue_does_not_name_is_no_dataset(library: Path, client: TestClient) -> None:
+    """Whatever its `info.json` says (DATA-32)."""
+    stray = library / "stray"
+    shutil.copytree(library / "ds", stray)
+    info = stray / "info.json"
+    info.write_text(json.dumps({**json.loads(info.read_text()), "id": "stray", "name": "stray"}))
 
-    assert write.ask(client).is_success
-
-    assert write.is_done(library)
-    if backup:
-        assert not write.is_done(first)
+    assert [dataset["id"] for dataset in client.get("/datasets").json()] == ["ds"]
+    assert client.get("/datasets/stray").status_code == 404
+    entity = {"id": "e2", "record_id": "r1", "parent_id": ""}
+    assert client.post("/datasets/stray/entities", json=entity).status_code == 404
 
 
 @pytest.mark.parametrize("request_", REQUESTS)
@@ -324,30 +298,49 @@ def _bookmark(client: TestClient) -> Response:
     return client.patch("/datasets/info/ds/bookmark", params={"bookmark": "TODO"})
 
 
-@pytest.mark.parametrize("request_", [*(name for name in REQUESTS if name != "a statistic"), "a bookmark"])
+@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
 @pytest.mark.parametrize("opened", [True, False], ids=["opened before", "not opened yet"])
-def test_a_library_that_goes_before_the_dataset_is_found_is_the_reason_given(
+def test_a_library_that_goes_before_the_dataset_is_opened_is_the_reason_given(
     library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch, request_: str, opened: bool
 ) -> None:
     """The library was there when the request came. A 404 would say that the dataset never was."""
     if opened:
         assert client.get(f"{ENTITIES}/e1").is_success
+    find = Catalogue.find
 
-    def losing(function: Callable) -> Callable:
-        def after_the_library(*args: object, **options: object) -> object:
-            shutil.rmtree(library, ignore_errors=True)
-            return function(*args, **options)
+    def losing(catalogue: Catalogue, dataset_id: str) -> object:
+        shutil.rmtree(library, ignore_errors=True)
+        return find(catalogue, dataset_id)
 
-        return after_the_library
+    monkeypatch.setattr(Catalogue, "find", losing)
 
-    monkeypatch.setattr(Dataset, "is_stale", losing(Dataset.is_stale))
-    monkeypatch.setattr(Dataset, "find", losing(Dataset.find))
-    monkeypatch.setattr(DatasetInfo, "load_id", losing(DatasetInfo.load_id))
-
-    answer = REQUESTS[request_].ask(client) if request_ in REQUESTS else _bookmark(client)
+    answer = REQUESTS[request_].ask(client)
 
     assert not library.exists()
     assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
+
+
+@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
+def test_a_dataset_whose_files_alone_are_lost_is_said_to_be(library: Path, client: TestClient, request_: str) -> None:
+    """The library is there, on another storage than the one that the database describes. No path is said."""
+    shutil.rmtree(library / "ds")
+
+    answer = REQUESTS[request_].ask(client)
+
+    assert answer.status_code == 503, answer.text
+    assert "the files of the dataset 'ds' are missing" in answer.text and str(library) not in answer.text
+    assert not (library / "ds").exists()
+
+
+def test_the_library_is_listed_and_bookmarked_without_its_folder(library: Path, client: TestClient) -> None:
+    """What the library shows is in the production database alone."""
+    shown = client.get("/datasets").json()
+    shutil.rmtree(library)
+
+    assert client.get("/datasets").json() == shown
+    assert client.get("/datasets/ds/info").json() == shown[0]
+    assert _bookmark(client).json() == {**shown[0], "bookmarks": ["TODO"]}
+    assert not library.exists()
 
 
 def test_a_write_to_a_dataset_that_never_was_is_still_a_404(client: TestClient) -> None:
@@ -396,10 +389,12 @@ def test_the_datasets_that_are_visited_and_written_leave_no_file_open(
         if linked:
             (library / f"ds{number}").symlink_to(dataset)
         info = dataset / "info.json"
-        info.write_text(json.dumps({**json.loads(info.read_text()), "id": f"ds{number}"}))
+        info.write_text(json.dumps({**json.loads(info.read_text()), "id": f"ds{number}", "name": f"ds{number}"}))
     entity = {"id": "e2", "record_id": "r1", "parent_id": ""}
     assert client.post(ENTITIES, json=entity).is_success
     before = len(os.listdir("/proc/self/fd"))
+
+    put_in_library(client.app.state.catalogue)
 
     for number in range(100):
         assert client.get(f"/datasets/ds{number}/stats").is_success
@@ -407,77 +402,3 @@ def test_the_datasets_that_are_visited_and_written_leave_no_file_open(
 
     # Not one for each: the pool of threads may open a few of its own.
     assert len(os.listdir("/proc/self/fd")) - before < 20
-
-
-def test_a_database_restored_between_two_requests_is_the_one_that_answers(
-    tmp_path: Path, library: Path, client: TestClient
-) -> None:
-    def write(name: str) -> None:
-        answer = client.post(ENTITIES, json={"id": name, "record_id": "r1", "parent_id": ""})
-        assert answer.is_success, answer.text
-
-    def read() -> list[str]:
-        answer = client.get(ENTITIES)
-        assert answer.status_code == 200, answer.text
-        return sorted(entity["id"] for entity in answer.json()["items"])
-
-    db = library / "ds" / "db"
-    at_first = read()
-    shutil.copytree(db, tmp_path / "backup")
-    write("late")
-    assert read() == sorted([*at_first, "late"])
-
-    shutil.rmtree(db)
-    shutil.copytree(tmp_path / "backup", db)
-
-    assert read() == at_first
-    write("later")
-    assert read() == sorted([*at_first, "later"])
-
-
-def test_a_request_that_comes_as_a_backup_is_put_back_makes_no_database(
-    tmp_path: Path, library: Path, client: TestClient
-) -> None:
-    """`rm -r db; cp -r backup db`: an empty folder made in between would take the copy inside it."""
-    db = library / "ds" / "db"
-    at_first = client.get(ENTITIES).json()
-    shutil.copytree(db, tmp_path / "backup")
-    shutil.rmtree(db)
-
-    for path in (ENTITIES, "/datasets/ds", "/datasets/ds/info"):
-        assert client.get(path).status_code == 404
-    assert client.post(ENTITIES, json={"id": "new", "record_id": "r1", "parent_id": ""}).status_code == 404
-    assert client.get("/datasets").json() == []
-    assert not db.exists()
-
-    shutil.copytree(tmp_path / "backup", db)
-    assert client.get(ENTITIES).json() == at_first
-
-
-def test_the_values_offered_are_those_of_the_database_that_was_restored(
-    tmp_path: Path, library: Path, client: TestClient
-) -> None:
-    """The filters and the statistics list them once for each version of a table, and a backup counts from its own."""
-
-    def write(split: str) -> None:
-        assert client.put("/datasets/ds/records/r1", json={"split": split}).is_success
-        assert client.put(f"{ENTITIES}/e1", json={"label": split}).is_success
-
-    def offered() -> tuple[list[str], list[str]]:
-        columns = client.get("/datasets/ds/filters").json()["columns"]
-        attributes = client.get("/datasets/ds/statistics/choices").json()["attributes"]
-        return (
-            next(column["values"] for column in columns if column["name"] == "split"),
-            next(attribute["values"] for attribute in attributes if attribute["field"] == "label"),
-        )
-
-    db = library / "ds" / "db"
-    shutil.copytree(db, tmp_path / "backup")
-    write("lost")
-    assert offered() == (["lost"], ["lost"])
-
-    shutil.rmtree(db)
-    shutil.copytree(tmp_path / "backup", db)
-    write("kept")
-
-    assert offered() == (["kept"], ["kept"])

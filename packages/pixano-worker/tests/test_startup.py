@@ -10,6 +10,8 @@ import pytest
 from pixano_worker import __main__ as entrypoint
 from pixano_worker.schema import SchemaVersionError
 
+from pixano.db import DatabaseNotReadyError
+
 
 ENV = {
     "PIXANO_DATABASE_URL": "postgresql://pixano:motdepasse@postgres:5432/pixano",
@@ -30,6 +32,7 @@ def steps(monkeypatch: pytest.MonkeyPatch, tmp_path) -> list[str]:
     order: list[str] = []
     monkeypatch.setattr(entrypoint, "wait_for_database", lambda *a: order.append("database"))
     monkeypatch.setattr(entrypoint, "wait_for_inference", lambda *a: order.append("inference"))
+    monkeypatch.setattr(entrypoint, "check_schema", lambda database: order.append("application schema"))
     monkeypatch.setattr(entrypoint, "psycopg", _FakePsycopg())
     monkeypatch.setattr(entrypoint, "ensure_schema", lambda conn: order.append("schema"))
     monkeypatch.setattr(entrypoint, "default_registry", _FakeRegistry)
@@ -76,7 +79,7 @@ def test_the_schema_is_checked_between_the_two_waits(steps: list[str]) -> None:
     with pytest.raises(KeyboardInterrupt):
         entrypoint.main()
 
-    assert steps == ["database", "schema", "inference", "loop"]
+    assert steps == ["database", "application schema", "schema", "inference", "loop"]
 
 
 def test_an_incompatible_schema_stops_the_worker(steps: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,6 +90,21 @@ def test_an_incompatible_schema_stops_the_worker(steps: list[str], monkeypatch: 
 
     assert entrypoint.main() == 1
     assert "inference" not in steps
+
+
+def test_a_database_that_pixano_init_did_not_migrate_stops_the_worker(
+    steps: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It says which command to run, and touches nothing (ARCH-7)."""
+
+    def refuse(_database: object) -> None:
+        raise DatabaseNotReadyError("the production database is behind: run `pixano init`")
+
+    monkeypatch.setattr(entrypoint, "check_schema", refuse)
+
+    assert entrypoint.main() == 1
+    assert "pixano init" in caplog.text
+    assert steps == ["database"]
 
 
 def test_a_database_failure_stops_the_worker(steps: list[str], monkeypatch: pytest.MonkeyPatch) -> None:

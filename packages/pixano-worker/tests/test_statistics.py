@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from libraries import catalogue_of
 from pixano_worker import runner
 from pixano_worker.kinds import OWN_FORM_MARKER, StatisticsKind
 from pixano_worker.media import MediaResolver
@@ -163,20 +164,24 @@ def _run(
     kind = StatisticsKind()
     params = _params(statistics, chunk_size)
     media = MediaResolver(str(library), str(library))
-    chunks = runner._plan_and_prepare(kind, library, dataset_id, media, job_id, params, threading.Event())
+    chunks = runner._plan_and_prepare(
+        kind, catalogue_of(library), dataset_id, media, job_id, params, threading.Event()
+    )
     for chunk in chunks:
-        result = kind.process(runner._reader_for(library, dataset_id, media), chunk.payload, params)
-        kind.write(runner._writer_for(library, dataset_id, kind, job_id, params), result, chunk.payload, params)
-    runner._reopen_dataset(library, dataset_id)
+        result = kind.process(runner._reader_for(catalogue_of(library), dataset_id, media), chunk.payload, params)
+        kind.write(
+            runner._writer_for(catalogue_of(library), dataset_id, kind, job_id, params), result, chunk.payload, params
+        )
+    runner._reopen_dataset(catalogue_of(library), dataset_id)
     kind.finalize(
-        runner._reader_for(library, dataset_id, media),
-        runner._writer_for(library, dataset_id, kind, job_id, params),
+        runner._reader_for(catalogue_of(library), dataset_id, media),
+        runner._writer_for(catalogue_of(library), dataset_id, kind, job_id, params),
         params,
     )
 
 
 def _rows(library: Path, table: str, dataset_id: str = DATASET_ID) -> dict[str, dict[str, Any]]:
-    dataset = Dataset.find(dataset_id, library)
+    dataset = catalogue_of(library).open(dataset_id)
     return {row["id"]: row for row in dataset.open_table(table).to_arrow().to_pylist()}
 
 
@@ -207,7 +212,7 @@ class TestValues:
             _run(library, [BOX_COUNT, MASK_COUNT])
 
         mask = CompressedRLE.from_mask(np.ones((2, 2), dtype=np.uint8), id="m1", record_id="r1", entity_id="dog")
-        Dataset.find(DATASET_ID, library).add_data("masks", [mask], raise_or_warn="none")
+        catalogue_of(library).open(DATASET_ID).add_data("masks", [mask], raise_or_warn="none")
         _run(library, [BOX_COUNT, MASK_COUNT])
 
         rows = _rows(library, "record_statistics")
@@ -216,7 +221,7 @@ class TestValues:
     def test_the_dataset_says_what_it_computed(self, library: Path) -> None:
         _run(library, [BOX_COUNT, BOXES_PER_OBJECT], job_id="job-7")
 
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = catalogue_of(library).open(DATASET_ID)
         assert [
             (computed.definition.level, computed.definition.name, computed.job_id)
             for computed in dataset.info.statistics
@@ -248,7 +253,7 @@ class TestRerun:
             "r1": (3, 1),
             "r2": (0, 0),
         }
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = catalogue_of(library).open(DATASET_ID)
         assert [(computed.definition.name, computed.job_id) for computed in dataset.info.statistics] == [
             ("bbox_count", "job-1"),
             ("entity_count_category_dog", "job-2"),
@@ -259,11 +264,13 @@ class TestRerun:
         _run(library, [BOX_COUNT])
         kind, params = StatisticsKind(), _params([BOX_COUNT], chunk_size=2)
         media = MediaResolver(str(library), str(library))
-        [chunk] = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-2", params, threading.Event())
+        [chunk] = runner._plan_and_prepare(
+            kind, catalogue_of(library), DATASET_ID, media, "job-2", params, threading.Event()
+        )
 
         box = BBox(id="b4", record_id="r2", coords=[0.0, 0.0, 0.5, 0.5], format="xywh", is_normalized=True)
-        Dataset.find(DATASET_ID, library).add_data("bboxes", [box], raise_or_warn="none")
-        result = kind.process(runner._reader_for(library, DATASET_ID, media), chunk.payload, params)
+        catalogue_of(library).open(DATASET_ID).add_data("bboxes", [box], raise_or_warn="none")
+        result = kind.process(runner._reader_for(catalogue_of(library), DATASET_ID, media), chunk.payload, params)
 
         assert result["records"] == {"r1": {"bbox_count": 3}, "r2": {"bbox_count": 1}}
 
@@ -271,19 +278,23 @@ class TestRerun:
         _run(library, [BOXES_PER_OBJECT])
         kind, params = StatisticsKind(), _params([BOXES_PER_OBJECT], chunk_size=2)
         media = MediaResolver(str(library), str(library))
-        [chunk] = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-2", params, threading.Event())
-        result = kind.process(runner._reader_for(library, DATASET_ID, media), chunk.payload, params)
+        [chunk] = runner._plan_and_prepare(
+            kind, catalogue_of(library), DATASET_ID, media, "job-2", params, threading.Event()
+        )
+        result = kind.process(runner._reader_for(catalogue_of(library), DATASET_ID, media), chunk.payload, params)
 
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = catalogue_of(library).open(DATASET_ID)
         dataset.delete_data("bboxes", ["b3"])
         dataset.delete_data("entities", ["cat"])
-        kind.write(runner._writer_for(library, DATASET_ID, kind, "job-2", params), result, chunk.payload, params)
+        kind.write(
+            runner._writer_for(catalogue_of(library), DATASET_ID, kind, "job-2", params), result, chunk.payload, params
+        )
 
         assert set(_rows(library, "entity_statistics")) == {"dog"}
 
     def test_an_object_deleted_since_loses_its_row(self, library: Path) -> None:
         _run(library, [BOXES_PER_OBJECT])
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = catalogue_of(library).open(DATASET_ID)
         dataset.delete_data("bboxes", ["b3"])
         dataset.delete_data("entities", ["cat"])
 
@@ -299,7 +310,7 @@ class TestComputedAgain:
 
     def test_once_the_last_box_is_gone_a_count_and_a_sum_are_0_and_a_mean_none(self, library: Path) -> None:
         _run(library, [BOX_COUNT, TOTAL_BOX_AREA, MEAN_BOX_AREA])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
 
         _run(library, [BOX_COUNT, TOTAL_BOX_AREA, MEAN_BOX_AREA], job_id="job-2")
 
@@ -308,7 +319,7 @@ class TestComputedAgain:
             record: (row["bbox_count"], row["bbox_area_sum_px"], row["bbox_area_mean_px"])
             for record, row in rows.items()
         } == {"r1": (0, 0.0, None), "r2": (0, 0.0, None)}
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = catalogue_of(library).open(DATASET_ID)
         assert [(computed.definition.name, computed.job_id) for computed in dataset.info.statistics] == [
             ("bbox_count", "job-2"),
             ("bbox_area_sum_px", "job-2"),
@@ -318,7 +329,7 @@ class TestComputedAgain:
     def test_a_statistic_per_object_loses_the_rows_of_the_objects_gone(self, library: Path) -> None:
         _run(library, [BOXES_PER_OBJECT])
         # As the entities route deletes them: the boxes that name them stay.
-        Dataset.find(DATASET_ID, library).delete_data("entities", ["dog", "cat"])
+        catalogue_of(library).open(DATASET_ID).delete_data("entities", ["dog", "cat"])
 
         _run(library, [BOXES_PER_OBJECT], job_id="job-2")
 
@@ -326,7 +337,7 @@ class TestComputedAgain:
 
     def test_per_object_the_objects_left_count_0_once_their_boxes_are_gone(self, library: Path) -> None:
         _run(library, [BOXES_PER_OBJECT, MEAN_BOX_SHARE_PER_OBJECT])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
 
         _run(library, [BOXES_PER_OBJECT, MEAN_BOX_SHARE_PER_OBJECT], job_id="job-2")
 
@@ -338,7 +349,7 @@ class TestComputedAgain:
 
     def test_a_filter_on_an_attribute_counts_0_once_every_object_is_gone(self, library: Path) -> None:
         _run(library, [DOG_COUNT, DOG_BOX_COUNT])
-        Dataset.find(DATASET_ID, library).delete_data("entities", ["dog", "cat"])
+        catalogue_of(library).open(DATASET_ID).delete_data("entities", ["dog", "cat"])
 
         _run(library, [DOG_COUNT, DOG_BOX_COUNT], job_id="job-2")
 
@@ -350,7 +361,7 @@ class TestComputedAgain:
     def test_another_statistic_of_an_empty_kind_is_refused_still(self, library: Path) -> None:
         """What the dataset computed is told statistic by statistic, not kind by kind."""
         _run(library, [BOX_COUNT])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
 
         with pytest.raises(ValueError) as refused:
             _run(library, [BOX_COUNT, MEAN_BOX_AREA, MASK_COUNT], job_id="job-2")
@@ -367,7 +378,7 @@ class TestComputedAgain:
     def test_the_same_choices_under_another_name_are_not_what_it_computed(self, library: Path) -> None:
         """The name is the column computed: another column the dataset never computed (JOB-134)."""
         _run(library, [BOX_COUNT])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
         renamed = BOX_COUNT.model_copy(update={"name": "bbox_count_other", "label": "Other"})
 
         with pytest.raises(ValueError) as refused:
@@ -378,7 +389,7 @@ class TestComputedAgain:
     def test_per_object_is_refused_where_per_record_was_computed(self, library: Path) -> None:
         """Both are named `bbox_count`: their choices tell them apart, the level among them."""
         _run(library, [BOX_COUNT])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
 
         with pytest.raises(ValueError, match=f"does not hold .*: {BOXES_PER_OBJECT.label}"):
             _run(library, [BOXES_PER_OBJECT], job_id="job-2")
@@ -387,7 +398,7 @@ class TestComputedAgain:
     def test_a_masks_share_it_computed_is_refused_still_by_planning(self, library: Path) -> None:
         """Only the refusal of what the dataset does not hold spares what it computed: a worker that measures
         masks' areas may have computed this one, and this worker's planning still refuses it (JOB-134)."""
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = catalogue_of(library).open(DATASET_ID)
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, {MEAN_MASK_SHARE.name: "float"})
         dataset.record_computed_statistics(
             [ComputedStatistic(definition=MEAN_MASK_SHARE, job_id="job-0", computed_at=MEAN_MASK_SHARE.created_at)]
@@ -396,27 +407,31 @@ class TestComputedAgain:
         media = MediaResolver(str(library), str(library))
 
         with pytest.raises(ValueError, match=f"not measured yet: {MEAN_MASK_SHARE.label}"):
-            runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-1", params, threading.Event())
+            runner._plan_and_prepare(
+                kind, catalogue_of(library), DATASET_ID, media, "job-1", params, threading.Event()
+            )
 
     def test_one_whose_measure_changed_since_is_refused_still(self, library: Path, monkeypatch) -> None:
         """By planning and by every chunk, as any statistic whose values would land in the previous column."""
         _run(library, [BOX_COUNT])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
         kind, params = StatisticsKind(), _params([BOX_COUNT])
         media = MediaResolver(str(library), str(library))
-        chunks = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-2", params, threading.Event())
+        chunks = runner._plan_and_prepare(
+            kind, catalogue_of(library), DATASET_ID, media, "job-2", params, threading.Event()
+        )
 
         monkeypatch.setitem(definitions_module.MEASURE_VERSIONS, StatisticMeasure.COUNT, 2)
 
         with pytest.raises(ValueError, match="computed otherwise"):
-            kind.process(runner._reader_for(library, DATASET_ID, media), chunks[0].payload, params)
+            kind.process(runner._reader_for(catalogue_of(library), DATASET_ID, media), chunks[0].payload, params)
         with pytest.raises(ValueError, match="computed otherwise"):
             _run(library, [BOX_COUNT], job_id="job-3")
 
     def test_the_same_choices_at_the_new_version_are_not_what_it_computed(self, library: Path, monkeypatch) -> None:
         """They make a column of their own (JOB-130), which the dataset never computed."""
         _run(library, [BOX_COUNT])
-        Dataset.find(DATASET_ID, library).delete_data("bboxes", ["b1", "b2", "b3"])
+        catalogue_of(library).open(DATASET_ID).delete_data("bboxes", ["b1", "b2", "b3"])
         _run(library, [BOX_COUNT], job_id="job-2")
 
         monkeypatch.setitem(definitions_module.MEASURE_VERSIONS, StatisticMeasure.COUNT, 2)
@@ -465,23 +480,25 @@ class TestRefused:
         """A worker updated between the plan and a chunk would write a new computation in the old column."""
         kind, params = StatisticsKind(), _params([BOX_COUNT])
         media = MediaResolver(str(library), str(library))
-        chunks = runner._plan_and_prepare(kind, library, DATASET_ID, media, "job-1", params, threading.Event())
+        chunks = runner._plan_and_prepare(
+            kind, catalogue_of(library), DATASET_ID, media, "job-1", params, threading.Event()
+        )
         monkeypatch.setitem(definitions_module.MEASURE_VERSIONS, StatisticMeasure.COUNT, 2)
 
         with pytest.raises(ValueError, match="computed otherwise"):
-            kind.process(runner._reader_for(library, DATASET_ID, media), chunks[0].payload, params)
+            kind.process(runner._reader_for(catalogue_of(library), DATASET_ID, media), chunks[0].payload, params)
 
     def test_a_chunk_measuring_a_masks_area_a_worker_measuring_it_planned(self, library: Path) -> None:
         """A worker that measures masks' areas may plan the job; this one writes no value it cannot measure."""
         kind = StatisticsKind()
         media = MediaResolver(str(library), str(library))
         chunks = runner._plan_and_prepare(
-            kind, library, DATASET_ID, media, "job-1", _params([BOX_COUNT]), threading.Event()
+            kind, catalogue_of(library), DATASET_ID, media, "job-1", _params([BOX_COUNT]), threading.Event()
         )
 
         with pytest.raises(ValueError, match=f"not measured yet: {MEAN_MASK_SHARE.label}"):
             kind.process(
-                runner._reader_for(library, DATASET_ID, media),
+                runner._reader_for(catalogue_of(library), DATASET_ID, media),
                 chunks[0].payload,
                 _params([BOX_COUNT, MEAN_MASK_SHARE]),
             )

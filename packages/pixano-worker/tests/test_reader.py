@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_worker import runner
 from pixano_worker.media import MediaResolver
@@ -77,7 +78,9 @@ def reader(tmp_path: Path, media_root: Path, monkeypatch: pytest.MonkeyPatch) ->
         ],
         raise_or_warn="none",
     )
-    return runner._reader_for(library, DATASET_ID, MediaResolver(str(media_root), "/inference-media"), fresh=True)
+    return runner._reader_for(
+        catalogue_of(library), DATASET_ID, MediaResolver(str(media_root), "/inference-media"), fresh=True
+    )
 
 
 def _size(reader: JobReader, view_id: str) -> tuple[int, int] | None:

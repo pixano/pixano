@@ -21,6 +21,7 @@ import httpx
 import numpy as np
 import psycopg
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import SyncPixanoInferenceClient
 from pixano_inference.schemas import NDArrayFloat
@@ -140,8 +141,8 @@ async def _embed(
     ).fetchone()
     assert row is not None
     path, media = library
-    await runner.plan_one(adb, registry, library=path, media=media)
-    while await runner.run_batch(adb, registry, "worker-test", 8, library=path, media=media):
+    await runner.plan_one(adb, registry, catalogue=catalogue_of(path), media=media)
+    while await runner.run_batch(adb, registry, "worker-test", 8, catalogue=catalogue_of(path), media=media):
         pass
     return str(row[0])
 
@@ -230,7 +231,7 @@ class TestTheJobIndexesItsVectors:
 
         db.execute(f"UPDATE {SCHEMA_NAME}.job_chunks SET available_at = now() WHERE job_id = %s AND final", (job,))
         path, media = library
-        while await runner.run_batch(adb, registry, "worker-test", 8, library=path, media=media):
+        while await runner.run_batch(adb, registry, "worker-test", 8, catalogue=catalogue_of(path), media=media):
             pass
 
         assert _outcome(db, job) == ("done", "done")

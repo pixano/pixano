@@ -4,16 +4,23 @@
 # License: CECILL-C
 # =====================================
 
-"""What the library shows of a dataset without opening it. Its row keeps it (`pixano.db.catalogue`)."""
+"""What the library shows of a dataset without opening it, and who keeps it.
+
+The catalogue (`pixano.db.catalogue`) holds a row for each dataset. A dataset that was found through it
+is told so (`Registration`): it asks the row whether it was replaced before it writes, and gives it, after
+each write, what the library shows. A dataset that is opened from its folder has no row, and does neither.
+"""
 
 import io
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 import PIL.Image
+import pyarrow as pa
+from lancedb.pydantic import LanceModel
 from lancedb.table import LanceTable
 
 from pixano.features.utils.image import create_mosaic
@@ -81,6 +88,91 @@ class Preview:
 
     jpeg: bytes | None = None
     images: tuple[ShownImage, ...] = ()
+
+
+@dataclass(frozen=True)
+class Contents:
+    """What a write changed of what the library shows. None: it is as it was."""
+
+    num_records: int | None = None
+    description: dict[str, Any] | None = None
+    preview: Preview | None = None
+
+
+class WrittenRows:
+    """What a write did to the rows that the library shows something of: the records, and the images (DATA-72).
+
+    Attributes:
+        change_the_records: Whether the number of records may have changed.
+        change_the_preview: Whether the mosaic is to be made again.
+    """
+
+    def __init__(self, shown: tuple[ShownImage, ...]) -> None:
+        """Begin a write.
+
+        Args:
+            shown: The images that the mosaic shows before it.
+        """
+        self.change_the_records = False
+        self.change_the_preview = False
+        self._lacks_images = len(shown) < PREVIEW_IMAGES
+        self._shown = {(image.table, image.id) for image in shown}
+        self._shown |= {(RECORDS, image.record_id) for image in shown}
+
+    def write(self, table_name: str, schema: type | None, rows: Sequence[LanceModel] | pa.Table | None) -> None:
+        """Rows were added or changed.
+
+        Args:
+            table_name: Their table.
+            schema: Its schema. None for a table that the dataset does not declare.
+            rows: The rows. None when any of them may have changed.
+        """
+        if schema is None or not self._concerns(table_name, schema):
+            return
+        if rows is None or (self._lacks_images and is_shown_table(schema)):
+            self.change_the_preview = True
+        elif isinstance(rows, pa.Table):
+            self._touch(table_name, rows.column("id").to_pylist())
+        else:
+            self._touch(table_name, [row.id for row in rows])  # type: ignore[attr-defined]
+
+    def delete(self, table_name: str, schema: type | None, ids: Iterable[str]) -> None:
+        """Rows were deleted."""
+        if schema is not None and self._concerns(table_name, schema):
+            self._touch(table_name, ids)
+
+    def _concerns(self, table_name: str, schema: type) -> bool:
+        if table_name == RECORDS:
+            self.change_the_records = True
+            return True
+        return is_shown_table(schema)
+
+    def _touch(self, table_name: str, ids: Iterable[str]) -> None:
+        if not self.change_the_preview:
+            self.change_the_preview = any((table_name, id) in self._shown for id in ids)
+
+
+class Registration(Protocol):
+    """The row of an open dataset in the catalogue."""
+
+    @property
+    def incarnation(self) -> Incarnation:
+        """Which dataset was opened."""
+
+    def preview_images(self) -> tuple[ShownImage, ...]:
+        """The images that the preview shows, which only the current incarnation has.
+
+        Raises:
+            DatasetReplacedError: The dataset was replaced or deleted since it was opened: the catalogue
+                names another incarnation, or none.
+        """
+
+    def update(self, contents: Contents) -> None:
+        """Keep what a write changed, in one transaction.
+
+        Raises:
+            DatasetReplacedError: As above.
+        """
 
 
 def make_preview(dataset: "Dataset") -> Preview:

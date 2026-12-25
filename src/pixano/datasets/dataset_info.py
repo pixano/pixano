@@ -12,9 +12,8 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, overload
+from typing import Any, Literal
 
-import PIL.Image
 from lancedb.pydantic import LanceModel
 from pydantic import BaseModel, Field, ValidationError, field_serializer, field_validator, model_validator
 from typing_extensions import Self
@@ -27,7 +26,6 @@ from pixano.datasets.dataset_schema import (
     _serialize_table_schema,
 )
 from pixano.datasets.workspaces import WorkspaceType
-from pixano.features.utils.image import get_image_thumbnail, image_to_base64
 from pixano.schemas import (
     BBox,
     BBox3D,
@@ -98,9 +96,7 @@ class DatasetInfo(BaseModel):
         name: Dataset name.
         description: Dataset description.
         size: Dataset estimated size.
-        preview: Path to a preview thumbnail.
         creation_date: ISO creation date string. Auto-populated if empty.
-        bookmarks: List of bookmark labels (e.g. TODO, NEW, FAVORITE).
         workspace: Workspace type.
         storage_mode: How media data is stored.
         spec_version: Version of the on-disk dataset layout this dataset conforms to
@@ -130,9 +126,7 @@ class DatasetInfo(BaseModel):
     name: str = ""
     description: str = ""
     size: str = "Unknown"
-    preview: str = ""
     creation_date: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    bookmarks: list[str] = Field(default_factory=list)
     workspace: WorkspaceType = WorkspaceType.UNDEFINED
     storage_mode: Literal["filesystem", "embedded", "mixed"] = "filesystem"
     spec_version: int = 4
@@ -357,15 +351,27 @@ class DatasetInfo(BaseModel):
         Returns:
             the dataset info object.
         """
-        info_json = json.loads(json_fp.read_text(encoding="utf-8"))
+        return DatasetInfo.from_document(json.loads(json_fp.read_text(encoding="utf-8")), str(json_fp))
 
+    @staticmethod
+    def from_document(document: dict[str, Any], name: str) -> "DatasetInfo":
+        """Read a DatasetInfo as `info.json` writes it, wherever the document is kept.
+
+        Args:
+            document: The document, left as it is.
+            name: What to call it in the logs.
+
+        Returns:
+            the dataset info object.
+        """
+        info_json = dict(document)
         info_json["workspace"] = (
             WorkspaceType(info_json["workspace"]) if "workspace" in info_json else WorkspaceType.UNDEFINED
         )
         # Datasets written before spec_version existed are layout version 1.
         info_json.setdefault("spec_version", 1)
         # Datasets written before creation_date existed load a STABLE empty value —
-        # never a fabricated load-time date (the fix-creation-dates CLI backfills it).
+        # never a fabricated load-time date.
         info_json.setdefault("creation_date", "")
 
         for slot_name in supported_dataset_info_slots():
@@ -381,7 +387,7 @@ class DatasetInfo(BaseModel):
                 # Drop views whose schema cannot be deserialized (e.g. it references a base schema
                 # not registered in this build) so the rest of the dataset stays usable instead of
                 # making every endpoint that loads this dataset fail.
-                logger.warning("Dropping view '%s' from %s with unsupported schema: %s", logical_name, json_fp, e)
+                logger.warning("Dropping view '%s' from %s with unsupported schema: %s", logical_name, name, e)
         info_json["views"] = deserialized_views
 
         # Drop the computed statistics that no longer read — composed under a rule changed since —
@@ -393,127 +399,10 @@ class DatasetInfo(BaseModel):
                 readable_statistics.append(ComputedStatistic.model_validate(computed))
             except (ValidationError, TypeError, ValueError) as e:
                 # Logged once per entry: a dataset is read again at every write and every listing.
-                unreadable = (str(json_fp), json.dumps(computed, sort_keys=True, default=str))
+                unreadable = (name, json.dumps(computed, sort_keys=True, default=str))
                 if unreadable not in _UNREADABLE_STATISTICS_LOGGED:
                     _UNREADABLE_STATISTICS_LOGGED.add(unreadable)
-                    logger.warning("Leaving out a computed statistic of %s that no longer reads: %s", json_fp, e)
+                    logger.warning("Leaving out a computed statistic of %s that no longer reads: %s", name, e)
         info_json["statistics"] = readable_statistics
 
-        info = DatasetInfo.model_validate(info_json)
-        return info
-
-    # ------------------------------------------------------------------
-    # Directory / ID loading helpers
-    # ------------------------------------------------------------------
-
-    @overload
-    @staticmethod
-    def load_directory(
-        directory: Path,
-        return_path: Literal[False] = False,
-    ) -> list["DatasetInfo"]: ...
-    @overload
-    @staticmethod
-    def load_directory(
-        directory: Path,
-        return_path: Literal[True],
-    ) -> list[tuple["DatasetInfo", Path]]: ...
-    @staticmethod
-    def load_directory(
-        directory: Path,
-        return_path: bool = False,
-    ) -> list[tuple["DatasetInfo", Path]] | list["DatasetInfo"]:
-        """Load list of DatasetInfo from directory.
-
-        Args:
-            directory: Directory to load.
-            return_path: Return the paths of the datasets.
-
-        Returns:
-            The list of DatasetInfo and the paths of the datasets.
-        """
-        library: list[DatasetInfo] | list[tuple[DatasetInfo, Path]] = []
-
-        # Browse directory (dot-directories such as engine staging/trash are not datasets)
-        for json_fp in sorted(directory.glob("*/info.json")):
-            if json_fp.parent.name.startswith("."):
-                continue
-            try:
-                info: DatasetInfo = DatasetInfo.from_json(json_fp)
-            except Exception as e:
-                # Skip datasets whose stored schema cannot be deserialized (e.g. it references a
-                # base schema not registered in this build) so one bad dataset does not break the
-                # whole library listing.
-                logger.warning("Failed to load dataset info from %s, skipping: %s", json_fp, e)
-                continue
-            try:
-                preview_path = json_fp.parent.resolve() / "previews/dataset_preview.jpg"
-                if not preview_path.exists():
-                    from pixano.datasets.dataset import Dataset
-
-                    dataset = Dataset(json_fp.parent)
-                    info.preview = dataset.generate_preview()
-                else:
-                    thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
-                    info.preview = image_to_base64(thumb, "JPEG")
-            except Exception:  # TODO: specify exception URL and Value
-                info.preview = ""
-            if return_path:
-                library.append((info, json_fp.parent))  #  type: ignore[arg-type]
-            else:
-                library.append(info)
-
-        if library == []:
-            raise FileNotFoundError(f"No dataset found in {directory}.")
-
-        return library
-
-    @overload
-    @staticmethod
-    def load_id(
-        id: str,
-        directory: Path,
-        return_path: Literal[False] = False,
-    ) -> "DatasetInfo": ...
-    @overload
-    @staticmethod
-    def load_id(
-        id: str,
-        directory: Path,
-        return_path: Literal[True] = True,
-    ) -> tuple["DatasetInfo", Path]: ...
-    @staticmethod
-    def load_id(
-        id: str,
-        directory: Path,
-        return_path: bool = False,
-    ) -> tuple["DatasetInfo", Path] | "DatasetInfo":
-        """Load a specific DatasetInfo from directory.
-
-        Args:
-            id: The ID of the dataset to load.
-            directory: Directory to load.
-            return_path: Return the path of the dataset.
-
-        Returns:
-            The DatasetInfo.
-        """
-        for json_fp in directory.glob("*/info.json"):
-            if json_fp.parent.name.startswith("."):
-                continue
-            info = DatasetInfo.from_json(json_fp)
-            if info.id == id:
-                try:
-                    preview_path = json_fp.parent / "previews/dataset_preview.jpg"
-                    if not preview_path.exists():
-                        from pixano.datasets.dataset import Dataset
-
-                        dataset = Dataset(json_fp.parent)
-                        info.preview = dataset.generate_preview()
-                    else:
-                        thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
-                        info.preview = image_to_base64(thumb, "JPEG")
-                except Exception:
-                    info.preview = ""
-                return (info, json_fp.parent) if return_path else info
-        raise FileNotFoundError(f"No dataset found with ID {id}")
+        return DatasetInfo.model_validate(info_json)

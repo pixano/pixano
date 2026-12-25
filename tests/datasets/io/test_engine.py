@@ -150,17 +150,6 @@ class TestAddMode:
 
 
 class TestLibraryGlobHardening:
-    def test_dot_dirs_are_not_datasets(self, tmp_path: Path):
-        result = _import(tmp_path, ToyImporter(num_records=2), _spec())
-
-        # Plant a trashed copy inside a dot-dir of the library and engine trash.
-        junk = tmp_path / "library" / ".staging-junk"
-        junk.mkdir()
-        (junk / "info.json").write_text((result.dataset_path / "info.json").read_text())
-
-        infos = DatasetInfo.load_directory(tmp_path / "library")
-        assert len(infos) == 1
-
     def test_workspace_flows_through(self, tmp_path: Path):
         result = _import(tmp_path, ToyImporter(num_records=2), _spec())
         assert Dataset(result.dataset_path).info.workspace == WorkspaceType.IMAGE
@@ -186,7 +175,7 @@ class TestConcurrencyOptimizations:
 
         import PIL.Image
 
-        from pixano.datasets import Dataset, DatasetInfo
+        from pixano.datasets import Dataset
         from pixano.datasets.io.engine import _stamp_image_previews
         from pixano.schemas import Record, SequenceFrame
 

@@ -28,6 +28,8 @@ import httpx
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
+from pixano.db import Catalogue, Database, ProductionDatabaseError, check_schema
+
 from . import queue, runner
 from .config import MAX_HEARTBEAT_AGE_S, MissingConfigurationError, WorkerConfig
 from .kinds import Registry, default_registry
@@ -117,9 +119,16 @@ def main() -> int:
     alive()
     wait_for_database(config.database_url, alive)
 
-    # The schema is checked before waiting for the inference: an incompatible schema is fatal,
+    # The schemas are checked before waiting for the inference: an incompatible schema is fatal,
     # and the operator must learn it in two seconds, not after five minutes of politely
-    # waiting for a server this worker will never use.
+    # waiting for a server this worker will never use. That of the application first, which
+    # `pixano init` alone migrates (ARCH-7): the catalogue of the datasets is there.
+    try:
+        database = Database(config.database_url)
+        check_schema(database)
+    except ProductionDatabaseError as exc:
+        log.error("%s", exc)
+        return 1
     try:
         with psycopg.connect(config.database_url, connect_timeout=CONNECT_TIMEOUT_S) as conn:
             ensure_schema(conn)
@@ -147,7 +156,7 @@ def main() -> int:
             registry,
             worker_id,
             alive,
-            Path(config.library_dir),
+            Catalogue(database, Path(config.library_dir)),
             media,
             config.concurrency,
             config.chunk_timeout_s,
@@ -174,7 +183,7 @@ async def serve(
     registry: Registry,
     worker_id: str,
     alive: Callable[[], None],
-    library: Path,
+    catalogue: Catalogue,
     media: MediaResolver,
     concurrency: int,
     chunk_timeout_s: float,
@@ -234,7 +243,7 @@ async def serve(
                     registry,
                     worker_id,
                     concurrency,
-                    library,
+                    catalogue,
                     media,
                     IDLE_POLL_INTERVAL_S,
                     chunk_timeout_s,

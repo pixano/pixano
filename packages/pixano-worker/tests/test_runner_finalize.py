@@ -18,6 +18,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from libraries import catalogue_of
 from pixano_worker import queue, runner
 from pixano_worker.kinds import FakeKind, Registry, TransientError
 from pixano_worker.schema import SCHEMA_NAME
@@ -26,6 +27,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from pixano.api import jobs as app_jobs
 from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.db import Catalogue
 
 
 # Four chunks of work of ten tasks each, which take no time.
@@ -118,8 +120,8 @@ def _states(db: psycopg.Connection, job_id: str) -> list[dict]:
     return [row[0] for row in rows]
 
 
-async def _drain(adb: psycopg.AsyncConnection, registry: Registry, library: Path | None = None) -> None:
-    while await runner.run_batch(adb, registry, "worker-test", 8, library=library):
+async def _drain(adb: psycopg.AsyncConnection, registry: Registry, catalogue: Catalogue | None = None) -> None:
+    while await runner.run_batch(adb, registry, "worker-test", 8, catalogue=catalogue):
         pass
 
 
@@ -462,18 +464,19 @@ class TestTheClosingStepSeesTheDataset:
 
         The chunks of work read nothing here: only the closing step reopens the dataset.
         """
-        reopened: list[tuple[Path, str]] = []
+        catalogue = catalogue_of(tmp_path)
+        reopened: list[tuple[Catalogue, str]] = []
         monkeypatch.setattr(
-            runner, "_reopen_dataset", lambda library, dataset_id: reopened.append((library, dataset_id))
+            runner, "_reopen_dataset", lambda catalogue, dataset_id: reopened.append((catalogue, dataset_id))
         )
         job = _submit(db)
         await runner.plan_one(adb, registry)
         reopened.clear()
 
-        await _drain(adb, registry, library=tmp_path)
+        await _drain(adb, registry, catalogue)
 
         assert _state(db, job)[0] == "done"
-        assert reopened == [(tmp_path, "ds")]
+        assert reopened == [(catalogue, "ds")]
 
 
 class TestJobsNothingWillSettle:

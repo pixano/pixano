@@ -86,6 +86,27 @@ def analyze(
     return plan
 
 
+def name_of_import(source: str | Path, spec: ImportSpec, info: DatasetInfo | None = None) -> str:
+    """The name that an import gives its dataset, or by which it finds it.
+
+    Args:
+        source: Source directory/file, or ``hub://org/repo``.
+        spec: The import spec. Its name comes first.
+        info: The schema of the dataset, when the caller gave one. Its name comes next.
+
+    Returns:
+        The name: by default that of the source folder or of the hub repo, like the id namespace.
+    """
+    if spec.dataset.name:
+        return spec.dataset.name
+    if info is not None and info.name:
+        return info.name
+    source_ref = SourceRef.from_string(str(source))
+    if source_ref.path is not None:
+        return source_ref.path.name
+    return source_ref.url.rsplit("/", 1)[-1] if source_ref.url else ""
+
+
 def import_dataset(
     source: str | Path,
     data_dir: str | Path,
@@ -132,15 +153,7 @@ def import_dataset(
 
     if info is None:
         info = resolved.resolve_info(spec, source_ref)
-    if spec.dataset.name:
-        info.name = spec.dataset.name
-    elif not info.name:
-        # No --name, no dataset.yaml: default from the source folder or hub repo
-        # name, like the id namespace.
-        if source_ref.path is not None:
-            info.name = source_ref.path.name
-        elif source_ref.url:
-            info.name = source_ref.url.rsplit("/", 1)[-1]
+    info.name = name_of_import(source, spec, info)
     if spec.dataset.description:
         info.description = spec.dataset.description
 

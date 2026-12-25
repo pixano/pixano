@@ -76,9 +76,8 @@ API_ROUTERS: tuple[APIRouter, ...] = (
 )
 
 # What these routers write is in the library. The routes of an import say so one by one
-# (`data_io.py`): some of its routes write beside the library.
+# (`data_io.py`): some of its routes write beside the library. A bookmark is in the production database.
 LIBRARY_ROUTERS: tuple[APIRouter, ...] = (
-    datasets_router,
     explorer_router,
     review_router,
     statistics_router,
