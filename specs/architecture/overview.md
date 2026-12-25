@@ -491,7 +491,7 @@ flowchart TB
         subgraph Control["3. Control and queries"]
             API["pixano-api (src/pixano/api): several replicas, no state"]
             CACHE[("Read-through cache: can be lost")]
-            PG[("Production database, PostgreSQL or SQLite: catalogue, snapshots, jobs, leases, workers, providers, rights, audit")]
+            PG[("Production database, PostgreSQL or SQLite: catalogue, snapshots, jobs, leases, workers, composed statistics, providers, rights, audit")]
             API <-->|"hit or miss"| CACHE
             API <-->|"SQL through one layer, LISTEN/NOTIFY on PostgreSQL"| PG
         end
@@ -523,7 +523,7 @@ flowchart TB
     AGENTS --> MCP
     MCP -->|"HTTPS (scoped token)"| API
 
-    PY -.->|"reads snapshots straight from the storage"| LANCE
+    PY -.->|"reads published snapshots straight from the storage"| LANCE
 
     API <-->|"reads on a cache miss, writes under a lease"| LANCE
     API -->|"interactive calls (key, signed media URL)"| PINF
@@ -590,4 +590,4 @@ Details that this spec leaves to the spec of a part:
 - 2026-12-22: the key of a collection link travels in the link's fragment, which no request carries, in a link that is pasted and never followed: the one secret that a URL may hold (ARCH-42 amended; [ING-31](./episode-ingest.md#datasets-that-collect-episodes), target) ([#924](https://github.com/pixano/pixano/pull/924)).
 - 2026-12-22: the state of the control plane lives in one SQL database, the production database, whose engine is PostgreSQL or SQLite, reached through one SQL layer built on SQLAlchemy (ARCH-5 amended). This replaces "PostgreSQL only", of 2026-11-22: every deployment still runs every plane, and a deployment on SQLite runs no job of the queue until the queue runs on SQLite, after the worker gets its work from `pixano-api`, and import and export stay out of the queue until then, so that both engines run them the same way (ARCH-2 amended). That layer, in the package `pixano`, is the only code that connects: in `pixano-api`, and in `pixano init` and `pixano data` on its machine (ARCH-6 amended). That layer owns the schema, which changes through Alembic migrations that only `pixano init` applies, before the worker stops sending SQL and without waiting for it; a server refuses a database that is not set up or is behind, and waits for one that does not answer (ARCH-7 amended). `pixano init` sets up the database, a SQLite file in the data directory by default, and lays out no folder (ARCH-60, new). A run that is cut off is run again, from the versions that the database recorded. It takes over in place what the worker installed, with its jobs and its history, and refuses a version that it does not know without advising to drop it (ARCH-61, new). It is a step of its own, that no start command runs (ARCH-62, new). Pixano creates the folder of the default library once, and the database remembers it, so that lost storage shows (ARCH-63, new). On SQLite, where nothing notifies the server of what a command changed, it checks the database before it serves a dataset from a cache (ARCH-20 amended). ARCH-10, ARCH-13 and ARCH-33, the `_Why:_` lines of ARCH-9, ARCH-14 and ARCH-50, the words of this spec, and the diagram and the table of [The target](#the-target), name the production database where they named PostgreSQL. The words now define the product and the production database. Decided by @jrabary ([#925](https://github.com/pixano/pixano/pull/925)).
 - 2026-12-23: decided by @jrabary: only a published snapshot has a manifest, and the production database alone describes a live dataset, which is recovered from a backup of it (ARCH-13 amended). A dataset is never migrated from one layout to another (ARCH-15 amended; [DATA-65](./data-model.md#layout-version), target). Proposed here, for @jrabary to approve: until the worker gets its work from `pixano-api`, the SQL layer runs in it too, since it reads and changes the description of the datasets (ARCH-6 amended) ([#931](https://github.com/pixano/pixano/pull/931)).
-- 2026-12-25: decided by @jrabary: the statistics that people compose are state of the control plane, in the production database (ARCH-5 amended; [JOB-131](./jobs.md#the-statistics-kind), target). The library then holds datasets only, and ARCH-63 no longer rests on a statistic written in it ([#931](https://github.com/pixano/pixano/pull/931)).
+- 2026-12-25: decided by @jrabary: the statistics that people compose are state of the control plane, in the production database (ARCH-5 amended; [JOB-131](./jobs.md#the-statistics-kind), target). The library then holds datasets only, and ARCH-63 no longer rests on a statistic written in it. The diagram of [The target](#the-target) follows ([#931](https://github.com/pixano/pixano/pull/931)).

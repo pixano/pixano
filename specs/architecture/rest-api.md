@@ -450,7 +450,7 @@ _Why:_ a search that names no model reads the default space (API-74), and the cl
 
 **API-83.** `DELETE /datasets/{id}/embedding-spaces/{space_id}` MUST, unless API-84 or API-85 refuses it, delete one model's embeddings and keep the others', and, when it deletes the default, hand the default to the first space left. Once it has deleted the space, it MUST answer 204.
 
-_Why:_ a client drops one model's vectors without losing another's, and a search naming no model still finds a space.
+_Why:_ a client drops one model's vectors without losing another's, and a search naming no model still finds a space. A published release can still name the Lance table of the space: [DATA-43](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene) (target) says when the table itself is deleted.
 
 **API-84.** The routes of the embedding spaces MUST name a space by its id only: a model's name, or a space the dataset does not hold, MUST be answered 404.
 
