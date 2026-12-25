@@ -528,9 +528,11 @@ class ImportEngine:
         finally:
             ledger.close()
 
-        manifest.post_import_versions = {name: dataset.open_table(name).version for name in dataset.info.tables}
-        manifest.post_mutation_token = mutation_token(target_dir)
-        manifest.save(manifest_path)
+        # Refused when another dataset has the place of the one that got the rows: the import is not done.
+        with dataset.write_lock():
+            manifest.post_import_versions = {name: dataset.open_table(name).version for name in dataset.info.tables}
+            manifest.post_mutation_token = mutation_token(target_dir)
+            manifest.save(manifest_path)
         Dataset.invalidate_caches(dataset.info.id)
 
         return ImportResult(
@@ -719,11 +721,12 @@ class ImportEngine:
         add_mode: bool,
     ) -> None:
         dataset.create_scalar_indexes()
-        for table_name in dataset.info.tables:
-            try:
-                dataset.open_table(table_name).optimize()
-            except Exception as exc:
-                logger.warning("optimize() failed on table '%s': %s", table_name, exc)
+        with dataset.write_lock():
+            for table_name in dataset.info.tables:
+                try:
+                    dataset.open_table(table_name).optimize()
+                except Exception as exc:
+                    logger.warning("optimize() failed on table '%s': %s", table_name, exc)
 
         storage_mode = census.storage_mode(existing=dataset.info.storage_mode if add_mode else None)
         if storage_mode is not None:
@@ -799,28 +802,31 @@ class ImportEngine:
             or mutation_token(target_dir) != manifest.post_mutation_token
         ):
             raise JobStateError(f"Dataset changed since job '{job_id}'; rollback refused without changing any data.")
-        tables = {}
-        for name, version in manifest.post_import_versions.items():
-            table = dataset.open_table(name)
-            table.checkout_latest()
-            if table.version != version:
-                raise JobStateError(
-                    f"Table '{name}' changed since job '{job_id}'; rollback refused without changing any data."
-                )
-            tables[name] = table
-        # Checking out snapshots is read-only. Do it for ALL tables first, so
-        # an expired/missing anchor cannot leave a partially restored dataset.
-        for name, table in tables.items():
-            try:
-                table.checkout(manifest.pre_import_versions[name])
-            except Exception as error:
-                raise JobStateError(
-                    f"Rollback version for table '{name}' is unavailable; no data was changed."
-                ) from error
-        mark_dataset_mutated(target_dir)
-        for table in tables.values():
-            table.restore()
-        self._restamp_storage_mode(dataset)
+        # Twice, so that a dataset that was replaced meanwhile is found before anything is written.
+        with dataset.write_lock():
+            tables = {}
+            for name, version in manifest.post_import_versions.items():
+                table = dataset.open_table(name)
+                table.checkout_latest()
+                if table.version != version:
+                    raise JobStateError(
+                        f"Table '{name}' changed since job '{job_id}'; rollback refused without changing any data."
+                    )
+                tables[name] = table
+            # Checking out snapshots is read-only. Do it for ALL tables first, so
+            # an expired/missing anchor cannot leave a partially restored dataset.
+            for name, table in tables.items():
+                try:
+                    table.checkout(manifest.pre_import_versions[name])
+                except Exception as error:
+                    raise JobStateError(
+                        f"Rollback version for table '{name}' is unavailable; no data was changed."
+                    ) from error
+        with dataset.write_lock():
+            mark_dataset_mutated(target_dir)
+            for table in tables.values():
+                table.restore()
+            self._restamp_storage_mode(dataset)
         manifest_path.unlink(missing_ok=True)
         Dataset.invalidate_caches(dataset.info.id)
         return {}

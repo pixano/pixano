@@ -267,6 +267,8 @@ class _Target:
             list_indices=lambda: [],
         )
 
+    open_table_to_maintain = open_table
+
     def record_embedding_spaces(self) -> list[dict[str, Any]]:
         return [space.as_document() for space in self.spaces.spaces]
 

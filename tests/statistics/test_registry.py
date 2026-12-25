@@ -116,10 +116,13 @@ class TestRegistry:
     @pytest.mark.parametrize("first", [True, False], ids=["the first one", "another one"])
     @pytest.mark.parametrize("moved", [True, False], ids=["moved", "deleted"])
     @pytest.mark.parametrize("replaced", [True, False], ids=["replaced", "missing"])
-    def test_one_that_goes_once_the_table_is_open_keeps_the_statistic_or_refuses_it(
+    def test_one_that_goes_once_the_table_is_open_refuses_the_statistic(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool, moved: bool, replaced: bool
     ) -> None:
-        """LanceDB makes every folder that it misses when it writes, and the statistic would be lost (ARCH-63)."""
+        """LanceDB makes every folder that it misses when it writes, and the statistic would be lost (ARCH-63).
+
+        A library that is moved holds it, where it is now. The one that is asked next does not.
+        """
         library = tmp_path / "library"
         library.mkdir()
         registry = StatisticRegistry(library)
@@ -136,13 +139,9 @@ class TestRegistry:
                 library.mkdir()
             return add(table, *args, **options)
 
-        with monkeypatch.context() as patched:
+        with monkeypatch.context() as patched, pytest.raises(LibraryMissingError):
             patched.setattr(LanceTable, "add", lost)
-            if moved:
-                assert registry.add(statistic) == (statistic, True)
-            else:
-                with pytest.raises(Exception if replaced else LibraryMissingError):
-                    registry.add(statistic)
+            registry.add(statistic)
 
         assert library.exists() == replaced
         assert not replaced or list(library.iterdir()) == []

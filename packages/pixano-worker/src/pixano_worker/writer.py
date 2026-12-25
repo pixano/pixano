@@ -255,7 +255,11 @@ class DatasetWriteTarget(Protocol):
         ...
 
     def open_table(self, name: str) -> Any:
-        """The LanceDB table itself, to compact it, or to read which columns it holds."""
+        """The LanceDB table itself, to read which columns it holds."""
+        ...
+
+    def open_table_to_maintain(self, name: str) -> Any:
+        """The same as it is now, to compact it or to index it without the dataset's write lock."""
         ...
 
     @property
@@ -842,7 +846,7 @@ class JobWriter:
         next one will retry.
         """
         try:
-            self.dataset.open_table(table_name).optimize(cleanup_older_than=KEEP_OLD_VERSIONS_FOR)
+            self.dataset.open_table_to_maintain(table_name).optimize(cleanup_older_than=KEEP_OLD_VERSIONS_FOR)
         except Exception as error:
             logger.warning("job %s: cannot compact %s (%s)", self.job_id, table_name, error)
 
@@ -986,7 +990,7 @@ class JobWriter:
         """Index one space's table; the vector index built, if it holds enough vectors for one."""
         table_name = space["table"]
         self.compact(table_name)
-        table = self.dataset.open_table(table_name)
+        table = self.dataset.open_table_to_maintain(table_name)
         table.create_scalar_index("record_id", index_type="BTREE", replace=True)
         rows = table.count_rows()
         if rows < min_rows:

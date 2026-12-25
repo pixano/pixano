@@ -159,7 +159,9 @@ def test_a_library_that_goes_as_a_request_writes(
     assert not answer.is_success or write.is_done(moved)
     if fate == "moved, and another in its place":
         assert not write.is_done(library)
-        if request_ != "a statistic":  # it belongs to no dataset, and the store of the first library has it
+        if request_ == "a statistic":  # it belongs to no dataset, and its library is gone
+            assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
+        else:
             assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
         # Whole: what was lost is another library, which this one owes nothing.
         assert write.ask(client).is_success
@@ -180,6 +182,49 @@ def test_a_library_that_goes_as_a_request_writes(
         assert not write.is_done(library)
     if not write.is_done(library):
         assert write.ask(client).is_success
+    assert write.is_done(library)
+
+
+@pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
+@pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "moved"])
+@pytest.mark.parametrize("of_the_day", [True, False], ids=["of the day before", "as it is"])
+def test_a_backup_put_back_as_a_request_writes_is_left_whole(
+    library: Path,
+    tmp_path: Path,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    request_: str,
+    deleted: bool,
+    of_the_day: bool,
+) -> None:
+    """Of the day before, it lacks the files of the last writes: a table that names them cannot be read."""
+    write, dataset = REQUESTS[request_], library / "ds"
+    shutil.copytree(dataset, tmp_path / "backup")
+    kept = {table: _column(library, table, "id") for table in ("records", "entities")}
+    assert client.get(f"{ENTITIES}/e1").is_success
+    if of_the_day:
+        assert client.post(ENTITIES, json={"id": "of the day", "record_id": "r1", "parent_id": ""}).is_success
+        assert client.put("/datasets/ds/records/r1", json={"split": "test"}).is_success
+
+    def late(function: Callable) -> Callable:
+        def write_late(*args: object, **options: object) -> object:
+            if (tmp_path / "backup").exists():
+                dataset.rename(tmp_path / "moved") if not deleted else shutil.rmtree(dataset)
+                shutil.copytree(tmp_path / "backup", dataset)
+                shutil.rmtree(tmp_path / "backup")
+            return function(*args, **options)
+
+        return write_late
+
+    with monkeypatch.context() as patched:
+        for owner, name in MUTATIONS:
+            patched.setattr(owner, name, late(getattr(owner, name)))
+        answer = write.ask(client)
+
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
+    assert {table: _column(library, table, "id") for table in kept} == kept
+    assert not write.is_done(library)
+    assert write.ask(client).is_success
     assert write.is_done(library)
 
 
@@ -298,7 +343,7 @@ def test_a_library_that_goes_as_it_is_opened_is_not_made_again(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
 @pytest.mark.parametrize("linked", [False, True], ids=["in the library", "links"])
-def test_the_datasets_that_are_visited_leave_no_file_open(
+def test_the_datasets_that_are_visited_and_written_leave_no_file_open(
     tmp_path: Path, library: Path, client: TestClient, linked: bool
 ) -> None:
     """The app keeps every dataset that it opened."""
@@ -309,11 +354,13 @@ def test_the_datasets_that_are_visited_leave_no_file_open(
             (library / f"ds{number}").symlink_to(dataset)
         info = dataset / "info.json"
         info.write_text(json.dumps({**json.loads(info.read_text()), "id": f"ds{number}"}))
-    assert client.get("/datasets/ds/stats").is_success
+    entity = {"id": "e2", "record_id": "r1", "parent_id": ""}
+    assert client.post(ENTITIES, json=entity).is_success
     before = len(os.listdir("/proc/self/fd"))
 
     for number in range(100):
         assert client.get(f"/datasets/ds{number}/stats").is_success
+        assert client.post(f"/datasets/ds{number}/entities", json=entity).is_success
 
     # Not one for each: the pool of threads may open a few of its own.
     assert len(os.listdir("/proc/self/fd")) - before < 20

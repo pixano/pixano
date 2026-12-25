@@ -5,6 +5,7 @@
 # =====================================
 
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,7 +69,8 @@ LIBRARY_LOST = (
 def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterator[None]:
     """Say of whatever the block fails with that the library was lost meanwhile, when it was.
 
-    Each step fails in its own way without its files: a dataset that does not exist, an error of LanceDB.
+    Each step fails in its own way without its files: a dataset that does not exist, an error of LanceDB. Another
+    library may have taken its place by then.
 
     Args:
         library_dir: The library's folder. One that is missing from the start was not lost, and one on S3
@@ -76,20 +78,22 @@ def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterato
         required: Refuse to begin without the folder.
 
     Raises:
-        LibraryMissingError: The block failed, and the folder is gone. Or it was required, and is missing.
+        LibraryMissingError: The block failed, and the folder is gone, or is another one. Or it was required,
+            and is missing.
+        DatasetReplacedError: As the block raised it: it says more.
     """
     if isinstance(library_dir, S3Path):
         yield
         return
     if required:
         require_library(library_dir)
-    was_there = required or _is_there(library_dir)
+    before = _identity(library_dir)
     try:
         yield
-    except LibraryMissingError:
+    except (LibraryMissingError, DatasetReplacedError):
         raise
     except Exception as error:
-        if was_there and not _is_there(library_dir):
+        if before is not None and _identity(library_dir) != before:
             raise LibraryMissingError(LIBRARY_LOST) from error
         raise
 
@@ -103,7 +107,7 @@ def require_library(library_dir: Path) -> None:
     Raises:
         LibraryMissingError: The folder is missing.
     """
-    if not isinstance(library_dir, S3Path) and not _is_there(library_dir):
+    if not isinstance(library_dir, S3Path) and _identity(library_dir) is None:
         raise LibraryMissingError(LIBRARY_MISSING)
 
 
@@ -127,6 +131,10 @@ def make_folder(folder: Path, *, never: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
 
 
-def _is_there(library_dir: Path) -> bool:
-    """Whether the folder can be reached. `Path.is_dir` fails where a mount that died does not say what it is."""
-    return os.path.isdir(library_dir)
+def _identity(library_dir: Path) -> tuple[int, int] | None:
+    """Which folder is there: its device and its inode. None without one, or when its storage does not answer."""
+    try:
+        found = os.stat(library_dir)
+    except OSError:
+        return None
+    return (found.st_dev, found.st_ino) if stat.S_ISDIR(found.st_mode) else None

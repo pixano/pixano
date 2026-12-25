@@ -28,7 +28,7 @@ from lancedb.table import LanceTable
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils import lance
 from pixano.datasets.utils.errors import DatasetReplacedError
-from pixano.datasets.utils.lance import connect_in_library, folder_of
+from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
 from pixano.schemas import Record
 from tests.fixtures.steps import run_until
 
@@ -77,8 +77,11 @@ def library(tmp_path: Path) -> Path:
     return library
 
 
-def _open(library: Path) -> tuple[lancedb.DBConnection, LanceTable]:
+def _open(library: Path, *, itself: bool = False) -> tuple[lancedb.DBConnection, LanceTable]:
+    """A database of the library, by the folder of the library, or by its own."""
     db = connect_in_library(library, "ds/db")
+    if itself:
+        db = connect_to(library / "ds" / "db")
     table = db.create_table("rows", data=pa.table({"id": ["a"], "v": [1]}))
     table.add(pa.table({"id": ["c"], "v": [7]}))
     return db, table
@@ -135,9 +138,45 @@ def test_another_library_in_its_place_is_left_alone(
     assert _rows(library / "ds" / "db") == OTHERS
 
 
+@pytest.mark.parametrize(("write", "expected"), WRITES.values(), ids=WRITES)
+@pytest.mark.parametrize("place", ["ds", "ds/db"], ids=["the dataset", "the database"])
+@pytest.mark.parametrize("fate", ["moved", "deleted", "deleted for good"])
+def test_so_is_a_database_that_takes_the_place_of_one_that_is_written(
+    tmp_path: Path,
+    library: Path,
+    write: Callable[..., object],
+    expected: list[dict[str, object]],
+    place: str,
+    fate: str,
+) -> None:
+    db, table = _open(library, itself=True)
+    if fate == "moved":
+        (library / place).rename(tmp_path / "moved")
+    else:
+        shutil.rmtree(library / place)
+    if fate != "deleted for good":
+        (library / "ds" / "db").mkdir(parents=True)
+        lancedb.connect(library / "ds" / "db").create_table("rows", data=OTHERS)
+
+    if fate == "moved":
+        write(db, table)
+        assert _rows(tmp_path / "moved" / ("db" if place == "ds" else "")) == expected
+    else:
+        with pytest.raises(Exception):  # noqa: B017 - whatever LanceDB fails with
+            write(db, table)
+
+    if fate == "deleted for good":
+        assert not (library / place).exists()
+    else:
+        assert [entry.name for entry in (library / "ds" / "db").iterdir()] == ["rows.lance"]
+        assert _rows(library / "ds" / "db") == OTHERS
+
+
 def test_a_library_that_is_missing_is_not_made(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         connect_in_library(tmp_path / "library", "ds/db")
+    with pytest.raises(FileNotFoundError):
+        connect_to(tmp_path / "library" / "ds" / "db")
 
     assert list(tmp_path.iterdir()) == []
 

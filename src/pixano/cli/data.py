@@ -26,7 +26,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
-from pixano.datasets.utils.errors import LibraryMissingError, require_library
+from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError, require_library
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.utils import to_snake_case
 
@@ -516,7 +516,7 @@ def optimize_dataset(
     """Index the standard filter columns and compact a dataset (fast filtered pagination)."""
     from pixano.datasets import Dataset
     from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-    from pixano.datasets.utils.errors import DatasetBusyError, unless_library_lost
+    from pixano.datasets.utils.errors import unless_library_lost
 
     target = data_dir / "library" / dataset
     try:
@@ -525,10 +525,11 @@ def optimize_dataset(
             raise PixanoDataError(f"no dataset at '{target}'.")
         with unless_library_lost(target.parent), dataset_mutation_lock(target):
             ds = Dataset(target)
-            mark_dataset_mutated(target)
-            ds.create_scalar_indexes()
-            for name in ds.info.tables:
-                ds.open_table(name).optimize()
+            with ds.write_lock():
+                mark_dataset_mutated(target)
+                ds.create_scalar_indexes()
+                for name in ds.info.tables:
+                    ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
     except (PixanoDataError, DatasetBusyError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
@@ -606,7 +607,7 @@ def jobs_command(
 
         try:
             removed = JobRunner(store, data_dir).rollback(job_id)
-        except (PixanoDataError, LibraryMissingError) as error:
+        except (PixanoDataError, DatasetBusyError, LibraryMissingError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
         summary = ", ".join(f"{name}: -{count}" for name, count in removed.items()) or "version restore"
@@ -624,7 +625,6 @@ def fix_creation_dates(
 
     from pixano.datasets.dataset import Dataset
     from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-    from pixano.datasets.utils.errors import DatasetBusyError
 
     library_dir = data_dir / "library"
     if not library_dir.is_dir():

@@ -13,6 +13,9 @@ made before the write is enough, since the library may go right after.
 So LanceDB is given a path that names the library's folder itself, whatever its name becomes, and that the
 system never makes. If the library is deleted, the write fails. If it is moved, the rows are in it, where it is
 now. If another one takes its place, that one is left alone.
+
+A dataset can be replaced in a library that stays: a backup that is restored, an import that overwrites. So for
+the time of a write, the path names the folder of the database itself (`connect_to`).
 """
 
 import gc
@@ -31,7 +34,7 @@ from typing_extensions import override
 
 
 class _Folder(lancedb.StorageOptionsProvider):
-    """On Linux, the folder of a library, open for as long as LanceDB can read or write in it.
+    """On Linux, the folder of a library, or of a database, open for as long as LanceDB can read or write in it.
 
     The path that LanceDB gets is made of the number of the open folder, and the system gives the number of a
     closed file to the next one: whatever still used the path would then be in another library. LanceDB alone
@@ -39,9 +42,9 @@ class _Folder(lancedb.StorageOptionsProvider):
     gives the credentials of their storage. A folder asks for none, and is that object.
     """
 
-    def __init__(self, library_dir: Path) -> None:
+    def __init__(self, folder: Path) -> None:
         # `O_PATH` asks for no right to read, and is on Linux only.
-        self.number = os.open(library_dir, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+        self.number = os.open(folder, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
 
     def __del__(self, close: Callable[[int], None] = os.close) -> None:
         number = self.__dict__.pop("number", None)  # none when it could not be opened
@@ -57,10 +60,11 @@ class _Folder(lancedb.StorageOptionsProvider):
         return {}
 
 
-#: The folders that are open, by their device and their inode: one for each library, whatever its datasets.
+#: The folders that are open, by their device and their inode: one for each library, whatever its datasets, and
+#: one for each database that is written.
 _held: weakref.WeakValueDictionary[tuple[int, int], _Folder] = weakref.WeakValueDictionary()
 
-#: How many libraries are open when those that nobody uses any more are looked for. A search of LanceDB leaves a
+#: How many folders are open when those that nobody uses any more are looked for. A search of LanceDB leaves a
 #: cycle of references that keeps the variables of its callers, a dataset among them, until Python looks for it.
 _LOOK_FROM = 64
 _look_at = _LOOK_FROM
@@ -82,22 +86,35 @@ def connect_in_library(library_dir: Path | S3Path, name: str) -> lancedb.DBConne
     """
     if isinstance(library_dir, S3Path):
         return lancedb.connect(library_dir / name)
-    library_dir = Path(library_dir).absolute()
-    # Whether the system has such paths is asked of the system alone: a library that is lost meanwhile must not
+    return _connect(Path(library_dir).absolute(), name)
+
+
+def connect_to(folder: Path) -> lancedb.DBConnection:
+    """Open the LanceDB database of this very folder, which must be there, for the time of a write.
+
+    What gets its name meanwhile, or that of a folder above it, is left alone, where the system has such paths
+    (`connect_in_library`). On Linux it takes an open file for each database: too many for a server to keep.
+    """
+    return _connect(folder.absolute(), ".")
+
+
+def _connect(held: Path, name: str) -> lancedb.DBConnection:
+    """Open a database by a path that names the folder above it, or its own, and nothing above that one."""
+    # Whether the system has such paths is asked of the system alone: a folder that is lost meanwhile must not
     # look like a system without them.
     if sys.platform == "linux" and os.path.isdir("/proc/self/fd"):
-        folder = _hold(library_dir)
-        return _Connection(_made(Path(f"/proc/self/fd/{folder.number}") / name), library_dir / name, folder)
+        folder = _hold(held)
+        return _Connection(_made(Path(f"/proc/self/fd/{folder.number}") / name), held / name, folder)
     if sys.platform == "darwin":
-        found = os.stat(library_dir)
+        found = os.stat(held)
         volume = Path(f"/.vol/{found.st_dev}")
         if os.path.isdir(volume / "2"):  # the root of a volume, always
-            return _Connection(_made(volume / str(found.st_ino) / name), library_dir / name)
-    return lancedb.connect(_made(library_dir / name))
+            return _Connection(_made(volume / str(found.st_ino) / name), held / name)
+    return lancedb.connect(_made(held / name))
 
 
 def folder_of(connection: lancedb.DBConnection) -> Path:
-    """The folder that a connection of `connect_in_library` leads to, whatever has its name by now."""
+    """The folder that a connection of this module leads to, whatever has its name by now."""
     return connection.path if isinstance(connection, _Connection) else Path(connection.uri)
 
 
@@ -106,10 +123,10 @@ def _made(folder: Path) -> Path:
     return folder
 
 
-def _hold(library_dir: Path) -> _Folder:
-    """The folder, open. The same for every connection to one library."""
+def _hold(folder: Path) -> _Folder:
+    """The folder, open. The same for every connection that it holds."""
     global _look_at
-    opened = _Folder(library_dir)
+    opened = _Folder(folder)
     identity = opened.identity()
     held = _held.get(identity)
     if held is not None:
@@ -127,13 +144,13 @@ def _hold(library_dir: Path) -> _Folder:
 
 # Below Python 3.12, LanceDB refuses at import a class whose methods lack `override`. mypy does not see its classes.
 class _Connection(LanceDBConnection):
-    """A connection by a path that names a library's folder itself, which says the ordinary name of the database.
+    """A connection by a path that names a folder itself, which says the ordinary name of the database.
 
     The name is what a clone of a table writes down, and what `pylance` opens.
 
     Attributes:
         path: The database's folder, by the path that LanceDB gets.
-        folder: What holds the library's folder open, where its path needs it.
+        folder: What holds open the folder that the path names, where it needs it.
     """
 
     def __init__(self, path: Path, name: Path, folder: _Folder | None = None) -> None:

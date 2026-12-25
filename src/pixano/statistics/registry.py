@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -31,8 +32,8 @@ import pyarrow as pa
 from pydantic import ValidationError
 from s3path import S3Path
 
-from pixano.datasets.utils.errors import unless_library_lost
-from pixano.datasets.utils.lance import connect_in_library
+from pixano.datasets.utils.errors import LIBRARY_LOST, LibraryMissingError, unless_library_lost
+from pixano.datasets.utils.lance import connect_in_library, folder_of
 
 from .definitions import MAX_COLUMN_NAME_LENGTH, StatisticChoices, StatisticDefinition, StatisticLevel
 
@@ -146,7 +147,8 @@ class StatisticRegistry:
             The library's statistic, and whether it was added now.
 
         Raises:
-            LibraryMissingError: The library's folder is missing, or was lost before the statistic was added.
+            LibraryMissingError: The library's folder is missing, or was lost before the statistic was added: another
+                library may have its place, and does not hold it.
         """
         # The library is required in the lock, not before: it may go while another request adds.
         with self._adding, unless_library_lost(self._library_dir, required=True):
@@ -172,6 +174,8 @@ class StatisticRegistry:
             if definition.name in taken:
                 definition = definition.model_copy(update={"name": _distinct_name(definition, taken)})
             table.add(pa.Table.from_pylist([_row_of(definition)], schema=_SCHEMA))
+            if self._db is None and not os.path.samefile(folder_of(connection), self._store_dir):
+                raise LibraryMissingError(LIBRARY_LOST)
             return definition, True
 
     def _connection(self) -> lancedb.DBConnection:
