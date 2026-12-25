@@ -114,7 +114,11 @@ class Connecting:
         outcome: psycopg.Connection | list[str] | BaseException
         try:
             outcome = _each_address(conninfo) or psycopg.connect(
-                conninfo, connect_timeout=self._timeout_s, tcp_user_timeout=self._timeout_s * 1000
+                conninfo,
+                connect_timeout=self._timeout_s,
+                tcp_user_timeout=self._timeout_s * 1000,
+                # Whatever the environment, or the database, has a connection ask for: another may give bytes for text.
+                client_encoding="UTF8",
             )
         except BaseException as error:  # noqa: BLE001 - for who waits, if anyone still does
             outcome = error

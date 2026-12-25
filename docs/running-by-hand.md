@@ -32,13 +32,18 @@ and is not created.
 The worker installs the schema of the queue itself, on its first start. The application creates no
 table: it can run with a role that only reads and writes rows.
 
+Make the database in `UTF8`, the usual default. One in `SQL_ASCII` is refused, and one in another
+encoding cannot hold every text.
+
 A URL may name several hosts, tried in its order: the next one is tried too as soon as one fails or is
 slow to answer. When some of them are standbys, add `target_session_attrs=read-write` to the URL, or
 the application may be connected to one that it cannot write to.
 
 Without `PIXANO_DATABASE_URL`, the application keeps its database in a SQLite file,
 `<data_dir>/.pixano/pixano.sqlite`, which `pixano init` creates. That is enough for everything but
-the background jobs. The file must be on a local disk, and serves one application at a time.
+the background jobs. The file must be on a local disk, and serves one application at a time. The user
+who runs the application must have the right to write the file and its folder: run `pixano init` as
+that user.
 
 ## 2. The inference server
 
@@ -144,10 +149,10 @@ uv run pixano server run /srv/pixano/data --port 7492 --pixano-inference-url htt
 ```
 
 The application refuses to start on a database that `pixano init` did not set up, or that is behind
-this release, and says so. It gives the database 5 s to answer when it starts. After that it is alive
-and not ready, and goes on once the database answers. Until then it touches nothing in the library:
-every route of the API answers 503, the ones that read included, since the application may still have
-to refuse the database.
+this release, and says so. It gives the database and the storage 5 s to answer when it starts. After
+that it is alive and not ready, and goes on once they answer. Until the database does, it touches
+nothing in the library: every route of the API answers 503, the ones that read included, since the
+application may still have to refuse the database.
 
 A SQLite file that is replaced, or restored in place, while the application starts is checked again.
 Do neither while the application runs: stop it first.
@@ -159,7 +164,9 @@ folder. A library named by `LIBRARY_DIR` is never created. A models folder that 
 inside the library is made only when the library is there.
 
 On Linux, the application and the worker hold the folder of the library open while they use it. Stop
-them before you unmount its storage: it is busy until then.
+them before you unmount its storage: it is busy until then. Stop them too before you put back a
+backup of a dataset: what they write meanwhile is refused or lost, and files that are replaced one by
+one in its `db` folder are not noticed.
 
 Open <http://localhost:7492> and switch to the new UI with the button in the header. Its Jobs
 panel shows the worker's kinds; a job submitted there is picked up by the worker started in

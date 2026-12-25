@@ -119,6 +119,14 @@ class TestADatabaseThatIsNotReady:
         assert result.output.startswith("Error: ") and "PIXANO_DATABASE_URL" in result.output
         assert "s3cret" not in result.output
 
+    def test_a_setting_that_is_wrong_is_named(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PIXANO_STATISTICS_AFTER_IMPORT", "maybe")
+
+        result = CliRunner().invoke(cli, ["server", "run", str(tmp_path)])
+
+        assert result.exit_code == 1
+        assert result.output.startswith("Error: PIXANO_STATISTICS_AFTER_IMPORT: ") and "maybe" not in result.output
+
 
 class TestADatabaseThatDoesNotAnswer:
     def test_the_server_is_live_then_ready_once_it_answers(self, tmp_path: Path, down: dict[str, bool]) -> None:

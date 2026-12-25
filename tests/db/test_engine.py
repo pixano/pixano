@@ -17,6 +17,7 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.parse import quote
 
 import psycopg
 import pytest
@@ -89,6 +90,27 @@ class TestTheUrl:
             Database(url)
 
         assert "s3cret" not in str(refused.value)
+
+    @pytest.mark.parametrize("password", ["pa@s3cret", "s3cret/word", "pa@s3cret:word", "pa@word,s3cret@"])
+    def test_a_password_that_is_not_encoded_is_said_to_be(self, password: str) -> None:
+        """What follows its first `@` or `/` is read as a host or a port: one that never answers, which errors name."""
+        with pytest.raises(DatabaseNotReadyError, match="special characters of the password encoded"):
+            Database(f"postgresql://pixano:{password}@db:5432/pixano")
+
+        Database(f"postgresql://pixano:{quote(password, safe='')}@db:5432/pixano")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "postgresql:///pixano",
+            "postgresql:///pixano?host=@socket",
+            "postgresql:///pixano?host=/run/postgresql",
+            "postgresql://pixano@one:5432,two:,[::1]:5434/pixano",
+            "host=one,two port=5432 user=pixano@corp password=s3cret@",
+        ],
+    )
+    def test_every_other_way_to_name_a_server_is_read(self, url: str) -> None:
+        Database(url)
 
     def test_postgresql_is_reached_with_the_driver_of_the_worker(self, postgresql_url: str) -> None:
         """One variable configures both. SQLAlchemy alone reads `postgresql://` as another driver's."""

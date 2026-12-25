@@ -331,7 +331,8 @@ class TestReadinessOfPostgreSQL:
 
         assert response.status_code == 200
         assert response.json()["checks"]["database"] == OK
-        assert asked == [{"url": url, "connect_timeout": limit, "tcp_user_timeout": limit * 1000}] * 2
+        limits = {"connect_timeout": limit, "tcp_user_timeout": limit * 1000}
+        assert asked == [{"url": url, **limits, "client_encoding": "UTF8"}] * 2
         opened.close()
 
     def test_ready_with_a_host_that_answers_behind_silent_ones(

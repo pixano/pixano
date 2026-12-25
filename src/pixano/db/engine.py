@@ -91,6 +91,21 @@ def default_database_url(data_dir: Path | S3Path) -> str:
     return _SQLITE_PREFIX + quote(os.fsencode(path.as_posix()), safe="/:")
 
 
+def _names_a_server(url: str) -> bool:
+    """Whether psycopg reads a URL of PostgreSQL as it is meant.
+
+    A password whose special characters are not encoded ends at the first of them. The rest is read as a host or as
+    a port, which never answers, and which the errors name.
+    """
+    try:
+        params = conninfo_to_dict(url)
+    except psycopg.Error:  # its message quotes the URL
+        return False
+    hosts, ports = (str(params.get(name) or "").split(",") for name in ("host", "port"))
+    # A host that begins with `@` is a socket of Linux.
+    return not any("@" in host[1:] for host in hosts) and all(not port or port.isdecimal() for port in ports)
+
+
 def _sqlite_path(url: str) -> Path:
     return Path(unquote(url[len(_SQLITE_PREFIX) :], errors="surrogateescape"))
 
@@ -225,15 +240,11 @@ class Database:
         self._was_replaced = False
         if self.is_sqlite and not url.startswith(_SQLITE_PREFIX):
             raise DatabaseNotReadyError(f"{DATABASE_URL_VARIABLE} names no SQLite file: expected sqlite:///<path>")
-        if not self.is_sqlite:
-            try:
-                conninfo_to_dict(url)
-            except psycopg.Error:
-                # The error quotes the URL, password included.
-                raise DatabaseNotReadyError(
-                    f"{DATABASE_URL_VARIABLE} cannot be read: expected postgresql://user:password@host:5432/name, "
-                    "with the special characters of the password encoded"
-                ) from None
+        if not self.is_sqlite and not _names_a_server(url):
+            raise DatabaseNotReadyError(
+                f"{DATABASE_URL_VARIABLE} cannot be read: expected postgresql://user:password@host:5432/name, "
+                "with the special characters of the password encoded"
+            )
 
     @property
     def is_sqlite(self) -> bool:
@@ -303,7 +314,7 @@ class Database:
 
     def _connect_postgresql(self) -> psycopg.Connection:
         connection = self._connections.connect(self.url, CONNECT_TIMEOUT_S)
-        if connection.info.encoding == "ascii":
+        if connection.info.parameter_status("server_encoding") == "SQL_ASCII":
             self._connections.forget(connection)
             connection.close()
             raise DatabaseNotReadyError(

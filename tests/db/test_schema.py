@@ -23,6 +23,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from psycopg import sql
+from s3path import S3Path
 from sqlalchemy import inspect, text
 
 from pixano.db import (
@@ -37,6 +38,7 @@ from pixano.db import (
     set_up_database,
 )
 from pixano.db.tables import Base
+from tests.fixtures.deployment import create_database, drop_database, has_postgresql
 from tests.fixtures.storage import cut
 
 
@@ -561,13 +563,45 @@ class TestCheck:
 
         check_schema(Database(database.url))
 
-    def test_a_postgresql_whose_text_has_no_encoding(self, postgresql_url: str) -> None:
-        """What a server makes where the locale is `C`: its text comes as bytes."""
-        opened = Database(psycopg.conninfo.make_conninfo(postgresql_url, client_encoding="SQL_ASCII"), create=True)
+    @pytest.mark.skipif(not has_postgresql(), reason="PIXANO_TEST_DATABASE_URL not set")
+    @pytest.mark.parametrize("encoding", ["UTF8", "LATIN1", "SQL_ASCII"])
+    def test_the_encoding_that_counts_is_that_of_the_database(self, monkeypatch, encoding: str) -> None:
+        """Not the one that the environment, or the database, has a connection ask for.
 
-        with pytest.raises(DatabaseNotReadyError, match="UTF8"):
-            set_up_database(opened)
-        opened.close()
+        `SQL_ASCII` is what PostgreSQL makes where the locale is `C`: it says nothing of its text.
+        """
+        name, url = create_database("pixano_encoded", encoding)
+        try:
+            with psycopg.connect(url) as admin:
+                admin.execute(
+                    sql.SQL("ALTER DATABASE {} SET client_encoding = 'SQL_ASCII'").format(sql.Identifier(name))
+                )
+            for asked in (None, "UTF8", "SQL_ASCII"):
+                if asked is not None:
+                    monkeypatch.setenv("PGCLIENTENCODING", asked)
+                opened = Database(url, create=True)
+                if encoding == "SQL_ASCII":
+                    with pytest.raises(DatabaseNotReadyError, match="its encoding is SQL_ASCII"):
+                        set_up_database(opened)
+                else:
+                    set_up_database(opened)
+                    check_schema(opened)
+                    with opened.read() as connection:
+                        assert connection.scalar(text("SELECT :name"), {"name": "données"}) == "données"
+                opened.close()
+        finally:
+            drop_database(name)
+
+    @pytest.mark.parametrize(
+        ("data_dir", "argument"),
+        [(Path("my data"), "'my data'"), (S3Path("/bucket/data"), "s3://bucket/data")],
+        ids=["with a space", "on S3"],
+    )
+    def test_the_command_can_be_typed_as_it_is(self, tmp_path: Path, data_dir: Path, argument: str) -> None:
+        with pytest.raises(DatabaseNotReadyError) as refused:
+            check_schema(Database(f"sqlite:///{tmp_path}/pixano.sqlite"), data_dir)
+
+        assert f"`pixano init {argument}`" in str(refused.value)
 
     def test_an_empty_sqlite_file(self, tmp_path: Path) -> None:
         """What `sqlite3.connect` leaves when it is given a path by mistake."""

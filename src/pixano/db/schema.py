@@ -10,6 +10,7 @@
 with a role that needs no right to create anything.
 """
 
+import shlex
 import sqlite3
 import time
 from collections.abc import Callable
@@ -89,10 +90,12 @@ def _missing_versions(connection: Connection, migrations: Path) -> tuple[str | N
 
 def remedy_for(database: Database, data_dir: object) -> str:
     """What to do about a database that is not at the version of this release."""
-    is_local = isinstance(data_dir, Path) and not isinstance(data_dir, S3Path)
-    is_default = is_local and database.url == default_database_url(data_dir)
+    if isinstance(data_dir, S3Path):
+        is_default, data_dir = False, data_dir.as_uri()
+    else:
+        is_default = isinstance(data_dir, Path) and database.url == default_database_url(data_dir)
     same = "" if is_default else ", with the same PIXANO_DATABASE_URL"
-    return f"run `pixano init {data_dir}`{same}, then start again"
+    return f"run `pixano init {shlex.quote(str(data_dir))}`{same}, then start again"
 
 
 def check_schema(

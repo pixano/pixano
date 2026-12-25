@@ -163,7 +163,24 @@ class TestASQLiteFileThatIsLocked:
 
         said = capsys.readouterr().err
         assert "locked" in said and "Nothing was imported" in said
+        assert "once no other process writes to it" in said
         assert "PIXANO_DATABASE_URL" not in said
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root opens any folder")
+    def test_one_that_cannot_be_opened_is_not_said_to_be(self, tmp_path: Path, monkeypatch, capsys) -> None:
+        monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+        data_dir = _init(tmp_path / "data")
+        folder = data_dir / ".pixano"
+        folder.chmod(0)
+        try:
+            with pytest.raises(typer.Exit):
+                data._open_library(data_dir)
+        finally:
+            folder.chmod(0o755)
+
+        said = capsys.readouterr().err
+        assert "Permission denied" in said and "Nothing was imported" in said
+        assert "no other process" not in said
 
 
 class TestExportCommand:

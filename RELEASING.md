@@ -104,7 +104,7 @@ Replace `X.Y.0` with the version being released.
 - The wheel needs no manual check: on every pull request, the `Wheel` job of `Backend` builds it, installs it in a clean environment, and starts it.
 
 - The application has been checked by hand, with every feature flag at its default, on a **copy** of a real data directory (opening a dataset can migrate it):
-  - `pixano init` sets up the database of the copy, or brings it to the new version;
+  - `pixano init` sets up the database of the copy, or brings it to the new version. Unset `PIXANO_DATABASE_URL` first, or have it name a copy of the database too: `pixano init` upgrades the one that it names;
   - the server starts and lists the existing datasets with the right record counts;
   - a dataset opens, media display, and existing annotations render;
   - an annotation can be created, saved, and found again after a reload;

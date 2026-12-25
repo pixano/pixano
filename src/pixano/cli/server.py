@@ -61,5 +61,6 @@ def run(
     except ValidationError as error:
         # The reasons alone: the error in full repeats the settings, the keys of S3 among them.
         for reason in error.errors(include_url=False, include_input=False):
-            typer.echo(f"Error: {reason['msg'].removeprefix('Value error, ')}", err=True)
+            setting = "".join(f"{name}: " for name in reason["loc"])
+            typer.echo(f"Error: {setting}{reason['msg'].removeprefix('Value error, ')}", err=True)
         raise typer.Exit(code=1) from None

@@ -266,11 +266,12 @@ def _open_library(data_dir: Path) -> None:
         typer.echo(f"Error: {error} ({library_dir}).", err=True)
         raise typer.Exit(code=1) from None
     except DatabaseUnreachableError as error:
-        advice = (
-            "Try again, once no other process writes to it"
-            if is_sqlite(database_url)
-            else "Start the database, or correct PIXANO_DATABASE_URL, and try again"
-        )
+        if not is_sqlite(database_url):
+            advice = "Start the database, or correct PIXANO_DATABASE_URL, and try again"
+        elif "is locked" in str(error):
+            advice = "Try again, once no other process writes to it"
+        else:
+            advice = "Try again, once its file can be read"
         typer.echo(f"Error: {error}. Nothing was imported. {advice}.", err=True)
         raise typer.Exit(code=1) from None
     except (ProductionDatabaseError, OSError) as error:

@@ -33,8 +33,7 @@ DEPLOYMENT_VARIABLES = (
     "PIXANO_STATISTICS_AFTER_IMPORT",
 )
 
-# Removed as the test session loads, before any plugin imports the application — whose module builds
-# a `Settings` when imported — and before fixtures of any scope run.
+# Removed as the test session loads, before fixtures of any scope run.
 # Whatever their case: pydantic reads `data_dir` as it reads DATA_DIR.
 for _variable in [name for name in os.environ if name.upper() in DEPLOYMENT_VARIABLES]:
     del os.environ[_variable]

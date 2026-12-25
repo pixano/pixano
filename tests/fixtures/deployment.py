@@ -39,12 +39,15 @@ def has_postgresql() -> bool:
     return bool(os.environ.get(TEST_DATABASE_URL_VARIABLE))
 
 
-def create_database(prefix: str) -> tuple[str, str]:
+def create_database(prefix: str, encoding: str | None = None) -> tuple[str, str]:
     """Make an empty database on the tests' PostgreSQL server; return its name and its URL."""
     url = os.environ[TEST_DATABASE_URL_VARIABLE]
     name = f"{prefix}_{uuid.uuid4().hex}"
+    query = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name))
+    if encoding is not None:
+        query += sql.SQL(" TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C' ENCODING {}").format(encoding)
     with psycopg.connect(url, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        admin.execute(query)
     return name, make_conninfo(**{**conninfo_to_dict(url), "dbname": name})
 
 

@@ -122,7 +122,8 @@ def make_folder(folder: Path, *, never: Path) -> None:
         FileNotFoundError: The folder is in the one that is not made, which is missing.
     """
     if not isinstance(never, S3Path):
-        made, inside = never.resolve(), folder.resolve()
+        # Not `Path.resolve`: below Python 3.13, a link that leads to itself is a `RuntimeError` for it.
+        made, inside = (Path(os.path.realpath(path)) for path in (never, folder))
         if inside.is_relative_to(made):
             for name in inside.relative_to(made).parts:
                 made = made / name

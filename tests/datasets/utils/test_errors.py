@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from pixano.datasets.utils.errors import DatasetReplacedError, LibraryMissingError, unless_library_lost
+from pixano.datasets.utils.errors import (
+    DatasetReplacedError,
+    LibraryMissingError,
+    make_folder,
+    unless_library_lost,
+)
 
 
 @pytest.fixture
@@ -42,3 +47,17 @@ class TestUnlessLibraryLost:
         with pytest.raises(ValueError, match="no box"), unless_library_lost(library):
             (library / "ds").mkdir()
             raise ValueError("no box")
+
+
+@pytest.mark.parametrize("which", ["the folder", "the library"])
+def test_a_link_that_leads_to_itself_is_an_error_like_another(tmp_path: Path, library: Path, which: str) -> None:
+    """`Path.resolve` fails with a `RuntimeError` there, below Python 3.13."""
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+
+    if which == "the folder":
+        with pytest.raises(OSError):
+            make_folder(loop / "models", never=library)
+    else:
+        make_folder(tmp_path / "models", never=loop)
+        assert (tmp_path / "models").is_dir()
