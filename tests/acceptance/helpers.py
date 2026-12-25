@@ -4,10 +4,10 @@
 # License: CECILL-C
 # =====================================
 
-"""Build what the acceptance tests start from: a data directory, the command line, a dataset.
+"""Build what the acceptance tests start from, and reach Pixano as a client does.
 
-These are shared helpers (STORY-14): they build data and start Pixano, the way a user would, and
-never check anything. When they cannot build what a test starts from, they raise SetupError, which
+These are shared helpers (STORY-14): they build data, start Pixano, and read what it answers, the way
+a user would, and never check anything. When they cannot build what a test starts from, they raise SetupError, which
 is not an AssertionError: a test of a locked story then fails the run instead of counting as an
 expected failure.
 """
@@ -17,11 +17,17 @@ import os
 import shutil
 import subprocess
 import sysconfig
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
+from fastapi.testclient import TestClient
 from PIL import Image
+
+from pixano.api.main import create_app
+from pixano.api.settings import Settings, get_settings
 
 
 # Wide enough that the command line wraps no line of what it prints.
@@ -88,6 +94,27 @@ def checked(result: subprocess.CompletedProcess[str], what: str) -> subprocess.C
     return result
 
 
+@contextmanager
+def serving(data_dir: Path) -> Iterator[httpx.Client]:
+    """Serve a data directory, and give an HTTP client of the app, with no inference and no job queue.
+
+    The app is the one that `pixano server run` serves. It starts with the block, and stops with it. An
+    error in the app is answered 500, as a client sees it: it does not raise in the test.
+    """
+    settings = Settings(data_dir=data_dir)
+    app = create_app(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client
+
+
+def answered(answer: httpx.Response, what: str) -> Any:
+    """Return the JSON of an answer that a test needs to go on, or raise SetupError."""
+    if not answer.is_success:
+        raise SetupError(f"{what} was answered {answer.status_code}: {answer.text}")
+    return answer.json()
+
+
 def write_image_source(
     directory: Path,
     name: str,
@@ -145,7 +172,15 @@ def import_dataset(data_dir: Path, source: Path, *, cwd: Path) -> str:
         f"The import of {source.name}",
     )
     name = json.loads((source / "dataset.yaml").read_text())["dataset"]["name"]
-    info = data_dir / "library" / name / "info.json"
-    if not info.is_file():
-        raise SetupError(f"The import of {source.name} succeeded, but {info} does not exist.")
-    return json.loads(info.read_text())["id"]
+    with serving(data_dir) as api:
+        ids = [dataset["id"] for dataset in list_datasets(api) if dataset["name"] == name]
+    if len(ids) != 1:
+        raise SetupError(
+            f"The import of {source.name} succeeded, but the library holds {len(ids)} datasets named {name!r}."
+        )
+    return ids[0]
+
+
+def list_datasets(api: httpx.Client) -> list[dict[str, Any]]:
+    """List the datasets of the library, as the REST API describes them (API-10)."""
+    return answered(api.get("/datasets"), "The list of the datasets")
