@@ -7,16 +7,19 @@
 """Build what the acceptance tests start from, and reach Pixano as a client does.
 
 These are shared helpers (STORY-14): they build data, start Pixano, and read what it answers, the way
-a user would, and never check anything. When they cannot build what a test starts from, they raise SetupError, which
-is not an AssertionError: a test of a locked story then fails the run instead of counting as an
-expected failure.
+a user would, and never check anything. When they cannot build what a test starts from, they raise
+SetupError, which is not an AssertionError: a test of a locked story then fails the run instead of
+counting as an expected failure.
 """
 
+import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sysconfig
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,7 +27,9 @@ from typing import Any
 
 import httpx
 from fastapi.testclient import TestClient
+from parse import with_pattern
 from PIL import Image
+from pytest_bdd import parsers
 
 from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
@@ -32,8 +37,10 @@ from pixano.api.settings import Settings, get_settings
 
 # Wide enough that the command line wraps no line of what it prints.
 COLUMNS = "200"
-# A command that runs longer than this is stuck.
+# A command or a job that runs longer than this is stuck.
 TIMEOUT_S = 600
+# How long to wait before asking for a job again.
+POLL_S = 0.05
 # The import spec of an image dataset: one image per record, entities with a category, boxes.
 IMAGE_SCHEMA: dict[str, Any] = {
     "entity": {"attrs": {"category": "str"}},
@@ -51,6 +58,21 @@ IMAGE_HEADER: dict[str, Any] = {
 
 class SetupError(RuntimeError):
     """What a test starts from could not be built. The test checks nothing then."""
+
+
+@with_pattern(r'[^"]+')
+def text_between_quotes(text: str) -> str:
+    """Read a value that a sentence gives between quotes. It holds no quote itself."""
+    return text
+
+
+def sentence(text: str) -> parsers.parse:
+    """Read a sentence whose values between quotes are of the type `Text`, as in `my folder "{folder:Text}"`.
+
+    A value without a type reads any text, quotes included: `the images of "{folder}"` also reads
+    `the images of "monday" and "tuesday"`, which is another sentence.
+    """
+    return parsers.parse(text, extra_types={"Text": text_between_quotes})
 
 
 def command() -> str:
@@ -181,6 +203,94 @@ def import_dataset(data_dir: Path, source: Path, *, cwd: Path) -> str:
     return ids[0]
 
 
+def write_images(folder: Path, count: int) -> None:
+    """Write a new folder of images. Each image is noise drawn from its file name, so no two are the same."""
+    folder.mkdir(parents=True)
+    for number in range(1, count + 1):
+        name = f"{folder.name}-{number}.png"
+        Image.frombytes("RGB", (64, 48), random.Random(name).randbytes(64 * 48 * 3)).save(folder / name)
+
+
+def ask_to_import(
+    api: httpx.Client, folder: Path, dataset: str, *, mode: str, follow_ups: Mapping[str, bool]
+) -> httpx.Response:
+    """Import a folder of images through the REST API, and return the answer to its confirmation, refused or not.
+
+    As the import form does: it uploads the folder file by file (IO-103), asks for its analysis, then
+    confirms the import of the saved plan (IO-102). Raises SetupError when there is no plan to confirm.
+
+    Args:
+        api: The HTTP client.
+        folder: The folder of images.
+        dataset: The name of the dataset.
+        mode: `create` for a new dataset, `add` for one that exists (IO-53).
+        follow_ups: Whether to compute the embeddings and the statistics after the import (IO-72, IO-74).
+
+    Returns:
+        The answer of `POST /io/imports`.
+    """
+    session = answered(api.post("/io/uploads"), "The request of an upload session")
+    for file in sorted(folder.iterdir()):
+        route = f"/io/uploads/{session['upload_id']}/files/{file.name}"
+        answered(api.put(route, content=file.read_bytes()), f"The upload of {file.name}")
+    spec = {"dataset": {"name": dataset}, "mode": mode}
+    request = {"source": session["source"], "spec": spec, "save_plan": True}
+    plan = answered(api.post("/io/analyze", json=request), f"The analysis of {folder.name}")
+    return api.post("/io/imports", json={"plan_id": plan["plan_id"], "spec": spec, **follow_ups})
+
+
+def final_job(api: httpx.Client, job_id: str) -> dict[str, Any]:
+    """Ask the REST API for an import job until it neither waits nor runs, and return it (IO-101)."""
+    deadline = time.monotonic() + TIMEOUT_S
+    while True:
+        job = answered(api.get(f"/io/jobs/{job_id}"), f"The request of the job {job_id}")
+        if job["status"] not in ("pending", "running"):
+            return job
+        if time.monotonic() > deadline:
+            raise SetupError(f"The job {job_id} is still {job['status']} after {TIMEOUT_S} seconds.")
+        time.sleep(POLL_S)
+
+
+def import_folder(api: httpx.Client, folder: Path, dataset: str, *, follow_ups: Mapping[str, bool]) -> str:
+    """Import a folder of images into a new dataset through the REST API, to its end, and return the id of its job."""
+    what = f"The import of {folder.name} into {dataset!r}"
+    answer = ask_to_import(api, folder, dataset, mode="create", follow_ups=follow_ups)
+    job = final_job(api, answered(answer, what)["job_id"])
+    if job["status"] != "done":
+        raise SetupError(f"{what} ended with the status {job['status']}: {job['error']}")
+    return job["job_id"]
+
+
+def refusal(answer: httpx.Response) -> dict[str, str]:
+    """Read why a request was refused: the `message`, and the `code` if the error has one (API-4)."""
+    detail = answer.json()["detail"]
+    return detail if isinstance(detail, dict) else {"message": str(detail)}
+
+
 def list_datasets(api: httpx.Client) -> list[dict[str, Any]]:
     """List the datasets of the library, as the REST API describes them (API-10)."""
     return answered(api.get("/datasets"), "The list of the datasets")
+
+
+def images_of_dataset(api: httpx.Client, dataset: str) -> list[str]:
+    """List the images that a client sees in the dataset of that name, each by the digest of its bytes.
+
+    An image that the dataset holds twice is there twice. No dataset of that name gives no image.
+    """
+    images = []
+    for listed in list_datasets(api):
+        if listed["name"] == dataset:
+            route = f"/datasets/{listed['id']}/images"
+            page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {dataset!r}")
+            images += [digest(api.get(f"{route}/{image['id']}/blob").content) for image in page["items"]]
+    return sorted(images)
+
+
+def images_of_folder(folder: Path) -> list[str]:
+    """List the images of a folder, each by the digest of its bytes."""
+    return sorted(digest(file.read_bytes()) for file in folder.iterdir())
+
+
+def digest(content: bytes) -> str:
+    """Name some bytes, shortly enough to read in the message of a failed check."""
+    return hashlib.sha256(content).hexdigest()[:12]

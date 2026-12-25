@@ -1,4 +1,4 @@
-# status: ready
+# status: tests_locked
 # card: PM-226
 # specs: [DATA-67, IO-37, IO-53, IO-72, IO-74, IO-101, IO-102, IO-103, IO-147, API-4, API-6, API-10, API-96]
 # allowed_paths: [src/pixano/api/**, src/pixano/cli/**, src/pixano/datasets/**, src/pixano/db/**, src/pixano/statistics/**, packages/pixano-worker/**]

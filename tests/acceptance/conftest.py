@@ -38,6 +38,9 @@ from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory
 # check that fails in a step then says what it compared, as in a test module.
 pytest.register_assert_rewrite("tests.acceptance.steps")
 
+from tests.acceptance.steps.imports import *  # noqa: E402, F403
+from tests.acceptance.steps.library import *  # noqa: E402, F403
+
 
 @pytest.fixture
 def pixano(tmp_path: Path) -> Callable[..., CompletedProcess[str]]:
@@ -88,3 +91,15 @@ def image_dataset(tmp_path: Path, data_dir: Path) -> Callable[..., str]:
         return import_dataset(data_dir, source, cwd=tmp_path)
 
     return make
+
+
+@pytest.fixture
+def folders(tmp_path: Path) -> Path:
+    """Where the user keeps their folders of images, each under its name. It does not exist yet."""
+    return tmp_path / "folders"
+
+
+@pytest.fixture
+def earlier_jobs() -> list[str]:
+    """The ids of the import jobs that the `Given` steps ran to their end, before what the user does."""
+    return []
