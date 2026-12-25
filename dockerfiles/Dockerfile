@@ -48,4 +48,4 @@ USER ${PIXANO_UID}:${PIXANO_GID}
 
 EXPOSE 7492
 
-CMD ["sh", "-c", "pixano init \"${DATA_DIR}\" && pixano server run \"${DATA_DIR}\" --host 0.0.0.0 --port 7492"]
+CMD ["sh", "-c", "exec pixano server run \"${DATA_DIR}\" --host 0.0.0.0 --port 7492"]

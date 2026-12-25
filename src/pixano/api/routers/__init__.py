@@ -4,9 +4,10 @@
 # License: CECILL-C
 # =====================================
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.routing import APIRouter
 
+from pixano.api.routers._deps import database_checked_dep, library_to_write_dep
 from pixano.api.routers.bbox3ds import router as bbox3ds_router
 from pixano.api.routers.bboxes import router as bboxes_router
 from pixano.api.routers.classification import router as classification_router
@@ -74,13 +75,32 @@ API_ROUTERS: tuple[APIRouter, ...] = (
     *RESOURCE_ROUTERS,
 )
 
+# What these routers write is in the library. The routes of an import say so one by one
+# (`data_io.py`): some of its routes write beside the library.
+LIBRARY_ROUTERS: tuple[APIRouter, ...] = (
+    datasets_router,
+    explorer_router,
+    review_router,
+    statistics_router,
+    dataset_statistics_router,
+    *RESOURCE_ROUTERS,
+)
+
+# What answers while the server waits for its production database: they touch neither it nor the storage.
+ALWAYS_ANSWERING_ROUTERS: tuple[APIRouter, ...] = (health_router, ui_router)
+
 API_PREFIXES: tuple[str, ...] = tuple(dict.fromkeys(router.prefix for router in API_ROUTERS if router.prefix))
 
 
 def include_api_routers(app: FastAPI) -> None:
     """Attach all active API routers to the given FastAPI app."""
     for router in API_ROUTERS:
-        app.include_router(router)
+        dependencies = []
+        if not any(router is always for always in ALWAYS_ANSWERING_ROUTERS):
+            dependencies.append(Depends(database_checked_dep))
+        if any(router is library_router for library_router in LIBRARY_ROUTERS):
+            dependencies.append(Depends(library_to_write_dep))
+        app.include_router(router, dependencies=dependencies)
 
 
 __all__ = ["API_PREFIXES", "API_ROUTERS", "RESOURCE_ROUTERS", "include_api_routers"]

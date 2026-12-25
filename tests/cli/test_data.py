@@ -6,19 +6,24 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+import typer
 import yaml
 from typer.testing import CliRunner
 
-from pixano.cli import app
+from pixano.cli import app, data
 from pixano.cli.data import _echo_follow_ups
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp, JobStore
+from pixano.db import Database, default_database_url
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
     KEPT_ENTITIES,
@@ -32,14 +37,20 @@ from tests.fixtures.job_queue import queued_jobs
 runner = CliRunner()
 
 
+def _init(data_dir: Path) -> Path:
+    """Set up a deployment, on the database that the environment configures. Its library is empty."""
+    result = runner.invoke(app, ["init", str(data_dir)])
+    assert result.exit_code == 0, result.output
+    (data_dir / "library").mkdir(parents=True)
+    return data_dir
+
+
 def _prepare_source(tmp_path: Path, name: str = "voc_like") -> tuple[Path, Path]:
     """Materialize a golden corpus with its dataset.yaml and an empty data dir."""
     source = materialize_corpus(name, tmp_path / "src")
     spec_payload = {"pixano": 2, "format": "pixano_jsonl", **SPECS[name]}
     (source / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False))
-    data_dir = tmp_path / "data"
-    (data_dir / "library").mkdir(parents=True)
-    return data_dir, source
+    return _init(tmp_path / "data"), source
 
 
 class TestImportCommand:
@@ -67,7 +78,7 @@ class TestImportCommand:
 
         # The exported folder re-imports via its own dataset.yaml — no flags needed.
         data_dir_2 = tmp_path / "data2"
-        (data_dir_2 / "library").mkdir(parents=True)
+        _init(data_dir_2)
         reimported = runner.invoke(
             app, ["data", "import", str(data_dir_2), str(destination), "--yes", "--name", "voc_like"]
         )
@@ -92,6 +103,84 @@ class TestImportCommand:
         again = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes"])
         assert again.exit_code == 1
         assert "already exists" in again.output
+
+
+class TestADatabaseThatStalls:
+    """It opens the connection, and answers nothing on it: no import waits for it for good."""
+
+    @pytest.fixture(autouse=True)
+    def short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(data, "DATABASE_TIME_S", 0.5)
+
+    @pytest.mark.parametrize("url", ["stalled_url", "silent_hosts_url"])
+    def test_an_import_is_refused_and_no_job_is_made(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, url: str
+    ) -> None:
+        data_dir, source = _prepare_source(tmp_path)
+        monkeypatch.setenv("PIXANO_DATABASE_URL", request.getfixturevalue(url))
+
+        flags = ["--yes", "--no-embeddings", "--no-statistics"]
+        started = time.monotonic()
+        result = runner.invoke(app, ["data", "import", str(data_dir), str(source), *flags])
+
+        assert result.exit_code == 1
+        assert "does not answer" in result.output and "Nothing was imported" in result.output
+        assert time.monotonic() - started < 5
+        assert JobStore.for_data_dir(data_dir).list_jobs() == []
+
+    def test_so_is_one_that_is_resumed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stalled_url: str
+    ) -> None:
+        data_dir, _, store = _interrupted_import(tmp_path, monkeypatch)
+        job = store.list_jobs()[0]
+        monkeypatch.setenv("PIXANO_DATABASE_URL", stalled_url)
+
+        result = runner.invoke(app, ["data", "jobs", str(data_dir), "resume", job.id])
+
+        assert result.exit_code == 1
+        assert "Nothing was imported" in result.output
+        assert store.get_job(job.id).status == job.status
+
+
+class TestASQLiteFileThatIsLocked:
+    def test_the_time_is_that_of_every_lock(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        """One process holds the whole file, then lets others read it and still writes."""
+        monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+        monkeypatch.setattr(data, "DATABASE_TIME_S", 1.0)
+        data_dir = _init(tmp_path / "data")
+        file = Database(default_database_url(data_dir)).sqlite_path
+
+        with closing(sqlite3.connect(file, isolation_level=None, check_same_thread=False)) as other:
+            other.execute("BEGIN EXCLUSIVE")
+            # `executescript` ends the transaction in progress first.
+            let_read = threading.Timer(0.7, other.executescript, ("BEGIN IMMEDIATE;",))
+            let_read.start()
+            started = time.monotonic()
+            with pytest.raises(typer.Exit):
+                data._open_library(data_dir)
+            assert time.monotonic() - started < 1.4
+            let_read.join()
+
+        said = capsys.readouterr().err
+        assert "locked" in said and "Nothing was imported" in said
+        assert "once no other process writes to it" in said
+        assert "PIXANO_DATABASE_URL" not in said
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root opens any folder")
+    def test_one_that_cannot_be_opened_is_not_said_to_be(self, tmp_path: Path, monkeypatch, capsys) -> None:
+        monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+        data_dir = _init(tmp_path / "data")
+        folder = data_dir / ".pixano"
+        folder.chmod(0)
+        try:
+            with pytest.raises(typer.Exit):
+                data._open_library(data_dir)
+        finally:
+            folder.chmod(0o755)
+
+        said = capsys.readouterr().err
+        assert "Permission denied" in said and "Nothing was imported" in said
+        assert "no other process" not in said
 
 
 class TestExportCommand:
@@ -192,6 +281,40 @@ def test_dataset_maintenance_reports_busy_writer(tmp_path: Path, command: str):
     finally:
         release.set()
         thread.join(timeout=10)
+
+
+@pytest.mark.parametrize("command", ["optimize", "export", "import"])
+def test_a_dataset_without_its_database_is_the_reason_given(tmp_path: Path, command: str):
+    """A backup is being put back, say. An empty database made in its place would be in the way."""
+    data_dir, source = _prepare_source(tmp_path)
+    imported = ["data", "import", str(data_dir), str(source), "--yes"]
+    assert runner.invoke(app, imported).exit_code == 0
+    db = data_dir / "library" / "voc_like" / "db"
+    db.rename(tmp_path / "backup")
+    commands = {
+        "optimize": ["data", "optimize", str(data_dir), "voc_like"],
+        "export": ["data", "export", str(data_dir), "voc_like", str(tmp_path / "out")],
+        "import": [*imported, "--mode", "add"],
+    }
+
+    result = runner.invoke(app, commands[command])
+
+    assert result.exit_code == 1, result.output
+    assert f"there is no database {db}" in result.output
+    assert not db.exists()
+
+
+@pytest.mark.parametrize("command", ["optimize", "export"])
+def test_a_library_that_is_missing_is_the_reason_given(tmp_path: Path, command: str):
+    """Not that the dataset does not exist: its storage is lost, or not mounted."""
+    (tmp_path / "data").mkdir()
+    args = ["data", command, str(tmp_path / "data"), "ds", *([str(tmp_path / "out")] if command == "export" else [])]
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "Error: the folder of the library is missing" in result.output
+    assert not (tmp_path / "data" / "library").exists() and not (tmp_path / "out").exists()
 
 
 class TestJobsCommand:
@@ -464,8 +587,7 @@ def _interrupted_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags:
     source.mkdir()
     for name in ("a", "b", "c"):
         PIL.Image.new("RGB", (8, 8), "red").save(source / f"{name}.png")
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    data_dir = _init(tmp_path / "data")
     monkeypatch.chdir(tmp_path)
     original_batches = PixanoJsonlImporter.iter_batches
 
@@ -485,6 +607,75 @@ def _interrupted_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags:
         imported = runner.invoke(app, ["data", "import", str(data_dir), "source", "--name", "ds", "--yes", *flags])
     assert imported.exit_code == 1, imported.output
     return data_dir, source, JobStore.for_data_dir(data_dir)
+
+
+class TestTheDeploymentOfAnImport:
+    """An import writes into a deployment that `pixano init` set up, and into its library (ARCH-63, IO-82)."""
+
+    @staticmethod
+    def _import(data_dir: Path, source: Path, *flags: str):
+        return runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes", *flags])
+
+    @pytest.mark.parametrize("flags", [(), ("--no-embeddings", "--no-statistics")])
+    def test_the_first_import_makes_the_library(self, tmp_path: Path, flags: tuple[str, ...]):
+        data_dir, source = _prepare_source(tmp_path)
+        (data_dir / "library").rmdir()
+
+        result = self._import(data_dir, source, *flags)
+
+        assert result.exit_code == 0, result.output
+        assert (data_dir / "library" / "voc_like").is_dir()
+
+    @pytest.mark.parametrize("flags", [(), ("--no-embeddings", "--no-statistics")])
+    def test_a_library_that_was_lost_is_not_made_again(self, tmp_path: Path, flags: tuple[str, ...]):
+        data_dir, source = _prepare_source(tmp_path)
+        assert self._import(data_dir, source).exit_code == 0
+        lost = (data_dir / "library").rename(tmp_path / "lost")
+
+        result = self._import(data_dir, source, "--name", "again", *flags)
+
+        assert result.exit_code == 1
+        assert "lost or not mounted" in result.output
+        assert not (data_dir / "library").exists()
+        lost.rename(data_dir / "library")
+        assert self._import(data_dir, source, "--name", "again", *flags).exit_code == 0
+
+    def test_a_deployment_that_is_not_set_up_gets_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+        _, source = _prepare_source(tmp_path)
+        other = tmp_path / "other"
+
+        result = self._import(other, source)
+
+        assert result.exit_code == 1
+        assert f"pixano init {other}" in result.output
+        assert not (other / "library").exists()
+        assert self._import(other, source, "--dry-run").exit_code == 0
+
+    def test_the_first_import_makes_the_data_directory_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, postgresql_url: str
+    ):
+        """On PostgreSQL, `pixano init` writes nothing there."""
+        monkeypatch.setenv("PIXANO_DATABASE_URL", postgresql_url)
+        _, source = _prepare_source(tmp_path / "elsewhere")
+        data_dir = tmp_path / "data"
+        assert not data_dir.exists()
+
+        result = self._import(data_dir, source)
+
+        assert result.exit_code == 0, result.output
+        assert (data_dir / "library" / "voc_like").is_dir()
+
+    def test_a_resume_asks_the_same(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        data_dir, _, store = _interrupted_import(tmp_path, monkeypatch)
+        (data_dir / "library").rename(tmp_path / "lost")
+        job = store.list_jobs()[0]
+
+        result = runner.invoke(app, ["data", "jobs", str(data_dir), "resume", job.id])
+
+        assert result.exit_code == 1 and "lost or not mounted" in result.output
+        assert not (data_dir / "library").exists()
+        assert store.get_job(job.id).status == "error"
 
 
 class TestJobsCliRecovery:

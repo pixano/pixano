@@ -77,7 +77,9 @@ A chunk carries a `jsonb` payload the job kind interprets, not a fixed range of 
 
 ## 5. Schema changes: wipe and recreate
 
-**There is deliberately no migration engine.** Until this database holds something irreplaceable — the user accounts of step 6 — wiping and recreating _is_ the migration strategy: jobs are disposable, and their results live in LanceDB, not here.
+This section is about the schema of the queue, `pixano_jobs`, which the worker owns. The application's own tables change through Alembic migrations that `pixano init` applies (`src/pixano/db/`).
+
+**There is deliberately no migration engine for the queue.** Until this database holds something irreplaceable — the user accounts of step 6 — wiping and recreating _is_ the migration strategy: jobs are disposable, and their results live in LanceDB, not here.
 
 What the version marker buys is that the failure is loud. `CREATE TABLE IF NOT EXISTS` creates a missing table but never alters an existing one, so a changed schema would otherwise leave a worker running against tables that are no longer its own, breaking later and far from the cause. Instead the worker compares the version recorded in the database with the one the code expects, and on a mismatch refuses to start with the command to run.
 
@@ -420,6 +422,8 @@ Local stack, CPU inference, concurrency 4. Robustness is verified on the running
 
 ## 16. Deployment
 
+**`pixano init` is a step of its own.** It creates or migrates the application's tables, and the compose runs it as a service that ends, `pixano-init`, before the application and the worker start. The application and the images start the server alone, which refuses a database that is not set up.
+
 **The compose supposes no colocation.** Every link between components is an address in `.env`; the same files run against a remote database or a shared inference.
 
 **Docker must not be the only way to run this.** Decided in review: a user who starts PostgreSQL, Pixano, the worker and an inference by hand must get the same behaviour. `docs/running-by-hand.md` runs the four components as plain processes with the same variables. What used to assume the compose is gone: the demo script takes the worker's media root as an option, the runner has no fallback media root, the schema-refusal message gives the `psql` command first, and `PIXANO_WORKER_ID` names a worker whose pid changes on every restart — the identity is what lets a restarted worker take its own chunks back at once. Verified with the worker and the application started by hand against the compose's PostgreSQL and inference. What still assumes Docker is the lease derived from the file probe (§20).
@@ -432,7 +436,7 @@ Local stack, CPU inference, concurrency 4. Robustness is verified on the running
 
 | Deferred                                    | Until                        | Why it is safe to wait                                                                                                                                                                                                                   |
 | ------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A migration runner                          | step 6                       | Nothing irreplaceable is stored before then; the baseline retrofit is an hour of work                                                                                                                                                    |
+| A migration runner for the queue            | step 6                       | Nothing irreplaceable is stored before then; the baseline retrofit is an hour of work                                                                                                                                                    |
 | An advisory lock around schema installation | step 4                       | One worker runs today. Verified with two: one installs the schema, the other fails on a duplicate object and exits, leaving the database correct. With a restart policy it comes back on its own; step 4 decides between that and a lock |
 | Multi-user columns (job ownership, quotas)  | step 6                       | Wiping is free until then, so guessing the shape now has no premium                                                                                                                                                                      |
 | Event retention                             | step 6                       | Same reason                                                                                                                                                                                                                              |

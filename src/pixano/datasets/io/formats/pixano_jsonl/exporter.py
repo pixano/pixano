@@ -26,6 +26,7 @@ from lancedb.pydantic import LanceModel
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.dataset_schema import _serialize_table_schema
+from pixano.datasets.utils.errors import make_folder
 from pixano.schemas import Entity, EntityDynamicState, Record
 from pixano.schemas.annotations.entity_annotation import EntityAnnotation
 from pixano.schemas.annotations.per_frame_annotation import PerFrameAnnotation
@@ -107,7 +108,7 @@ class PixanoJsonlExporter:
 
     def export(self, dataset: Dataset, destination: Path) -> Path:
         """Export the dataset; returns the destination directory."""
-        destination.mkdir(parents=True, exist_ok=True)
+        make_folder(destination, never=dataset.path.parent)
 
         handles: dict[str, Any] = {}
         filled: set[str] = set()
@@ -117,7 +118,7 @@ class PixanoJsonlExporter:
                 split = bundle.record.split
                 if split not in handles:
                     split_dir = destination / split
-                    split_dir.mkdir(parents=True, exist_ok=True)
+                    make_folder(split_dir, never=destination)
                     handles[split] = (split_dir / "metadata.jsonl").open("w", encoding="utf-8")
                     handles[split].write(json.dumps({HEADER_KEY: "jsonl/2"}) + "\n")
                 line = self._bundle_to_line(bundle, destination / split)
@@ -238,7 +239,7 @@ class PixanoJsonlExporter:
             extension = (getattr(row, "format", "") or "bin").lower()
             relative = Path("media") / logical_name / f"{row.id}.{extension}"
             target = split_dir / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
+            make_folder(target.parent, never=split_dir)
             target.write_bytes(raw_bytes)
             return str(relative)
         return uri

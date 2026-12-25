@@ -13,11 +13,13 @@ import logging
 import os
 import re
 import stat
+import threading
 from collections import defaultdict
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, List, Literal, Sequence, Union, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, List, Literal, NamedTuple, Sequence, Union, cast, overload
 
 import lancedb
 import numpy as np
@@ -32,7 +34,13 @@ from pydantic import create_model
 from s3path import S3Path
 
 from pixano.datasets.queries import TableQueryBuilder
-from pixano.datasets.utils.errors import DatasetAccessError, DatasetPaginationError, DatasetReplacedError
+from pixano.datasets.utils.errors import (
+    DatasetAccessError,
+    DatasetPaginationError,
+    DatasetReplacedError,
+    unless_library_lost,
+)
+from pixano.datasets.utils.folders import folder_stamp, same_folder
 from pixano.datasets.utils.integrity import (
     IntegrityCheck,
     check_table_integrity,
@@ -40,6 +48,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
+from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
 from pixano.features.utils.image import create_mosaic, image_to_base64
 from pixano.schemas import (
     Conversation,
@@ -133,6 +142,8 @@ _NEW_FILE_MODE = 0o666
 #: The stamp of a file an instance could not read: equal to no file's, so that its holder reads it again.
 _UNREAD = object()
 
+_REPLACED = "Dataset was replaced; reload it before retrying the operation."
+
 
 def _file_stamp(path: Path) -> object:
     """What tells a file's versions apart — its inode, modification time and size —; None when it does not exist.
@@ -147,6 +158,14 @@ def _file_stamp(path: Path) -> object:
     except OSError:
         return _UNREAD
     return (status.st_ino, status.st_mtime_ns, status.st_size)
+
+
+class _Writing(NamedTuple):
+    """What the thread that writes a dataset uses for that time, and no other."""
+
+    thread: int
+    connection: lancedb.DBConnection
+    tables: dict[str, LanceTable]
 
 
 def _replace_file(path: Path, content: str, permissions: int | None = None) -> None:
@@ -218,7 +237,8 @@ class Dataset:
         self.path = path
 
         self._info_file = self.path / self._INFO_FILE
-        self._table_handles: dict[str, LanceTable] = {}
+        self._tables: dict[str, LanceTable] = {}
+        self._writing: _Writing | None = None
         self._features_values_file = self.path / self._FEATURES_VALUES_FILE
         self._embeddings_file = self.path / self._EMBEDDINGS_FILE
         self._embedding_spaces = EmbeddingSpaces()
@@ -232,11 +252,11 @@ class Dataset:
 
         # Capture identity BEFORE reading metadata: a concurrent promotion during
         # construction must not bless an old schema with the new directory inode.
-        self._directory_identity = None
+        self._directory_identity: tuple[int, ...] = ()
         self._info_mtime_ns = None
         if not isinstance(self.path, S3Path):
-            path_stat = self.path.stat()
-            self._directory_identity = (path_stat.st_dev, path_stat.st_ino)
+            # Its device and its inode. The folder of the database, below, says more.
+            self._directory_identity = folder_stamp(self.path)[:2]
             self._info_mtime_ns = self._info_file.stat().st_mtime_ns
         self._write_depth = 0
         self.info = DatasetInfo.from_json(self._info_file)
@@ -250,7 +270,13 @@ class Dataset:
         self.thumbnail = self._thumb_file
         self.previews_path = self.path / self._PREVIEWS_PATH
 
-        self._db_connection = self._connect()
+        self._reading = self._connect()
+        # What the folder that it leads to was then, whatever has its name by now.
+        self._db_stamp: tuple[int, ...] = ()
+        if not isinstance(self.path, S3Path):
+            self._db_stamp = folder_stamp(folder_of(self._reading))
+            if not self._db_stamp:
+                raise FileNotFoundError(f"there is no database {self._db_path}")
         if self.info.spec_version < self._CURRENT_SPEC_VERSION:
             try:
                 # Concurrent openers should observe the finished upgrade, not
@@ -268,7 +294,6 @@ class Dataset:
                     self._CURRENT_SPEC_VERSION,
                     exc,
                 )
-        self._num_rows_cache: int | None = None
 
     def is_stale(self) -> bool:
         """Whether another process changed this dataset's metadata since it was read here.
@@ -276,8 +301,10 @@ class Dataset:
         A long-lived holder — the API's cache — asks before serving a request: a job that gives
         the entities a new field rewrites `info.json`, and reading with the schema read before
         would leave that field out; a job that adds a model's embeddings rewrites
-        `embeddings.json`. Three `stat` calls; a replaced dataset counts as changed, and so does one
-        whose `embeddings.json` this instance could not read.
+        `embeddings.json`. A few `stat` calls; a dataset or a database that was replaced counts as
+        changed, and so does one whose `embeddings.json` this instance could not read, and one that
+        its connection does not lead to any more. A table that another process made or dropped
+        counts too: it changes the folder as a replacement does.
 
         A dataset on S3 is never reported changed: there is no `stat` to compare, so its
         holder serves the schema it first read until it drops the dataset — when a job ends,
@@ -286,14 +313,14 @@ class Dataset:
         if isinstance(self.path, S3Path):
             return False
         try:
-            path_stat = self.path.stat()
             info_mtime = self._info_file.stat().st_mtime_ns
         except FileNotFoundError:
             return True
         return (
-            (path_stat.st_dev, path_stat.st_ino) != self._directory_identity
+            folder_stamp(self.path)[:2] != self._directory_identity
             or info_mtime != self._info_mtime_ns
             or _file_stamp(self._embeddings_file) != self._embeddings_stamp
+            or self._database_stamp(self._reading) != self._db_stamp
         )
 
     @contextmanager
@@ -302,28 +329,25 @@ class Dataset:
 
         Callers performing read/modify/write operations may hold this context
         around several Dataset methods; nesting in the same thread is safe.
+
+        Raises:
+            DatasetReplacedError: Another dataset has the place of this one, or its database another
+                one. When it took it during the write, the rows went away with this one.
         """
         if isinstance(self.path, S3Path):
             # Remote Dataset access predates local add/rollback jobs. Keep its
             # existing semantics; a filesystem lock cannot protect S3 writers.
             yield
             return
-        with dataset_mutation_lock(self.path):
+        with unless_library_lost(self.path.parent), dataset_mutation_lock(self.path), self._database_held():
             if self._write_depth == 0:
-                path_stat = self.path.stat()
-                identity = (path_stat.st_dev, path_stat.st_ino)
-                if identity != self._directory_identity:
-                    self.invalidate_caches(self.info.id)
-                    raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
                 current_mtime = self._info_file.stat().st_mtime_ns
                 current_info = self.info
                 if current_mtime != self._info_mtime_ns:
                     current_info = DatasetInfo.from_json(self._info_file)
                     if current_info.id != self.info.id:
                         self.invalidate_caches(self.info.id)
-                        raise DatasetReplacedError("Dataset was replaced; reload it before retrying the operation.")
-                self._table_handles.clear()
-                self._num_rows_cache = None
+                        raise DatasetReplacedError(_REPLACED)
                 self.features_values = DatasetFeaturesValues.from_json(self._features_values_file)
                 # The info read replaces the one held only once it declares the embeddings tables: a
                 # search on another thread never finds them gone.
@@ -334,6 +358,94 @@ class Dataset:
             finally:
                 self._write_depth -= 1
                 self._info_mtime_ns = self._info_file.stat().st_mtime_ns
+
+    @contextmanager
+    def _database_held(self) -> Iterator[None]:
+        """Write in the folder of the database that is checked, and refuse a dataset that was replaced meanwhile.
+
+        LanceDB would find the database of another one by its name: its rows would go there, or its tables would name
+        files that are not there.
+        """
+        if self._write_depth:
+            yield
+            return
+        connection = self._connect_to_database()
+        self._writing = _Writing(threading.get_ident(), connection, {})
+        try:
+            yield
+        finally:
+            # Another dict, not this one emptied: a reader that is still opening a table keeps the older one.
+            self._writing, self._tables = None, {}
+            # As this write leaves it: it may have made a table.
+            self._db_stamp = self._require_same_dataset(connection, held=True)
+            if not self._database_stamp(self._reading):
+                # The dataset is back under its name in another library. If it goes right now, it is stale.
+                with suppress(FileNotFoundError):
+                    self._reading = self._connect()
+
+    def _connect_to_database(self) -> lancedb.DBConnection:
+        """Connect to the folder of the database itself, once it is held and known to be the one of this dataset."""
+        try:
+            connection = connect_to(self._db_path)
+        except FileNotFoundError as error:
+            raise self._replaced() from error
+        self._require_same_dataset(connection)
+        return connection
+
+    def _own_write(self) -> _Writing | None:
+        """What this thread writes with, when it is the one that writes."""
+        writing = self._writing
+        return writing if writing and writing.thread == threading.get_ident() else None
+
+    @property
+    def _db_connection(self) -> lancedb.DBConnection:
+        """The connection of this thread: the one that all read by, or that of its own write."""
+        writing = self._own_write()
+        return writing.connection if writing else self._reading
+
+    @property
+    def _table_handles(self) -> dict[str, LanceTable]:
+        """The tables that this thread has open. A reader's may be older than what this thread wrote."""
+        writing = self._own_write()
+        return writing.tables if writing else self._tables
+
+    def _database_stamp(self, connection: lancedb.DBConnection) -> tuple[int, ...]:
+        """The stamp of the database's folder. Empty when it is missing, or when the connection leads elsewhere.
+
+        A connection stays with the library that it was made in. The two part when that library is moved, and the
+        dataset is back under its name in another one.
+        """
+        stamp = folder_stamp(self._db_path)
+        try:
+            reached = folder_stamp(folder_of(connection))
+        except OSError:  # a network storage that was cut, and is back
+            return ()
+        return stamp if same_folder(stamp, reached, both_there=True) else ()
+
+    def _require_same_dataset(self, connection: lancedb.DBConnection, *, held: bool = False) -> tuple[int, ...]:
+        """Refuse a dataset, or a database, that was replaced or taken away since this instance looked at it.
+
+        Args:
+            connection: What leads to the database, which is to be the one that is there.
+            held: The connection was found to lead to the right one before, and has held it since. The time when it
+                was made may change meanwhile: a container copies a library out of its image as it is first written.
+
+        Returns:
+            The stamp of the database's folder.
+        """
+        stamp = self._database_stamp(connection)
+        if (
+            not same_folder(self._db_stamp, stamp, both_there=held)
+            or folder_stamp(self.path)[:2] != self._directory_identity
+            or not self._info_file.is_file()  # it is being deleted, or copied back
+        ):
+            raise self._replaced()
+        return stamp
+
+    def _replaced(self) -> DatasetReplacedError:
+        """What to refuse with a dataset that is not there any more. Whoever keeps it open is to open it again."""
+        self.invalidate_caches(self.info.id)
+        return DatasetReplacedError(_REPLACED)
 
     # ------------------------------------------------------------------
     # Storage-layout migrations
@@ -660,6 +772,22 @@ class Dataset:
         logger.info("Dataset %s: created the '%s' table for the '%s' slot", self.id, table_name, slot)
         return table_name
 
+    @dataset_write
+    def toggle_bookmark(self, bookmark: str) -> None:
+        """Remove a bookmark of the dataset, or add it when the dataset lacks it.
+
+        Args:
+            bookmark: The bookmark, one of `BOOKMARK_TYPES`.
+        """
+        # From the file, whatever its time says: a coarse clock gives one time to two writes in a row.
+        before = DatasetInfo.from_json(self._info_file).bookmarks
+        bookmarks = [other for other in before if other != bookmark]
+        if bookmarks == before:
+            bookmarks.append(bookmark)
+        self._patch_info_json({"bookmarks": bookmarks})
+        self.info.bookmarks = bookmarks
+        self.invalidate_caches(self.info.id)
+
     def _patch_info_json(self, fields: dict[str, Any]) -> None:
         """Set top-level fields of `info.json`, leaving the rest of the document as written.
 
@@ -766,6 +894,8 @@ class Dataset:
             FileExistsError: If ``path`` already exists.
             ValueError: If ``info.tables`` is empty or invalid.
         """
+        if not isinstance(path, S3Path):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         with dataset_mutation_lock(path):
             return cls._create_locked(path, info)
 
@@ -785,16 +915,15 @@ class Dataset:
             info.id = shortuuid.uuid()
         info = info.with_tables_of_every_dataset()
 
-        # Create directory structure
-        path.mkdir(parents=True)
+        # In the library that the lock found, and never with another one.
+        path.mkdir()
 
         # Write empty features_values.json
         features_values_file = path / cls._FEATURES_VALUES_FILE
         DatasetFeaturesValues().to_json(features_values_file)
 
         # Create LanceDB database and tables
-        db_path = path / cls._DB_PATH
-        db = lancedb.connect(db_path)
+        db = cls._connect_to(path, create=True)
 
         for table_name, schema in info.tables.items():
             # Override blob/raw_bytes columns to large_binary
@@ -826,9 +955,8 @@ class Dataset:
         Returns:
             Number of rows.
         """
-        if self._num_rows_cache is None:
-            self._num_rows_cache = self.open_table(SchemaGroup.RECORD.value).count_rows()
-        return self._num_rows_cache
+        # Not kept: a count that is read during a write would outlive the table that it was read from.
+        return self.open_table(SchemaGroup.RECORD.value).count_rows()
 
     def count_rows_where(self, table_name: str = SchemaGroup.RECORD.value, where: str | None = None) -> int:
         """Count rows in a table, optionally filtered by a WHERE clause.
@@ -919,7 +1047,8 @@ class Dataset:
             mosaic = create_mosaic(pil_images, (350, 150))
 
             # Save to disk
-            self.previews_path.mkdir(parents=True, exist_ok=True)
+            # Without its parents: the dataset may be gone, with the library.
+            self.previews_path.mkdir(exist_ok=True)
             preview_file = self.previews_path / "dataset_preview.jpg"
             mosaic.convert("RGB").save(preview_file, "JPEG")
 
@@ -933,7 +1062,21 @@ class Dataset:
         Returns:
             Dataset LanceDB connection.
         """
-        return lancedb.connect(self._db_path)
+        return self._connect_to(self.path)
+
+    @classmethod
+    def _connect_to(cls, path: Path, *, create: bool = False) -> lancedb.db.DBConnection:
+        """Connect to the database of the dataset of this folder, in the folder that holds it: its library.
+
+        Raises:
+            FileNotFoundError: The database is missing, and not to be created.
+        """
+        if not isinstance(path, S3Path):
+            # Not `resolve`: a dataset that is a link is reached through the library that holds the link.
+            path = Path(path).absolute()
+            if path.name == "..":  # no name in the folder above it
+                path = path.resolve()
+        return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}", create=create)
 
     @dataset_write
     def create_table(
@@ -1042,6 +1185,8 @@ class Dataset:
 
         Hold :meth:`write_lock` when mutating the returned LanceDB handle so
         local imports and rollback cannot run concurrently with that mutation.
+        Open it under the lock too: its rows then go to this dataset, or nowhere,
+        when another one takes its place.
 
         Args:
             name: Name of the table to open.
@@ -1052,10 +1197,13 @@ class Dataset:
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
 
-        cached = self._table_handles.get(name)
+        # Those of now, and before the table is opened: the end of a write replaces them, and must not find there a
+        # table that was opened before it.
+        handles = self._table_handles
+        cached = handles.get(name)
         if cached is not None:
             return cached
-        table = self._db_connection.open_table(name)
+        table = self._open(name)
 
         schema_table = self.info.tables[name]
         if is_view_embedding(schema_table):
@@ -1066,10 +1214,10 @@ class Dataset:
                 pass
         # A cached handle stays on the table version it opened, since the connection sets no
         # read consistency interval: what another instance or process writes (the worker, the
-        # API) is not seen through it. `write_lock` clears the cache, so this instance's own
+        # API) is not seen through it. `write_lock` begins and ends with none, so this instance's own
         # writes and the reads made under the lock see the latest version, and Dataset-level
         # cache invalidation drops the whole instance. Any other read may be stale.
-        self._table_handles[name] = table
+        handles[name] = table
         return table
 
     def open_latest_table(self, name: str) -> LanceTable:
@@ -1087,7 +1235,59 @@ class Dataset:
         """
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
-        return self._db_connection.open_table(name)
+        return self._open(name)
+
+    def _open(self, name: str) -> LanceTable:
+        """Open a table by the connection of this thread.
+
+        Raises:
+            DatasetReplacedError: The dataset was replaced, which is why the table cannot be opened. Or this thread
+                writes, and it was replaced as the table was opened.
+        """
+        writing = self._own_write()
+        connection = writing.connection if writing else self._reading
+        try:
+            table = connection.open_table(name)
+        except Exception:
+            if not isinstance(self.path, S3Path):
+                self._require_same_dataset(connection, held=writing is not None)
+            raise
+        if writing:
+            # On Linux, LanceDB reads the last version of the table by its ordinary name: that of another dataset, if
+            # one took the place of this one right then.
+            self._require_same_dataset(connection, held=True)
+        return table
+
+    @contextmanager
+    def table_to_maintain(self, name: str) -> Iterator[LanceTable]:
+        """Open a dataset table to compact it or to index it without the write lock, through a handle of its own.
+
+        It leads to the folder of the database itself. By its name, LanceDB would commit to the one that has it by
+        then, a backup that was restored say, a version that names files that it does not have.
+
+        Args:
+            name: Name of the table to open.
+
+        Yields:
+            Dataset table, at its latest version.
+
+        Raises:
+            DatasetAccessError: The dataset has no such table.
+            DatasetReplacedError: Another dataset has the place of this one. If it took it meanwhile, what was done
+                went away with this one.
+        """
+        if name not in self.info.tables:
+            raise DatasetAccessError(f"Table {name} not found in dataset")
+        if isinstance(self.path, S3Path):
+            yield self.open_latest_table(name)
+            return
+        connection = self._connect_to_database()
+        try:
+            table = connection.open_table(name)
+            self._require_same_dataset(connection, held=True)  # as for a write (`_open`)
+            yield table
+        finally:
+            self._require_same_dataset(connection, held=True)
 
     @overload
     def get_data(
@@ -1596,9 +1796,6 @@ class Dataset:
                 d.updated_at = d.created_at if hasattr(d, "created_at") else datetime.now()
         table.add(data)
 
-        if actual_table_name == SchemaGroup.RECORD.value:
-            self._num_rows_cache = None
-
         return data
 
     # ------------------------------------------------------------------
@@ -1717,10 +1914,6 @@ class Dataset:
             table = self.open_table(table_name)
             table.add(rows)
 
-        # Invalidate row-count cache if records were touched
-        if SchemaGroup.RECORD.value in normalized:
-            self._num_rows_cache = None
-
     @dataset_write
     def merge_records(
         self,
@@ -1837,8 +2030,6 @@ class Dataset:
                 )
                 counts[table_name] = arrow_table.num_rows
 
-        if SchemaGroup.RECORD.value in counts:
-            self._num_rows_cache = None
         return counts
 
     @staticmethod
@@ -1944,15 +2135,16 @@ class Dataset:
         """
         wanted = list(columns) if columns is not None else list(self.FILTER_INDEX_COLUMNS)
         table_names = list(tables) if tables is not None else list(self.info.tables.keys())
-        for table_name in table_names:
-            table = self.open_table(table_name)
-            indexed_columns: set[str] = set()
-            for index in table.list_indices():
-                indexed_columns.update(getattr(index, "columns", None) or [])
-            schema_names = set(table.schema.names)
-            for column in wanted:
-                if column in schema_names and column not in indexed_columns:
-                    table.create_scalar_index(column, index_type=self.FILTER_INDEX_COLUMNS.get(column, "BTREE"))
+        with self.write_lock():
+            for table_name in table_names:
+                table = self.open_table(table_name)
+                indexed_columns: set[str] = set()
+                for index in table.list_indices():
+                    indexed_columns.update(getattr(index, "columns", None) or [])
+                schema_names = set(table.schema.names)
+                for column in wanted:
+                    if column in schema_names and column not in indexed_columns:
+                        table.create_scalar_index(column, index_type=self.FILTER_INDEX_COLUMNS.get(column, "BTREE"))
 
     # ------------------------------------------------------------------
     # Cross-process cache invalidation
@@ -2004,9 +2196,6 @@ class Dataset:
         ids_not_found = [id for id in set_ids if id not in ids_found]
 
         table.delete(where=f"id in {sql_ids}")
-
-        if table_name == SchemaGroup.RECORD.value:
-            self._num_rows_cache = None
 
         return ids_not_found
 

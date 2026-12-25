@@ -16,7 +16,6 @@ from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.dataset_info import BOOKMARK_TYPES
 from pixano.datasets.dataset_stat import SplitStatusCount
-from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
 from pixano.schemas.schema_group import SchemaGroup
 
 
@@ -72,13 +71,12 @@ def get_dataset_info(
     """
     try:
         info, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
+        return DatasetInfoResponse.from_dataset_info(info, path)
     except FileNotFoundError:
         raise HTTPException(
             status_code=404,
             detail=f"Dataset {id} not found in {settings.library_dir.absolute()}.",
         )
-
-    return DatasetInfoResponse.from_dataset_info(info, path)
 
 
 @router.get("/{id}/stats", response_model=dict[str, dict[str, int]], operation_id="get_dataset_stats")
@@ -185,18 +183,12 @@ def toggle_dataset_bookmark(
         )
 
     try:
-        info, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
+        _, path = DatasetInfo.load_id(id, settings.library_dir, return_path=True)
+        dataset = Dataset(path)
+        # What can fail comes first: asked for again after an error, a bookmark that was kept would be removed.
+        description = DatasetInfoResponse.from_dataset_info(dataset.info, path)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Dataset '{id}' not found.") from exc
 
-    with dataset_mutation_lock(path):
-        info = DatasetInfo.from_json(path / "info.json")
-        if bookmark in info.bookmarks:
-            info.bookmarks.remove(bookmark)
-        else:
-            info.bookmarks.append(bookmark)
-        mark_dataset_mutated(path)
-        info.to_json(path / "info.json")
-        Dataset.invalidate_caches(info.id)
-
-    return DatasetInfoResponse.from_dataset_info(info, path)
+    dataset.toggle_bookmark(bookmark)
+    return description.model_copy(update={"bookmarks": dataset.info.bookmarks})

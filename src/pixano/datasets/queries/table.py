@@ -353,7 +353,8 @@ class TableQueryBuilder:
         else:
             # Count-join path — fetch only needed columns via LanceDB native, then JOIN with count table in DuckDB
             count_table = None  # noqa: F841
-            db = self._db_connection if self._db_connection is not None else lancedb.connect(self.table._conn.uri)
+            # The table's own connection: `lancedb.connect` would make a folder that was lost again (ARCH-63).
+            db = self._db_connection if self._db_connection is not None else self.table._conn
             count_name = self._order_by[0][1:]
             if count_name in db.list_tables().tables:
                 count_tbl = db.open_table(count_name)

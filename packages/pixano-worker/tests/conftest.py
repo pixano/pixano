@@ -134,9 +134,10 @@ def _drop_tables(path: Path, *slots: str) -> None:
     such a dataset those it writes into.
     """
     dataset = Dataset(path)
-    for slot in slots:
-        dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
-    dataset._patch_info_json(dict.fromkeys(slots))
+    with dataset.write_lock():
+        for slot in slots:
+            dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
+        dataset._patch_info_json(dict.fromkeys(slots))
 
 
 @pytest.fixture

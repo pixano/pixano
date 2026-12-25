@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.builders.dataset_builder import DatasetBuilder
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.features import Entity, Image, Message, Record
+from tests.fixtures.deployment import deploy
 
 
 def _make_client(dataset: Dataset) -> TestClient:
@@ -33,7 +33,7 @@ def _make_client(dataset: Dataset) -> TestClient:
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app)
 

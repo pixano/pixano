@@ -4,6 +4,14 @@
 # License: CECILL-C
 # =====================================
 
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from s3path import S3Path
+
 
 class DatasetPaginationError(ValueError):
     """Error raised when paginating a dataset."""
@@ -39,3 +47,96 @@ class DatasetReplacedError(DatasetBusyError):
     """A cached dataset was replaced and must be reopened before writing."""
 
     code = "dataset_replaced"
+
+
+class LibraryMissingError(Exception):
+    """The folder of the library is missing, so nothing may be written into it."""
+
+
+LIBRARY_MISSING = (
+    "the folder of the library is missing: its storage is lost or not mounted, and nothing was written. "
+    "Mount it again, or make the folder yourself to start again with an empty library"
+)
+
+
+LIBRARY_LOST = (
+    "the folder of the library is gone: its storage was lost or unmounted while it was in use, and the work "
+    "stopped there. Mount it again, or make the folder yourself to start again with an empty library"
+)
+
+
+@contextmanager
+def unless_library_lost(library_dir: Path, *, required: bool = False) -> Iterator[None]:
+    """Say of whatever the block fails with that the library was lost meanwhile, when it was.
+
+    Each step fails in its own way without its files: a dataset that does not exist, an error of LanceDB. Another
+    library may have taken its place by then.
+
+    Args:
+        library_dir: The library's folder. One that is missing from the start was not lost, and one on S3
+            is not a folder.
+        required: Refuse to begin without the folder.
+
+    Raises:
+        LibraryMissingError: The block failed, and the folder is gone, or is another one. Or it was required,
+            and is missing.
+        DatasetReplacedError: As the block raised it, when another library is there: it says more.
+    """
+    if isinstance(library_dir, S3Path):
+        yield
+        return
+    if required:
+        require_library(library_dir)
+    before = _identity(library_dir)
+    try:
+        yield
+    except LibraryMissingError:
+        raise
+    except Exception as error:
+        now = _identity(library_dir)
+        if before not in (None, now) and not (now and isinstance(error, DatasetReplacedError)):
+            raise LibraryMissingError(LIBRARY_LOST) from error
+        raise
+
+
+def require_library(library_dir: Path) -> None:
+    """Refuse to write into a local library whose folder is missing, rather than make another in its place.
+
+    Args:
+        library_dir: The library's folder. One on S3 is not a folder, and passes.
+
+    Raises:
+        LibraryMissingError: The folder is missing.
+    """
+    if not isinstance(library_dir, S3Path) and _identity(library_dir) is None:
+        raise LibraryMissingError(LIBRARY_MISSING)
+
+
+def make_folder(folder: Path, *, never: Path) -> None:
+    """Make a folder, with those above it that are missing, but never the one that it may be in: a library, say.
+
+    Args:
+        folder: The folder, wherever it is.
+        never: The folder that is not made, nor those above it. One on S3 holds none.
+
+    Raises:
+        FileNotFoundError: The folder is in the one that is not made, which is missing.
+    """
+    if not isinstance(never, S3Path):
+        # Not `Path.resolve`: below Python 3.13, a link that leads to itself is a `RuntimeError` for it.
+        made, inside = (Path(os.path.realpath(path)) for path in (never, folder))
+        if inside.is_relative_to(made):
+            for name in inside.relative_to(made).parts:
+                made = made / name
+                made.mkdir(exist_ok=True)
+            return
+    folder.mkdir(parents=True, exist_ok=True)
+
+
+def _identity(library_dir: Path) -> tuple[int, int] | None:
+    """Which folder is there: its device and its inode. None without one, or when its storage does not answer."""
+    try:
+        found = os.stat(library_dir)
+    except OSError:
+        return None
+    return (found.st_dev, found.st_ino) if stat.S_ISDIR(found.st_mode) else None

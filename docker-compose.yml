@@ -35,6 +35,25 @@ services:
       timeout: 3s
       retries: 5
 
+  # Creates the production database and applies the migrations it lacks, then ends. It runs at
+  # every `up`, changes nothing where the database is up to date, and nothing else migrates: the
+  # application starts once it has ended well. In a shared deployment, run it once at the install
+  # and once at each upgrade, before the new versions start.
+  pixano-init:
+    build:
+      context: .
+      dockerfile: dockerfiles/Dockerfile.source
+    # The same user as the application: see there.
+    user: "${PIXANO_UID:-1000}:${PIXANO_GID:-1000}"
+    environment:
+      PIXANO_DATABASE_URL: ${PIXANO_DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}}
+    command: ["pixano", "init", "/data"]
+    volumes:
+      - ${PIXANO_DATA_DIR:-./data}:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   pixano:
     build:
       context: .
@@ -65,7 +84,7 @@ services:
     command:
       - sh
       - -c
-      - pixano init /data && pixano server run /data --host 0.0.0.0 --port 7492
+      - exec pixano server run /data --host 0.0.0.0 --port 7492
         --pixano-inference-url "$$PIXANO_INFERENCE_URL"
     volumes:
       # /data is the image's internal convention; the media root, on the other hand, must
@@ -73,8 +92,8 @@ services:
       - ${PIXANO_DATA_DIR:-./data}:/data
       - ${PIXANO_MEDIA_DIR:-./data/media}:${PIXANO_MEDIA_ROOT:-/medias}
     depends_on:
-      postgres:
-        condition: service_healthy
+      pixano-init:
+        condition: service_completed_successfully
     healthcheck:
       test:
         - CMD
@@ -128,8 +147,8 @@ services:
       - ${PIXANO_DATA_DIR:-./data}:/data
       - ${PIXANO_MEDIA_DIR:-./data/media}:${PIXANO_MEDIA_ROOT:-/medias}
     depends_on:
-      postgres:
-        condition: service_healthy
+      pixano-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-m", "pixano_worker.healthcheck"]
       interval: 10s

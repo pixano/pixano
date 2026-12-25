@@ -8,9 +8,11 @@
 
 `GET /health/live` says that the process answers, and tests nothing else: what restarts a process
 must not restart it because a database is down. `GET /health/ready` tests what the app depends on —
-the storage of the library, then PostgreSQL where the deployment configured it — and answers 503,
-naming what is missing, until all of it is there. Nothing is remembered from one call to the next:
-the app is ready again as soon as what was missing is back.
+the storage of the library, and the production database — and answers 503, naming what is missing,
+until all of it is there. Nothing is remembered from one call to the next: the app is ready again as
+soon as what was missing is back. One thing is remembered: that the app checked the schema of its
+database, and did its work on the storage, which it does once, when the database first answers
+(`pixano.api.startup`).
 
 The inference is asked too, and fails nothing: the app serves everything that needs no model
 without it. An inference that does not answer is named under `degraded`, and the app stays ready.
@@ -21,19 +23,20 @@ nothing.
 
 import asyncio
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Awaitable, Callable, Literal
 
 import boto3
-import psycopg
 from botocore.config import Config
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from pydantic import BaseModel
 from s3path import S3Path
 
 from pixano.api.settings import Settings, get_settings
+from pixano.db import DatabaseNotReadyError, probe_schema
 
 
 logger = logging.getLogger(__name__)
@@ -58,20 +61,78 @@ unless told otherwise, still gets its answer while the inference hangs."""
 PROBE_THREADS = 4
 """How many checks of one dependency run at once, for the probes that call at the same moment."""
 
-# The threads the blocking checks run in, a few per dependency and none shared with the data routes:
-# in the pool those fill, a check would wait for a thread past its time, and the readiness would
-# name a dependency that answers. A check that hangs — a stale network mount, a name that does not
-# resolve — keeps its thread until it ends, and no other: once a dependency holds all of its own,
-# the next calls find it silent without starting one more, and the other dependency is still asked.
-_STORAGE_THREADS = ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_prefix="pixano-ready-storage")
-_POSTGRESQL_THREADS = ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_prefix="pixano-ready-postgresql")
+
+class _Threads:
+    """The threads that the blocking checks of one dependency run in.
+
+    Python waits for those of a `ThreadPoolExecutor` when the process ends, and a check may hang for good:
+    nothing waits for these.
+    """
+
+    def __init__(self, name: str, maximum: int = PROBE_THREADS) -> None:
+        self._name = name
+        self._maximum = maximum
+        self._running = 0
+        self._waiting: dict[Future[object], Callable[[], object]] = {}
+        self._lock = threading.Lock()
+
+    def submit(self, check: Callable[[], object]) -> Future[object]:
+        """Run a check as soon as a thread is free, unless it is cancelled by then.
+
+        One that is cancelled is forgotten at once: a dependency may hang for days, and be probed all along.
+        """
+        result: Future[object] = Future()
+        result.add_done_callback(self._forget)
+        with self._lock:
+            self._waiting[result] = check
+            if self._running == self._maximum:
+                return result
+            self._running += 1
+        try:
+            threading.Thread(target=self._run, name=f"pixano-ready-{self._name}", daemon=True).start()
+        except BaseException:
+            with self._lock:
+                self._running -= 1
+            result.cancel()
+            raise
+        return result
+
+    def _forget(self, result: Future[object]) -> None:
+        with self._lock:
+            self._waiting.pop(result, None)
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if not self._waiting:
+                    self._running -= 1
+                    return
+                result = next(iter(self._waiting))  # the oldest
+                check = self._waiting.pop(result)
+            if result.set_running_or_notify_cancel():
+                try:
+                    result.set_result(check())
+                except BaseException as error:  # noqa: BLE001 - for who asks for the result
+                    result.set_exception(error)
+
+
+# A few per dependency, and none shared with the data routes: in the pool those fill, a check would wait
+# for a thread past its time, and the readiness would name a dependency that answers. A check that hangs —
+# a stale network mount, a name that does not resolve — keeps its thread until it ends, and no other: once
+# a dependency holds all of its own, the next calls find it silent without starting one more, and the other
+# dependency is still asked.
+_STORAGE_THREADS = _Threads("storage")
+_DATABASE_THREADS = _Threads("database")
 
 # What a check that failed tells a client. The error itself goes to the log: a database's can name
 # its host, its user, even a password in a mistyped URL, and this route is open to every probe.
 LOG_SAYS_WHY = "the log of the app says why"
 LIBRARY_DIRECTORY_MISSING = "the library directory is missing or cannot be reached"
 LIBRARY_BUCKET_UNREACHABLE = f"the bucket of the library cannot be reached — {LOG_SAYS_WHY}"
-POSTGRESQL_UNREACHABLE = f"PostgreSQL accepted no connection — {LOG_SAYS_WHY}"
+STORAGE_NOT_PREPARED = "the storage answers, and what the app does there when it starts is not finished"
+DATABASE_UNREACHABLE = f"the production database does not answer — {LOG_SAYS_WHY}"
+DATABASE_NOT_CHECKED = "the production database answers, and its version is still to be checked"
+DATABASE_NOT_THE_EXPECTED_ONE = f"the production database is not the one that the app started on — {LOG_SAYS_WHY}"
 INFERENCE_UNREACHABLE = f"the default inference provider could not list its models — {LOG_SAYS_WHY}"
 
 
@@ -103,13 +164,14 @@ class ReadinessChecks(BaseModel):
 
     Attributes:
         storage: The library: a local directory that exists, or an S3 bucket that answers.
-        postgresql: The database of the job queue, where `PIXANO_DATABASE_URL` names one.
+        database: The production database, on PostgreSQL or SQLite. Every deployment has one, so it is
+            never `not_configured`.
         inference: The default inference provider, where one is connected. The app serves without
             it: it is reported, and never makes the app not ready.
     """
 
     storage: DependencyCheck
-    postgresql: DependencyCheck
+    database: DependencyCheck
     inference: DependencyCheck
 
 
@@ -117,8 +179,8 @@ class ReadinessResponse(BaseModel):
     """Whether the app can serve.
 
     Attributes:
-        status: `ok` when the app can serve: the storage answered, and PostgreSQL where it is
-            configured. `unavailable` otherwise.
+        status: `ok` when the app can serve: the storage and the production database answered.
+            `unavailable` otherwise.
         missing: The names of the dependencies the app cannot serve without and that did not
             answer, as `checks` names them. Empty when the app is ready.
         degraded: The names of the dependencies that did not answer and that the app serves
@@ -133,7 +195,11 @@ class ReadinessResponse(BaseModel):
 
 
 async def _checked(
-    name: str, probe: Callable[[], Awaitable[object]], failed: str, *, optional: bool = False
+    name: str,
+    probe: Callable[[], Awaitable[object]],
+    failed: str | Callable[[Exception], str],
+    *,
+    optional: bool = False,
 ) -> DependencyCheck:
     """What a dependency answers to its probe, within the time a check is given.
 
@@ -149,19 +215,17 @@ async def _checked(
         return DependencyCheck(status="unavailable", detail=f"no answer within {timeout:g} s")
     except Exception as error:  # noqa: BLE001 - whatever a dependency fails with, it is missing
         logger.warning("%s: %s: %s: %s", consequence, name, type(error).__name__, error)
-        return DependencyCheck(status="unavailable", detail=failed)
+        return DependencyCheck(status="unavailable", detail=failed if isinstance(failed, str) else failed(error))
     return DependencyCheck(status="ok")
 
 
-def _in_thread(
-    threads: ThreadPoolExecutor, probe: Callable[..., object], *args: object
-) -> Callable[[], Awaitable[object]]:
+def _in_thread(threads: _Threads, probe: Callable[..., object], *args: object) -> Callable[[], Awaitable[object]]:
     """A blocking probe, to run off the event loop, in a thread of its dependency.
 
     The thread is left to end on its own when the readiness gives up on it: waiting for it would
     hold the answer for as long as the dependency hangs.
     """
-    return lambda: asyncio.get_running_loop().run_in_executor(threads, partial(probe, *args))
+    return lambda: asyncio.wrap_future(threads.submit(partial(probe, *args)))
 
 
 def _library_directory_exists(library_dir: Path) -> None:
@@ -190,30 +254,50 @@ def _library_bucket_answers(settings: Settings, library_dir: S3Path) -> None:
     client.head_bucket(Bucket=library_dir.bucket)
 
 
-def _postgresql_accepts_a_connection(database_url: str) -> None:
-    """Open a connection and close it: the server is up, and knows the database and the role.
+async def _storage(settings: Settings, *, prepared: bool) -> DependencyCheck:
+    """Ask for the folder of the library, or for its bucket.
 
-    Whether the worker installed the queue is not asked: the app serves everything but the jobs
-    without it, and the job routes say so themselves. The timeout replaces the URL's own, if any.
+    Args:
+        settings: The app's settings.
+        prepared: Whether the app is done with what it does on the storage when it starts. Before that,
+            it serves nothing from it.
     """
-    psycopg.connect(database_url, connect_timeout=CLIENT_TIMEOUT_S).close()
-
-
-async def _storage(settings: Settings) -> DependencyCheck:
     library_dir = settings.library_dir
     if isinstance(library_dir, S3Path):
         probe = _in_thread(_STORAGE_THREADS, _library_bucket_answers, settings, library_dir)
-        return await _checked("the storage", probe, LIBRARY_BUCKET_UNREACHABLE)
-    probe = _in_thread(_STORAGE_THREADS, _library_directory_exists, library_dir)
-    return await _checked("the storage", probe, LIBRARY_DIRECTORY_MISSING)
+        check = await _checked("the storage", probe, LIBRARY_BUCKET_UNREACHABLE)
+    else:
+        probe = _in_thread(_STORAGE_THREADS, _library_directory_exists, library_dir)
+        check = await _checked("the storage", probe, LIBRARY_DIRECTORY_MISSING)
+    if check.status == "ok" and not prepared:
+        return DependencyCheck(status="unavailable", detail=STORAGE_NOT_PREPARED)
+    return check
 
 
-async def _postgresql(settings: Settings) -> DependencyCheck:
-    database_url = settings.database_url
-    if not database_url:
-        return DependencyCheck(status="not_configured")
-    probe = _in_thread(_POSTGRESQL_THREADS, _postgresql_accepts_a_connection, database_url)
-    return await _checked("PostgreSQL", probe, POSTGRESQL_UNREACHABLE)
+async def _database(settings: Settings, *, checked: bool) -> DependencyCheck:
+    """Ask the production database for the version of its schema.
+
+    An empty file that took the place of the database would answer anything less.
+
+    Whether the worker installed the queue is not asked: the app serves everything but the jobs
+    without it, and the job routes say so themselves.
+
+    Args:
+        settings: The app's settings.
+        checked: Whether the app has checked the schema of the database, which it does as soon as the
+            database answers. Before that, it does not know that it can serve from it.
+    """
+    probe = _in_thread(_DATABASE_THREADS, probe_schema, settings.database_url, CLIENT_TIMEOUT_S)
+    check = await _checked(
+        "the production database",
+        probe,
+        lambda error: (
+            DATABASE_NOT_THE_EXPECTED_ONE if isinstance(error, DatabaseNotReadyError) else DATABASE_UNREACHABLE
+        ),
+    )
+    if check.status == "ok" and not checked:
+        return DependencyCheck(status="unavailable", detail=DATABASE_NOT_CHECKED)
+    return check
 
 
 async def _inference(settings: Settings) -> DependencyCheck:
@@ -255,19 +339,23 @@ async def health_live() -> LivenessResponse:
         }
     },
 )
-async def health_ready(settings: Annotated[Settings, Depends(get_settings)], response: Response) -> ReadinessResponse:
+async def health_ready(
+    request: Request, settings: Annotated[Settings, Depends(get_settings)], response: Response
+) -> ReadinessResponse:
     """Tell whether the app can serve: test what it depends on, and name what is missing.
 
-    The storage of the library is always tested, and PostgreSQL where the deployment configured it:
-    not configured, it is reported so and fails nothing. The inference is asked too, where the app
-    is connected to one, and never fails the readiness: the app serves everything that needs no
-    model without it. An inference that does not answer is named under `degraded`.
+    The storage of the library and the production database are always tested. The inference is asked
+    too, where the app is connected to one, and never fails the readiness: the app serves everything
+    that needs no model without it. An inference that does not answer is named under `degraded`.
     """
-    storage, postgresql, inference = await asyncio.gather(
-        _storage(settings), _postgresql(settings), _inference(settings)
+    startup = request.app.state.database_startup
+    storage, database, inference = await asyncio.gather(
+        _storage(settings, prepared=not startup.at_the_storage),
+        _database(settings, checked=startup.passed or startup.at_the_storage),
+        _inference(settings),
     )
-    checks = ReadinessChecks(storage=storage, postgresql=postgresql, inference=inference)
-    missing = [name for name, check in (("storage", storage), ("postgresql", postgresql)) if _did_not_answer(check)]
+    checks = ReadinessChecks(storage=storage, database=database, inference=inference)
+    missing = [name for name, check in (("storage", storage), ("database", database)) if _did_not_answer(check)]
     degraded = ["inference"] if _did_not_answer(inference) else []
     if missing:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

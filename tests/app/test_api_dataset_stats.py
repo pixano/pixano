@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.schemas import BBox, Entity, Image, Record, SchemaGroup
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
+from tests.fixtures.deployment import deploy
 
 
 ROUTE = "/datasets/counted"
@@ -32,7 +32,7 @@ def dataset(tmp_path: Path) -> Dataset:
 @pytest.fixture
 def client(dataset: Dataset, tmp_path: Path) -> TestClient:
     settings = Settings(library_dir=str(dataset.path.parent), models_dir=str(tmp_path / "models"))
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app)
 

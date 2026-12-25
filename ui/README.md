@@ -19,7 +19,8 @@ pnpm run dev:web      # the new workspace UI
 ```
 
 The legacy dev server sends its API calls to a backend at `http://127.0.0.1:7492`. Start one
-first, from the repository root: `uv run pixano server run /path/to/data`.
+first, from the repository root: `uv run pixano init /path/to/data`, once, then
+`uv run pixano server run /path/to/data`.
 
 Run the tests with `pnpm test`, the linters with `pnpm lint`, and the format check with
 `pnpm format_check`. Type-check the Svelte components of the legacy app with

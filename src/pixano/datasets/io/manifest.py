@@ -37,8 +37,11 @@ class ImportManifest(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def save(self, path: Path) -> None:
-        """Atomically write the manifest (tmp file + rename)."""
-        path.parent.mkdir(parents=True, exist_ok=True)
+        """Atomically write the manifest (tmp file + rename).
+
+        Its folder is made, but never those above it: a library that was lost stays so (ARCH-63).
+        """
+        path.parent.mkdir(exist_ok=True)
         tmp_path = path.with_name(path.name + ".tmp")
         tmp_path.write_text(self.model_dump_json(indent=2), encoding="utf-8")
         tmp_path.replace(path)

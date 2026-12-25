@@ -542,7 +542,8 @@ class TestSeveralModels:
     def test_dropping_every_model_leaves_a_table_info_json_declares_whatever_its_name(self):
         dataset, _, _ = _two_model_dataset()
         declared = "embeddings_declared"
-        dataset._db_connection.create_table(declared, schema=dataset.open_table("records").schema)
+        with dataset.write_lock():
+            dataset._db_connection.create_table(declared, schema=dataset.open_table("records").schema)
         dataset.info.tables[declared] = Record
 
         dataset.drop_record_embeddings()
@@ -551,7 +552,8 @@ class TestSeveralModels:
 
     def test_a_table_that_cannot_be_dropped_is_no_space_of_the_dataset_any_more(self, mocker):
         dataset, clip, _ = _two_model_dataset()
-        mocker.patch.object(type(dataset._db_connection), "drop_table", side_effect=RuntimeError("corrupt"))
+        with dataset.write_lock():
+            mocker.patch.object(type(dataset._db_connection), "drop_table", side_effect=RuntimeError("corrupt"))
 
         dataset.drop_record_embeddings(clip["id"])
 
@@ -631,7 +633,8 @@ class TestSeveralModels:
 
     def test_a_space_whose_table_went_missing_gets_an_empty_one_back(self):
         dataset, _, siglip = _two_model_dataset()
-        dataset._db_connection.drop_table(siglip["table"])
+        with dataset.write_lock():
+            dataset._db_connection.drop_table(siglip["table"])
 
         dataset.ensure_record_embedding_space("test-siglip", "ckpt-b", dim=SIGLIP_DIM)
 

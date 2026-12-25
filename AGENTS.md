@@ -30,6 +30,7 @@ Backend modules are organized as follows:
 
 - `src/pixano/api`: REST API module with FastAPI routers.
 - `src/pixano/cli`: Pixano CLI module.
+- `src/pixano/db`: the SQL layer of the production database, on SQLite or PostgreSQL (SQLAlchemy), and its Alembic migrations, which only `pixano init` applies.
 - `src/pixano/datasets`: LanceDB dataset engine and Python API. `datasets/io/` holds the 0.8.0 import/export engine (`formats/{pixano_jsonl,coco,lerobot}`); the v1 folder builders were removed in that redesign.
 - `src/pixano/inference`: adapters for AI model inference services.
 - `src/pixano/features`: annotation feature definitions.
@@ -57,7 +58,7 @@ pixano init /path/to/data
 pixano server run /path/to/data
 ```
 
-When using an existing initialized Pixano data directory, skip the initialization step and run only:
+`pixano init` creates the production database, or applies the migrations it lacks: a SQLite file in the data directory, or the PostgreSQL database that `PIXANO_DATABASE_URL` names. Run it once at the install and once at each upgrade. Otherwise run only:
 
 ```sh
 pixano server run /path/to/data
@@ -71,7 +72,7 @@ uv run pixano init /path/to/data
 uv run pixano server run /path/to/data
 ```
 
-When using an existing initialized Pixano data directory during backend development, skip the initialization step and run only:
+When using an existing initialized Pixano data directory during backend development, run only the server, and `pixano init` again after a new migration (see [`.agents/dev-workflow.md`](./.agents/dev-workflow.md#the-production-database)):
 
 ```sh
 uv run pixano server run /path/to/data
@@ -151,7 +152,8 @@ bumping `SCHEMA_VERSION` in the same commit; a change to its comments alone does
 no migration engine on purpose: until the database holds something irreplaceable, wiping and
 recreating is the migration strategy, and the version marker is what turns a stale schema into
 a clear refusal at startup instead of a failure far from its cause. See
-[docs/specs/backend-processing.md](./docs/specs/backend-processing.md).
+[docs/specs/backend-processing.md](./docs/specs/backend-processing.md). This holds for the
+schema of the queue only: the application's own tables change through migrations.
 
 For frontend development, start the dev server for the app you are working on:
 

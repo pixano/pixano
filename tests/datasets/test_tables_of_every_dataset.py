@@ -10,6 +10,7 @@ What an import reads from its source is still what its own schema declares.
 """
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,8 +20,6 @@ from fastapi.testclient import TestClient
 from pydantic import create_model
 from typer.testing import CliRunner
 
-from pixano.api.main import create_app
-from pixano.api.routers import data_io
 from pixano.api.settings import Settings, get_settings
 from pixano.cli import app as command_line
 from pixano.datasets import Dataset, DatasetInfo
@@ -37,6 +36,7 @@ from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from tests.datasets.io.formats.test_coco_importer import FIXTURE as COCO_SOURCE
 from tests.datasets.io.formats.test_jsonl_importer import NEEDS_FFPROBE, SPECS, materialize_corpus
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset, needs_ffmpeg
+from tests.fixtures.deployment import deploy
 
 
 NAME = "imported"
@@ -174,18 +174,22 @@ def _from_python(source: Path, data_dir: Path) -> None:
 
 
 def _from_the_command_line(source: Path, data_dir: Path) -> None:
+    assert CliRunner().invoke(command_line, ["init", str(data_dir)]).exit_code == 0
     result = CliRunner().invoke(command_line, ["data", "import", str(data_dir), str(source), "--yes"])
     assert result.exit_code == 0, result.output
 
 
 def _from_the_interface(source: Path, data_dir: Path) -> None:
     settings = Settings(library_dir=str(data_dir / "library"))
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     client = TestClient(app)
     job = client.post("/io/imports", json={"source": str(source)}).json()
-    data_io._runner(settings)[1].join()
-    assert client.get(f"/io/jobs/{job['job_id']}").json()["status"] == "done"
+    deadline = time.monotonic() + 60
+    while job["status"] in ("pending", "running") and time.monotonic() < deadline:
+        time.sleep(0.05)
+        job = client.get(f"/io/jobs/{job['job_id']}").json()
+    assert job["status"] == "done", job["error"]
 
 
 @pytest.mark.parametrize("import_it", [_from_python, _from_the_command_line, _from_the_interface])

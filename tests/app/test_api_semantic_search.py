@@ -25,7 +25,6 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
@@ -33,6 +32,7 @@ from pixano.datasets.locking import dataset_mutation_lock
 from pixano.features import Image, Record
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.types import EmbeddingInput, EmbeddingOutput, EmbeddingResult, ModelInfo, NDArrayData
+from tests.fixtures.deployment import deploy
 
 
 DATASET_ID = "semantic_dataset"
@@ -90,7 +90,7 @@ def _make_client(dataset: Dataset, provider: MagicMock | None = None) -> TestCli
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app)
 

@@ -10,9 +10,10 @@ from pathlib import Path
 import PIL.Image
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
+from pixano.datasets import dataset as dataset_module
 from tests.datasets.io.formats.test_jsonl_importer import _case
+from tests.fixtures.deployment import deploy
 
 
 def _import_corpus(name: str, tmp_path: Path):
@@ -47,6 +48,22 @@ class TestPreviewStamping:
         assert all(row["preview_format"] == "png" for row in rows if row["frame_index"] == 0)
         assert all(row["preview_format"] == "" for row in rows if row["frame_index"] != 0)
 
+    def test_the_preview_of_a_dataset_does_not_make_its_folder_again(self, tmp_path: Path, monkeypatch):
+        """The library goes once the images are read: a preview is asked by a route that only reads (ARCH-63)."""
+        dataset = _import_corpus("mel", tmp_path)
+        library = tmp_path / "data" / "library"
+        create_mosaic = dataset_module.create_mosaic
+
+        def then_lost(*args):
+            library.rename(tmp_path / "lost")
+            return create_mosaic(*args)
+
+        assert dataset.generate_preview() != ""
+        monkeypatch.setattr(dataset_module, "create_mosaic", then_lost)
+
+        assert dataset.generate_preview() == ""
+        assert (tmp_path / "lost").is_dir() and not library.exists()
+
     def test_uri_mode_rows_have_no_thumbnail(self, tmp_path: Path):
         dataset = _import_corpus("lerobot_window", tmp_path)  # remote videos, nothing embedded
         rows = dataset.open_table("videos").search().select(["preview_format"]).limit(None).to_list()
@@ -69,7 +86,7 @@ class TestPreviewStamping:
 class TestPreviewApi:
     def _client(self, data_dir: Path) -> TestClient:
         settings = Settings(library_dir=str(data_dir / "library"))
-        app = create_app(settings)
+        app = deploy(settings)
         app.dependency_overrides[get_settings] = lambda: settings
         return TestClient(app)
 

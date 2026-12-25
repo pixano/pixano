@@ -104,6 +104,7 @@ class DatasetBuilder(ABC):
                 f"compact_every_n_transactions should be greater than 0 but got {compact_every_n_transactions}"
             )
 
+        self.target_dir.parent.mkdir(parents=True, exist_ok=True)
         with dataset_mutation_lock(self.target_dir):
             dataset = self._prepare_dataset(mode)
             buffers = self._initialize_buffers()

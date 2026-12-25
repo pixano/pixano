@@ -24,7 +24,6 @@ import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.datasets.queries import TableQueryBuilder
@@ -41,6 +40,7 @@ from pixano.features import (
     Tracklet,
 )
 from tests.fixtures.datasets.older import drop_tables
+from tests.fixtures.deployment import deploy
 
 
 DATASET_ID = "review"
@@ -105,7 +105,7 @@ def _client(dataset: Dataset) -> TestClient:
     def settings_override() -> Settings:
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = settings_override
     return TestClient(app)
 

@@ -9,18 +9,22 @@
 import hashlib
 import json
 import re
+import shutil
+import sys
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from lancedb.table import LanceTable
 from pixano_worker.reader import JobReader
 from pixano_worker.writer import JobWriter, ModelIdentity, derive_id
 
 from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
-from pixano.datasets.utils.errors import DatasetAccessError
+from pixano.datasets.utils.errors import DatasetAccessError, DatasetReplacedError
 
 
 class _Vector:
@@ -74,6 +78,9 @@ class _FakeDataset:
     def open_table(self, name: str) -> Any:
         self.compactions.append(name)
         return SimpleNamespace(optimize=lambda **_kwargs: None)
+
+    def table_to_maintain(self, name: str) -> Any:
+        return nullcontext(self.open_table(name))
 
     # The statistics the writer writes are tested on a real dataset (test_statistics.py): these
     # stand in for the protocol only.
@@ -1409,7 +1416,7 @@ class TestCompaction:
         from pixano_worker import writer as writer_module
 
         monkeypatch.setattr(writer_module, "COMPACT_EVERY_WRITES", 1)
-        dataset.open_table = lambda name: (_ for _ in ()).throw(RuntimeError("lance unavailable"))  # type: ignore[assignment]
+        dataset.table_to_maintain = lambda name: (_ for _ in ()).throw(RuntimeError("lance unavailable"))  # type: ignore[assignment]
         writer = JobWriter(lambda: dataset, "label", "job-1", "other")
 
         written = writer.replace("classifications", key="task-0", rows=[_FakeRow("r0")])
@@ -1544,6 +1551,34 @@ class TestIndexingEmbeddings:
         stats = dataset.open_table(_space(dataset, "clip")["table"]).index_stats("vector_idx")
         assert (stats.num_indexed_rows, stats.num_unindexed_rows) == (1_000, 0)
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
+    @pytest.mark.parametrize("step", ["optimize", "create_scalar_index", "create_index"])
+    def test_a_backup_put_back_meanwhile_is_left_as_it_is(self, tmp_path, monkeypatch, step: str) -> None:
+        """It lacks the last vectors: a version of its table that counts them could not be read.
+
+        Nor is its table said to be indexed: the job tries again, with the dataset that is there.
+        """
+        dataset, writer = self._embedded(tmp_path, 1_000)
+        place, backup = tmp_path / "embedded", tmp_path / "backup"
+        shutil.copytree(place, backup)
+        writer.write_media_embeddings(["rec-new"], ["img-new"], [[0.5] * 16], model="clip")
+        files = {path.relative_to(backup) for path in backup.rglob("*")}
+        function = getattr(LanceTable, step)
+
+        def late(*args: Any, **options: Any) -> Any:
+            if backup.exists():
+                place.rename(tmp_path / "moved")
+                backup.rename(place)
+            return function(*args, **options)
+
+        monkeypatch.setattr(LanceTable, step, late)
+
+        with pytest.raises(DatasetReplacedError):
+            writer.index_embeddings("clip", min_rows=1_000)
+
+        assert not backup.exists()
+        assert {path.relative_to(place) for path in place.rglob("*")} == files
+
     def test_indexing_again_rebuilds_rather_than_stacks(self, tmp_path) -> None:
         """A final chunk run again, after its worker died, leaves the table as one run does."""
         dataset, writer = self._embedded(tmp_path, 1_000)
@@ -1603,7 +1638,8 @@ class TestIndexingEmbeddings:
         writer.write_media_embeddings(["rec-0"], ["img-0"], [[0.5] * 16], model="clip", checkpoint="ckpt-a")
         broken = writer.write_media_embeddings(["rec-1"], ["img-1"], [[0.5] * 16], model="clip", checkpoint="ViT-L-14")
         assert broken is not None
-        dataset._db_connection.drop_table(broken["table"])
+        with dataset.write_lock():
+            dataset._db_connection.drop_table(broken["table"])
 
         with pytest.raises(Exception, match=broken["table"]):
             writer.index_embeddings("clip", min_rows=1_000)

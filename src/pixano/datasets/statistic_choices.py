@@ -30,7 +30,6 @@ from typing import Any
 
 import pyarrow.compute as pc
 from pydantic import BaseModel
-from s3path import S3Path
 
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_schema import serialize_all_fields
@@ -70,10 +69,11 @@ _VALUES_BATCH_SIZE = 50_000
 _ENTITY_BASE_FIELDS = frozenset(Entity.model_fields)
 _ENTITIES_TABLE = canonical_table_name_for_slot(ENTITY_ELEMENT)
 
-#: Which dataset — its identifier, when it was made, its folder — at which version of its objects'
-#: table: a dataset made again under the same identifier counts its tables' versions from the start,
-#: and a file system may give its new folder the old one's inode, but not its creation date.
-_CacheKey = tuple[str, str, tuple[int, int] | None, int]
+#: Which dataset — its identifier, when it was made, its database's folder — at which version of its
+#: objects' table: a dataset made again under the same identifier counts its tables' versions from the
+#: start, and a database that was restored from those of the backup. On S3, whose folders say nothing,
+#: the creation date alone tells.
+_CacheKey = tuple[str, str, tuple[int, ...], int]
 
 # The values of each dataset's text attributes: a table written since is read again.
 _values_cache: dict[_CacheKey, dict[str, tuple[list[str], bool]]] = {}
@@ -372,7 +372,7 @@ def _text_values(dataset: Dataset, fields: list[str]) -> dict[str, tuple[list[st
     if not fields:
         return {}
     table = dataset.open_table(_ENTITIES_TABLE)
-    key: _CacheKey = (dataset.info.id, dataset.info.creation_date, _folder_identity(dataset), int(table.version))
+    key: _CacheKey = (dataset.info.id, dataset.info.creation_date, dataset._db_stamp, int(table.version))
     cached = _values_cache.get(key)
     if cached is not None and all(field in cached for field in fields):
         return {field: cached[field] for field in fields}
@@ -396,11 +396,3 @@ def _text_values(dataset: Dataset, fields: list[str]) -> dict[str, tuple[list[st
         _values_cache.pop(stale, None)
     _values_cache[key] = {**(cached or {}), **values}
     return values
-
-
-def _folder_identity(dataset: Dataset) -> tuple[int, int] | None:
-    """The device and inode of the dataset's local folder; None on S3, whose folders have none."""
-    if isinstance(dataset.path, S3Path):
-        return None
-    stat = dataset.path.stat()
-    return (stat.st_dev, stat.st_ino)

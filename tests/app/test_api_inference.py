@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
 
-from pixano.api.main import create_app
 from pixano.api.routers.inference import MAX_TRACKING_FRAMES, ConnectInferenceServerRequest
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
@@ -44,6 +43,7 @@ from pixano.inference.types import (
     VLMResult,
 )
 from pixano.schemas import Image, Record, SequenceFrame
+from tests.fixtures.deployment import deploy
 
 
 # A made-up key: the tests check where it travels, and that it is never sent back.
@@ -98,7 +98,7 @@ def _make_client(inference_providers=None, default_inference_provider=None) -> t
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app), settings
 

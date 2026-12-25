@@ -26,6 +26,7 @@ from pixano.datasets.io import (
     import_dataset,
 )
 from pixano.datasets.io.jobs import FollowUp, FollowUpStarter, queue_import_follow_ups
+from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError, require_library
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.utils import to_snake_case
 
@@ -159,7 +160,7 @@ def _import_follow_ups(
         # An environment the server would refuse too: the import goes on, without its follow-ups.
         typer.echo(f"Follow-up jobs not considered: the deployment's settings are invalid: {error}", err=True)
         return []
-    probe = QueueProbe(deployment.database_url)
+    probe = QueueProbe(deployment.queue_url)
     return [
         *_embeddings_follow_ups(deployment, probe, embeddings, embeddings_model, plan),
         *_statistics_follow_ups(deployment, probe, statistics),
@@ -224,10 +225,58 @@ def _follow_up_starter(data_dir: Path) -> FollowUpStarter:
         from pixano.api.jobs.follow_ups import submit_follow_ups
         from pixano.api.settings import Settings
 
-        database_url = Settings(data_dir=data_dir).database_url
-        return submit_follow_ups(database_url, Path(data_dir) / "library", dataset_id, follow_ups)
+        queue_url = Settings(data_dir=data_dir).queue_url
+        return submit_follow_ups(queue_url, Path(data_dir) / "library", dataset_id, follow_ups)
 
     return submit
+
+
+DATABASE_TIME_S = 15.0
+"""How long an import waits for the production database, before it gives up with nothing done."""
+
+
+def _open_library(data_dir: Path) -> None:
+    """Have the library that an import writes into ready, or stop the command and say why (ARCH-63).
+
+    The production database remembers that the library was set up. The first import of a new
+    deployment creates it, when no server did, and a library that is missing after that was lost. No
+    other setting of the deployment is read, and the queue is asked nothing (IO-82).
+    """
+    from pixano.db import (
+        Database,
+        DatabaseUnreachableError,
+        ProductionDatabaseError,
+        check_schema,
+        deployment_database_url,
+        is_sqlite,
+        open_default_library,
+    )
+
+    library_dir = data_dir / "library"
+    database_url = deployment_database_url(data_dir)
+    try:
+        database = Database(database_url)
+        try:
+            with database.time_limit(DATABASE_TIME_S):
+                check_schema(database, data_dir, wait_s=DATABASE_TIME_S)
+                open_default_library(database, library_dir, wait_s=DATABASE_TIME_S)
+        finally:
+            database.close()
+    except LibraryMissingError as error:
+        typer.echo(f"Error: {error} ({library_dir}).", err=True)
+        raise typer.Exit(code=1) from None
+    except DatabaseUnreachableError as error:
+        if not is_sqlite(database_url):
+            advice = "Start the database, or correct PIXANO_DATABASE_URL, and try again"
+        elif "is locked" in str(error):
+            advice = "Try again, once no other process writes to it"
+        else:
+            advice = "Try again, once its file can be read"
+        typer.echo(f"Error: {error}. Nothing was imported. {advice}.", err=True)
+        raise typer.Exit(code=1) from None
+    except (ProductionDatabaseError, OSError) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _echo_follow_ups(follow_ups: list[FollowUp]) -> None:
@@ -245,7 +294,9 @@ def _echo_follow_ups(follow_ups: list[FollowUp]) -> None:
 
 @data_app.command(name="import")
 def import_command(
-    data_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="Pixano data directory."),
+    data_dir: Path = typer.Argument(
+        ..., file_okay=False, help="Pixano data directory, of a deployment that `pixano init` set up."
+    ),
     source: str = typer.Argument(..., help="Source directory, or a Hugging Face dataset id (org/name)."),
     format: str = typer.Option("auto", "--format", help="Data format (auto = detect)."),
     spec_file: Optional[Path] = typer.Option(
@@ -273,7 +324,7 @@ def import_command(
         "--embeddings/--no-embeddings",
         help="Queue the embeddings job of what is imported once the import is done, and one per model the "
         "dataset already holds. By default, per PIXANO_EMBEDDINGS_AFTER_IMPORT, where the job can run: a job "
-        "queue (PIXANO_DATABASE_URL) where pixano-worker runs it, and a model.",
+        "queue (a PostgreSQL PIXANO_DATABASE_URL) where pixano-worker runs it, and a model.",
     ),
     embeddings_model: Optional[str] = typer.Option(
         None,
@@ -343,6 +394,7 @@ def import_command(
     from pixano.datasets.io.engine import ImportEngine
     from pixano.datasets.io.jobs import JobSink, JobStore
 
+    _open_library(data_dir)
     follow_ups = _import_follow_ups(data_dir, embeddings, embeddings_model, statistics, plan)
     store = JobStore.for_data_dir(data_dir)
     job = store.create_job(
@@ -365,6 +417,7 @@ def import_command(
         data_dir,
         checkpoint=checkpoint,
         cancel_check=lambda: store.cancel_requested(job.id),
+        create_library=False,
     )
     try:
         result = import_dataset(
@@ -431,12 +484,13 @@ def export_command(
     library_dir = data_dir / "library"
     dataset_dir = library_dir / to_snake_case(dataset)
     try:
+        require_library(library_dir)
         resolved = Dataset(dataset_dir) if dataset_dir.is_dir() else Dataset.find(dataset, library_dir)
         options = {"include_record_fields": include_record_field} if include_record_field else None
         exported = export_dataset(
             resolved, destination, format=format, media=media, options=options, review_statuses=review_status
         )
-    except (PixanoDataError, FileNotFoundError) as error:
+    except (PixanoDataError, FileNotFoundError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' exported to '{exported}'.")
@@ -463,21 +517,22 @@ def optimize_dataset(
     """Index the standard filter columns and compact a dataset (fast filtered pagination)."""
     from pixano.datasets import Dataset
     from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-    from pixano.datasets.utils.errors import DatasetBusyError
+    from pixano.datasets.utils.errors import unless_library_lost
 
     target = data_dir / "library" / dataset
-    if not target.is_dir():
-        typer.echo(f"Error: no dataset at '{target}'.", err=True)
-        raise typer.Exit(code=1)
     try:
-        with dataset_mutation_lock(target):
+        require_library(target.parent)
+        if not target.is_dir():
+            raise PixanoDataError(f"no dataset at '{target}'.")
+        with unless_library_lost(target.parent), dataset_mutation_lock(target):
             ds = Dataset(target)
-            mark_dataset_mutated(target)
-            ds.create_scalar_indexes()
-            for name in ds.info.tables:
-                ds.open_table(name).optimize()
+            with ds.write_lock():
+                mark_dataset_mutated(target)
+                ds.create_scalar_indexes()
+                for name in ds.info.tables:
+                    ds.open_table(name).optimize()
             Dataset.invalidate_caches(ds.info.id)
-    except DatasetBusyError as error:
+    except (PixanoDataError, DatasetBusyError, FileNotFoundError, LibraryMissingError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"Dataset '{dataset}' optimized ({len(ds.info.tables)} table(s) indexed and compacted).")
@@ -529,6 +584,7 @@ def jobs_command(
     if action == "resume":
         from pixano.datasets.io.jobs import JobRunner
 
+        _open_library(data_dir)
         runner = JobRunner(store, data_dir, follow_up_starter=_follow_up_starter(data_dir))
         try:
             job = runner.submit_resume(job_id)
@@ -552,7 +608,7 @@ def jobs_command(
 
         try:
             removed = JobRunner(store, data_dir).rollback(job_id)
-        except PixanoDataError as error:
+        except (PixanoDataError, DatasetBusyError, LibraryMissingError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
         summary = ", ".join(f"{name}: -{count}" for name, count in removed.items()) or "version restore"
@@ -570,7 +626,6 @@ def fix_creation_dates(
 
     from pixano.datasets.dataset import Dataset
     from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated
-    from pixano.datasets.utils.errors import DatasetBusyError
 
     library_dir = data_dir / "library"
     if not library_dir.is_dir():

@@ -49,7 +49,7 @@ A step definition imports nothing from Pixano (STORY-14). It asks for these fixt
 | Fixture         | What it gives                                                                                                                                                                       |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `data_dir`      | A new data directory, made with `pixano init`, whose library holds no dataset.                                                                                                      |
-| `api`           | An HTTP client of the app that `pixano server run` serves on `data_dir`, with no inference and no database. An error in the app is answered 500, as a client sees it.               |
+| `api`           | An HTTP client of the app that `pixano server run` serves on `data_dir`, with no inference and no job queue. An error in the app is answered 500, as a client sees it.              |
 | `pixano`        | Runs the `pixano` command line in a temporary directory: `pixano("data", "formats")` returns its `returncode`, `stdout` and `stderr`.                                               |
 | `image_dataset` | Imports an image dataset into `data_dir` with `pixano data import`, and returns its id. A record is a line of the Pixano JSONL format without its `views`: an `id`, and `entities`. |
 

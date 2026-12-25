@@ -36,7 +36,7 @@ from typing import Any, Callable, Sequence
 import shortuuid
 
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError
 
 from .errors import JobStateError, PixanoDataError
 from .plan import ImportPlan
@@ -306,6 +306,7 @@ class JobStore:
         """Open (and initialize) the store at ``db_path``."""
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.running = threading.Lock()  # held by the job that runs: one at a time, whichever runner has it
         self._local = threading.local()
         with self._connect() as db:
             db.executescript(_SCHEMA)
@@ -506,7 +507,6 @@ class JobRunner:
         self.store = store
         self.data_dir = Path(data_dir)
         self._follow_up_starter = follow_up_starter
-        self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
 
     def submit_import(
@@ -594,7 +594,7 @@ class JobRunner:
         from .engine import ImportEngine
         from .spec import ImportSpec
 
-        with self._lock:  # concurrency 1: imports serialize
+        with self.store.running:  # concurrency 1: imports serialize
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
                 self._discard_upload_source(source)
@@ -613,6 +613,7 @@ class JobRunner:
                     self.data_dir,
                     checkpoint=lambda cursor, counts: self.store.update_job(job_id, cursor=dict(cursor)),
                     cancel_check=lambda: self.store.cancel_requested(job_id),
+                    create_library=False,
                 )
                 sink = JobSink(self.store, job_id)
                 result = import_dataset(
@@ -638,7 +639,7 @@ class JobRunner:
                     follow_ups=follow_ups,
                 )
                 self._discard_upload_source(source)
-            except PixanoDataError as error:
+            except (PixanoDataError, LibraryMissingError) as error:
                 cancelled = self.store.cancel_requested(job_id)
                 self.store.update_job(
                     job_id,
@@ -709,7 +710,7 @@ class JobRunner:
     ) -> None:
         from .api import export_dataset
 
-        with self._lock:
+        with self.store.running:
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
                 return
@@ -726,7 +727,7 @@ class JobRunner:
                 self.store.update_job(
                     job_id, status="done", progress={"phase": "done", "message": str(exported), "final": True}
                 )
-            except PixanoDataError as error:
+            except (PixanoDataError, LibraryMissingError) as error:
                 self.store.update_job(
                     job_id, status="error", error={"type": type(error).__name__, "message": str(error)}
                 )
@@ -793,16 +794,18 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
 
     # Replay may skip a busy target or fail. Clean individual artifacts only
     # under their writer locks, then recheck journals and current job state.
+    # Without the library, they stay: they may be all that is left of a dataset.
     state = state_dir(data_dir)
+    library_is_there = os.path.isdir(data_dir / "library")  # `Path.is_dir` fails on a mount that died
     trash_root = state / "trash"
-    if trash_root.is_dir():
+    if library_is_there and trash_root.is_dir():
         for trashed in trash_root.iterdir():
             target = data_dir / "library" / trashed.name.partition("-")[0]
             try:
                 with dataset_mutation_lock(target):
                     if not _referenced_by_swap_journal(state, trashed):
                         shutil.rmtree(trashed, ignore_errors=True)
-            except DatasetBusyError:
+            except (DatasetBusyError, LibraryMissingError):  # a dataset that is a link has a storage of its own
                 continue
         try:
             trash_root.rmdir()  # never remove entries created after our scan
@@ -814,7 +817,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
         if job.kind == "import" and (job.status != "error" or job.cursor)
     ]
     staging_root = state / "staging"
-    if staging_root.is_dir():
+    if library_is_there and staging_root.is_dir():
         for staged in staging_root.iterdir():
             dataset_name, _, job_id = staged.name.partition("-")
             target = data_dir / "library" / dataset_name
@@ -833,7 +836,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
                     ):
                         continue
                     shutil.rmtree(staged, ignore_errors=True)
-            except DatasetBusyError:
+            except (DatasetBusyError, LibraryMissingError):
                 continue
 
     # Staged client uploads: kept while a resumable job imports from them, or

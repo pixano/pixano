@@ -10,13 +10,15 @@ from typing import Any
 from urllib.parse import urlparse
 
 import boto3
-from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings
+from pydantic import ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from s3path import S3Path, register_configuration_parameter
 from typing_extensions import Self
 
+from pixano.db.engine import default_database_url, is_sqlite
+from pixano.db.settings import DatabaseSettings
 
-class Settings(BaseSettings):
+
+class Settings(DatabaseSettings):
     """Pixano app settings.
 
     Attributes:
@@ -34,9 +36,9 @@ class Settings(BaseSettings):
         inference_providers: Dictionary of connected inference providers (InferenceProvider instances),
             keyed by name.
         default_inference_provider: Name of the default inference provider to use.
-        database_url: PostgreSQL connection URL of the job queue, shared with pixano-worker.
-            Unset means no queue is configured: the job endpoints answer 503 rather than
-            failing at request time.
+        database_url: The production database: a PostgreSQL connection URL, shared with pixano-worker,
+            or the URL of a SQLite file. Unset or empty means the SQLite file
+            data_dir/.pixano/pixano.sqlite. Set it with PIXANO_DATABASE_URL.
         embeddings_after_import: Whether an import queues the embeddings job of what it imported
             when the request does not say, where the job can run: a job queue reachable, a worker
             that declared the job, and a model to name. Set it with PIXANO_EMBEDDINGS_AFTER_IMPORT.
@@ -67,9 +69,6 @@ class Settings(BaseSettings):
     aws_region: str | None = None
     aws_access_key: str | None = None
     aws_secret_key: str | None = None
-    # The field's name alone would read DATABASE_URL; the alias makes it read the worker's
-    # variable, so that a single value configures both components.
-    database_url: str | None = Field(default=None, validation_alias="PIXANO_DATABASE_URL")
     # With the PIXANO_ prefix of the deployment's other variables (`.env.example`), as the queue's URL.
     embeddings_after_import: bool = Field(default=True, validation_alias="PIXANO_EMBEDDINGS_AFTER_IMPORT")
     embeddings_model: str | None = Field(default=None, validation_alias="PIXANO_EMBEDDINGS_MODEL")
@@ -78,6 +77,26 @@ class Settings(BaseSettings):
     default_inference_provider: str | None = None
     cors_origins: list[str] = []
     activate_ui_v1_0: bool = False
+
+    _library_is_named: bool = PrivateAttr(default=True)
+
+    @property
+    def queue_url(self) -> str | None:
+        """The database of the job queue, or None where there is no queue.
+
+        The queue runs on PostgreSQL only: a production database on SQLite has none.
+        """
+        return None if is_sqlite(self.database_url) else self.database_url
+
+    @property
+    def default_library_dir(self) -> Path | None:
+        """The local folder data_dir/library, which Pixano makes once.
+
+        None when the configuration names the library, which is then never made, or keeps it on S3.
+        """
+        if self._library_is_named or isinstance(self.library_dir, S3Path):
+            return None
+        return self.library_dir
 
     @field_validator("embeddings_after_import", "embeddings_model", "statistics_after_import", mode="before")
     @classmethod
@@ -117,8 +136,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_after_model(self) -> Self:
         # Derive library_dir from data_dir if not explicitly provided
-        if "library_dir" not in self.model_fields_set:
+        self._library_is_named = "library_dir" in self.model_fields_set
+        if not self._library_is_named:
             self.library_dir = self.data_dir / "library"
+        self.database_url = self.database_url or default_database_url(self.data_dir)
 
         # Setup S3 library directory
         if isinstance(self.library_dir, S3Path):

@@ -46,6 +46,7 @@ from s3path import S3Path
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.locking import dataset_mutation_lock, mark_dataset_mutated, mutation_token
+from pixano.datasets.utils.errors import unless_library_lost
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
@@ -168,6 +169,7 @@ class ImportEngine:
         flush_bytes: int = DEFAULT_FLUSH_BYTES,
         checkpoint: Callable[[Cursor, dict[str, int]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        create_library: bool = True,
     ):
         """Initialize the engine for a data directory.
 
@@ -177,6 +179,10 @@ class ImportEngine:
             flush_bytes: Approximate byte threshold triggering a buffer flush.
             checkpoint: Called after each committed flush with (cursor, table_counts).
             cancel_check: Polled at flush boundaries; True aborts the job.
+            create_library: Create ``library/`` when it is missing, as an import called from Python
+                does. The server and the ``pixano data`` commands say no: they set the library up
+                once, with a record in the production database, and one that is missing after that
+                was lost (ARCH-63). The import is then refused.
         """
         if not isinstance(data_dir, Path) or isinstance(data_dir, S3Path):
             raise UnsupportedStorageError("Import jobs require a local filesystem data directory.")
@@ -186,6 +192,7 @@ class ImportEngine:
         self.flush_bytes = flush_bytes
         self.checkpoint = checkpoint
         self.cancel_check = cancel_check
+        self.create_library = create_library
         self._canaried_tables: set[str] = set()
 
     # ------------------------------------------------------------------
@@ -210,8 +217,21 @@ class ImportEngine:
         already-committed work — requires ``importer.supports_resume`` and
         ``deterministic_ids`` (boundary flushes upsert, so replays converge).
         """
+        with unless_library_lost(self.library_dir, required=not self.create_library):
+            return self._run(importer, source, spec, plan, info, sinks, job_id or shortuuid.uuid(), resume_cursor)
+
+    def _run(
+        self,
+        importer: DatasetImporter,
+        source: SourceRef,
+        spec: ImportSpec,
+        plan: ImportPlan,
+        info: DatasetInfo,
+        sinks: Sequence[ProgressSink],
+        job_id: str,
+        resume_cursor: Cursor | None,
+    ) -> ImportResult:
         started_at = time.monotonic()
-        job_id = job_id or shortuuid.uuid()
         if resume_cursor is not None and not (importer.supports_resume and importer.deterministic_ids):
             raise ResumeError(
                 f"Format '{importer.format_name}' does not support resume "
@@ -329,7 +349,8 @@ class ImportEngine:
 
         staging_dir = state_dir(self.data_dir) / "staging" / f"{dataset_name}-{job_id}"
         staging_dir.parent.mkdir(parents=True, exist_ok=True)
-        self.library_dir.mkdir(parents=True, exist_ok=True)
+        if self.create_library:
+            self.library_dir.mkdir(parents=True, exist_ok=True)
         self._assert_same_filesystem(staging_dir.parent, self.library_dir)
 
         resuming = resume_cursor is not None and staging_dir.exists()
@@ -435,6 +456,8 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
+        if self.create_library:
+            self.library_dir.mkdir(parents=True, exist_ok=True)
         with dataset_mutation_lock(target_dir):
             return self._run_add_locked(
                 importer, source, spec, plan, job_id, target_dir, sinks, started_at, resume_cursor
@@ -505,9 +528,11 @@ class ImportEngine:
         finally:
             ledger.close()
 
-        manifest.post_import_versions = {name: dataset.open_table(name).version for name in dataset.info.tables}
-        manifest.post_mutation_token = mutation_token(target_dir)
-        manifest.save(manifest_path)
+        # Refused when another dataset has the place of the one that got the rows: the import is not done.
+        with dataset.write_lock():
+            manifest.post_import_versions = {name: dataset.open_table(name).version for name in dataset.info.tables}
+            manifest.post_mutation_token = mutation_token(target_dir)
+            manifest.save(manifest_path)
         Dataset.invalidate_caches(dataset.info.id)
 
         return ImportResult(
@@ -696,11 +721,12 @@ class ImportEngine:
         add_mode: bool,
     ) -> None:
         dataset.create_scalar_indexes()
-        for table_name in dataset.info.tables:
-            try:
-                dataset.open_table(table_name).optimize()
-            except Exception as exc:
-                logger.warning("optimize() failed on table '%s': %s", table_name, exc)
+        with dataset.write_lock():
+            for table_name in dataset.info.tables:
+                try:
+                    dataset.open_table(table_name).optimize()
+                except Exception as exc:
+                    logger.warning("optimize() failed on table '%s': %s", table_name, exc)
 
         storage_mode = census.storage_mode(existing=dataset.info.storage_mode if add_mode else None)
         if storage_mode is not None:
@@ -708,7 +734,8 @@ class ImportEngine:
             dataset.info.to_json(dataset._info_file)
 
         provenance_file = dataset.path / "imports" / f"{job_id}.json"
-        provenance_file.parent.mkdir(parents=True, exist_ok=True)
+        # Never the folders above it: a library that was lost stays so (ARCH-63).
+        provenance_file.parent.mkdir(exist_ok=True)
         provenance_file.write_text(
             json.dumps(
                 {
@@ -750,7 +777,7 @@ class ImportEngine:
         The shared writer lock excludes cooperative API, CLI and Python writers
         until the complete restore and metadata update have finished.
         """
-        with dataset_mutation_lock(target_dir):
+        with unless_library_lost(target_dir.parent), dataset_mutation_lock(target_dir):
             return self._rollback_locked(target_dir, job_id)
 
     def _rollback_locked(self, target_dir: Path, job_id: str) -> dict[str, int]:
@@ -775,28 +802,31 @@ class ImportEngine:
             or mutation_token(target_dir) != manifest.post_mutation_token
         ):
             raise JobStateError(f"Dataset changed since job '{job_id}'; rollback refused without changing any data.")
-        tables = {}
-        for name, version in manifest.post_import_versions.items():
-            table = dataset.open_table(name)
-            table.checkout_latest()
-            if table.version != version:
-                raise JobStateError(
-                    f"Table '{name}' changed since job '{job_id}'; rollback refused without changing any data."
-                )
-            tables[name] = table
-        # Checking out snapshots is read-only. Do it for ALL tables first, so
-        # an expired/missing anchor cannot leave a partially restored dataset.
-        for name, table in tables.items():
-            try:
-                table.checkout(manifest.pre_import_versions[name])
-            except Exception as error:
-                raise JobStateError(
-                    f"Rollback version for table '{name}' is unavailable; no data was changed."
-                ) from error
-        mark_dataset_mutated(target_dir)
-        for table in tables.values():
-            table.restore()
-        self._restamp_storage_mode(dataset)
+        # Twice, so that a dataset that was replaced meanwhile is found before anything is written.
+        with dataset.write_lock():
+            tables = {}
+            for name, version in manifest.post_import_versions.items():
+                table = dataset.open_table(name)
+                table.checkout_latest()
+                if table.version != version:
+                    raise JobStateError(
+                        f"Table '{name}' changed since job '{job_id}'; rollback refused without changing any data."
+                    )
+                tables[name] = table
+            # Checking out snapshots is read-only. Do it for ALL tables first, so
+            # an expired/missing anchor cannot leave a partially restored dataset.
+            for name, table in tables.items():
+                try:
+                    table.checkout(manifest.pre_import_versions[name])
+                except Exception as error:
+                    raise JobStateError(
+                        f"Rollback version for table '{name}' is unavailable; no data was changed."
+                    ) from error
+        with dataset.write_lock():
+            mark_dataset_mutated(target_dir)
+            for table in tables.values():
+                table.restore()
+            self._restamp_storage_mode(dataset)
         manifest_path.unlink(missing_ok=True)
         Dataset.invalidate_caches(dataset.info.id)
         return {}

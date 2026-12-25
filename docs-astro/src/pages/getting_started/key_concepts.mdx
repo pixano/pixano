@@ -115,14 +115,18 @@ The workspace type tells Pixano what kind of data you're working with and which 
 
 ## Directory structure
 
-Pixano organizes data around three directories, created by `pixano init`:
+Pixano keeps its data in one directory. `pixano init` creates its database there, and Pixano makes
+the other folders when it first needs them:
 
 ```
 my_data/
+  .pixano/   # Pixano's own database (pixano.sqlite) and the state of its imports
   library/   # All datasets (each is a LanceDB database)
-  media/     # Images, videos, and other files referenced by views
   models/    # Model files for inference (e.g. SAM weights)
 ```
+
+If `library/` goes missing later, Pixano does not make an empty one in its place: it says that the
+library was lost, or is not mounted.
 
 Each dataset inside `library/` has this layout:
 

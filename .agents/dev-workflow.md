@@ -35,7 +35,7 @@ docker compose -f docker-compose.yml -f docker-compose.inference.yml up -d postg
 The supported entry point. It also serves the legacy app, from its built copy in `src/pixano/api/legacy_dist`. That folder is git-ignored and the editable install does not build it (the wheel's build hook is skipped), so in a fresh clone or worktree `/` answers 500 until the legacy app has been built (see [The legacy app](#the-legacy-app)). The API routes answer either way.
 
 ```sh
-uv run pixano init ./data      # once
+uv run pixano init ./data      # once, then after each new migration
 uv run pixano server run ./data --host 127.0.0.1 --port 7492 \
   --pixano-inference-url http://127.0.0.1:7463
 ```
@@ -54,8 +54,21 @@ DATA_DIR=./data uv run uvicorn pixano.api.main:create_app --factory --reload \
 
 Both entry points read these variables. Set them on the command line, as the worker's command below does, rather than with `export`: compose takes a shell variable before `.env`, so an exported one follows you into the full-stack check.
 
-- `PIXANO_DATABASE_URL`: the job queue, the same value as the worker's. Against the compose PostgreSQL: `postgresql://pixano:changeme@127.0.0.1:5432/pixano` (the `POSTGRES_*` values of `.env`). Unset, the job endpoints answer 503.
+- `PIXANO_DATABASE_URL`: the production database, with the job queue in it, the same value as the worker's. Give it to `pixano init` too, which must run on that database before the worker's first start. Against the compose PostgreSQL: `postgresql://pixano:changeme@127.0.0.1:5432/pixano` (the `POSTGRES_*` values of `.env`). Unset, the database is the SQLite file `<data_dir>/.pixano/pixano.sqlite`, and the job endpoints answer 503.
 - `ACTIVATE_UI_V1_0`: `false` by default. With `true`, the legacy header shows a button that switches to the new UI. Only `pixano server run` serves the new UI, after both apps are built (see [The new UI](#the-new-ui)). Under the factory the button leads back to the legacy dev server.
+
+## The production database
+
+`src/pixano/db/` is the only code of `pixano` that opens it, on SQLite and on PostgreSQL. `pixano init` creates its tables and nothing else does: not the server, not a test. To change them:
+
+1. Change the classes of `src/pixano/db/tables.py`.
+2. Add the next migration, `src/pixano/db/migrations/versions/<version>_<slug>.py`. `uv run alembic revision --rev-id 0002 -m "what it adds"` writes an empty one. A test fails while the migrations and the classes differ.
+3. Run `uv run pixano init ./data` again: until then the server refuses to start.
+
+- **Forward only:** a migration that was merged never changes, and there is no downgrade.
+- **Both engines:** SQLite alters little in place, so change a table inside `with op.batch_alter_table(...)`, which copies it there and alters it on PostgreSQL. Name each constraint.
+- **One transaction:** a migration is committed with its record, or not at all. Do not commit in it, and use nothing that PostgreSQL runs only outside a transaction, such as `CREATE INDEX CONCURRENTLY`.
+- **The queue's schema** still belongs to the worker (`SCHEMA_VERSION`, see [`AGENTS.md`](../AGENTS.md#tests-that-need-a-live-postgresql)).
 
 ## The legacy app
 
@@ -124,7 +137,9 @@ Two agents on one machine must not stop each other's stack.
 
 ## Tests that need PostgreSQL
 
-Follow [Tests that need a live PostgreSQL](../AGENTS.md#tests-that-need-a-live-postgresql) in `AGENTS.md`, and point `PIXANO_TEST_DATABASE_URL` at a database of its own, never your stack's: the application suite empties the job tables of whatever database it names.
+Follow [Tests that need a live PostgreSQL](../AGENTS.md#tests-that-need-a-live-postgresql) in `AGENTS.md`, and point `PIXANO_TEST_DATABASE_URL` at a database of its own, never your stack's: the application suite empties the job tables of whatever database it names. Its role must be allowed to create a database: the tests of the production database each make their own beside it, and drop it.
+
+The apps under test run on SQLite. To run them on PostgreSQL, as one leg of CI does: `PIXANO_TEST_ENGINE=postgresql uv run pytest tests/app`, with `PIXANO_TEST_DATABASE_URL` set. A test makes its app with `deploy(settings)` (`tests/fixtures/deployment.py`), which first does what `pixano init` does.
 
 ## Before you say it works
 

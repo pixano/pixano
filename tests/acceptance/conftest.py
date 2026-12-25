@@ -66,7 +66,7 @@ def data_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def api(data_dir: Path) -> Iterator[httpx.Client]:
-    """An HTTP client of the Pixano app that serves `data_dir`, with no inference and no database.
+    """An HTTP client of the Pixano app that serves `data_dir`, with no inference and no job queue.
 
     The app is the one that `pixano server run` serves, started and stopped around the test. An error
     in the app is answered 500, as a client sees it: it does not raise in the test.

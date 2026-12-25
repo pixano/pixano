@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
 from pixano.api import serve
+from pixano.cli import app
 
 
 NEW_UI_TITLE = "<title>Pixano v1.0</title>"
@@ -40,7 +42,7 @@ def _serve_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _client(tmp_path: Path) -> TestClient:
     data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    assert CliRunner().invoke(app, ["init", str(data_dir)]).exit_code == 0
     return TestClient(serve.App(data_dir=str(data_dir)).app, follow_redirects=False)
 
 
@@ -114,10 +116,9 @@ def test_health_routes_are_not_pages_of_the_spa(bundled_app):
     assert client.get("/health").json() == {"status": "ok"}
     assert client.get("/health/live").json() == {"status": "ok"}
 
-    # The data directory of this app holds no library: the readiness is asked, and says so.
     ready = client.get("/health/ready")
-    assert ready.status_code == 503
-    assert ready.json()["missing"] == ["storage"]
+    assert ready.status_code == 200
+    assert ready.json()["missing"] == []
 
     unknown = client.get("/health/unknown")
     assert unknown.status_code == 404
