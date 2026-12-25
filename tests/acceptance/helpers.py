@@ -14,6 +14,7 @@ expected failure.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sysconfig
@@ -138,14 +139,17 @@ def import_dataset(data_dir: Path, source: Path, *, cwd: Path) -> str:
 
     The import queues no job: no embeddings and no statistics.
     """
-    checked(
+    imported = checked(
         run_pixano(
             "data", "import", str(data_dir), str(source), "--yes", "--no-embeddings", "--no-statistics", cwd=cwd
         ),
         f"The import of {source.name}",
     )
-    name = json.loads((source / "dataset.yaml").read_text())["dataset"]["name"]
-    info = data_dir / "library" / name / "info.json"
-    if not info.is_file():
-        raise SetupError(f"The import of {source.name} succeeded, but {info} does not exist.")
-    return json.loads(info.read_text())["id"]
+    job = re.search(r"\bjob (\w+)\)", imported.stdout)
+    if job is None:
+        raise SetupError(f"The import of {source.name} succeeded, but named no job:\n{imported.stdout}")
+    # Its job names the dataset by its id, wherever Pixano keeps it.
+    shown = checked(
+        run_pixano("data", "jobs", str(data_dir), "show", job.group(1), cwd=cwd), f"Reading the job {job.group(1)}"
+    )
+    return json.loads(shown.stdout)["dataset"]
