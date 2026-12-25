@@ -228,6 +228,49 @@ def test_a_backup_put_back_as_a_request_writes_is_left_whole(
     assert write.is_done(library)
 
 
+@pytest.mark.parametrize("request_", [*(name for name in REQUESTS if name != "a statistic"), "a bookmark"])
+@pytest.mark.parametrize("replaced", ["ds", "ds/db"], ids=["the dataset", "its database"])
+def test_a_backup_put_back_before_a_request_writes_is_left_whole(
+    library: Path, tmp_path: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch, request_: str, replaced: str
+) -> None:
+    """The app has checked the dataset for this request, and does not hold its lock yet (API-34)."""
+    ask = REQUESTS[request_].ask if request_ in REQUESTS else _bookmark
+    shutil.copytree(library / replaced, tmp_path / "backup")
+    kept = {path: path.read_bytes() for path in (library / "ds").rglob("*") if path.is_file()}
+    assert client.get(f"{ENTITIES}/e1").is_success
+    write_lock = Dataset.write_lock
+
+    def late(dataset: Dataset) -> object:
+        shutil.rmtree(library / replaced)
+        shutil.copytree(tmp_path / "backup", library / replaced)
+        return write_lock(dataset)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Dataset, "write_lock", late)
+        answer = ask(client)
+
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (409, "dataset_replaced"), answer.text
+    assert {path: path.read_bytes() for path in (library / "ds").rglob("*") if path.is_file()} == kept
+    assert ask(client).is_success
+
+
+def test_a_bookmark_is_not_kept_when_it_is_answered_that_it_failed(
+    library: Path, tmp_path: Path, client: TestClient
+) -> None:
+    """While the database of the dataset is taken away. Asked for again, it would be removed."""
+    before = (library / "ds" / "info.json").read_bytes()
+    (library / "ds" / "db").rename(tmp_path / "away")
+
+    assert _bookmark(client).status_code == 404
+    assert (library / "ds" / "info.json").read_bytes() == before
+
+    (tmp_path / "away").rename(library / "ds" / "db")
+    answers = [_bookmark(client) for _ in range(3)]
+    assert [answer.json()["bookmarks"] for answer in answers] == [["TODO"], [], ["TODO"]]
+    assert answers[0].json()["num_records"] == 1
+    assert client.get("/datasets/ds/info").json()["bookmarks"] == ["TODO"]
+
+
 @pytest.mark.parametrize("request_", [name for name in REQUESTS if name != "a statistic"])
 @pytest.mark.parametrize("backup", [True, False], ids=["a backup in the first", "none"])
 def test_a_dataset_that_changed_library_is_written_where_it_is(
