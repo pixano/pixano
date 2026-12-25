@@ -153,8 +153,13 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
         lifespan=_lifespan(settings, startup),
     )
     app.state.database_startup = startup
+
     # The routes serve the deployment that was checked, not the one that the environment names.
-    app.dependency_overrides[get_settings] = lambda: settings
+    async def settings_of_the_app() -> Settings:
+        """Asynchronous, or it would wait for a thread: the readiness answers while all of them are busy."""
+        return settings
+
+    app.dependency_overrides[get_settings] = settings_of_the_app
 
     @app.exception_handler(DatasetBusyError)
     async def dataset_busy_handler(_request, error: DatasetBusyError):

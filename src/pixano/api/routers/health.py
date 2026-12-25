@@ -24,7 +24,6 @@ nothing.
 import asyncio
 import logging
 import threading
-from collections import deque
 from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
@@ -74,14 +73,18 @@ class _Threads:
         self._name = name
         self._maximum = maximum
         self._running = 0
-        self._checks: deque[tuple[Future[object], Callable[[], object]]] = deque()
+        self._waiting: dict[Future[object], Callable[[], object]] = {}
         self._lock = threading.Lock()
 
     def submit(self, check: Callable[[], object]) -> Future[object]:
-        """Run a check as soon as a thread is free, unless it was cancelled by then."""
+        """Run a check as soon as a thread is free, unless it is cancelled by then.
+
+        One that is cancelled is forgotten at once: a dependency may hang for days, and be probed all along.
+        """
         result: Future[object] = Future()
+        result.add_done_callback(self._forget)
         with self._lock:
-            self._checks.append((result, check))
+            self._waiting[result] = check
             if self._running == self._maximum:
                 return result
             self._running += 1
@@ -94,13 +97,18 @@ class _Threads:
             raise
         return result
 
+    def _forget(self, result: Future[object]) -> None:
+        with self._lock:
+            self._waiting.pop(result, None)
+
     def _run(self) -> None:
         while True:
             with self._lock:
-                if not self._checks:
+                if not self._waiting:
                     self._running -= 1
                     return
-                result, check = self._checks.popleft()
+                result = next(iter(self._waiting))  # the oldest
+                check = self._waiting.pop(result)
             if result.set_running_or_notify_cancel():
                 try:
                     result.set_result(check())

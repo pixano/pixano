@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import anyio.to_thread
+import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
@@ -566,6 +568,46 @@ def test_a_dependency_that_hangs_holds_its_own_threads_and_no_more(
         assert client.get("/health/ready").status_code == 200
     finally:
         back.set()
+
+
+def test_a_check_that_nobody_waits_for_is_not_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A storage may hang for days, and be probed every few seconds: what was given up on must not pile up."""
+    threads, back = health._Threads("storage", 2), threading.Event()
+    checked: list[Path] = []
+
+    def hang(library_dir: Path) -> None:
+        checked.append(library_dir)
+        back.wait(timeout=30)
+
+    client = _client(tmp_path)
+    monkeypatch.setattr(health, "CHECK_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(health, "_STORAGE_THREADS", threads)
+    monkeypatch.setattr(health, "_library_directory_exists", hang)
+    try:
+        for _ in range(30):
+            assert client.get("/health/ready").json()["missing"] == ["storage"]
+        assert not threads._waiting
+    finally:
+        back.set()
+    assert len(checked) == 2
+
+
+def test_ready_answers_while_every_thread_of_the_routes_is_busy(tmp_path: Path) -> None:
+    """Downloads hold them for as long as they last. The dependencies answer, and nothing waits for a thread."""
+    (tmp_path / "library").mkdir()
+    app = deploy(Settings(data_dir=tmp_path))
+
+    async def ask(route: str) -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://pixano") as client:
+            return await asyncio.wait_for(client.get(route), 10)
+
+    async def while_busy() -> list[int]:
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        while limiter.available_tokens:
+            limiter.acquire_on_behalf_of_nowait(object())
+        return [(await ask(route)).status_code for route in ("/health/live", "/health/ready")]
+
+    assert asyncio.run(while_busy()) == [200, 200]
 
 
 def test_every_dependency_that_does_not_answer_is_named(tmp_path: Path) -> None:
