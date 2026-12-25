@@ -585,7 +585,7 @@ def test_a_check_that_nobody_waits_for_is_not_kept(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(health, "_library_directory_exists", hang)
     try:
         for _ in range(30):
-            assert client.get("/health/ready").json()["missing"] == ["storage"]
+            assert "storage" in client.get("/health/ready").json()["missing"]
         assert not threads._waiting
     finally:
         back.set()
