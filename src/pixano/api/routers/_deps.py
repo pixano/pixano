@@ -12,7 +12,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Query, Request
 
 from pixano.api.settings import Settings, get_settings
-from pixano.api.startup import DATABASE_NOT_CHECKED_YET
+from pixano.api.startup import DATABASE_NOT_CHECKED_YET, STORAGE_NOT_PREPARED_YET
 from pixano.datasets import Dataset
 from pixano.datasets.utils.errors import unless_library_lost
 
@@ -69,11 +69,13 @@ def get_dataset_dep(
 def database_checked_dep(request: Request) -> None:
     """FastAPI dependency of every route of the API: refuse until the production database is checked.
 
-    Answered 503, to a read too: the server may still have to stop, and must have changed nothing
-    (`pixano.api.startup`).
+    Answered 503, to a read too: the server may still have to stop, and must have changed nothing. Or it has
+    yet to finish its work on the storage (`pixano.api.startup`).
     """
-    if not request.app.state.database_startup.passed:
-        raise HTTPException(status_code=503, detail=DATABASE_NOT_CHECKED_YET)
+    startup = request.app.state.database_startup
+    if not startup.passed:
+        detail = STORAGE_NOT_PREPARED_YET if startup.at_the_storage else DATABASE_NOT_CHECKED_YET
+        raise HTTPException(status_code=503, detail=detail)
 
 
 def library_dep(settings: Annotated[Settings, Depends(get_settings)]) -> Iterator[None]:

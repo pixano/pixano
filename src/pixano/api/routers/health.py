@@ -11,7 +11,8 @@ must not restart it because a database is down. `GET /health/ready` tests what t
 the storage of the library, and the production database — and answers 503, naming what is missing,
 until all of it is there. Nothing is remembered from one call to the next: the app is ready again as
 soon as what was missing is back. One thing is remembered: that the app checked the schema of its
-database, which it does once, when the database first answers (`pixano.api.startup`).
+database, and did its work on the storage, which it does once, when the database first answers
+(`pixano.api.startup`).
 
 The inference is asked too, and fails nothing: the app serves everything that needs no model
 without it. An inference that does not answer is named under `degraded`, and the app stays ready.
@@ -72,6 +73,7 @@ _DATABASE_THREADS = ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_pr
 LOG_SAYS_WHY = "the log of the app says why"
 LIBRARY_DIRECTORY_MISSING = "the library directory is missing or cannot be reached"
 LIBRARY_BUCKET_UNREACHABLE = f"the bucket of the library cannot be reached — {LOG_SAYS_WHY}"
+STORAGE_NOT_PREPARED = "the storage answers, and what the app does there when it starts is not finished"
 DATABASE_UNREACHABLE = f"the production database does not answer — {LOG_SAYS_WHY}"
 DATABASE_NOT_CHECKED = "the production database answers, and its version is still to be checked"
 DATABASE_NOT_THE_EXPECTED_ONE = f"the production database is not the one that the app started on — {LOG_SAYS_WHY}"
@@ -198,13 +200,24 @@ def _library_bucket_answers(settings: Settings, library_dir: S3Path) -> None:
     client.head_bucket(Bucket=library_dir.bucket)
 
 
-async def _storage(settings: Settings) -> DependencyCheck:
+async def _storage(settings: Settings, *, prepared: bool) -> DependencyCheck:
+    """Ask for the folder of the library, or for its bucket.
+
+    Args:
+        settings: The app's settings.
+        prepared: Whether the app is done with what it does on the storage when it starts. Before that,
+            it serves nothing from it.
+    """
     library_dir = settings.library_dir
     if isinstance(library_dir, S3Path):
         probe = _in_thread(_STORAGE_THREADS, _library_bucket_answers, settings, library_dir)
-        return await _checked("the storage", probe, LIBRARY_BUCKET_UNREACHABLE)
-    probe = _in_thread(_STORAGE_THREADS, _library_directory_exists, library_dir)
-    return await _checked("the storage", probe, LIBRARY_DIRECTORY_MISSING)
+        check = await _checked("the storage", probe, LIBRARY_BUCKET_UNREACHABLE)
+    else:
+        probe = _in_thread(_STORAGE_THREADS, _library_directory_exists, library_dir)
+        check = await _checked("the storage", probe, LIBRARY_DIRECTORY_MISSING)
+    if check.status == "ok" and not prepared:
+        return DependencyCheck(status="unavailable", detail=STORAGE_NOT_PREPARED)
+    return check
 
 
 async def _database(settings: Settings, *, checked: bool) -> DependencyCheck:
@@ -281,9 +294,10 @@ async def health_ready(
     too, where the app is connected to one, and never fails the readiness: the app serves everything
     that needs no model without it. An inference that does not answer is named under `degraded`.
     """
+    startup = request.app.state.database_startup
     storage, database, inference = await asyncio.gather(
-        _storage(settings),
-        _database(settings, checked=request.app.state.database_startup.passed),
+        _storage(settings, prepared=not startup.at_the_storage),
+        _database(settings, checked=startup.passed or startup.at_the_storage),
         _inference(settings),
     )
     checks = ReadinessChecks(storage=storage, database=database, inference=inference)

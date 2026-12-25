@@ -4,7 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-"""What a server checks of its production database when it starts, or once the database answers.
+"""What a server checks of its production database when it starts, or once the database answers, and what it then does.
 
 A server that starts on a database that `pixano init` has not set up, or has not brought to the
 version of this release, stops and names the command. A database that does not answer is neither: the
@@ -12,6 +12,9 @@ server stays alive, not ready, asks again until it answers, and makes the same c
 
 Until that check has passed, the server may still have to stop: it answers no route of the API, not
 even one that reads, since opening a dataset of an older layout upgrades it.
+
+It then does its work on the storage, once, before it answers. That storage may hang, as a network mount does
+whose server is down: the work holds back neither the server, which is live and not ready, nor its end.
 """
 
 import asyncio
@@ -23,6 +26,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_for
 from contextlib import contextmanager
+from functools import partial
 
 from pixano.api.settings import Settings
 from pixano.db import (
@@ -41,7 +45,11 @@ RETRY_S = 1.0
 """How long a server waits before it asks again a database that did not answer."""
 
 FIRST_CHECK_S = 5.0
-"""How long a server that starts waits for its database, before it is live without it."""
+"""How long a server that starts waits for its database and its storage, before it is live without them."""
+
+END_S = 2.0
+"""How long a server that ends waits for its work on the storage: a crash may cut that off anywhere, and so
+may this."""
 
 LOCK_WAIT_S = 5.0
 """How long a check waits for a lock that another process holds on the database."""
@@ -55,6 +63,9 @@ STUCK_CHECKS = 4
 
 DATABASE_NOT_CHECKED_YET = (
     "the production database does not answer: the server waits for it, and nothing was read or written"
+)
+STORAGE_NOT_PREPARED_YET = (
+    "the storage is still being prepared, or does not answer: the server waits for it, and nothing was read or written"
 )
 
 
@@ -90,6 +101,11 @@ class _Check:
     def remaining_s(self) -> float:
         """How long the check may still take."""
         return max(0.0, self._deadline - time.monotonic())
+
+    @property
+    def makes_the_library(self) -> bool:
+        """Whether the schema has passed, and the folder of the default library is being created."""
+        return self._making.locked()
 
     def give_up(self) -> None:
         """Leave the check behind. From now on it creates no folder, and its connection is cut."""
@@ -160,13 +176,20 @@ class DatabaseStartup:
         self._settings = settings
         self._stop = stop
         self._on_passed = on_passed
-        self._waiting = False
+        self._waiting_for = ""
         self._check: _Check | None = None
+        self._preparing: Future[bool] | None = None
         self._prepared = False
         self._stuck: list[_Check] = []
 
+    @property
+    def at_the_storage(self) -> bool:
+        """Whether the database has passed, and it is the storage that the server waits for."""
+        check = self._check
+        return self._preparing is not None or (check is not None and check.makes_the_library)
+
     def start(self) -> None:
-        """Check the database, for a bounded time: `begin` and `wait` take over from there.
+        """Check the database, then work on the storage, for a bounded time: `begin` and `wait` take over from there.
 
         A database can take the connection and answer nothing: a table or a file that another process
         locks, a pooler whose own database is down. The server must be live all the same (API-89).
@@ -174,6 +197,7 @@ class DatabaseStartup:
         Raises:
             DatabaseNotReadyError: The database, or the default library, cannot serve this release.
         """
+        until = time.monotonic() + FIRST_CHECK_S
         self._check = _Check(self._settings)
         wait_for([self._check.result], timeout=FIRST_CHECK_S)
         if not self._check.result.done():
@@ -183,10 +207,14 @@ class DatabaseStartup:
             self._check.result.result()
         except DatabaseUnreachableError as error:
             self._tell_waiting(error)
-        else:
-            if self._prepare(self._check):
-                self._say_passed()
-            self._check = None
+            return
+        preparing = self._begin_to_prepare(self._check)
+        self._check = None
+        wait_for([preparing], timeout=max(0.0, until - time.monotonic()))
+        if not preparing.done():
+            self._tell_waiting(f"no answer within {FIRST_CHECK_S:g} s")
+        elif self._is_prepared(preparing):
+            self._say_passed()
 
     def begin(self) -> bool:
         """The server begins to serve: from now on it is to `wait`, whatever `start` found.
@@ -221,7 +249,7 @@ class DatabaseStartup:
                 self._stop()
                 return
             except Exception:  # noqa: BLE001 - a wait that died would leave the server not ready for good
-                logger.exception("the production database could not be checked, trying again")
+                logger.exception("not ready: a check, or the work on the storage, failed. Trying again")
             if not self.passed:
                 self._check = None
                 await asyncio.sleep(RETRY_S)
@@ -233,6 +261,28 @@ class DatabaseStartup:
             Whether to go on at once: the server serves, or did its work on the storage, which takes a
             time in which the database may change, so that it is to be checked again.
         """
+        # `start`, or a server that ended, may have left it under way. It is never begun twice.
+        was_prepared = self._prepared and self._preparing is None
+        preparing = self._preparing or self._begin_to_prepare(await self._next_check())
+        ended = asyncio.wrap_future(preparing)
+        try:
+            await asyncio.wait([ended], timeout=FIRST_CHECK_S)
+            if not preparing.done():
+                self._tell_waiting(f"no answer within {FIRST_CHECK_S:g} s")
+                await asyncio.wait([ended])
+        except asyncio.CancelledError:
+            # The server ends: not in the middle of what it does on the storage, unless that takes long.
+            await asyncio.wait([ended], timeout=END_S)
+            raise
+        finally:
+            ended.cancel()
+        done = self._is_prepared(preparing)
+        if done and was_prepared:
+            self._say_passed()
+        return done
+
+    async def _next_check(self) -> _Check:
+        """A check that passed: the one in progress, or a new one."""
         if self._check is None or self._check.given_up:
             self._stuck = [check for check in self._stuck if not check.result.done()]
             if len(self._stuck) >= STUCK_CHECKS:
@@ -242,6 +292,10 @@ class DatabaseStartup:
         result = asyncio.wrap_future(check.result)
         try:
             await asyncio.wait([result], timeout=check.remaining_s)
+            while check.makes_the_library and not check.result.done():
+                # Another check would hang there too.
+                self._tell_waiting(f"no answer within {CHECK_S:g} s")
+                await asyncio.wait([result], timeout=RETRY_S)
             if not check.result.done():
                 self._stuck.append(check)
                 await asyncio.to_thread(check.give_up)
@@ -250,40 +304,52 @@ class DatabaseStartup:
         finally:
             result.cancel()
         self._check = None
-        was_prepared = self._prepared
-        preparing = asyncio.create_task(asyncio.to_thread(self._prepare, check))
-        try:
-            done = await asyncio.shield(preparing)
-        except asyncio.CancelledError:
-            # The server ends: not in the middle of what it does on the storage.
-            await preparing
-            raise
-        if done and was_prepared:
-            self._say_passed()
-        return done
+        return check
 
     def close(self) -> None:
         """End the check in progress, which changes nothing any more: the server has stopped."""
         if self._check is not None:
             self._check.give_up()
 
+    def _begin_to_prepare(self, check: _Check) -> Future[bool]:
+        """`_prepare`, in a thread that nothing has to wait for: not even the end of the process."""
+        self._preparing = Future()
+        self._preparing.set_running_or_notify_cancel()
+        run = partial(_run_into, self._preparing, partial(self._prepare, check))
+        threading.Thread(target=run, name="pixano-storage-work", daemon=True).start()
+        return self._preparing
+
     def _prepare(self, check: _Check) -> bool:
         """Do the work on the storage, once, if the database is still the one that was checked."""
         same = check.database.is_same_file()
         check.database.close()
-        if not same:
-            self._tell_waiting("another file took its place, and is still to be checked")
-        elif not self._prepared:
+        if same and not self._prepared:
             self._on_passed()
             self._prepared = True
         return same
 
+    def _is_prepared(self, preparing: Future[bool]) -> bool:
+        """What `_prepare` found, once it has ended."""
+        self._preparing = None
+        same = preparing.result()
+        if not same:
+            self._tell_waiting("another file took its place, and is still to be checked")
+        return same
+
     def _say_passed(self) -> None:
         self.passed = True
-        if self._waiting:
-            logger.info("the production database answers, and is up to date")
+        if self._waiting_for:
+            logger.info("ready: the production database is up to date, and the storage answers")
 
     def _tell_waiting(self, reason: object) -> None:
-        if not self._waiting:
-            logger.warning("not ready, waiting for the production database: %s", reason)
-        self._waiting = True
+        what = "the storage" if self.at_the_storage else "the production database"
+        if what != self._waiting_for:
+            logger.warning("not ready, waiting for %s: %s", what, reason)
+        self._waiting_for = what
+
+
+def _run_into(result: Future[bool], work: Callable[[], bool]) -> None:
+    try:
+        result.set_result(work())
+    except BaseException as error:  # noqa: BLE001 - for who asks for the result
+        result.set_exception(error)

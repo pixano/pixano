@@ -13,8 +13,9 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -24,7 +25,7 @@ from typer.testing import CliRunner
 from pixano.api import main, startup
 from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
-from pixano.api.startup import DATABASE_NOT_CHECKED_YET
+from pixano.api.startup import DATABASE_NOT_CHECKED_YET, STORAGE_NOT_PREPARED_YET
 from pixano.cli import app as cli
 from pixano.datasets import Dataset
 from pixano.datasets.io import import_dataset
@@ -338,6 +339,119 @@ class TestACheckThatTheServerGivesUp:
             assert begun.wait(10)
 
         assert ended.is_set()
+
+
+class TestAStorageThatHangs:
+    """A network mount whose server is down: every look at it blocks, for as long as that lasts (API-89, API-90)."""
+
+    @pytest.fixture
+    def settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+        monkeypatch.setattr(startup, "FIRST_CHECK_S", 0.2)
+        monkeypatch.setattr(startup, "END_S", 0.5, raising=False)
+        monkeypatch.setattr(startup, "RETRY_S", 0.01)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
+        database = Database(settings.database_url, create=True)
+        set_up_database(database)
+        database.close()
+        return settings
+
+    @pytest.fixture
+    def recovered(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[list[bool], threading.Event]]:
+        """The times that the storage was asked, and what has it answer."""
+        asked: list[bool] = []
+        answers = threading.Event()
+
+        def recover(_: Settings) -> None:
+            asked.append(True)
+            assert answers.wait(20)
+
+        monkeypatch.setattr(main, "_recover_imports", recover)
+        yield asked, answers
+        answers.set()
+
+    @pytest.mark.parametrize("late", [False, True], ids=["from the start", "once the database answers"])
+    def test_the_server_is_live_then_ready_once_it_answers(
+        self, settings: Settings, recovered: tuple[list[bool], threading.Event], late: bool
+    ) -> None:
+        asked, answers = recovered
+        started = time.monotonic()
+        with _locked(Database(settings.database_url).sqlite_path) if late else nullcontext():
+            client = _client_of(settings, create_app)
+        assert time.monotonic() - started < 2
+
+        with client:
+            _until(lambda: bool(asked))
+            self._is_live_and_waits_for_the_storage(client)
+
+            answers.set()
+            _until(lambda: client.get("/health/ready").status_code == 200)
+            assert client.get("/datasets").status_code == 200
+        assert asked == [True]
+
+    def test_so_is_one_that_makes_its_library(self, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The first start. The check that makes the folder is not given up for another, which would hang there too."""
+        monkeypatch.setattr(startup, "CHECK_S", 0.3)
+        asked: list[bool] = []
+        answers = threading.Event()
+        mkdir = Path.mkdir
+
+        def hangs(folder: Path, *args: Any, **options: Any) -> None:
+            if folder == settings.library_dir:
+                asked.append(True)
+                assert answers.wait(20)
+            mkdir(folder, *args, **options)
+
+        monkeypatch.setattr(Path, "mkdir", hangs)
+        with _client_of(settings, create_app) as client:
+            time.sleep(1)
+            self._is_live_and_waits_for_the_storage(client)
+
+            answers.set()
+            _until(lambda: client.get("/health/ready").status_code == 200)
+        assert asked == [True]
+
+    @staticmethod
+    def _is_live_and_waits_for_the_storage(client: TestClient) -> None:
+        assert client.get("/health/live").status_code == 200
+        assert client.get("/health/ready").json()["missing"] == ["storage"]
+        refused = client.get("/datasets")
+        assert (refused.status_code, refused.json()) == (503, {"detail": STORAGE_NOT_PREPARED_YET})
+
+    @pytest.mark.parametrize("late", [False, True], ids=["from the start", "once the database answers"])
+    def test_the_server_ends_without_it(
+        self, settings: Settings, recovered: tuple[list[bool], threading.Event], late: bool
+    ) -> None:
+        asked, _ = recovered
+        with _locked(Database(settings.database_url).sqlite_path) if late else nullcontext():
+            client = _client_of(settings, create_app)
+        with client:
+            _until(lambda: bool(asked))
+            ending = time.monotonic()
+
+        assert time.monotonic() - ending < 3
+
+    def test_the_server_ends_when_its_work_there_fails_meanwhile(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        begun = threading.Event()
+
+        def fail(_: Settings) -> None:
+            begun.set()
+            time.sleep(0.2)
+            raise RuntimeError("Symlink loop")
+
+        monkeypatch.setattr(main, "_recover_imports", fail)
+        with _locked(Database(settings.database_url).sqlite_path):
+            client = _client_of(settings, create_app)
+
+        def serve() -> None:
+            with client:
+                assert begun.wait(10)
+
+        server = threading.Thread(target=serve, daemon=True)
+        server.start()
+        server.join(5)
+        assert not server.is_alive()
 
 
 class TestADatabaseThatIsReplaced:
