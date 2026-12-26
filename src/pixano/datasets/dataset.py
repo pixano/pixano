@@ -34,6 +34,7 @@ from pixano.datasets.utils.errors import (
     DatasetAccessError,
     DatasetPaginationError,
     DatasetReplacedError,
+    TableMissingError,
     unless_library_lost,
 )
 from pixano.datasets.utils.integrity import (
@@ -43,7 +44,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library, connect_to
+from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
 from pixano.schemas import (
     Conversation,
     Message,
@@ -960,6 +961,11 @@ class Dataset:
 
         Returns:
             Dataset table.
+
+        Raises:
+            DatasetAccessError: The dataset declares no such table.
+            TableMissingError: It declares the table, whose files are missing.
+            DatasetReplacedError: The files of the whole dataset are gone.
         """
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
@@ -968,7 +974,7 @@ class Dataset:
         # table that was opened before it.
         handles = self._table_handles
         cached = handles.get(name)
-        if cached is not None:
+        if cached is not None and self._has_files(name):
             return cached
         table = self._open(name)
 
@@ -1006,17 +1012,26 @@ class Dataset:
             raise DatasetAccessError(f"Table {name} not found in dataset")
         return self._open(name)
 
+    def _has_files(self, name: str) -> bool:
+        """Whether a table that is open still has its files. On S3, which would be asked each time, it is believed."""
+        if isinstance(self.path, S3Path):
+            return True
+        return (folder_of(self._db_connection) / f"{name}.lance").is_dir()
+
     def _open(self, name: str) -> LanceTable:
         """Open a table by the connection of this thread.
 
         Raises:
             DatasetReplacedError: The files of the dataset are gone, which is why the table cannot be opened.
+            TableMissingError: Those of the table alone are.
         """
         try:
             return self._db_connection.open_table(name)
         except Exception as error:
             if not isinstance(self.path, S3Path) and not self._db_path.is_dir():
                 raise self._gone() from error
+            if isinstance(error, ValueError):  # what LanceDB raises of a table that is not there, and of no other
+                raise TableMissingError(self.id, name) from error
             raise
 
     @contextmanager

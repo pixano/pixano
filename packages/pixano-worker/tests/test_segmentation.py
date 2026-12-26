@@ -379,6 +379,9 @@ class _Tables:
     def __init__(self, *tables: str) -> None:
         self.dataset = SimpleNamespace(info=SimpleNamespace(tables=dict.fromkeys(tables, object)))
 
+    def has_table(self, table_name: str) -> bool:
+        return table_name in self.dataset.info.tables
+
 
 class TestPlanning:
     def test_every_image_is_planned(self, scene: _Scene) -> None:

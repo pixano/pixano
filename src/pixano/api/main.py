@@ -29,6 +29,7 @@ from pixano.datasets.utils.errors import (
     DatasetSpecVersionError,
     LibraryMissingError,
     NameTakenError,
+    TableMissingError,
     make_folder,
 )
 from pixano.db import DATABASE_FAILED, Catalogue, Database, ProductionDatabaseError
@@ -185,6 +186,12 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
 
     @app.exception_handler(DatasetNotFoundError)
     async def dataset_not_found_handler(_request, error: DatasetNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    @app.exception_handler(TableMissingError)
+    async def table_missing_handler(_request, error: TableMissingError):
+        # A dataset has its tables from its creation (DATA-54): a part of its storage was lost, which is for the log.
+        logging.getLogger(__name__).error("a request met a table that was lost: %s", error)
         return JSONResponse(status_code=404, content={"detail": str(error)})
 
     # Whatever route meets it: the request is not at fault, the dataset is to be imported again (DATA-65, API-4).

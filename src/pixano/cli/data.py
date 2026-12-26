@@ -43,6 +43,7 @@ from pixano.datasets.utils.errors import (
     DatasetSpecVersionError,
     LibraryMissingError,
     NameTakenError,
+    TableMissingError,
     unless_library_lost,
 )
 from pixano.datasets.workspaces import WorkspaceType
@@ -259,6 +260,7 @@ _REFUSED = (
     DatasetSpecVersionError,
     LibraryMissingError,
     ProductionDatabaseError,
+    TableMissingError,
 )
 """What a command that works on a dataset is refused with: the message says it all."""
 

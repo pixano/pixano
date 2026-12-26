@@ -6,6 +6,7 @@
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -172,6 +173,17 @@ class TestTheNameOfADataset:
             assert (tmp_path / given / "dataset.yaml").is_file()
             optimized = runner.invoke(app, ["data", "optimize", str(data_dir), given])
             assert optimized.exit_code == 0, optimized.output
+
+    @pytest.mark.parametrize("command", ["export", "optimize"])
+    def test_a_table_that_was_lost_is_named(self, deployed: tuple[Path, Path], tmp_path: Path, command: str) -> None:
+        data_dir, _ = deployed
+        shutil.rmtree(_dataset(data_dir, "my-pets").path / "db" / "bboxes.lance")
+        arguments = [str(tmp_path / "out")] if command == "export" else []
+
+        result = runner.invoke(app, ["data", command, str(data_dir), "my-pets", *arguments])
+
+        assert result.exit_code == 1
+        assert "Error: The files of the table 'bboxes' are missing" in result.output
 
     @pytest.mark.parametrize("command", ["export", "optimize"])
     def test_another_name_is_no_dataset(self, deployed: tuple[Path, Path], tmp_path: Path, command: str) -> None:

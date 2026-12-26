@@ -81,6 +81,18 @@ class DatasetSpecVersionError(Exception):
         )
 
 
+class TableMissingError(Exception):
+    """The files of a table are missing, of a dataset that declares it: a part of its storage is lost.
+
+    Not a `ValueError`, as LanceDB says it: a route that answers one as a bad request would answer this one so, and
+    the request is not at fault.
+    """
+
+    def __init__(self, dataset_id: str, table: str) -> None:
+        """Name the dataset and the table, and never their folder."""
+        super().__init__(f"The files of the table '{table}' are missing from the dataset '{dataset_id}'.")
+
+
 class DatasetNotFoundError(Exception):
     """The library holds no dataset of this ID, or of this name."""
 

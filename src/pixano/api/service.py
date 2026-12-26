@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from pixano.datasets import Dataset
 from pixano.datasets.utils import DatasetAccessError, DatasetPaginationError
-from pixano.datasets.utils.errors import DatasetIntegrityError
+from pixano.datasets.utils.errors import DatasetIntegrityError, TableMissingError
 from pixano.schemas import (
     ReviewStatus,
     SchemaGroup,
@@ -87,11 +87,20 @@ class BaseService:
         self.resource = resource
 
     def resolve_table(self) -> str:
-        """The table of this resource. No request creates one: a dataset has its tables from its creation (DATA-54)."""
+        """The table of this resource. No request creates one: a dataset has its tables from its creation (DATA-54).
+
+        One that the dataset declares, and whose files are missing, is no table either.
+        """
         resolved_table = self.resource.canonical_table_name
         schema_type = self.dataset.info.tables.get(resolved_table)
+        missing = f"No table found for resource '{self.resource.path}'."
         if schema_type is None:
-            raise HTTPException(status_code=404, detail=f"No table found for resource '{self.resource.path}'.")
+            raise HTTPException(status_code=404, detail=missing)
+        try:
+            self.dataset.open_table(resolved_table)
+        except TableMissingError as error:
+            logger.error("a request met a table that was lost: %s", error)
+            raise HTTPException(status_code=404, detail=missing) from error
         if not issubclass(schema_type, self.resource.schema_cls):
             raise HTTPException(
                 status_code=500,

@@ -24,6 +24,7 @@ from pydantic import ValidationError, create_model
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.testing import catalogue_of, create_dataset
+from pixano.datasets.utils.errors import TableMissingError
 from pixano.schemas import (
     BBox,
     CompressedRLE,
@@ -477,7 +478,9 @@ class TestRefused:
         shutil.rmtree(library / DATASET_ID / Dataset._DB_PATH / "masks.lance")
 
         _run(library, [BOX_COUNT])
-        with pytest.raises(ValueError, match="'masks'"):  # the storage's reason, not that the dataset holds no mask
+        with pytest.raises(
+            TableMissingError, match="'masks'"
+        ):  # the storage's reason, not that the dataset holds no mask
             _run(library, [BOX_COUNT, MASK_COUNT], job_id="job-2")
 
         assert {record: row["bbox_count"] for record, row in _rows(library, "record_statistics").items()} == {

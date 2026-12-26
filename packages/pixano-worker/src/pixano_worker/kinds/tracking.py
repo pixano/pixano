@@ -222,13 +222,12 @@ class TrackingKind(JobKind[TrackingParams]):
                 track, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
-        tables = reader.dataset.info.tables
-        if FRAME_TABLE not in tables:
+        if FRAME_TABLE not in reader.dataset.info.tables:
             raise ValueError(NOT_A_VIDEO_DATASET)
-        if ENTITY_TABLE not in tables:
+        if ENTITY_TABLE not in reader.dataset.info.tables:
             raise ValueError(NOTHING_TO_TRACK)
         for table in (*(TABLE_OF_SLOT[slot] for slot in OUTPUT_SLOTS[params.output]), TRACKLET_TABLE):
-            if table not in tables:
+            if not reader.has_table(table):
                 raise ValueError(f"this dataset has no '{table}' table to write tracks into")
         self.server.require_served(params.model, TRACKING_CAPABILITY)
         keyframes = _named_keyframes(reader, params.objects) if params.objects else _persons_keyframes(reader)

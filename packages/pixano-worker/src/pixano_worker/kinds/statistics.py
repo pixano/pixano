@@ -115,7 +115,7 @@ class StatisticsKind(JobKind[StatisticsParams]):
         _refuse_mask_areas(params.statistics)
         for level in columns_by_level(params.statistics):
             table = canonical_table_name_for_slot(statistics_slot(level.value))
-            if table not in reader.dataset.info.tables:
+            if not reader.has_table(table):
                 raise ValueError(f"this dataset has no '{table}' table to write statistics into")
         elements = {statistic.choices.element for statistic in params.statistics}
         if _needs_objects(params):

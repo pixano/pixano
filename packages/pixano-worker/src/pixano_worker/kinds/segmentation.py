@@ -208,11 +208,10 @@ class SegmentationKind(JobKind[SegmentationParams]):
                 boxes, objects or masks, no box to segment, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
-        tables = reader.dataset.info.tables
         for table in (BBOX_TABLE, ENTITY_TABLE):
-            if table not in tables:
+            if not reader.has_table(table):
                 raise ValueError(f"this dataset has no '{table}' table to take the boxes to segment from")
-        if MASK_TABLE not in tables:
+        if not reader.has_table(MASK_TABLE):
             raise ValueError(f"this dataset has no '{MASK_TABLE}' table to write masks into")
         if not params.replace_previous and not reader.count(BBOX_TABLE, "entity_id != ''"):
             raise ValueError(NO_BOX_TO_SEGMENT)
