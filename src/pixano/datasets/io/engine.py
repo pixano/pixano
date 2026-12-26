@@ -45,6 +45,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import shortuuid
 from lancedb.pydantic import LanceModel
+from lancedb.table import LanceTable
 from s3path import S3Path
 
 from pixano.datasets.contents import Incarnation
@@ -77,6 +78,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# How many views at a time a census reads the bytes of.
+_CENSUS_BATCH = 16
 
 PIXANO_STATE_DIR = ".pixano"
 
@@ -530,7 +534,7 @@ class ImportEngine:
             dataset = Dataset.create(staging_dir, info)
         ledger = IdLedger(spill_dir=staging_dir / ".ledger")
         table_counts: dict[str, int] = {}
-        census = _MediaCensus()
+        census = _MediaCensus.of(dataset) if resuming else _MediaCensus()
 
         try:
             for cursor in self._stream(
@@ -680,7 +684,7 @@ class ImportEngine:
 
         ledger = IdLedger()
         table_counts: dict[str, int] = {}
-        census = _MediaCensus()
+        census = _MediaCensus() if resume_cursor is None else _MediaCensus.of(dataset)
         try:
             for cursor in self._stream(
                 importer,
@@ -989,23 +993,10 @@ class ImportEngine:
         )
 
     def _restamp_storage_mode(self, dataset: Dataset) -> None:
-        """Re-derive storage_mode from the remaining view rows (cheap count pushdowns)."""
-        has_embedded = has_uri = False
-        for group_tables in (dataset.info.groups.get(SchemaGroup.VIEW, set()),):
-            for name in group_tables:
-                table = dataset.open_table(name)
-                if "uri" not in table.schema.names:
-                    continue
-                if table.count_rows("uri = ''"):
-                    has_embedded = True
-                if table.count_rows("uri != ''"):
-                    has_uri = True
-        if has_embedded and has_uri:
-            dataset.set_storage_mode("mixed")
-        elif has_uri:
-            dataset.set_storage_mode("filesystem")
-        elif has_embedded:
-            dataset.set_storage_mode("embedded")
+        """Re-derive storage_mode from the remaining view rows."""
+        storage_mode = _MediaCensus.of(dataset).storage_mode()
+        if storage_mode is not None:
+            dataset.set_storage_mode(storage_mode)
 
     def _check_cancelled(self) -> None:
         if self.cancel_check is not None and self.cancel_check():
@@ -1073,6 +1064,28 @@ class _MediaCensus:
     def __init__(self) -> None:
         self.saw_embedded = False
         self.saw_uri = False
+
+    @classmethod
+    def of(cls, dataset: Dataset) -> "_MediaCensus":
+        """The census of the views that a dataset holds: a resumed import is given none of those already written."""
+        census = cls()
+        for name in dataset.info.tables:
+            if not cls._is_view_table(dataset, name):
+                continue
+            table = dataset.open_table(name)
+            if not {"uri", "raw_bytes"} <= set(table.schema.names):
+                continue
+            census.saw_uri = census.saw_uri or table.count_rows("uri != ''") > 0
+            census.saw_embedded = census.saw_embedded or cls._embeds_media(table)
+        return census
+
+    @staticmethod
+    def _embeds_media(table: LanceTable) -> bool:
+        """Whether a table of views holds the bytes of a medium. A view has a URI, or bytes, or neither."""
+        # Not a condition on the bytes, which reads those of the whole table: a few rows at a time, up to the first
+        # that has some. Those before it have none, and cost nothing.
+        batches = table.search().where("uri = ''").select(["raw_bytes"]).to_batches(_CENSUS_BATCH)
+        return any(pc.any(pc.greater(pc.binary_length(batch.column("raw_bytes")), 0)).as_py() for batch in batches)
 
     def observe_rows(self, dataset: Dataset, table_name: str, rows: list[LanceModel]) -> None:
         if not self._is_view_table(dataset, table_name):

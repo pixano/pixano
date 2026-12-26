@@ -15,10 +15,11 @@ import pytest
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import LAYOUT_VERSION
-from pixano.datasets.io import ImportSpec, source_fingerprint
+from pixano.datasets.io import ImportEngine, ImportSpec, source_fingerprint, stable_id
 from pixano.datasets.io.engine import state_dir
 from pixano.datasets.io.errors import ResumeError
 from pixano.datasets.io.jobs import JobRunner, JobStore
+from pixano.datasets.io.spec import IdPolicy
 from pixano.datasets.io.testing import import_dataset, import_engine, open_dataset
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.deployment import catalogue_of
@@ -82,6 +83,78 @@ class TestEngineResume:
         assert not staging.exists()  # promoted
         resumed_ids = _sorted_ids(open_dataset(resumed.dataset_path))
         assert resumed_ids == control_ids  # zero duplicates, zero gaps
+
+    @pytest.mark.parametrize(
+        ("embedded", "by_uri", "kept"),
+        [(4, 0, "embedded"), (0, 4, "filesystem"), (4, 4, "mixed"), (0, 0, "filesystem")],
+    )
+    @pytest.mark.parametrize("cut", ["before the end of its rows", "once it is whole"])
+    def test_a_resumed_build_says_where_all_its_media_are(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, embedded: int, by_uri: int, kept: str, cut: str
+    ):
+        """The importer gives a resumed import what the first run had not committed: nothing, once it was whole."""
+
+        class Mixed(ToyImporter):
+            """Embedded images, then images by their address, then records without an image."""
+
+            def iter_batches(self, source, spec, plan, cursor=None):
+                for bundle in super().iter_batches(source, spec, plan, cursor=cursor):
+                    for image in bundle.tables["images"]:
+                        ordinal = numbers[image.id]
+                        if ordinal >= embedded:
+                            image.raw_bytes = b""
+                            image.uri = f"https://example.com/{ordinal}.png" if ordinal < embedded + by_uri else ""
+                    yield bundle
+
+        numbers = {stable_id("toy", "image", number): number for number in range(10)}
+        cursors: list[dict] = []
+
+        def checkpoint(cursor: dict, _: dict) -> None:
+            cursors.append(dict(cursor))
+            if cut != "once it is whole" and cursor["ordinal"] == 8:
+                raise RuntimeError("cut")
+
+        def fail(*_: object, **__: object) -> None:
+            raise RuntimeError("cut")
+
+        def run(**options: object):
+            engine = import_engine(tmp_path / "data", flush_rows=1, checkpoint=checkpoint if not options else None)
+            importer = Mixed(num_records=10, batch_size=2)
+            return import_dataset(
+                "src", tmp_path / "data", _spec("ds"), importer=importer, engine=engine, job_id="job", **options
+            )
+
+        with monkeypatch.context() as patched, pytest.raises(RuntimeError, match="cut"):
+            patched.setattr(ImportEngine, "_publish", fail)
+            run()
+
+        resumed = run(resume_cursor=cursors[-1])
+
+        dataset = open_dataset(resumed.dataset_path)
+        assert dataset.open_table("images").count_rows() == 10
+        assert (resumed.storage_mode, dataset.info.storage_mode) == (kept, kept)
+
+    def test_a_resumed_add_says_where_all_its_media_are(self, tmp_path: Path):
+        """It is given none of the images that its first run added, by their address, to embedded ones."""
+        import_dataset("src", tmp_path / "data", _spec("ds"), importer=ToyImporter(num_records=2))
+        cursors: list[dict] = []
+
+        def checkpoint(cursor: dict, _: dict) -> None:
+            cursors.append(dict(cursor))
+            raise RuntimeError("cut")
+
+        def add(**options: object):
+            engine = import_engine(tmp_path / "data", checkpoint=None if options else checkpoint)
+            importer = ToyImporter(num_records=4, media="uri")
+            spec = _spec("ds", mode="add").model_copy(update={"ids": IdPolicy(namespace="more")})
+            return import_dataset(
+                "src", tmp_path / "data", spec, importer=importer, engine=engine, job_id="job", **options
+            )
+
+        with pytest.raises(RuntimeError, match="cut"):
+            add()
+
+        assert add(resume_cursor=cursors[-1]).storage_mode == "mixed"
 
     def test_resume_without_staging_is_a_typed_error(self, tmp_path: Path):
         with pytest.raises(ResumeError, match="staging"):
