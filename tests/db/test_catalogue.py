@@ -201,6 +201,50 @@ def test_a_dataset_whose_folder_cannot_be_put_there_is_not_added(catalogue: Cata
     assert catalogue.find_by_name("pets") == old
 
 
+def test_a_dataset_that_was_added_is_written_through_the_catalogue(catalogue: Catalogue) -> None:
+    """Whoever built it may go on with it: what it then changes is in its rows, and not in its memory alone."""
+    built = _build(catalogue, "pets", "one")
+    built.add_constraint("records", "comment", ["before"])
+    with _adding(catalogue, built):
+        pass
+
+    built.add_constraint("records", "split", ["train"])
+    built.ensure_record_embedding_space("clip", "v1", dim=8)
+    built.add_data("records", [Record(id="r")])
+
+    opened = catalogue.open("one")
+    assert [constraint.name for constraint in opened.features_values.records["records"]] == ["comment", "split"]
+    assert [space["model_id"] for space in opened.record_embedding_spaces()] == ["clip"]
+    assert catalogue.describe("one").num_records == 1
+    assert opened.description.revision == built.description.revision
+
+
+def test_a_dataset_that_was_added_is_the_one_of_its_new_folder(catalogue: Catalogue) -> None:
+    staged = Dataset.create(
+        catalogue.library_dir.parent / "staging", DatasetInfo(id="one", name="pets", record=Record)
+    )
+    with catalogue.adding(staged, "one"):
+        shutil.move(staged.path, catalogue.library_dir / "one")
+
+    staged.add_data("records", [Record(id="r")])
+
+    assert staged.path == catalogue.library_dir / "one"
+    assert catalogue.open("one").open_table("records").count_rows() == 1
+    assert not (catalogue.library_dir.parent / "staging").exists()
+
+
+def test_a_dataset_that_was_not_added_can_be_added_again(catalogue: Catalogue) -> None:
+    built = _build(catalogue, "pets", "one")
+    with pytest.raises(OSError, match="no room"), _adding(catalogue, built):
+        raise OSError("no room")
+    built.add_constraint("records", "split", ["train"])
+
+    with _adding(catalogue, built):
+        pass
+
+    assert catalogue.open("one").features_values == built.features_values
+
+
 def test_a_dataset_takes_the_place_of_another_once(catalogue: Catalogue) -> None:
     old = _add(catalogue, "pets", "one")
     new = _build(catalogue, "pets", "two")

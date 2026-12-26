@@ -267,6 +267,9 @@ class Catalogue:
     ) -> Iterator[None]:
         """Put a dataset in the library when the block ends without error: the block puts its folder there.
 
+        The dataset can be used after it, as one that `open` returned: what it then writes goes to its rows. If the
+        block or the commit fails, it stays what it was, and can be added again.
+
         Args:
             dataset: The dataset, whole, open where it was built. No other had its ID.
             rel_path: The folder that it is to have, from that of the library.
@@ -284,6 +287,7 @@ class Catalogue:
             "rel_path": rel_path,
             "spec_version": dataset.info.spec_version,
             "num_records": dataset.num_rows,
+            "revision": dataset.description.revision,
             **columns_of(dataset.description),
             **_columns_of(make_preview(dataset)),
         }
@@ -307,6 +311,7 @@ class Catalogue:
             if holder is None or (replacing is not None and holder.id == replacing.dataset_id):
                 raise
             raise NameTakenError(dataset.info.name) from error
+        dataset.enter_library(self.library_dir / rel_path, _RowsOfDataset(self._database, new))
 
     # ------------------------------------------------------------------
     # Changing the row of a dataset

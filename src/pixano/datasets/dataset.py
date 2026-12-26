@@ -235,6 +235,23 @@ class Dataset:
         self._tables = {}
         self._content_revision = content_revision
 
+    def enter_library(self, path: Path, registration: Registration) -> None:
+        """Go on as the dataset that the catalogue now names: what this instance writes from now on goes to its rows.
+
+        Args:
+            path: Its folder in the library, where it may have been moved.
+            registration: Its rows, which hold the description of this instance, at its revision.
+
+        Raises:
+            FileNotFoundError: Its folder is not there.
+        """
+        moved, self.path = path != self.path, path
+        self._registration = registration
+        self._db_path = path / self._DB_PATH
+        if moved:
+            self._reading = self._connect()
+            self._tables = {}
+
     def open_again(self) -> "Dataset":
         """Open this very dataset another time, for a job that goes on beside the requests that read this one."""
         return type(self)(self.path, self._registration)
