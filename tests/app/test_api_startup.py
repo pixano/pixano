@@ -178,7 +178,12 @@ class TestAFileThatIsNotTheServersToUse:
         yield settings
         tmp_path.chmod(0o755)
 
-    def test_one_that_it_may_not_write_stops_it(self, settings: Settings, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("starts_again", [False, True], ids=["the first start", "a later one"])
+    def test_one_that_it_may_not_write_stops_it(self, settings: Settings, tmp_path: Path, starts_again: bool) -> None:
+        """Once the library is set up, a start has nothing to write: the first change of a dataset would fail."""
+        if starts_again:
+            with _client_of(settings, create_app) as client:
+                assert client.get("/health/ready").status_code == 200
         tmp_path.chmod(0o555)
 
         with pytest.raises(DatabaseNotReadyError, match=f"no right to write {re.escape(str(tmp_path))}$"):

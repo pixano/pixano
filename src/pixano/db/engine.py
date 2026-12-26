@@ -408,6 +408,14 @@ class Database:
         except DBAPIError as error:
             raise DatabaseNotReadyError(f"the production database cannot be used: {error.orig}") from error
 
+    def require_writable(self) -> None:
+        """Refuse a SQLite file that this user may not write, for whoever first writes elsewhere what it is to tell.
+
+        Raises:
+            DatabaseNotReadyError: There is no right to write the file, or its folder. Waiting changes nothing.
+        """
+        self._require_usable_file(writes=True)
+
     def _require_usable_file(self, *, writes: bool) -> None:
         """Refuse what waiting does not change: a folder in place of the SQLite file, or a file not to be written."""
         path = self.sqlite_path

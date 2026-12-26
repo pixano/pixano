@@ -43,7 +43,7 @@ Without `PIXANO_DATABASE_URL`, the application keeps its database in a SQLite fi
 `<data_dir>/pixano.sqlite`, which `pixano init` creates. That is enough for everything but
 the background jobs. The file must be on a local disk, and serves one application at a time. The user
 who runs the application must have the right to write the file and the data directory, where SQLite
-puts its journal: run `pixano init` as that user.
+puts its journal: run `pixano init` as that user. Without that right, the application does not start.
 
 ## 2. The inference server
 
