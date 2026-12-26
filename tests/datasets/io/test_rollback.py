@@ -17,6 +17,7 @@ from pixano.datasets.io.errors import JobStateError
 from pixano.datasets.utils.errors import DatasetBusyError
 from pixano.statistics.definitions import StatisticLevel
 from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.deployment import catalogue_of
 
 
 # How many tables LanceDB's `table_names()` lists unless told otherwise.
@@ -58,7 +59,7 @@ class TestRollback:
         dataset = Dataset(result.dataset_path)
         assert dataset.open_table("records").count_rows() == 17
 
-        removed = ImportEngine(tmp_path / "data").rollback(result.dataset_path, "addjob")
+        removed = ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "addjob")
         assert removed == {}  # fast path: version restore
         assert _counts(Dataset(result.dataset_path)) == before
         assert not (result.dataset_path / "imports" / "addjob.manifest.json").exists()
@@ -80,7 +81,7 @@ class TestRollback:
             job_id="addjob",
         )
 
-        ImportEngine(tmp_path / "data").rollback(result.dataset_path, "addjob")
+        ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "addjob")
 
         assert _counts(Dataset(result.dataset_path)) == before
 
@@ -102,7 +103,7 @@ class TestRollback:
 
         versions = {name: dataset.open_table(name).version for name in dataset.info.tables}
         with pytest.raises(JobStateError, match="changed since"):
-            ImportEngine(tmp_path / "data").rollback(result.dataset_path, "addjob2")
+            ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "addjob2")
         after = Dataset(result.dataset_path)
         assert after.open_table("records").count_rows() == before["records"] + 8
         assert after.get_data("records", ids="user_manual_row") is not None  # edit survives
@@ -135,7 +136,7 @@ class TestRollback:
         names = [name for name in dataset.info.tables if name != "images" or invalid_anchor != "missing_table"]
         versions = {name: Dataset(result.dataset_path).open_table(name).version for name in names}
         with pytest.raises(JobStateError):
-            ImportEngine(tmp_path / "data").rollback(result.dataset_path, "guarded")
+            ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "guarded")
         assert {name: Dataset(result.dataset_path).open_table(name).version for name in names} == versions
 
     def test_rollback_holds_lock_through_restore(self, base_dataset, monkeypatch):
@@ -164,7 +165,7 @@ class TestRollback:
             return original_restore(table, *args, **kwargs)
 
         monkeypatch.setattr(LanceTable, "restore", restore_with_competing_writer)
-        ImportEngine(tmp_path / "data").rollback(result.dataset_path, "locked")
+        ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "locked")
         assert attempted
         assert Dataset(result.dataset_path).get_data("records", ids="later") is None
 
@@ -200,20 +201,20 @@ class TestRollback:
             resume_cursor=cursors[-1],
         )
         with pytest.raises(JobStateError, match="resumed"):
-            ImportEngine(tmp_path / "data").rollback(result.dataset_path, "resumed")
+            ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "resumed")
         assert Dataset(result.dataset_path).get_data("records", ids="during_gap") is not None
 
     def test_rollback_without_manifest_is_a_typed_error(self, base_dataset):
         tmp_path, _ = base_dataset
         with pytest.raises(JobStateError, match="manifest"):
-            ImportEngine(tmp_path / "data").rollback(tmp_path / "data" / "library" / "ds", "ghost")
+            ImportEngine(tmp_path / "data").rollback(Dataset(tmp_path / "data" / "library" / "ds"), "ghost")
 
     def test_runner_rollback_flips_job_status(self, base_dataset):
         tmp_path, before = base_dataset
         from pixano.datasets.io.jobs import JobRunner, JobStore
 
         store = JobStore.for_data_dir(tmp_path / "data")
-        runner = JobRunner(store, tmp_path / "data")
+        runner = JobRunner(store, tmp_path / "data", catalogue_of(tmp_path / "data"))
         job = runner.submit_import(
             str(tmp_path / "src3"),
             {"dataset": {"name": "ds", "workspace": "image"}, "mode": "add", "ids": {"namespace": "j3"}},
@@ -222,7 +223,7 @@ class TestRollback:
         runner.join(timeout=30)
         final = store.get_job(job.id)
         if final.status != "done":
-            import_dataset(
+            imported = import_dataset(
                 tmp_path / "src3",
                 tmp_path / "data",
                 _spec("ds", mode="add", namespace="j3"),
@@ -232,6 +233,7 @@ class TestRollback:
             store.update_job(
                 job.id,
                 status="done",
+                dataset=imported.dataset_id,
                 manifest_path=str(tmp_path / "data" / "library" / "ds" / "imports" / f"{job.id}.manifest.json"),
             )
 
@@ -256,7 +258,7 @@ class TestRollback:
         )
         assert Dataset(result.dataset_path).info.storage_mode == "mixed"
 
-        ImportEngine(tmp_path / "data").rollback(result.dataset_path, "mixjob")
+        ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "mixjob")
         assert Dataset(result.dataset_path).info.storage_mode == "embedded"
 
 
@@ -295,7 +297,7 @@ class TestRollbackWithStatistics:
 
         result = self._add(tmp_path, "statsadd")
         assert self._values(Dataset(result.dataset_path)) == computed
-        ImportEngine(tmp_path / "data").rollback(result.dataset_path, "statsadd")
+        ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "statsadd")
 
         assert self._values(Dataset(result.dataset_path)) == computed
 
@@ -307,5 +309,5 @@ class TestRollbackWithStatistics:
         self._compute(dataset, {record.id: 4 for record in dataset.get_data("records", limit=3)})
 
         with pytest.raises(JobStateError, match="changed since"):
-            ImportEngine(tmp_path / "data").rollback(result.dataset_path, "statsadd2")
+            ImportEngine(tmp_path / "data").rollback(Dataset(result.dataset_path), "statsadd2")
         assert set(self._values(Dataset(result.dataset_path)).values()) == {4}

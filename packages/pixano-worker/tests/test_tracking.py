@@ -24,6 +24,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -146,11 +147,11 @@ class _Scene:
     kind: TrackingKind
 
     def dataset(self) -> Dataset:
-        return Dataset.find(DATASET_ID, self.library)
+        return catalogue_of(self.library).open(DATASET_ID)
 
     def plan(self, params: TrackingParams) -> list[Any]:
         return runner._plan_and_prepare(
-            self.kind, self.library, DATASET_ID, self.media, "job-1", params, threading.Event()
+            self.kind, catalogue_of(self.library), DATASET_ID, self.media, "job-1", params, threading.Event()
         )
 
     def run(self, params: TrackingParams, job_id: str = "job-1", progress: ChunkProgress | None = None) -> list[Any]:
@@ -158,12 +159,18 @@ class _Scene:
         outcomes = []
         for chunk in self.plan(params):
             reader = runner._reader_for(
-                self.library, DATASET_ID, self.media, progress=progress or ChunkProgress(chunk.task_count)
+                catalogue_of(self.library),
+                DATASET_ID,
+                self.media,
+                progress=progress or ChunkProgress(chunk.task_count),
             )
             result = self.kind.process(reader, chunk.payload, params)
             outcomes.append(self.kind.outcome(result, chunk.payload, chunk.task_count))
             self.kind.write(
-                runner._writer_for(self.library, DATASET_ID, self.kind, job_id, params), result, chunk.payload, params
+                runner._writer_for(catalogue_of(self.library), DATASET_ID, self.kind, job_id, params),
+                result,
+                chunk.payload,
+                params,
             )
         return outcomes
 
@@ -440,7 +447,13 @@ class TestPlan:
 
         with pytest.raises(ValueError, match=NOT_A_VIDEO_DATASET):
             runner._plan_and_prepare(
-                kind, library, DATASET_ID, MediaResolver.unconfigured(), "job-1", _params(), threading.Event()
+                kind,
+                catalogue_of(library),
+                DATASET_ID,
+                MediaResolver.unconfigured(),
+                "job-1",
+                _params(),
+                threading.Event(),
             )
 
 
@@ -630,7 +643,9 @@ class TestFailures:
 
         monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", SyncPixanoInferenceClient)
         monkeypatch.setattr(httpx.Client, "request", timed_out)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = runner._reader_for(
+            catalogue_of(scene.library), DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count)
+        )
 
         with pytest.raises(TransientError):
             scene.kind.process(reader, chunk.payload, params)
@@ -686,14 +701,19 @@ class TestWrite:
         _annotate(scene)
         params = _params(objects=[_target()])
         [chunk] = scene.plan(params)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = runner._reader_for(
+            catalogue_of(scene.library), DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count)
+        )
         result = scene.kind.process(reader, chunk.payload, params)
         # Deleted through the worker's own dataset: `write` sees what this worker wrote, not what
         # a person saved through the application meanwhile (backend-processing §18).
-        runner._open_dataset(scene.library, DATASET_ID).delete_data("entities", ["car"])
+        runner._open_dataset(catalogue_of(scene.library), DATASET_ID).delete_data("entities", ["car"])
 
         scene.kind.write(
-            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params), result, chunk.payload, params
+            runner._writer_for(catalogue_of(scene.library), DATASET_ID, scene.kind, "job-1", params),
+            result,
+            chunk.payload,
+            params,
         )
 
         assert scene.masks() == []
@@ -958,12 +978,17 @@ class TestBoxes:
         assert scene.boxes()
         params = _params(objects=[_target()])
         [chunk] = scene.plan(params)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = runner._reader_for(
+            catalogue_of(scene.library), DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count)
+        )
         result = scene.kind.process(reader, chunk.payload, params)
-        runner._open_dataset(scene.library, DATASET_ID).delete_data("entities", ["car"])
+        runner._open_dataset(catalogue_of(scene.library), DATASET_ID).delete_data("entities", ["car"])
 
         scene.kind.write(
-            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params), result, chunk.payload, params
+            runner._writer_for(catalogue_of(scene.library), DATASET_ID, scene.kind, "job-1", params),
+            result,
+            chunk.payload,
+            params,
         )
 
         assert scene.boxes() == [] and scene.masks() == []

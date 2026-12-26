@@ -552,24 +552,6 @@ def test_a_system_without_such_a_path_gets_the_folder(
     assert _rows(library / "ds" / "db") == [B]
 
 
-@pytest.mark.parametrize("replaced", ["library", "library/ds", "library/ds/db"])
-def test_a_dataset_that_is_kept_open_knows_that_its_folder_was_replaced(tmp_path: Path, replaced: str) -> None:
-    """By a copy that was restored, say: the folder it holds is not the one that is there."""
-    (tmp_path / "library").mkdir()
-    dataset = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
-    dataset.add_records({"records": [Record(id="r1")]})
-    assert not dataset.is_stale()
-
-    shutil.copytree(tmp_path / replaced, tmp_path / "copy")
-    shutil.rmtree(tmp_path / replaced)
-    (tmp_path / "copy").rename(tmp_path / replaced)
-
-    assert dataset.is_stale()
-    with pytest.raises(DatasetReplacedError):
-        dataset.add_records({"records": [Record(id="r2")]})
-    assert [row.id for row in Dataset(dataset.path).get_data("records")] == ["r1"]
-
-
 def test_a_dataset_is_opened_from_one_of_its_own_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """LanceDB reads `..` as text, and the path that names a folder itself has another folder above it."""
     (tmp_path / "library").mkdir()
@@ -581,20 +563,3 @@ def test_a_dataset_is_opened_from_one_of_its_own_folders(tmp_path: Path, monkeyp
 
     assert [row.id for row in dataset.get_data("records")] == ["r1"]
     assert [row.id for row in Dataset(path).get_data("records")] == ["r1"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
-def test_the_folder_that_is_compared_is_held_meanwhile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Another thread may connect again right then: the number of the folder would be closed, or another file's."""
-    (tmp_path / "library").mkdir()
-    dataset = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
-    stamp, find = dataset._db_stamp, dataset_module.folder_of
-
-    def then_let_go(connection: lancedb.DBConnection) -> Path:
-        folder = find(connection)
-        monkeypatch.setattr(dataset, "_reading", None)
-        return folder
-
-    monkeypatch.setattr(dataset_module, "folder_of", then_let_go)
-
-    assert dataset._database_stamp(dataset._reading) == stamp

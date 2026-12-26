@@ -28,7 +28,6 @@ class TestDatasetInfo:
             name="",
             description="",
             size="Unknown",
-            preview="",
             creation_date=FIXED_CREATION_DATE,
             workspace=WorkspaceType.UNDEFINED,
         )
@@ -38,7 +37,6 @@ class TestDatasetInfo:
             name="pascal",
             description="PASCAL VOC 2007",
             size="8GB",
-            preview="/preview",
             workspace=WorkspaceType.IMAGE,
         )
 
@@ -47,9 +45,7 @@ class TestDatasetInfo:
             "name",
             "description",
             "size",
-            "preview",
             "creation_date",
-            "bookmarks",
             "workspace",
             "storage_mode",
             "spec_version",
@@ -80,7 +76,6 @@ class TestDatasetInfo:
                 name="pascal",
                 description="PASCAL VOC 2007",
                 size="8GB",
-                preview="/preview",
                 workspace=WorkspaceType.IMAGE,
             )
 
@@ -90,7 +85,6 @@ class TestDatasetInfo:
             name="pascal",
             description="PASCAL VOC 2007",
             size="8GB",
-            preview="/preview",
             workspace=WorkspaceType.IMAGE,
             record=Record,
             entity=Entity,
@@ -104,12 +98,10 @@ class TestDatasetInfo:
         assert dumped["name"] == "pascal"
         assert dumped["description"] == "PASCAL VOC 2007"
         assert dumped["size"] == "8GB"
-        assert dumped["preview"] == "/preview"
         assert dumped["workspace"] == "image"
         assert dumped["storage_mode"] == "filesystem"
         assert dumped["spec_version"] == 4
         assert isinstance(dumped["creation_date"], str) and dumped["creation_date"]
-        assert dumped["bookmarks"] == []
         assert dumped["record"] == {"base": "Record", "fields": {}}
         assert dumped["entity"] == {"base": "Entity", "fields": {}}
         assert dumped["entity_dynamic_state"] is None
@@ -216,7 +208,6 @@ class TestDatasetInfo:
     "name": "pascal",
     "description": "PASCAL VOC 2007",
     "size": "8GB",
-    "preview": "/preview",
     "creation_date": "2025-06-01T12:00:00+00:00",
     "workspace": "image",
     "record": {
@@ -252,7 +243,6 @@ class TestDatasetInfo:
             name="pascal",
             description="PASCAL VOC 2007",
             size="8GB",
-            preview="/preview",
             creation_date="2025-06-01T12:00:00+00:00",
             workspace=WorkspaceType.IMAGE,
             spec_version=1,  # absent in the JSON above ⇒ pre-spec_version layout
@@ -261,98 +251,6 @@ class TestDatasetInfo:
             bbox=BBox,
             views={"image": Image},
         )
-
-    def test_load_directory(self):
-        temp_dir = Path(tempfile.TemporaryDirectory().name)
-        for i in range(3):
-            info_dir = temp_dir / f"info_{i}"
-            info_dir.mkdir(parents=True, exist_ok=False)
-            info = DatasetInfo(
-                id=f"id_{i}",
-                name=f"pascal_{i}",
-                description=f"PASCAL VOC 2007_{i}",
-                size="8GB",
-                preview="/preview",
-                creation_date=FIXED_CREATION_DATE,
-                workspace=WorkspaceType.IMAGE,
-                record=Record,
-                entity=Entity,
-                bbox=BBox,
-                views={"image": Image},
-            )
-            info.to_json(info_dir / "info.json")
-
-        # Without return_path
-        library = DatasetInfo.load_directory(temp_dir)
-        assert len(library) == 3
-        for i, info in enumerate(library):
-            assert info == DatasetInfo(
-                id=f"id_{i}",
-                name=f"pascal_{i}",
-                description=f"PASCAL VOC 2007_{i}",
-                size="8GB",
-                preview=info.preview,
-                creation_date=FIXED_CREATION_DATE,
-                workspace=WorkspaceType.IMAGE,
-                record=Record,
-                entity=Entity,
-                bbox=BBox,
-                views={"image": Image},
-            )
-
-        # With return_path
-        library_and_paths = DatasetInfo.load_directory(temp_dir, return_path=True)
-        assert len(library_and_paths) == 3
-        for i, (info, path) in enumerate(library_and_paths):
-            assert info == DatasetInfo(
-                id=f"id_{i}",
-                name=f"pascal_{i}",
-                description=f"PASCAL VOC 2007_{i}",
-                size="8GB",
-                preview=info.preview,
-                creation_date=FIXED_CREATION_DATE,
-                workspace=WorkspaceType.IMAGE,
-                record=Record,
-                entity=Entity,
-                bbox=BBox,
-                views={"image": Image},
-            )
-            assert path == temp_dir / f"info_{i}"
-
-        temp_dir = Path(tempfile.TemporaryDirectory().name)
-        with pytest.raises(FileNotFoundError):
-            DatasetInfo.load_directory(temp_dir)
-
-    def test_load_directory_skips_unloadable(self):
-        temp_dir = Path(tempfile.TemporaryDirectory().name)
-
-        valid_dir = temp_dir / "valid"
-        valid_dir.mkdir(parents=True, exist_ok=False)
-        DatasetInfo(
-            id="valid_id",
-            name="valid",
-            description="valid dataset",
-            size="8GB",
-            preview="/preview",
-            workspace=WorkspaceType.IMAGE,
-            record=Record,
-            entity=Entity,
-            bbox=BBox,
-            views={"image": Image},
-        ).to_json(valid_dir / "info.json")
-
-        broken_dir = temp_dir / "broken"
-        broken_dir.mkdir(parents=True, exist_ok=False)
-        broken_payload = json.loads((valid_dir / "info.json").read_text(encoding="utf-8"))
-        broken_payload["id"] = "broken_id"
-        broken_payload["name"] = "broken"
-        broken_payload["record"] = {"base": "TimeSeries", "fields": {}}
-        (broken_dir / "info.json").write_text(json.dumps(broken_payload, indent=4), encoding="utf-8")
-
-        library = DatasetInfo.load_directory(temp_dir)
-
-        assert len(library) == 1
-        assert library[0].id == "valid_id"
 
     def test_from_json_drops_unsupported_view(self):
         temp_dir = Path(tempfile.TemporaryDirectory().name)
@@ -364,7 +262,6 @@ class TestDatasetInfo:
             name="ds",
             description="dataset with an unsupported view",
             size="8GB",
-            preview="/preview",
             workspace=WorkspaceType.IMAGE,
             record=Record,
             entity=Entity,
@@ -381,61 +278,6 @@ class TestDatasetInfo:
         assert "image" in info.views
         assert "hologram" not in info.views
 
-    def test_load_id(self):
-        temp_dir = Path(tempfile.TemporaryDirectory().name)
-        info_dir = temp_dir / "info"
-        info_dir.mkdir(parents=True, exist_ok=False)
-        info = DatasetInfo(
-            id="id",
-            name="pascal",
-            description="PASCAL VOC 2007",
-            size="8GB",
-            preview="/preview",
-            creation_date=FIXED_CREATION_DATE,
-            workspace=WorkspaceType.IMAGE,
-            record=Record,
-            entity=Entity,
-            bbox=BBox,
-            views={"image": Image},
-        )
-        info.to_json(info_dir / "info.json")
-
-        # Without return_path
-        loaded_info = DatasetInfo.load_id("id", temp_dir)
-        assert loaded_info == DatasetInfo(
-            id="id",
-            name="pascal",
-            description="PASCAL VOC 2007",
-            size="8GB",
-            preview=loaded_info.preview,
-            creation_date=FIXED_CREATION_DATE,
-            workspace=WorkspaceType.IMAGE,
-            record=Record,
-            entity=Entity,
-            bbox=BBox,
-            views={"image": Image},
-        )
-
-        # With return_path
-        loaded_info, path = DatasetInfo.load_id("id", temp_dir, return_path=True)
-        assert loaded_info == DatasetInfo(
-            id="id",
-            name="pascal",
-            description="PASCAL VOC 2007",
-            size="8GB",
-            preview=loaded_info.preview,
-            creation_date=FIXED_CREATION_DATE,
-            workspace=WorkspaceType.IMAGE,
-            record=Record,
-            entity=Entity,
-            bbox=BBox,
-            views={"image": Image},
-        )
-        assert path == temp_dir / "info"
-
-        with pytest.raises(FileNotFoundError):
-            DatasetInfo.load_id("unknown", temp_dir)
-
     def test_rejects_tables_mapping(self):
         with pytest.raises(ValueError, match="no longer accepts a 'tables' mapping"):
             DatasetInfo(tables={"records": Record})
@@ -450,17 +292,6 @@ class TestDatasetInfo:
     def test_creation_date_preserved_when_set(self):
         info = DatasetInfo(id="test", name="test", creation_date="2025-01-15T10:00:00+00:00")
         assert info.creation_date == "2025-01-15T10:00:00+00:00"
-
-    def test_bookmarks_round_trip(self):
-        info = DatasetInfo(
-            id="id",
-            name="pascal",
-            bookmarks=["TODO", "FAVORITE"],
-        )
-        temp_file = Path(tempfile.NamedTemporaryFile(suffix=".json").name)
-        info.to_json(temp_file)
-        loaded = DatasetInfo.from_json(temp_file)
-        assert loaded.bookmarks == ["TODO", "FAVORITE"]
 
     def test_bookmarks_constant(self):
         assert BOOKMARK_TYPES == ("TODO", "NEW", "FAVORITE")

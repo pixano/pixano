@@ -202,7 +202,8 @@ def test_each_way_to_import(import_it: Callable[[Path, Path], None], tmp_path: P
     import_it(source, data_dir)
 
     declared = ImportSpec.from_yaml(source / "dataset.yaml").schema_.compile(WorkspaceType.IMAGE)
-    assert_holds_every_table(data_dir / "library" / "voc_like", declared)
+    (made,) = (data_dir / "library").glob("[!.]*/info.json")
+    assert_holds_every_table(made.parent, declared)
 
 
 @pytest.mark.parametrize("mode", ["create", "add"])

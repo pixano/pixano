@@ -172,12 +172,6 @@ class TestRegistry:
         assert StatisticRegistry(tmp_path).definitions() == [definition]
         assert StatisticRegistry(tmp_path).get(StatisticLevel.RECORD, "bbox_count") == definition
 
-    def test_the_store_is_no_dataset_of_the_library(self, tmp_path: Path) -> None:
-        Dataset.create(tmp_path / "ds", DatasetInfo(id="ds", name="ds", record=Record))
-        StatisticRegistry(tmp_path).add(define_statistic(_count()))
-
-        assert [info.id for info in DatasetInfo.load_directory(tmp_path)] == ["ds"]
-
     def test_composing_it_again_gives_the_one_there(self, tmp_path: Path) -> None:
         first, _ = StatisticRegistry(tmp_path).add(define_statistic(_count(), label="Boxes"))
 

@@ -53,8 +53,12 @@ _STATEMENT_FLOOR_S = 1.0
 take that long to answer."""
 
 
+DATABASE_FAILED = "the production database does not answer, or cannot serve this release: the server's log says why"
+"""What is told to somebody who is not the operator: the error itself can name a host, or a file."""
+
+
 class ProductionDatabaseError(RuntimeError):
-    """The production database cannot be used. The message is for an operator to read."""
+    """The production database cannot be used. The message is for an operator to read (`DATABASE_FAILED`)."""
 
 
 class DatabaseUnreachableError(ProductionDatabaseError):

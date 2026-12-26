@@ -39,10 +39,12 @@ from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.jobs import FollowUp
 from pixano.datasets.statistic_choices import default_statistics
+from pixano.datasets.utils.errors import DatasetNotFoundError
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame, Text, Video
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import define_statistic
 from pixano.statistics.registry import StatisticRegistry
+from tests.fixtures.deployment import catalogue_of
 from tests.fixtures.job_queue import queued_jobs
 
 
@@ -51,9 +53,11 @@ EMBEDDINGS = FollowUp(kind=EMBEDDINGS_KIND, params={"model": "clip"})
 DEFAULT_EMBEDDINGS = FollowUp(kind=EMBEDDINGS_KIND, params={"model": "clip"}, defaulted=("model",))
 
 
-def _dataset(library: Path, views: dict) -> Dataset:
+def _dataset(data_dir: Path, views: dict) -> Dataset:
     """A dataset as an import leaves it, with the views given."""
-    return Dataset.create(library / "photos", DatasetInfo(id="photos", name="Photos", record=Record, views=views))
+    return Dataset.create(
+        data_dir / "library" / "photos", DatasetInfo(id="photos", name="Photos", record=Record, views=views)
+    )
 
 
 class TestWhatAnImportAsks:
@@ -194,7 +198,7 @@ class TestStartingTheEmbeddings:
     def test_it_is_queued_on_the_imported_dataset(self, embeddings_declared: str, tmp_path: Path) -> None:
         _dataset(tmp_path, {"image": Image})
 
-        [(outcome,)] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert outcome.job_id and not outcome.error
         assert queued_jobs(embeddings_declared) == [(EMBEDDINGS_KIND, "photos", {"model": "clip"})]
@@ -207,7 +211,7 @@ class TestStartingTheEmbeddings:
         dataset.create_record_embedding_table(dim=4, model_id="siglip")
         dataset.create_record_embedding_table(dim=8, model_id="dinov2", checkpoint="vitb14")
 
-        [outcomes] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [EMBEDDINGS])
+        [outcomes] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert [(outcome.params, bool(outcome.job_id), outcome.error) for outcome in outcomes] == [
             ({"model": "clip"}, True, ""),
@@ -229,7 +233,7 @@ class TestStartingTheEmbeddings:
         dataset.create_record_embedding_table(dim=8, model_id="clip", checkpoint="ViT-L-14")
         siglip = FollowUp(kind=EMBEDDINGS_KIND, params={"model": "siglip"})
 
-        [outcomes] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [siglip])
+        [outcomes] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [siglip])
 
         assert [outcome.params for outcome in outcomes] == [{"model": "siglip"}, {"model": "clip"}]
 
@@ -240,7 +244,7 @@ class TestStartingTheEmbeddings:
         dataset = _dataset(tmp_path, {"image": Image})
         dataset.create_record_embedding_table(dim=4, model_id="siglip")
 
-        [outcomes] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [DEFAULT_EMBEDDINGS])
+        [outcomes] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [DEFAULT_EMBEDDINGS])
 
         assert [(outcome.params, bool(outcome.job_id)) for outcome in outcomes] == [({"model": "siglip"}, True)]
         assert queued_jobs(embeddings_declared) == [(EMBEDDINGS_KIND, "photos", {"model": "siglip"})]
@@ -250,7 +254,7 @@ class TestStartingTheEmbeddings:
     ) -> None:
         _dataset(tmp_path, {"image": Image})
 
-        [(outcome,)] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [DEFAULT_EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [DEFAULT_EMBEDDINGS])
 
         assert outcome.params == {"model": "clip"} and outcome.job_id
 
@@ -259,7 +263,7 @@ class TestStartingTheEmbeddings:
         dataset = _dataset(tmp_path, {"image": Image})
         dataset.create_record_embedding_table(dim=4, model_id="")
 
-        [(outcome,)] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [DEFAULT_EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [DEFAULT_EMBEDDINGS])
 
         assert outcome.params == {"model": "clip"} and outcome.job_id
 
@@ -273,7 +277,7 @@ class TestStartingTheEmbeddings:
         document = json.loads(sidecar.read_text())
         sidecar.write_text(json.dumps({**document, "version": 99}))
 
-        [(outcome,)] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert outcome.error == f"not queued: {EMBEDDINGS_UNREADABLE}"
         assert queued_jobs(embeddings_declared) == []
@@ -286,7 +290,7 @@ class TestStartingTheEmbeddings:
     ) -> None:
         _dataset(tmp_path, views)
 
-        [(outcome,)] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert outcome.error == f"not queued: {NO_IMAGE}" and not outcome.job_id
         assert queued_jobs(embeddings_declared) == []
@@ -295,7 +299,7 @@ class TestStartingTheEmbeddings:
         """Fitted first: without a queue, the dataset's lack of an image is still the reason given."""
         _dataset(tmp_path, {"text": Text})
 
-        [(outcome,)] = submit_follow_ups(None, tmp_path, "photos", [EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(None, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert outcome.error == f"not queued: {NO_IMAGE}"
 
@@ -314,7 +318,7 @@ class TestStartingTheEmbeddings:
 
         monkeypatch.setattr(follow_ups_module, "submit", failing_second)
 
-        outcomes = submit_follow_ups(embeddings_declared, tmp_path, "photos", [EMBEDDINGS, EMBEDDINGS])
+        outcomes = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS, EMBEDDINGS])
 
         assert [outcome.error for became in outcomes for outcome in became] == [f"not queued: {QUEUE_UNREADABLE}"] * 2
         assert queued_jobs(embeddings_declared) == [], "the first one is rolled back with the second"
@@ -336,7 +340,7 @@ class TestStartingTheEmbeddings:
 
         monkeypatch.setattr(follow_ups_module, "submit", failing_second)
 
-        [outcomes] = submit_follow_ups(embeddings_declared, tmp_path, "photos", [EMBEDDINGS])
+        [outcomes] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert [(outcome.params["model"], outcome.error) for outcome in outcomes] == [
             ("clip", f"not queued: {QUEUE_UNREADABLE}"),
@@ -347,13 +351,13 @@ class TestStartingTheEmbeddings:
 
     def test_a_dataset_not_in_the_library_is_raised(self, embeddings_declared: str, tmp_path: Path) -> None:
         """The import engine turns it into a reason for each follow-up (`queue_follow_ups`)."""
-        with pytest.raises(FileNotFoundError):
-            submit_follow_ups(embeddings_declared, tmp_path, "nowhere", [EMBEDDINGS])
+        with pytest.raises(DatasetNotFoundError):
+            submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "nowhere", [EMBEDDINGS])
 
     def test_a_queue_no_worker_declared_it_on_says_so(self, queue_url: str, tmp_path: Path) -> None:
         _dataset(tmp_path, {"image": Image})
 
-        [(outcome,)] = submit_follow_ups(queue_url, tmp_path, "photos", [EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(queue_url, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert outcome.error.startswith("not queued: no worker has declared the job kind 'embeddings'")
         assert queued_jobs(queue_url) == []
@@ -361,7 +365,7 @@ class TestStartingTheEmbeddings:
     def test_without_a_queue_each_says_what_to_set(self, tmp_path: Path) -> None:
         _dataset(tmp_path, {"image": Image})
 
-        [(outcome,)] = submit_follow_ups(None, tmp_path, "photos", [EMBEDDINGS])
+        [(outcome,)] = submit_follow_ups(None, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
 
         assert outcome.error.startswith("not queued: no job queue is configured")
 
@@ -369,7 +373,7 @@ class TestStartingTheEmbeddings:
 STATISTICS = FollowUp(kind=STATISTICS_KIND)
 
 
-def _annotated(library: Path) -> Dataset:
+def _annotated(data_dir: Path) -> Dataset:
     """A dataset as an import leaves it, an object and its box in it, and a table of masks without any."""
     info = DatasetInfo(
         id="photos",
@@ -380,7 +384,7 @@ def _annotated(library: Path) -> Dataset:
         mask=CompressedRLE,
         views={"image": Image},
     )
-    dataset = Dataset.create(library / "photos", info)
+    dataset = Dataset.create(data_dir / "library" / "photos", info)
     dataset.add_records({"records": [Record(id="r1")]})
     dataset.add_data("entities", [Entity(id="e1", record_id="r1")], raise_or_warn="none")
     box = BBox(id="b1", record_id="r1", entity_id="e1", coords=[0, 0, 1, 1], format="xywh", is_normalized=True)
@@ -449,7 +453,7 @@ class TestStartingTheStatistics:
         """Objects and boxes, the share of its image a box covers: its table of masks holds none to count."""
         _annotated(tmp_path)
 
-        [(outcome,)] = submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+        [(outcome,)] = submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [STATISTICS])
 
         assert outcome.job_id and not outcome.error
         [(kind, dataset, params)] = queued_jobs(statistics_declared)
@@ -465,7 +469,7 @@ class TestStartingTheStatistics:
     ) -> None:
         _dataset(tmp_path, {"image": Image})
 
-        [(outcome,)] = submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+        [(outcome,)] = submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [STATISTICS])
 
         assert (outcome.skipped, outcome.error, outcome.pending) == (NOTHING_TO_COUNT, "", False)
         assert queued_jobs(statistics_declared) == []
@@ -477,7 +481,7 @@ class TestStartingTheStatistics:
         dataset = _computed_its_defaults(_annotated(tmp_path))
         dataset.delete_data("bboxes", ["b1"])
 
-        submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+        submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [STATISTICS])
 
         assert list(_queued_statistics(statistics_declared)) == ["entity_count"]
 
@@ -488,7 +492,7 @@ class TestStartingTheStatistics:
         dataset.delete_data("bboxes", ["b1"])
         dataset.delete_data("entities", ["e1"])
 
-        [(outcome,)] = submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+        [(outcome,)] = submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [STATISTICS])
 
         assert (outcome.skipped, outcome.error, outcome.pending) == (NOTHING_TO_COUNT, "", False)
         assert queued_jobs(statistics_declared) == []
@@ -504,7 +508,7 @@ class TestStartingTheStatistics:
             [ComputedStatistic(definition=relabelled, job_id="job-0", computed_at=relabelled.created_at)]
         )
 
-        submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+        submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [STATISTICS])
 
         assert _queued_statistics(statistics_declared)["entity_count"] == "Objects on the photo"
 
@@ -513,9 +517,9 @@ class TestStartingTheStatistics:
     ) -> None:
         dataset = _annotated(tmp_path)
         boxes = next(statistic for statistic in default_statistics(dataset) if statistic.name == "bbox_count")
-        StatisticRegistry(tmp_path).add(define_statistic(boxes.choices, label="Boxes drawn"))
+        StatisticRegistry(tmp_path / "library").add(define_statistic(boxes.choices, label="Boxes drawn"))
 
-        submit_follow_ups(statistics_declared, tmp_path, "photos", [STATISTICS])
+        submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [STATISTICS])
 
         assert _queued_statistics(statistics_declared)["bbox_count"] == "Boxes drawn"
 
@@ -530,7 +534,7 @@ class TestStartingTheStatistics:
         monkeypatch.setattr(follow_ups_module, "_fit_statistics", broken)
 
         [(embeddings,), (statistics,)] = submit_follow_ups(
-            statistics_declared, tmp_path, "photos", [EMBEDDINGS, STATISTICS]
+            statistics_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS, STATISTICS]
         )
 
         assert embeddings.job_id and statistics.error == f"not queued: {FITTING_FAILED}"
@@ -539,7 +543,7 @@ class TestStartingTheStatistics:
     def test_queued_beside_the_embeddings_of_the_same_import(self, statistics_declared: str, tmp_path: Path) -> None:
         _annotated(tmp_path)
 
-        outcomes = submit_follow_ups(statistics_declared, tmp_path, "photos", [EMBEDDINGS, STATISTICS])
+        outcomes = submit_follow_ups(statistics_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS, STATISTICS])
 
         assert [[outcome.kind for outcome in became] for became in outcomes] == [[EMBEDDINGS_KIND], [STATISTICS_KIND]]
         kinds = [kind for kind, _dataset, _params in queued_jobs(statistics_declared)]

@@ -40,7 +40,7 @@ from tests.datasets.io._review_fixture import (
 )
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset, needs_ffmpeg
-from tests.fixtures.deployment import deploy
+from tests.fixtures.deployment import deploy, put_in_library
 from tests.fixtures.job_queue import queued_jobs
 
 
@@ -59,6 +59,12 @@ def client_and_dirs(tmp_path: Path) -> tuple[TestClient, Path, Path]:
     app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app), data_dir, source
+
+
+def _imported(client: TestClient, name: str) -> Dataset:
+    """The dataset that an import put in the library."""
+    catalogue = client.app.state.catalogue
+    return catalogue.open(catalogue.resolve(name))
 
 
 def _wait_done(client: TestClient, job_id: str, timeout: float = 60.0) -> dict:
@@ -402,14 +408,14 @@ class TestS3LibraryGuards:
 
     def test_server_skips_local_boot_recovery_for_s3(self, tmp_path: Path, monkeypatch):
         recovered = []
-        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path: recovered.append(path))
+        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path, _: recovered.append(path))
         app = deploy(self.settings(tmp_path))
         assert recovered == []
         assert TestClient(app).get("/health").json() == {"status": "ok"}
 
     def test_server_still_recovers_local_library(self, tmp_path: Path, monkeypatch):
         recovered = []
-        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path: recovered.append(path))
+        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path, _: recovered.append(path))
         deploy(Settings(data_dir=tmp_path))
         assert recovered == [tmp_path]
 
@@ -457,7 +463,7 @@ class TestIoRoutes:
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
         assert final["progress"]["table_counts"]["records"] == 3
-        assert (data_dir / "library" / "io_ds").is_dir()
+        assert _imported(client, "io_ds").num_rows == 3
 
     def test_analyze_raw_folder_with_custom_entity_attrs(self, client_and_dirs, tmp_path: Path):
         """The wizard's raw-media flow: bare view folders + a UI-built schema."""
@@ -485,7 +491,7 @@ class TestIoRoutes:
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
         assert final["progress"]["table_counts"] == {"records": 2, "images": 4}
-        assert (data_dir / "library" / "raw_ds").is_dir()
+        assert _imported(client, "raw_ds").num_rows == 2
 
     @needs_ffmpeg
     @pytest.mark.parametrize("frames", ["extract", "reference"])
@@ -527,7 +533,7 @@ class TestIoRoutes:
         assert started.status_code == 202, started.text
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
-        dataset = Dataset(data_dir / "library" / "robot_schema")
+        dataset = _imported(client, "robot_schema")
         assert dataset.info.workspace.value == "video"
         record = dataset.get_data("records")[0]
         assert record.episode_index == 0
@@ -585,7 +591,7 @@ class TestIoRoutes:
         )
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
-        assert (data_dir / "library" / "uploaded_ds").is_dir()
+        assert _imported(client, "uploaded_ds").num_rows == 2
         # Eager GC: the staged upload is disposable after import. The job thread
         # removes it just after recording "done", so wait for it rather than race it.
         deadline = time.monotonic() + 10.0
@@ -715,7 +721,7 @@ class TestLegacyAliasParity:
             time.sleep(0.05)
         assert body["status"] == "done", body["message"]
         assert "2 item(s)" in body["message"]
-        assert (data_dir / "library" / "my_photos").is_dir()
+        assert _imported(client, "My Photos").num_rows == 2
 
     def test_alias_and_io_share_the_store(self, client_and_dirs, tmp_path: Path):
         client, _, _ = client_and_dirs
@@ -764,6 +770,7 @@ class TestExportByReviewStatus:
     ):
         client, data_dir, _ = client_and_dirs
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
+        put_in_library(client.app.state.catalogue)
 
         started = self._start(client, tmp_path / "out", review_statuses=requested)
 
@@ -777,6 +784,7 @@ class TestExportByReviewStatus:
     def test_an_export_job_without_selection_exports_everything(self, client_and_dirs, tmp_path: Path):
         client, data_dir, _ = client_and_dirs
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
+        put_in_library(client.app.state.catalogue)
 
         started = self._start(client, tmp_path / "out")
 
@@ -799,6 +807,7 @@ class TestExportByReviewStatus:
     def test_an_invalid_selection_is_refused_without_a_job(self, client_and_dirs, tmp_path: Path, fields: dict):
         client, data_dir, _ = client_and_dirs
         build_review_dataset(data_dir / "library" / REVIEW_DATASET_NAME)
+        put_in_library(client.app.state.catalogue)
 
         response = self._start(client, tmp_path / "out", **fields)
 

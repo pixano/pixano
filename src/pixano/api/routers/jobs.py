@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field
 
 from pixano.api import jobs
 from pixano.api.jobs.events import EventBroker, SentWindow, read_since
-from pixano.api.routers._deps import get_dataset_dep
+from pixano.api.routers._deps import catalogue_dep, get_dataset_dep
 from pixano.api.settings import Settings, get_settings
+from pixano.db import Catalogue
 
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
@@ -143,13 +144,14 @@ def list_job_kinds(settings: Annotated[Settings, Depends(get_settings)]) -> list
 def submit_job(
     request: SubmitJobRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> JobResponse:
     """Record a job request. The worker splits it and runs it.
 
     The dataset is resolved here so that a wrong identifier is a 404 now rather than a job
     that fails once queued.
     """
-    get_dataset_dep(request.dataset_id, settings)
+    get_dataset_dep(request.dataset_id, catalogue)
 
     with _connect(settings) as conn:
         try:

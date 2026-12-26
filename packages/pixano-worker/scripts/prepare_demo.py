@@ -24,11 +24,14 @@ Usage:
 By default, the datasets go to `data/` at the repository root — the values of `.env.example`.
 The default paths are computed from the location of this script and not from the current
 directory, which `uv run --directory` moves.
+
+The datasets are rows of the production database: `PIXANO_DATABASE_URL` must name the one of the stack that is to
+show them, as for `pixano data import`.
 """
 
 import argparse
-import json
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -101,52 +104,31 @@ def pixano_init(data_dir: Path) -> None:
 
 
 def pixano_import(data_dir: Path, source: Path, extra: list[str]) -> str:
-    """Import through the Pixano CLI, as a user would.
+    """Import through the Pixano CLI, as a user would, in the place of the demo's previous dataset if there is one.
+
+    An overwrite builds a new dataset: nothing of the previous one, its embeddings above all, survives.
 
     Returns:
-        The last line of the CLI, which names the created dataset.
+        The identifier of the dataset, which the CLI says, to find it again in the API and the logs.
     """
     cli = Path(sys.executable).parent / "pixano"
-    command = [str(cli), "data", "import", str(data_dir), str(source), "--workspace", "image", "--yes", *extra]
+    options = ["--workspace", "image", "--mode", "overwrite", "--yes", *extra]
+    command = [str(cli), "data", "import", str(data_dir), str(source), *options]
     completed = subprocess.run(command, capture_output=True, text=True)
     if completed.returncode != 0:
         raise SystemExit(f"the import failed:\n{completed.stdout}\n{completed.stderr}")
-    lines = [line for line in completed.stdout.splitlines() if "imported successfully" in line]
-    return lines[-1] if lines else completed.stdout.strip().splitlines()[-1]
-
-
-def remove_previous(data_dir: Path, name: str) -> None:
-    """Remove a demo dataset that is already present.
-
-    Rather than the import's `overwrite` mode: starting again from an empty folder guarantees
-    that no table left by a previous demo — the embeddings, above all — survives the preparation.
-    Only the datasets that bear exactly the demo's name are touched.
-    """
-    library = data_dir / "library"
-    if not library.is_dir():
-        return
-    for info_path in library.glob("*/info.json"):
-        if json.loads(info_path.read_text()).get("name") == name:
-            shutil.rmtree(info_path.parent)
-
-
-def dataset_id(data_dir: Path, name: str) -> str:
-    """The identifier of the dataset bearing this name, to find it again in the API and the logs."""
-    for info_path in (data_dir / "library").glob("*/info.json"):
-        info = json.loads(info_path.read_text())
-        if info.get("name") == name:
-            return info["id"]
-    raise SystemExit(f"dataset not found after import: {name}")
+    imported = re.search(r"imported successfully .*\bid: ([^,\s]+)", completed.stdout)
+    if imported is None:
+        raise SystemExit(f"the import did not say which dataset it made:\n{completed.stdout}")
+    return imported.group(1)
 
 
 def prepare_shapes(data_dir: Path) -> str:
     """Generate and import the embedded dataset; return its identifier."""
-    remove_previous(data_dir, SHAPES_NAME)
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(scratch)
         draw_images(source, SHAPES_COUNT, SHAPES_SEED)
-        pixano_import(data_dir, source, ["--name", SHAPES_NAME, "--media", "embed"])
-    return dataset_id(data_dir, SHAPES_NAME)
+        return pixano_import(data_dir, source, ["--name", SHAPES_NAME, "--media", "embed"])
 
 
 def prepare_defects(data_dir: Path, media_dir: Path, media_root: str) -> str:
@@ -157,7 +139,6 @@ def prepare_defects(data_dir: Path, media_dir: Path, media_root: str) -> str:
         media_dir: Where to write the images, as this machine sees it.
         media_root: The same folder, as the worker will see it: the prefix of the imported paths.
     """
-    remove_previous(data_dir, DEFECTS_NAME)
     folder = media_dir / DEFECTS_FOLDER
     shutil.rmtree(folder, ignore_errors=True)
     paths = draw_images(folder, DEFECTS_COUNT, DEFECTS_SEED)
@@ -174,7 +155,7 @@ def prepare_defects(data_dir: Path, media_dir: Path, media_root: str) -> str:
             "  mode: uri\n"
             f"  uri_prefix: {media_root}/{DEFECTS_FOLDER}\n"
         )
-        pixano_import(data_dir, folder, ["--spec", str(spec), "--media", "uri"])
+        dataset_id = pixano_import(data_dir, folder, ["--spec", str(spec), "--media", "uri"])
 
     # Damaged after the import. In `uri` mode, the import does not read the images today — it
     # references them without knowing their size — but the demo wants the defect to be met by
@@ -182,7 +163,7 @@ def prepare_defects(data_dir: Path, media_dir: Path, media_root: str) -> str:
     for index in CORRUPTED:
         paths[index].write_bytes(b"this is not an image " * 100)
     paths[DELETED].unlink()
-    return dataset_id(data_dir, DEFECTS_NAME)
+    return dataset_id
 
 
 def main() -> None:

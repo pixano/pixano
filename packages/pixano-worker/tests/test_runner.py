@@ -9,6 +9,7 @@
 import asyncio
 import json
 import logging
+import shutil
 import threading
 from collections import OrderedDict
 from datetime import timedelta
@@ -17,6 +18,7 @@ from pathlib import Path
 import psycopg
 import psycopg_pool
 import pytest
+from libraries import catalogue_of
 from pixano_worker import queue, runner
 from pixano_worker.kinds import Chunk, FakeKind, Outcome, Registry, TransientError, default_registry
 from pixano_worker.schema import NOTIFY_CHANNEL, SCHEMA_NAME
@@ -24,7 +26,14 @@ from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import ModelIdentity
 from psycopg_pool import AsyncConnectionPool
 
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, LibraryMissingError
+from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.utils.errors import (
+    DatasetBusyError,
+    DatasetNotFoundError,
+    DatasetReplacedError,
+    LibraryMissingError,
+)
+from pixano.schemas import Record
 
 
 FAST = {"task_count": 200, "chunk_size": 20, "seconds_per_task": 0.0}
@@ -162,48 +171,88 @@ class TestPlanning:
         assert row is not None and row[0] == 0
 
 
-class _Opened(str):
-    """A dataset as the worker's cache holds it, named by what it was opened as; no other process changes it."""
-
-    def is_stale(self) -> bool:
-        return False
+@pytest.fixture
+def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A library of one dataset, that the worker has not opened."""
+    monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+    Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    return tmp_path / "library"
 
 
 class TestTheDatasetCache:
-    """The worker serves a dataset from its cache, while no other process changed it."""
+    """The worker serves a dataset from its cache, while it is the same and no other process changed it."""
+
+    def test_a_dataset_that_did_not_change_is_opened_once(self, library: Path) -> None:
+        catalogue = catalogue_of(library)
+
+        assert runner._open_dataset(catalogue, "ds") is runner._open_dataset(catalogue, "ds")
+
+    def test_a_dataset_that_another_process_changed_is_opened_again(self, library: Path) -> None:
+        catalogue = catalogue_of(library)
+        opened = runner._open_dataset(catalogue, "ds")
+        catalogue.open("ds").ensure_record_embedding_space("clip", "", 4)
+
+        assert runner._open_dataset(catalogue, "ds") is not opened
+
+    def test_a_dataset_that_was_replaced_is_opened_again(self, library: Path) -> None:
+        """The catalogue alone says so (JOB-93, DATA-67): the folder of the first one is still there."""
+        catalogue = catalogue_of(library)
+        opened = runner._open_dataset(catalogue, "ds")
+        other = Dataset.create(library / "other", DatasetInfo(id="ds", name="ds", record=Record))
+        with catalogue.adding(other, "other", replacing=opened.incarnation):
+            pass
+
+        assert runner._open_dataset(catalogue, "ds").path == library / "other"
+        with pytest.raises(DatasetReplacedError), opened.write_lock():
+            pytest.fail("the one that was replaced is written")
 
     def test_a_dataset_whose_files_cannot_be_examined_is_served_as_it_was_opened(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, library: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Reopening it would fail the same way: the chunk may still be served by what the cache holds."""
+        catalogue = catalogue_of(library)
+        opened = runner._open_dataset(catalogue, "ds")
 
-        class _Unreadable(str):
-            path = tmp_path / "ds"
+        def unreadable(_: Dataset) -> bool:
+            raise PermissionError("the storage stopped answering")
 
-            def is_stale(self) -> bool:
-                raise PermissionError("the storage stopped answering")
+        monkeypatch.setattr(Dataset, "is_stale", unreadable)
 
-        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
-        monkeypatch.setattr(runner.Dataset, "find", lambda _id, _library: _Unreadable("as opened"))
-        opened = runner._open_dataset(tmp_path, "ds")
+        assert runner._open_dataset(catalogue, "ds") is opened
 
-        assert runner._open_dataset(tmp_path, "ds") is opened
+    def test_a_dataset_that_the_catalogue_does_not_name_is_not_found(self, library: Path) -> None:
+        """Whatever the folders of the library hold (DATA-32)."""
+        catalogue = catalogue_of(library)
+        Dataset.create(library / "stray", DatasetInfo(id="stray", name="stray", record=Record))
 
-    def test_a_library_that_is_missing_is_the_reason_given(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+        with pytest.raises(DatasetNotFoundError):
+            runner._open_dataset(catalogue, "stray")
+
+    def test_a_dataset_that_left_the_library_is_not_kept_open(self, library: Path) -> None:
+        catalogue = catalogue_of(library)
+        opened = runner._open_dataset(catalogue, "ds")
+        other = Dataset.create(library / "other", DatasetInfo(id="other", name=opened.info.name, record=Record))
+        with catalogue.adding(other, "other", replacing=opened.incarnation):
+            pass
+
+        with pytest.raises(DatasetNotFoundError):
+            runner._open_dataset(catalogue, "ds")
+        assert not runner._open_datasets
+
+    def test_a_library_that_is_missing_is_the_reason_given(self, library: Path) -> None:
         """Not that the dataset does not exist: its storage is lost, or not mounted."""
-        monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+        catalogue = catalogue_of(library)
+        shutil.rmtree(library)
 
         with pytest.raises(LibraryMissingError):
-            runner._open_dataset(tmp_path / "library", "ds")
+            runner._open_dataset(catalogue, "ds")
 
 
 class TestPlanningSeesTheDatasetAsItIs:
     """Planning reopens the dataset outside the worker's cache.
 
-    A dataset recreated under the worker — reimported, its embeddings table dropped — was seen
-    as at its previous opening until the worker restarted.
+    A dataset changed under the worker — its embeddings table dropped — was seen as at its previous
+    opening until the worker restarted.
     """
 
     class _ReadsAtPlanning(FakeKind):
@@ -217,29 +266,23 @@ class TestPlanningSeesTheDatasetAsItIs:
             return super().plan(reader, params)
 
     async def test_the_plan_reads_a_dataset_reopened_outside_the_cache(
-        self,
-        db: psycopg.Connection,
-        adb: psycopg.AsyncConnection,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, db: psycopg.Connection, adb: psycopg.AsyncConnection, library: Path
     ) -> None:
         kind = self._ReadsAtPlanning()
         registry = Registry()
         registry.register(kind)
         registry.declare(db, "worker-test")
         job = _submit(db, kind=kind.name)
-
-        versions = iter([_Opened("as first opened"), _Opened("as it is now")])
-        monkeypatch.setattr(runner.Dataset, "find", lambda _id, _library: next(versions))
+        catalogue = catalogue_of(library)
         # What the worker held of it before: opened by a previous job, left in the cache.
-        stale = runner._open_dataset(tmp_path, "ds")
-        assert stale == "as first opened"
+        before = runner._open_dataset(catalogue, "ds")
 
-        await runner.plan_one(adb, registry, library=tmp_path)
+        await runner.plan_one(adb, registry, catalogue)
 
         assert _state(db, job)[0] == "pending"
-        assert kind.seen == ["as it is now"]
-        assert runner._open_dataset(tmp_path, "ds") == "as it is now", "the cache now holds the reread version"
+        (seen,) = kind.seen
+        assert seen is not before
+        assert runner._open_dataset(catalogue, "ds") is seen, "the cache now holds the reread version"
 
 
 class TestPreparation:

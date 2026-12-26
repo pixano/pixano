@@ -73,7 +73,7 @@ _ENTITIES_TABLE = canonical_table_name_for_slot(ENTITY_ELEMENT)
 #: objects' table: a dataset made again under the same identifier counts its tables' versions from the
 #: start, and a database that was restored from those of the backup. On S3, whose folders say nothing,
 #: the creation date alone tells.
-_CacheKey = tuple[str, str, tuple[int, ...], int]
+_CacheKey = tuple[str, str, int]
 
 # The values of each dataset's text attributes: a table written since is read again.
 _values_cache: dict[_CacheKey, dict[str, tuple[list[str], bool]]] = {}
@@ -372,7 +372,7 @@ def _text_values(dataset: Dataset, fields: list[str]) -> dict[str, tuple[list[st
     if not fields:
         return {}
     table = dataset.open_table(_ENTITIES_TABLE)
-    key: _CacheKey = (dataset.info.id, dataset.info.creation_date, dataset._db_stamp, int(table.version))
+    key: _CacheKey = (dataset.info.id, dataset.info.creation_date, int(table.version))
     cached = _values_cache.get(key)
     if cached is not None and all(field in cached for field in fields):
         return {field: cached[field] for field in fields}

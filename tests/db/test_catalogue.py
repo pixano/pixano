@@ -25,8 +25,10 @@ from pixano.datasets.contents import Incarnation, Preview, make_preview
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
+    DatasetFilesMissingError,
     DatasetNotFoundError,
     DatasetReplacedError,
+    LibraryMissingError,
     NameTakenError,
 )
 from pixano.db import Catalogue, CatalogueEntry, Database, set_up_database
@@ -139,6 +141,20 @@ def test_a_folder_that_no_row_names_is_no_dataset(catalogue: Catalogue) -> None:
         catalogue.resolve(dataset.id)
 
 
+def test_a_dataset_without_its_files_says_what_is_missing(catalogue: Catalogue) -> None:
+    entry = _add(catalogue, "birds")
+    shutil.rmtree(catalogue.folder_of(entry))
+    with pytest.raises(DatasetFilesMissingError) as lost:
+        catalogue.open(entry)
+    assert str(catalogue.library_dir) not in str(lost.value)
+
+    shutil.rmtree(catalogue.library_dir)
+    with pytest.raises(LibraryMissingError) as missing:
+        catalogue.open(entry)
+    assert not isinstance(missing.value, DatasetFilesMissingError)
+    assert not catalogue.library_dir.exists()
+
+
 # ----------------------------------------------------------------------
 # Adding and replacing
 # ----------------------------------------------------------------------
@@ -192,6 +208,57 @@ def test_a_dataset_takes_the_place_of_another_once(catalogue: Catalogue) -> None
         pytest.fail("what it replaces is not there any more")
 
 
+def test_a_dataset_that_is_replaced_is_refused_by_its_row_alone(catalogue: Catalogue) -> None:
+    """Its files are still there, and nothing of its folder changed."""
+    old = _add(catalogue, "pets", "one")
+    opened = catalogue.open(old)
+    assert catalogue.current("one", opened) is opened
+
+    new = _build(catalogue, "pets", "two")
+    with _adding(catalogue, new, old.incarnation):
+        pass
+
+    assert catalogue.find_by_name("pets").id == "two"  # type: ignore[union-attr]
+    with pytest.raises(DatasetReplacedError):
+        opened.add_data("records", [Record(id="r")])
+    with pytest.raises(DatasetReplacedError), opened.table_to_maintain("records"):
+        pytest.fail("it must not be written")
+    assert Dataset(opened.path).num_rows == 0
+    with pytest.raises(DatasetNotFoundError):
+        catalogue.current("one", opened)
+    with pytest.raises(DatasetReplacedError), _adding(catalogue, new, old.incarnation):
+        pytest.fail("what it replaces is not there any more")
+
+
+def test_a_table_whose_dataset_goes_as_it_is_maintained_says_so(catalogue: Catalogue) -> None:
+    """Whatever LanceDB then says of its files, the reason is that the dataset was replaced."""
+    old = _add(catalogue, "pets", "one")
+    opened = catalogue.open(old)
+
+    with pytest.raises(DatasetReplacedError), opened.table_to_maintain("records"):
+        with _adding(catalogue, _build(catalogue, "pets", "two"), old.incarnation):
+            shutil.rmtree(opened.path)
+        raise RuntimeError("lance error: Not found")
+
+    with pytest.raises(RuntimeError), catalogue.open("two").table_to_maintain("records"):
+        raise RuntimeError("no room")
+
+
+def test_a_dataset_that_is_replaced_as_it_is_written_is_opened_again(catalogue: Catalogue) -> None:
+    old = _add(catalogue, "pets", "one")
+    opened, told = catalogue.open(old), []
+    Dataset.register_cache_invalidation_hook(told.append)
+    try:
+        with pytest.raises(DatasetReplacedError), opened.write_lock():
+            opened.add_data("records", [Record(id="r")])
+            with _adding(catalogue, _build(catalogue, "pets", "two"), old.incarnation):
+                told.clear()
+    finally:
+        Dataset._cache_invalidation_hooks.remove(told.append)
+
+    assert told == ["one"]
+
+
 def test_only_a_name_that_is_taken_is_said_to_be(catalogue: Catalogue) -> None:
     """Two datasets of one ID are a fault of ours, and so is what fails as the folder is put in the library."""
     _add(catalogue, "pets", "one")
@@ -210,6 +277,22 @@ def test_a_date_that_ends_with_z_is_read(catalogue: Catalogue) -> None:
     entry = _add(catalogue, "pets", "one", creation_date="2026-12-25T10:00:00Z")
 
     assert entry.created_at == datetime(2026, 12, 25, 10, tzinfo=timezone.utc)
+
+
+def test_an_incarnation_is_told_by_when_it_was_created(catalogue: Catalogue) -> None:
+    entry = _add(catalogue, "pets", "one")
+    opened = catalogue.open(entry)
+    later = _build(catalogue, "pets", "one")
+
+    with _adding(catalogue, later, entry.incarnation):
+        pass
+
+    with pytest.raises(DatasetReplacedError):
+        opened.add_data("records", [Record(id="r")])
+    again = catalogue.current("one", opened)
+    assert again is not opened
+    assert again.info.creation_date == later.info.creation_date
+    again.add_data("records", [Record(id="r")])
 
 
 def test_a_date_reads_the_same_wherever_it_was_written(catalogue: Catalogue) -> None:
@@ -337,3 +420,118 @@ def test_a_preview_that_cannot_be_made_stops_nothing(catalogue: Catalogue, monke
     monkeypatch.setattr(contents, "create_mosaic", fail)
 
     assert make_preview(_fill(_build(catalogue, "pets"), [_image(0)])) == Preview()
+
+
+# ----------------------------------------------------------------------
+# What a write changes of what the library shows
+# ----------------------------------------------------------------------
+
+
+def _shown(catalogue: Catalogue, id: str) -> tuple[bytes | None, set[str]]:
+    """The mosaic of a dataset, and the images that it shows."""
+    listed = catalogue.describe(id)
+    assert listed is not None
+    return listed.preview, {image.id for image in catalogue.open(id)._registration.preview_images()}  # type: ignore[union-attr]  # noqa: SLF001
+
+
+def test_the_records_are_counted_by_the_writes(catalogue: Catalogue) -> None:
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+
+    def count() -> int:
+        return catalogue.find("one").num_records  # type: ignore[union-attr]
+
+    dataset.add_records({"records": [Record(id=f"r{number}") for number in range(3)]})
+    assert count() == 3
+    dataset.merge_records({"records": [Record(id="r2"), Record(id="r3")]})
+    assert count() == 4
+    dataset.delete_records(["r0", "r1"])
+    assert count() == 2
+    dataset.update_data("records", [Record(id="r9")])
+    assert count() == 3
+
+
+def test_the_description_follows_the_dataset(catalogue: Catalogue) -> None:
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+
+    dataset.ensure_entity_text_field("category")
+
+    listed = catalogue.describe("one")
+    assert listed is not None
+    assert listed.description == dataset.read_description()
+    assert "category" in listed.description["entity"]["fields"]
+
+
+def test_a_write_that_fails_halfway_is_told_too(catalogue: Catalogue) -> None:
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+
+    with pytest.raises(RuntimeError, match="halfway"), dataset.write_lock():
+        dataset.add_data("records", [Record(id="r")])
+        raise RuntimeError("halfway")
+
+    assert catalogue.find("one").num_records == 1  # type: ignore[union-attr]
+
+
+def test_the_preview_is_made_by_the_writes_that_add_images(catalogue: Catalogue) -> None:
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    assert _shown(catalogue, "one") == (None, set())
+
+    seen = []
+    for number in range(6):
+        dataset.add_records({"records": [Record(id=f"r{number}")], "images": [_image(number)]})
+        seen.append(_shown(catalogue, "one"))
+
+    assert [len(shown) for _, shown in seen] == [1, 2, 3, 4, 4, 4]
+    assert len({preview for preview, _ in seen[:4]}) == 4
+    assert seen[3] == seen[4] == seen[5]  # four are enough
+    assert PIL.Image.open(io.BytesIO(seen[3][0] or b"")).size == (350, 150)
+
+
+def test_the_preview_is_made_again_when_what_it_shows_changes(catalogue: Catalogue) -> None:
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    records, images = [Record(id=f"r{n}") for n in range(6)], [_image(n) for n in range(6)]
+    dataset.add_records({"records": records, "images": images})
+    first, shown = _shown(catalogue, "one")
+    hidden = next(image for image in images if image.id not in shown)
+    seen_image = next(image for image in images if image.id in shown)
+
+    dataset.update_data("images", [_image(int(hidden.id[1:]), "gray")])
+    assert _shown(catalogue, "one")[0] == first
+
+    dataset.update_data("images", [_image(int(seen_image.id[1:]), "gray")])
+    second, _ = _shown(catalogue, "one")
+    assert second != first
+
+    # Deleted with its record: it does not stay in sight.
+    gone = next(iter(_shown(catalogue, "one")[1]))
+    dataset.delete_records([f"r{gone[1:]}"])
+    assert gone not in _shown(catalogue, "one")[1]
+    dataset.delete_records([record.id for record in records])
+    assert _shown(catalogue, "one") == (None, set())
+
+
+def test_the_image_of_a_deleted_record_does_not_stay_in_sight(catalogue: Catalogue) -> None:
+    """Its row stays when the record alone is deleted, as `DELETE /datasets/{id}/records/{id}` does."""
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    dataset.add_records({"records": [Record(id=f"r{n}") for n in range(6)], "images": [_image(n) for n in range(6)]})
+    assert _shown(catalogue, "one")[1] == {"i0", "i1", "i2", "i3"}
+
+    dataset.delete_data("records", ["r1"])
+    assert _shown(catalogue, "one")[1] == {"i0", "i2", "i3", "i4"}
+
+    dataset.delete_data("records", [f"r{n}" for n in range(6)])
+    assert _shown(catalogue, "one") == (None, set())
+
+
+def test_a_preview_that_cannot_be_made_refuses_no_write(catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    dataset.add_records({"records": [Record(id="r0")], "images": [_image(0)]})
+    assert _shown(catalogue, "one")[1] == {"i0"}
+
+    def fail(*_: object) -> None:
+        raise MemoryError("no room for a mosaic")
+
+    monkeypatch.setattr("pixano.datasets.contents.create_mosaic", fail)
+    dataset.add_records({"records": [Record(id="r1")], "images": [_image(1)]})
+
+    assert _shown(catalogue, "one") == (None, set())
+    assert catalogue.find("one").num_records == 2  # type: ignore[union-attr]

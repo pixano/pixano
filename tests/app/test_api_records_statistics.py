@@ -85,7 +85,7 @@ def library(tmp_path: Path) -> Path:
 @pytest.fixture
 def computed(library: Path) -> Dataset:
     """The dataset once it computed the number of boxes and their mean area per record."""
-    dataset = Dataset.find(DATASET_ID, library)
+    dataset = Dataset(library / DATASET_ID)
     columns = {BOX_COUNT.name: "int", MEAN_BOX_AREA.name: "float"}
     dataset.ensure_statistic_columns(StatisticLevel.RECORD, columns)
     dataset.write_statistic_values(
@@ -160,7 +160,7 @@ class TestColumns:
     def test_a_statistic_recorded_whose_column_is_missing_is_no_column(
         self, library: Path, client: TestClient
     ) -> None:
-        Dataset.find(DATASET_ID, library).record_computed_statistics([_computed(MODEL_BOX_COUNT)])
+        Dataset(library / DATASET_ID).record_computed_statistics([_computed(MODEL_BOX_COUNT)])
 
         columns = client.get(f"/datasets/{DATASET_ID}/filters").json()["columns"]
 
@@ -268,7 +268,7 @@ class TestNeighbors:
 @pytest.mark.usefixtures("computed")
 class TestSearchPrefilter:
     def test_a_statistic_narrows_the_records_searched(self, library: Path) -> None:
-        dataset = Dataset.find(DATASET_ID, library)
+        dataset = Dataset(library / DATASET_ID)
 
         assert _prefilter_record_ids(dataset, [f"{COUNT}:gte:2"], None) == ["r1", "r3"]
         assert _prefilter_record_ids(dataset, [f"{COUNT}:gte:1"], "split = 'train'") == ["r1", "r2"]

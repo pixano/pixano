@@ -10,15 +10,13 @@ LanceDB makes every folder that is missing above a file that it writes, through 
 too. It would make again a library that was lost, and answer that the rows are written (ARCH-63). No check
 made before the write is enough, since the library may go right after.
 
-So LanceDB is given a path that names the library's folder itself, whatever its name becomes, and that the
-system never makes. If the library is deleted, the write fails. If it is moved, the rows are in it, where it is
-now. If another one takes its place, that one is left alone.
+So to write, LanceDB is given a path that names a folder itself, whatever its name becomes, and that the
+system never makes: the folder of the library to make a database, that of the database to write in it
+(`connect_to`). If the folder is deleted, the write fails. If it is moved, the rows are in it, where it is now.
+If another one takes its place, that one is left alone.
 
-A dataset can be replaced in a library that stays: a backup that is restored, an import that overwrites. So for
-the time of a write, the path names the folder of the database itself (`connect_to`).
-
-LanceDB also makes the folder of the database that it connects to. If that one was just taken away, the backup
-that is put back lands inside an empty one. So to read, LanceDB connects to none, and is told where each table is.
+LanceDB also makes the folder of the database that it connects to. So to read, it connects to none, and is told
+where each table is, by the ordinary name of its folder: a library that is mounted again is read again.
 """
 
 import gc
@@ -35,11 +33,9 @@ from lancedb.table import LanceTable
 from s3path import S3Path
 from typing_extensions import override
 
-from pixano.datasets.utils.folders import folder_stamp, says_when_it_was_made
-
 
 class _Folder(lancedb.StorageOptionsProvider):
-    """On Linux, the folder of a library, or of a database, open for as long as LanceDB can read or write in it.
+    """On Linux, the folder of a library, or of a database, open for as long as LanceDB can write in it.
 
     The path that LanceDB gets is made of the number of the open folder, and the system gives the number of a
     closed file to the next one: whatever still used the path would then be in another library. LanceDB alone
@@ -65,8 +61,8 @@ class _Folder(lancedb.StorageOptionsProvider):
         return {}
 
 
-#: The folders that are open, by their device and their inode: one for each library, whatever its datasets, and
-#: one for each database that is written, or whose folder does not say when it was made.
+#: The folders that are open, by their device and their inode: one for each library where a database is made, and
+#: one for each database that is written.
 _held: weakref.WeakValueDictionary[tuple[int, int], _Folder] = weakref.WeakValueDictionary()
 
 #: How many folders are open when those that nobody uses any more are looked for. A search of LanceDB leaves a
@@ -78,9 +74,10 @@ _look_at = _LOOK_FROM
 def connect_in_library(library_dir: Path | S3Path, name: str, *, create: bool = False) -> lancedb.DBConnection:
     """Open a LanceDB database of a library to read its tables, or make it to write them.
 
-    Nothing that this opens makes the library again (ARCH-63), but where the system has no path for it: on
-    Windows, on a volume of macOS that does not find a file by its identity (a network share), and on Linux
-    without `/proc`. There, LanceDB gets the folder by its name.
+    What makes the database never makes the library again (ARCH-63), but where the system has no path for it:
+    on Windows, on a volume of macOS that does not find a file by its identity (a network share), and on Linux
+    without `/proc`. There, LanceDB gets the folder by its name. A database that is there is written through
+    `connect_to`.
 
     Args:
         library_dir: The library's folder, local or on S3.
@@ -95,14 +92,9 @@ def connect_in_library(library_dir: Path | S3Path, name: str, *, create: bool = 
     if isinstance(library_dir, S3Path):
         return lancedb.connect(library_dir / name)
     library = Path(library_dir).absolute()
-    itself, folder = _itself(library)
     if not create:
-        path = itself / name
-        stamp = folder_stamp(path)
-        if stamp and not says_when_it_was_made(stamp) and folder is not None:
-            # Nothing would tell it from one that takes its place with its inode. While it is open, none is given that.
-            path, folder = _itself(path)
-        return _Reading(path, library / name, folder)
+        return _Reading(library / name)
+    itself, folder = _itself(library)
     (itself / name).mkdir(exist_ok=True)
     return _Connection(itself / name, library / name, folder)
 
@@ -149,8 +141,8 @@ def _require_database(path: Path, name: Path) -> None:
 
 
 def folder_of(connection: lancedb.DBConnection) -> Path:
-    """The folder that a connection of this module leads to, whatever has its name by now."""
-    return connection.path if isinstance(connection, _Connection | _Reading) else Path(connection.uri)
+    """The folder that a connection of this module writes in, whatever has its name by now."""
+    return connection.path if isinstance(connection, _Connection) else Path(connection.uri)
 
 
 def _hold(folder: Path) -> _Folder:
@@ -177,8 +169,7 @@ class _Reading(lancedb.DBConnection):
     """The tables of a database that is there, to open them. What else a connection does is not implemented.
 
     Attributes:
-        path: The database's folder, by the path that LanceDB gets.
-        folder: What holds open the folder that the path names, where it needs it.
+        path: The database's folder.
         storage_options: None, asked by a table.
         read_consistency_interval: None, asked by a table: it stays at the version that it opened.
     """
@@ -186,26 +177,24 @@ class _Reading(lancedb.DBConnection):
     storage_options = None
     read_consistency_interval = None
 
-    def __init__(self, path: Path, name: Path, folder: _Folder | None) -> None:
-        _require_database(path, name)
+    def __init__(self, path: Path) -> None:
+        _require_database(path, path)
         self.path = path
-        self.folder = folder
-        self._name = name
         # A connection of its own: what LanceDB remembers of a table, it remembers under its path, which another
-        # library gets once the folder is let go.
+        # database gets once the folder is let go.
         self._conn = lancedb.connect("memory://")._conn
 
     @property
     @override  # type: ignore[misc]
     def uri(self) -> str:
-        return str(self._name)
+        return str(self.path)
 
     @override  # type: ignore[misc]
     def open_table(self, name: str, **options: Any) -> LanceTable:
         if os.path.basename(name) != name:  # LanceDB looks at the name of a table only when it finds its place
             raise ValueError(f"Invalid table name: {name!r}")
         place = f"{self.path}/{name}.lance"
-        return _Table.open(self, name, **{**options, "location": place, "storage_options_provider": self.folder})
+        return _Table.open(self, name, **{**options, "location": place})
 
     @override  # type: ignore[misc]
     def list_tables(self, *_: Any, **__: Any) -> ListTablesResponse:

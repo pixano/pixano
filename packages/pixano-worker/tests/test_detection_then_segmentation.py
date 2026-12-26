@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import SyncPixanoInferenceClient
 from pixano_inference.schemas import NDArrayFloat
@@ -250,16 +251,19 @@ def _run(deployment: _Deployment, kind: JobKind, job_id: str, **params: Any) -> 
     """
     checked = kind.validate_params(params)
     chunks = runner._plan_and_prepare(
-        kind, deployment.library, DATASET_ID, deployment.media, job_id, checked, threading.Event()
+        kind, catalogue_of(deployment.library), DATASET_ID, deployment.media, job_id, checked, threading.Event()
     )
     outcomes = []
     for chunk in chunks:
         result = kind.process(
-            runner._reader_for(deployment.library, DATASET_ID, deployment.media), chunk.payload, checked
+            runner._reader_for(catalogue_of(deployment.library), DATASET_ID, deployment.media), chunk.payload, checked
         )
         outcomes.append(kind.outcome(result, chunk.payload, chunk.task_count))
         kind.write(
-            runner._writer_for(deployment.library, DATASET_ID, kind, job_id, checked), result, chunk.payload, checked
+            runner._writer_for(catalogue_of(deployment.library), DATASET_ID, kind, job_id, checked),
+            result,
+            chunk.payload,
+            checked,
         )
     return outcomes
 
@@ -276,7 +280,7 @@ def _segment(deployment: _Deployment, job_id: str, model: str, **params: Any) ->
 
 def _open_as_the_application(deployment: _Deployment) -> Dataset:
     """The dataset as the application opens it for a request (`get_dataset_dep`): an instance of its own."""
-    return Dataset.find(DATASET_ID, deployment.library)
+    return catalogue_of(deployment.library).open(DATASET_ID)
 
 
 @dataclass(frozen=True)

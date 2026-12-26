@@ -19,7 +19,6 @@ import os
 import threading
 import time
 import traceback
-from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from pixano_inference.client import SyncPixanoInferenceClient
@@ -28,7 +27,7 @@ from pixano_inference.schemas import EmbeddingRequest
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.io.jobs import JobSink, JobStore
 from pixano.datasets.io.progress import ProgressEvent
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError
 from pixano.inference.media import bytes_to_data_uri
 from pixano.inference.provider import InferenceProvider
 
@@ -97,6 +96,8 @@ def _past_busy(write: Callable[[], _Written]) -> _Written:
     for attempt in range(_BUSY_ATTEMPTS):
         try:
             return write()
+        except DatasetReplacedError:
+            raise  # waiting changes nothing
         except DatasetBusyError:
             if attempt == _BUSY_ATTEMPTS - 1:
                 raise
@@ -114,14 +115,13 @@ def _embedded_records(dataset: Dataset, space: dict[str, Any] | None) -> set[str
 def _run_embedding_job(
     store: JobStore,
     job_id: str,
-    dataset_path: Path,
+    dataset: Dataset,
     url: str,
     api_key: str | None,
     model: str,
     batch_size: int,
     force: bool,
 ) -> None:
-    dataset = Dataset(dataset_path)
     client = SyncPixanoInferenceClient(url, api_key=api_key)
     store.update_job(job_id, status="running", pid=os.getpid(), heartbeat=True)
     sink = JobSink(store, job_id)
@@ -213,8 +213,7 @@ def _run_embedding_job(
 
 def submit_embedding_job(
     store: JobStore,
-    dataset_path: Path,
-    dataset_id: str,
+    dataset: Dataset,
     provider: InferenceProvider,
     model: str,
     batch_size: int = _EMBED_BATCH,
@@ -234,10 +233,10 @@ def submit_embedding_job(
     if not url:
         raise ValueError("The connected provider does not expose a server URL for embedding.")
     api_key = getattr(provider, "_api_key", None)
-    job = store.create_job(kind="embed", dataset=dataset_id, spec={"model": model, "force": force})
+    job = store.create_job(kind="embed", dataset=dataset.id, spec={"model": model, "force": force})
     thread = threading.Thread(
         target=_run_embedding_job,
-        args=(store, job.id, dataset_path, url, api_key, model, batch_size, force),
+        args=(store, job.id, dataset.open_again(), url, api_key, model, batch_size, force),
         daemon=True,
     )
     thread.start()

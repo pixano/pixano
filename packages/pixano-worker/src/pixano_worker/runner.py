@@ -31,7 +31,6 @@ from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -39,7 +38,8 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from pixano.datasets import Dataset
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, require_library
+from pixano.datasets.utils.errors import DatasetBusyError, DatasetNotFoundError, DatasetReplacedError
+from pixano.db import Catalogue, DatabaseUnreachableError
 
 from . import queue
 from .kinds import Chunk, JobKind, JobParams, Outcome, Registry, TransientError
@@ -54,8 +54,8 @@ from .writer import JobWriter
 log = logging.getLogger("pixano-worker")
 
 # What an unreachable database raises: connection dropped, server restarted, pool with no
-# connection available. Nothing a job kind does — only access to the queue.
-DATABASE_UNAVAILABLE = (psycopg.OperationalError, psycopg.InterfaceError)
+# connection available. Nothing a job kind does — only access to the queue, and to the catalogue.
+DATABASE_UNAVAILABLE = (psycopg.OperationalError, psycopg.InterfaceError, DatabaseUnreachableError)
 
 # Spacing of the attempts when the database stops answering. Capped low, like the listener on
 # the application side: a PostgreSQL restart lasts a few seconds, and a worker that comes back
@@ -322,7 +322,7 @@ FROM {SCHEMA_NAME}.job_chunks WHERE job_id = %s AND state = 'done'
 async def plan_one(
     conn: psycopg.AsyncConnection,
     registry: Registry,
-    library: Path | None = None,
+    catalogue: Catalogue | None = None,
     media: MediaResolver | None = None,
     threads: WorkerThreads | None = None,
 ) -> str | None:
@@ -358,21 +358,22 @@ async def plan_one(
             pool = threads or default_threads()
             try:
                 chunks = await pool.run(
-                    lambda: _plan_and_prepare(kind, library, dataset_id, media, job_id, params, abandoned),
+                    lambda: _plan_and_prepare(kind, catalogue, dataset_id, media, job_id, params, abandoned),
                     PLANNING_TIMEOUT_S,
                 )
             finally:
                 abandoned.set()
-    except DatasetBusyError as error:
+    except (DatasetBusyError, DatabaseUnreachableError) as error:
         # Someone else is writing the dataset — a person's save, another worker's chunk, an
         # import, or this worker's chunk of another job past the wait planning allows it —,
         # which says nothing about the job: the same planning passes once that write is over.
         # Failing the job made the person submit it again for nothing. The lease is cut short
         # instead, so that the job is planned again after a delay, by any worker. `prepare` is
-        # idempotent, so a planning interrupted halfway is safe to redo.
+        # idempotent, so a planning interrupted halfway is safe to redo. So does a catalogue that did not
+        # answer in time.
         await conn.execute(REFRESH_PLANNING, (PLANNING_RETRY_DELAY, job_id))
         log.info(
-            "job %s: dataset busy at planning (%s), planned again in %ss",
+            "job %s: dataset not available at planning (%s), planned again in %ss",
             job_id,
             error,
             PLANNING_RETRY_DELAY.total_seconds(),
@@ -417,7 +418,7 @@ async def plan_one(
 
 def _plan_and_prepare(
     kind: JobKind,
-    library: Path | None,
+    catalogue: Catalogue | None,
     dataset_id: str,
     media: MediaResolver | None,
     job_id: str,
@@ -443,7 +444,7 @@ def _plan_and_prepare(
 
     Args:
         kind: The job's kind.
-        library: The dataset library; None if none is configured.
+        catalogue: The catalogue of the dataset library; None if none is configured.
         dataset_id: The job's dataset.
         media: The media resolver.
         job_id: The job, for the writer's provenance.
@@ -457,10 +458,10 @@ def _plan_and_prepare(
         DatasetBusyError: This worker's write lock of the dataset was not free in time.
         PlanningAbandoned: The loop stopped waiting before `prepare` started; nothing was prepared.
     """
-    chunks = list(kind.plan(_reader_for(library, dataset_id, media, fresh=True), params))
+    chunks = list(kind.plan(_reader_for(catalogue, dataset_id, media, fresh=True), params))
     if chunks:
         # Built outside the lock: asking the inference for the model is no write.
-        writer = _writer_for(library, dataset_id, kind, job_id, params)
+        writer = _writer_for(catalogue, dataset_id, kind, job_id, params)
         with _holding_write_lock(dataset_id, PLANNING_WRITE_LOCK_WAIT_S, busy=DatasetBusyError):
             # Checked under the lock. A planning the loop gave up on is failed, or planned again
             # once its lease expires; a `prepare` started now would run behind its back — after
@@ -522,28 +523,38 @@ async def _fail_job(conn: psycopg.AsyncConnection, job_id: str, error: dict[str,
 # period. An ordered dictionary rather than an `lru_cache`, to be able to invalidate a single
 # one — clearing the whole cache to reopen one dataset made the others reopen too.
 _OPEN_DATASETS_MAX = 8
-_open_datasets: OrderedDict[tuple[Path, str], Dataset] = OrderedDict()
+_open_datasets: OrderedDict[tuple[Catalogue, str], Dataset] = OrderedDict()
 _open_datasets_guard = threading.Lock()
 
 
-def _open_dataset(library: Path, dataset_id: str) -> Dataset:
-    """Open a dataset, once; serve it from the cache afterwards, while another process has not changed it.
+def _open_dataset(catalogue: Catalogue, dataset_id: str) -> Dataset:
+    """Open a dataset, once; serve it from the cache afterwards, while it is the same and unchanged.
 
-    A dataset another process changed since — its schema in `info.json`, its embeddings spaces in
-    `embeddings.json`: another worker's job, the application — is opened again (`Dataset.is_stale`,
-    three `stat` calls), as the application's cache does: a chunk must not read a space another
-    worker created, or write into one it deleted, from what this worker read before.
+    The catalogue is asked each time, in one query: it alone says whether the dataset is in the library, and
+    whether another took its place (DATA-32, DATA-67). A dataset another process changed since — its schema
+    in `info.json`, its embeddings spaces in `embeddings.json`: another worker's job, the application — is
+    opened again too (`Dataset.is_stale`, two `stat` calls), as the application's cache does: a chunk must
+    not read a space another worker created, or write into one it deleted, from what this worker read before.
+
+    Raises:
+        DatasetNotFoundError: The library holds no dataset of this ID.
+        LibraryMissingError: The folder of the library, or that of the dataset, is missing.
+        DatabaseUnreachableError: The production database does not answer.
     """
-    key = (library, dataset_id)
+    key = (catalogue, dataset_id)
+    entry = catalogue.find(dataset_id)
+    if entry is None:
+        with _open_datasets_guard:
+            _open_datasets.pop(key, None)
+        raise DatasetNotFoundError(dataset_id)
     with _open_datasets_guard:
         cached = _open_datasets.get(key)
-    if cached is not None and not _changed_since_opened(cached):
+    if cached is not None and cached.incarnation == entry.incarnation and not _changed_since_opened(cached):
         with _open_datasets_guard:
             if _open_datasets.get(key) is cached:
                 _open_datasets.move_to_end(key)
         return cached
-    require_library(library)  # or its datasets would seem never to have been
-    opened = Dataset.find(dataset_id, library)
+    opened = catalogue.open(entry)
     with _open_datasets_guard:
         _open_datasets[key] = opened
         _open_datasets.move_to_end(key)
@@ -566,15 +577,15 @@ def _changed_since_opened(dataset: Dataset) -> bool:
         return False
 
 
-def _reopen_dataset(library: Path, dataset_id: str) -> Dataset:
+def _reopen_dataset(catalogue: Catalogue, dataset_id: str) -> Dataset:
     """Reopen this dataset bypassing the cache, and replace what the cache held of it."""
     with _open_datasets_guard:
-        _open_datasets.pop((library, dataset_id), None)
-    return _open_dataset(library, dataset_id)
+        _open_datasets.pop((catalogue, dataset_id), None)
+    return _open_dataset(catalogue, dataset_id)
 
 
 def _reader_for(
-    library: Path | None,
+    catalogue: Catalogue | None,
     dataset_id: str,
     media: MediaResolver | None,
     fresh: bool = False,
@@ -583,7 +594,7 @@ def _reader_for(
     """Bind a reader to a job's dataset, opened only if the kind uses it.
 
     Args:
-        library: The dataset library; None if none is configured.
+        catalogue: The catalogue of the dataset library; None if none is configured.
         dataset_id: The job's dataset.
         media: The media resolver.
         fresh: Reopen the dataset bypassing the cache. Planning asks for it: it is a job's
@@ -596,14 +607,16 @@ def _reader_for(
     """
 
     def open_dataset() -> Dataset:
-        if library is None:
+        if catalogue is None:
             raise RuntimeError("no dataset library configured: PIXANO_LIBRARY_DIR is empty")
-        return _reopen_dataset(library, dataset_id) if fresh else _open_dataset(library, dataset_id)
+        return _reopen_dataset(catalogue, dataset_id) if fresh else _open_dataset(catalogue, dataset_id)
 
     return JobReader(open_dataset, media or MediaResolver.unconfigured(), progress)
 
 
-def _writer_for(library: Path | None, dataset_id: str, kind: JobKind, job_id: str, params: JobParams) -> JobWriter:
+def _writer_for(
+    catalogue: Catalogue | None, dataset_id: str, kind: JobKind, job_id: str, params: JobParams
+) -> JobWriter:
     """Bind a writer to a job's dataset, carrying the job's provenance.
 
     Opening is deferred to first use: a kind that writes nothing must not fail for lack of a
@@ -613,9 +626,9 @@ def _writer_for(library: Path | None, dataset_id: str, kind: JobKind, job_id: st
     """
 
     def open_dataset() -> Dataset:
-        if library is None:
+        if catalogue is None:
             raise RuntimeError("no dataset library configured: PIXANO_LIBRARY_DIR is empty")
-        return _open_dataset(library, dataset_id)
+        return _open_dataset(catalogue, dataset_id)
 
     return JobWriter(
         open_dataset,
@@ -633,7 +646,7 @@ async def work(
     registry: Registry,
     worker_id: str,
     concurrency: int,
-    library: Path | None = None,
+    catalogue: Catalogue | None = None,
     media: MediaResolver | None = None,
     idle_poll_s: float = 5.0,
     chunk_timeout_s: float | None = None,
@@ -662,7 +675,7 @@ async def work(
     stop = stop or asyncio.Event()
     try:
         await _loop(
-            pool, registry, worker_id, concurrency, library, media, idle_poll_s, chunk_timeout_s, threads, stop
+            pool, registry, worker_id, concurrency, catalogue, media, idle_poll_s, chunk_timeout_s, threads, stop
         )
     finally:
         if owns_threads:
@@ -678,7 +691,7 @@ async def _loop(
     registry: Registry,
     worker_id: str,
     concurrency: int,
-    library: Path | None,
+    catalogue: Catalogue | None,
     media: MediaResolver | None,
     idle_poll_s: float,
     chunk_timeout_s: float | None,
@@ -705,7 +718,7 @@ async def _loop(
         # interrupted chunk keeps its lease until recovery hands it back.
         try:
             async with pool.connection() as conn:
-                planned = await plan_one(conn, registry, library, media, threads)
+                planned = await plan_one(conn, registry, catalogue, media, threads)
 
             claimed: list[queue.Chunk] = []
             free = concurrency - len(in_flight)
@@ -717,7 +730,7 @@ async def _loop(
             # do it.
             for chunk in claimed:
                 task = asyncio.create_task(
-                    _run_pooled(pool, registry, chunk, library, media, chunk_timeout_s, threads)
+                    _run_pooled(pool, registry, chunk, catalogue, media, chunk_timeout_s, threads)
                 )
                 in_flight.add(task)
                 task.add_done_callback(in_flight.discard)
@@ -808,7 +821,7 @@ async def _run_pooled(
     pool: AsyncConnectionPool,
     registry: Registry,
     chunk: queue.Chunk,
-    library: Path | None,
+    catalogue: Catalogue | None,
     media: MediaResolver | None,
     chunk_timeout_s: float | None,
     threads: WorkerThreads,
@@ -821,7 +834,7 @@ async def _run_pooled(
     """
     try:
         async with pool.connection() as conn:
-            await run_chunk(conn, registry, chunk, library, media, chunk_timeout_s, threads)
+            await run_chunk(conn, registry, chunk, catalogue, media, chunk_timeout_s, threads)
     except DATABASE_UNAVAILABLE as error:
         # Expected during an outage: a warning, not a traceback per in-flight chunk.
         log.warning(
@@ -839,7 +852,7 @@ async def run_batch(
     registry: Registry,
     worker_id: str,
     batch_size: int,
-    library: Path | None = None,
+    catalogue: Catalogue | None = None,
     media: MediaResolver | None = None,
 ) -> int:
     """Claim a batch of chunks and run them one after the other on one connection.
@@ -853,7 +866,7 @@ async def run_batch(
     chunks = await queue.claim(conn, worker_id, batch_size)
     await queue.start_jobs(conn, (chunk.job_id for chunk in chunks))
     for chunk in chunks:
-        await run_chunk(conn, registry, chunk, library, media)
+        await run_chunk(conn, registry, chunk, catalogue, media)
     return len(chunks)
 
 
@@ -861,7 +874,7 @@ async def run_chunk(
     conn: psycopg.AsyncConnection,
     registry: Registry,
     chunk: queue.Chunk,
-    library: Path | None = None,
+    catalogue: Catalogue | None = None,
     media: MediaResolver | None = None,
     timeout_s: float | None = None,
     threads: WorkerThreads | None = None,
@@ -872,14 +885,14 @@ async def run_chunk(
         conn: The connection specific to this chunk.
         registry: The known job kinds.
         chunk: The claimed chunk.
-        library: The dataset library.
+        catalogue: The catalogue of the dataset library.
         media: The media resolver.
         timeout_s: Maximum duration of a chunk of weight one; this chunk gets its weight times
             it. Beyond it, it is handed back to the queue as after a transient failure. None: no
             limit.
         threads: The pool where the job kind's code runs.
     """
-    await _execute(conn, registry, chunk, library, media, timeout_s, threads or default_threads())
+    await _execute(conn, registry, chunk, catalogue, media, timeout_s, threads or default_threads())
     await settle(conn, chunk.job_id)
 
 
@@ -887,7 +900,7 @@ async def _execute(
     conn: psycopg.AsyncConnection,
     registry: Registry,
     chunk: queue.Chunk,
-    library: Path | None,
+    catalogue: Catalogue | None,
     media: MediaResolver | None,
     timeout_s: float | None,
     threads: WorkerThreads,
@@ -911,7 +924,7 @@ async def _execute(
 
     def work() -> Outcome:
         params = kind.validate_params(raw_params)
-        result = kind.process(_reader_for(library, dataset_id, media, progress=progress), chunk.payload, params)
+        result = kind.process(_reader_for(catalogue, dataset_id, media, progress=progress), chunk.payload, params)
         outcome = kind.outcome(result, chunk.payload, chunk.task_count)
         if outcome.total != chunk.task_count:
             # A wrong outcome would distort everything displayed about the job; better a failed
@@ -921,7 +934,7 @@ async def _execute(
                 f"the chunk counts {chunk.task_count}"
             )
         # Built before taking the lock: naming the model may ask the inference, which is no write.
-        writer = _writer_for(library, dataset_id, kind, chunk.job_id, params)
+        writer = _writer_for(catalogue, dataset_id, kind, chunk.job_id, params)
         # A write of this worker that keeps the dataset past the wait says nothing about this
         # chunk: handed back as transient, it is written once that write is over — or set aside
         # after its last attempt, if that write hangs for good.
@@ -934,10 +947,10 @@ async def _execute(
         # Reopened outside the cache first: the final chunk must see what every worker wrote —
         # an embeddings table another worker created — not what this one had open. The reader
         # and the writer then share that reopened dataset.
-        if library is not None:
-            _reopen_dataset(library, dataset_id)
-        reader = _reader_for(library, dataset_id, media)
-        writer = _writer_for(library, dataset_id, kind, chunk.job_id, params)
+        if catalogue is not None:
+            _reopen_dataset(catalogue, dataset_id)
+        reader = _reader_for(catalogue, dataset_id, media)
+        writer = _writer_for(catalogue, dataset_id, kind, chunk.job_id, params)
         with _holding_write_lock(dataset_id, CHUNK_WRITE_LOCK_WAIT_S, busy=TransientError):
             try:
                 kind.finalize(reader, writer, params)

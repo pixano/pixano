@@ -23,6 +23,7 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 import pytest
+from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -144,22 +145,22 @@ class _Scene:
 
     def as_a_person(self) -> Dataset:
         """The dataset as the application opens it: an instance of its own."""
-        return Dataset.find(DATASET_ID, self.library)
+        return catalogue_of(self.library).open(DATASET_ID)
 
     def as_the_worker(self) -> Dataset:
         """The instance the worker's chunks read and write through: a same-process change."""
-        return runner._open_dataset(self.library, DATASET_ID)
+        return runner._open_dataset(catalogue_of(self.library), DATASET_ID)
 
     def reader(self, fresh: bool = False) -> Any:
-        return runner._reader_for(self.library, DATASET_ID, self.media, fresh=fresh)
+        return runner._reader_for(catalogue_of(self.library), DATASET_ID, self.media, fresh=fresh)
 
     def writer(self, params: Any, job_id: str = "job-1") -> Any:
-        return runner._writer_for(self.library, DATASET_ID, self.kind, job_id, params)
+        return runner._writer_for(catalogue_of(self.library), DATASET_ID, self.kind, job_id, params)
 
     def plan(self, params: Any, job_id: str = "job-1") -> list[Any]:
         """Plan a job as the runner does: split on the dataset reopened, then prepared under its write lock."""
         return runner._plan_and_prepare(
-            self.kind, self.library, DATASET_ID, self.media, job_id, params, threading.Event()
+            self.kind, catalogue_of(self.library), DATASET_ID, self.media, job_id, params, threading.Event()
         )
 
 
@@ -884,7 +885,7 @@ class TestAgainstRealLance:
         params = _params(scene)
         (chunk,) = list(scene.kind.plan(scene.reader(fresh=True), params))
         scene.kind.prepare(scene.writer(params), params)
-        runner._open_datasets[(scene.library, DATASET_ID)] = opened_before
+        runner._open_datasets[(catalogue_of(scene.library), DATASET_ID)] = opened_before
         assert "masks" not in opened_before.info.tables
 
         result = scene.kind.process(scene.reader(), chunk.payload, params)

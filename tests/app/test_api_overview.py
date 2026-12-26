@@ -20,7 +20,7 @@ from pixano.datasets.statistic_choices import default_statistics
 from pixano.schemas import Record
 from pixano.statistics.definitions import define_statistic
 from pixano.statistics.registry import StatisticRegistry
-from tests.fixtures.deployment import deploy
+from tests.fixtures.deployment import deploy, put_in_library
 from tests.fixtures.overview import OVERVIEW_DATASET_ID, ClassedEntity, build_overview_dataset
 
 
@@ -129,6 +129,8 @@ class TestTheOverview:
         fresh.add_data("entities", [ClassedEntity(id="e1", record_id="r1")], raise_or_warn="none")
         (objects,) = default_statistics(fresh)
         StatisticRegistry(library).add(define_statistic(objects.choices, label="Animals"))
+
+        put_in_library(client.app.state.catalogue, "fresh")
 
         response = client.get("/datasets/fresh/overview")
 

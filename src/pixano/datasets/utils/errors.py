@@ -44,9 +44,13 @@ class DatasetBusyError(Exception):
 
 
 class DatasetReplacedError(DatasetBusyError):
-    """A cached dataset was replaced and must be reopened before writing."""
+    """A dataset was replaced since it was opened, and must be opened again before it is written."""
 
     code = "dataset_replaced"
+
+    def __init__(self, message: str = "Dataset was replaced; reload it before retrying the operation.") -> None:
+        """Say that nothing was written."""
+        super().__init__(message)
 
 
 class DatasetNotFoundError(Exception):
@@ -71,6 +75,17 @@ class NameTakenError(Exception):
 
 class LibraryMissingError(Exception):
     """The folder of the library is missing, so nothing may be written into it."""
+
+
+class DatasetFilesMissingError(LibraryMissingError):
+    """The library is there without the files of a dataset that it holds: part of its storage is lost."""
+
+    def __init__(self, dataset_id: str) -> None:
+        """Name the dataset, and never its folder."""
+        super().__init__(
+            f"the files of the dataset '{dataset_id}' are missing from the library: its storage is not the one "
+            "that this database describes, or a part of it was lost"
+        )
 
 
 LIBRARY_MISSING = (

@@ -29,9 +29,11 @@ from pixano.datasets.io.manifest import ImportManifest
 from pixano.datasets.io.reader import RecordBundleReader
 from pixano.datasets.queries import TableQueryBuilder
 from pixano.datasets.utils.errors import DatasetReplacedError, LibraryMissingError
+from pixano.db import Catalogue
 from tests.cli.test_data import _prepare_source
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.datasets.io.test_rollback import _spec
+from tests.fixtures.deployment import catalogue_of
 from tests.fixtures.steps import run_until
 
 
@@ -40,7 +42,7 @@ STEPS: dict[str, tuple[object, str, int]] = {
     "before the source is recorded": (engine, "verify_import_source", 1),
     "before the journals": (engine, "replay_journals", 1),
     "before the lock": (engine, "dataset_mutation_lock", 1),
-    "before the dataset is opened": (engine, "Dataset", 1),
+    "before the dataset is opened": (Catalogue, "open", 1),
     "before the first manifest": (ImportManifest, "save", 1),
     "before the indexes": (Dataset, "create_scalar_indexes", 1),
     "before the rows": (ImportEngine, "_flush_rows", 1),
@@ -88,7 +90,7 @@ def lose(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]
 def _import(data_dir: Path, source: Path, mode: str = "add") -> None:
     spec = _spec("new" if mode == "create" else "ds", mode=mode, namespace="second")
     # As the command line and the server run it.
-    engine_ = ImportEngine(data_dir, create_library=False)
+    engine_ = ImportEngine(data_dir, create_library=False, catalogue=catalogue_of(data_dir))
     import_dataset(source, data_dir, spec, importer=ToyImporter(num_records=2), engine=engine_)
 
 
@@ -152,9 +154,8 @@ def test_so_does_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     "step",
     [
-        (engine, "dataset_mutation_lock"),
+        (Dataset, "write_lock"),
         (ImportManifest, "load"),
-        (engine, "Dataset"),
         (engine, "mark_dataset_mutated"),
         (LanceTable, "restore"),
         (ImportEngine, "_restamp_storage_mode"),
@@ -162,73 +163,62 @@ def test_so_does_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     ids=lambda step: step[1],
 )
 def test_a_rollback_says_so_and_makes_nothing(data_dir: Path, lose, step: tuple[object, str]) -> None:
+    dataset = Dataset(data_dir / "library" / "ds")
     lose(*step)
 
     with pytest.raises(LibraryMissingError):
-        ImportEngine(data_dir).rollback(data_dir / "library" / "ds", "added")
+        ImportEngine(data_dir).rollback(dataset, "added")
 
     assert not (data_dir / "library").exists()
 
 
-@pytest.fixture(params=["library", "library/ds"], ids=["the library", "the dataset"])
-def replace(request: pytest.FixtureRequest, data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
-    """Have a copy take the place of the library, or of its dataset, just before the first call of a function."""
-    place, copy = data_dir / request.param, data_dir / "copy"
-    shutil.copytree(place, copy)
+@pytest.fixture
+def overwrite(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    """Have another import replace the dataset just before the first call of a function."""
 
-    def replace_at(owner: object, name: str) -> None:
+    def overwrite_at(owner: object, name: str) -> None:
         function = getattr(owner, name)
 
         def late(*args: object, **options: object) -> object:
-            if copy.exists():
-                place.rename(data_dir / "moved")
-                copy.rename(place)
+            monkeypatch.setattr(owner, name, function)
+            _import(data_dir, data_dir / "other", "overwrite")
             return function(*args, **options)
 
         monkeypatch.setattr(owner, name, late)
 
-    return replace_at
+    return overwrite_at
 
 
-@pytest.mark.parametrize(
-    "step",
-    [(LanceMergeInsertBuilder, "execute"), (LanceTable, "optimize"), (ImportManifest, "save")],
-    ids=lambda step: step[1],
-)
-def test_rows_added_to_a_dataset_that_was_replaced_are_not_said_to_be_there(
-    data_dir: Path, tmp_path: Path, replace, step: tuple[object, str]
-) -> None:
-    replace(*step)
+def _records(data_dir: Path) -> int:
+    """How many records the only dataset of the library holds."""
+    catalogue = catalogue_of(data_dir)
+    (entry,) = catalogue.list_datasets()
+    return catalogue.open(entry).num_rows
+
+
+def test_nothing_is_added_to_a_dataset_that_was_replaced_meanwhile(data_dir: Path, tmp_path: Path, overwrite) -> None:
+    """Replaced once the import has found it, before the import holds its lock (IO-54)."""
+    overwrite(engine, "dataset_mutation_lock")
 
     with pytest.raises(DatasetReplacedError):
         _import(data_dir, tmp_path / "s3")
 
-    assert Dataset(data_dir / "library" / "ds").num_rows == 5
+    assert _records(data_dir) == 2
 
 
-@pytest.mark.parametrize(
-    "step",
-    [(LanceTable, "checkout_latest"), (LanceTable, "restore"), (ImportEngine, "_restamp_storage_mode")],
-    ids=lambda step: step[1],
-)
-def test_a_rollback_leaves_alone_a_dataset_that_took_the_place(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch, replace, step: tuple[object, str]
-) -> None:
-    """It keeps its rows, with the manifest that lets them be taken out."""
+def test_nor_is_anything_taken_out_of_one(data_dir: Path, monkeypatch: pytest.MonkeyPatch, overwrite) -> None:
     monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+    (entry,) = catalogue_of(data_dir).list_datasets()
     manifest = data_dir / "library" / "ds" / "imports" / "added.manifest.json"
     store = JobStore.for_data_dir(data_dir)
-    store.update_job(store.create_job("import", "ds").id, id="added", status="done", manifest_path=str(manifest))
-    replace(*step)
-    command = ["data", "jobs", str(data_dir), "rollback", "added"]
+    job = store.create_job("import", entry.id)
+    store.update_job(job.id, id="added", status="done", manifest_path=str(manifest))
+    overwrite(ImportEngine, "rollback")
 
-    refused = CliRunner().invoke(cli, command)
+    refused = CliRunner().invoke(cli, ["data", "jobs", str(data_dir), "rollback", "added"])
 
     assert (refused.exit_code, "Error: Dataset was replaced" in refused.output) == (1, True), refused.output
-    assert Dataset(data_dir / "library" / "ds").num_rows == 5
-    done = CliRunner().invoke(cli, command)
-    assert done.exit_code == 0, done.output
-    assert Dataset(data_dir / "library" / "ds").num_rows == 3
+    assert _records(data_dir) == 2
 
 
 @pytest.mark.parametrize(("format", "exporter"), [("pixano_jsonl", jsonl), ("coco", coco)], ids=["jsonl", "coco"])
@@ -261,10 +251,11 @@ def test_an_export_says_so_too(data_dir: Path, lose, format: str) -> None:
 
 def test_so_does_the_job_of_an_export(data_dir: Path, lose) -> None:
     lose(RecordBundleReader, "iter_bundles")
-    runner = JobRunner(JobStore.for_data_dir(data_dir), data_dir)
+    catalogue = catalogue_of(data_dir)
+    (entry,) = catalogue.list_datasets()
+    runner = JobRunner(JobStore.for_data_dir(data_dir), data_dir, catalogue)
 
-    paths = [str(data_dir / "library" / name) for name in ("ds", "exports")]
-    job = runner.submit_export(*paths, "pixano_jsonl", "files")
+    job = runner.submit_export(entry.id, str(data_dir / "library" / "exports"), "pixano_jsonl", "files")
     runner.join(timeout=30)
 
     ended = runner.store.get_job(job.id)
@@ -272,7 +263,9 @@ def test_so_does_the_job_of_an_export(data_dir: Path, lose) -> None:
     assert not (data_dir / "library").exists()
 
 
-def test_so_does_its_command(data_dir: Path, lose) -> None:
+def test_so_does_its_command(data_dir: Path, monkeypatch: pytest.MonkeyPatch, lose) -> None:
+    monkeypatch.delenv("PIXANO_DATABASE_URL", raising=False)
+    catalogue_of(data_dir)
     lose(RecordBundleReader, "iter_bundles")
     destination = data_dir / "library" / "exports"
 
