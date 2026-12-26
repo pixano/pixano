@@ -540,7 +540,7 @@ class TestCheck:
         assert "`pixano init ./data`" in str(refused.value) and expected_version() in str(refused.value)
         assert not (tmp_path / "data").exists()
 
-    @pytest.mark.parametrize("where", ["data/.pixano", "elsewhere"])
+    @pytest.mark.parametrize("where", ["data", "elsewhere"])
     def test_the_command_is_the_one_for_the_file_that_is_configured(self, tmp_path: Path, where: str) -> None:
         """Without the variable, it would set up another database, and the server would be refused again."""
         opened = Database(f"sqlite:///{tmp_path / where}/pixano.sqlite")

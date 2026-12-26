@@ -91,7 +91,7 @@ def default_database_url(data_dir: Path | S3Path) -> str:
             f"A data directory on S3 cannot hold the production database: set {DATABASE_URL_VARIABLE} "
             "to a PostgreSQL database."
         )
-    path = Path(data_dir).absolute() / ".pixano" / "pixano.sqlite"
+    path = Path(data_dir).absolute() / "pixano.sqlite"
     # The bytes of the name: the system takes some that are no text.
     return _SQLITE_PREFIX + quote(os.fsencode(path.as_posix()), safe="/:")
 

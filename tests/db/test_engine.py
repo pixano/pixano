@@ -7,6 +7,7 @@
 """The database a deployment configures, and what a connection to it does."""
 
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -40,7 +41,7 @@ class TestTheUrl:
     def test_the_default_is_a_file_of_the_data_directory(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.chdir(tmp_path)
 
-        assert Database(default_database_url(Path("data"))).sqlite_path == tmp_path / "data/.pixano/pixano.sqlite"
+        assert Database(default_database_url(Path("data"))).sqlite_path == tmp_path / "data/pixano.sqlite"
 
     @staticmethod
     def _is_served(data_dir: Path) -> bool:
@@ -50,7 +51,7 @@ class TestTheUrl:
             connection.execute(text("CREATE TABLE t (id int)"))
         database.close()
         assert fetch_value(url, "SELECT count(*) FROM t", timeout_s=1) == 0
-        return (data_dir / ".pixano" / "pixano.sqlite").is_file()
+        return (data_dir / "pixano.sqlite").is_file()
 
     @pytest.mark.parametrize("name", ["with space", "a?b", "a#b", "100%25", "été"])
     def test_a_directory_of_any_name_works(self, tmp_path: Path, name: str) -> None:
@@ -135,13 +136,12 @@ class TestTheUrl:
 
 class TestConnections:
     def test_a_sqlite_file_that_is_missing_is_never_made(self, tmp_path: Path) -> None:
-        (tmp_path / ".pixano").mkdir()
         database = Database(default_database_url(tmp_path))
 
         with pytest.raises(DatabaseUnreachableError), database.write():
             pass
 
-        assert list((tmp_path / ".pixano").iterdir()) == []
+        assert list(tmp_path.iterdir()) == []
 
     def test_the_pool_has_a_fixed_maximum(self, database_url: str) -> None:
         """ARCH-10."""
@@ -176,13 +176,16 @@ class TestConnections:
 class TestAFileThatThisUserMayNotWrite:
     """`pixano init` was run by another user, say. Waiting changes nothing."""
 
-    @pytest.fixture(params=["pixano.sqlite", "."], ids=["the file", "its folder"])
-    def database(self, request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Database]:
+    @pytest.fixture(params=["pixano.sqlite", "."], ids=["the file", "the data directory"])
+    def refused(self, request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+        return tmp_path / request.param
+
+    @pytest.fixture
+    def database(self, refused: Path, tmp_path: Path) -> Iterator[Database]:
         made = Database(default_database_url(tmp_path), create=True)
         with made.write() as connection:
             connection.execute(text("CREATE TABLE t (id int)"))
         made.close()
-        refused = tmp_path / ".pixano" / request.param
         mode = refused.stat().st_mode
         refused.chmod(mode & 0o555)
         opened = Database(made.url)
@@ -190,8 +193,8 @@ class TestAFileThatThisUserMayNotWrite:
         opened.close()
         refused.chmod(mode)
 
-    def test_a_write_is_refused_with_the_reason(self, database: Database, tmp_path: Path) -> None:
-        reason = f"no right to write {tmp_path / '.pixano'}"
+    def test_a_write_is_refused_with_the_reason(self, database: Database, refused: Path) -> None:
+        reason = f"no right to write {re.escape(str(refused))}$"
 
         with pytest.raises(DatabaseNotReadyError, match=reason), database.write() as connection:
             connection.execute(text("INSERT INTO t VALUES (1)"))

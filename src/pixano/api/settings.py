@@ -38,7 +38,7 @@ class Settings(DatabaseSettings):
         default_inference_provider: Name of the default inference provider to use.
         database_url: The production database: a PostgreSQL connection URL, shared with pixano-worker,
             or the URL of a SQLite file. Unset or empty means the SQLite file
-            data_dir/.pixano/pixano.sqlite. Set it with PIXANO_DATABASE_URL.
+            data_dir/pixano.sqlite. Set it with PIXANO_DATABASE_URL.
         embeddings_after_import: Whether an import queues the embeddings job of what it imported
             when the request does not say, where the job can run: a job queue reachable, a worker
             that declared the job, and a model to name. Set it with PIXANO_EMBEDDINGS_AFTER_IMPORT.

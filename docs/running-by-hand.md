@@ -40,10 +40,10 @@ slow to answer. When some of them are standbys, add `target_session_attrs=read-w
 the application may be connected to one that it cannot write to.
 
 Without `PIXANO_DATABASE_URL`, the application keeps its database in a SQLite file,
-`<data_dir>/.pixano/pixano.sqlite`, which `pixano init` creates. That is enough for everything but
+`<data_dir>/pixano.sqlite`, which `pixano init` creates. That is enough for everything but
 the background jobs. The file must be on a local disk, and serves one application at a time. The user
-who runs the application must have the right to write the file and its folder: run `pixano init` as
-that user.
+who runs the application must have the right to write the file and the data directory, where SQLite
+puts its journal: run `pixano init` as that user.
 
 ## 2. The inference server
 
