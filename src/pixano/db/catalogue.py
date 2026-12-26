@@ -39,6 +39,7 @@ from pixano.datasets.utils.errors import (
 
 from .descriptions import columns_of, is_row_of, read_description, read_infos, write_rows
 from .engine import Database
+from .library import is_default_library_set_up, open_default_library
 from .tables import DatasetRow, ImportRow, IncarnationRow
 
 
@@ -125,6 +126,21 @@ class Catalogue:
         """
         self._database = database
         self.library_dir = library_dir
+
+    def is_library_set_up(self) -> bool:
+        """Whether the default library was set up: if its folder is missing, it was lost (ARCH-63)."""
+        return is_default_library_set_up(self._database, self.library_dir)
+
+    def set_up_library(self) -> None:
+        """Have the folder of the library ready to be written into: made the first time, there afterwards (ARCH-63).
+
+        For the default library of a deployment, `<data_dir>/library`: nothing makes one that the configuration names.
+
+        Raises:
+            LibraryMissingError: The library was set up, and its folder is gone.
+            OSError: The folder cannot be created.
+        """
+        open_default_library(self._database, self.library_dir)
 
     # ------------------------------------------------------------------
     # Finding a dataset

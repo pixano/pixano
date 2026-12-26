@@ -17,8 +17,8 @@ from pixano.datasets import Dataset
 from pixano.datasets.io import ImportEngine, ImportResult, ImportSpec, ResumeError, SpecValidationError, import_dataset
 from pixano.datasets.io import engine as engine_module
 from pixano.datasets.io.engine import replay_journals, state_dir
-from pixano.datasets.utils.errors import DatasetNotFoundError, NameTakenError
-from pixano.db import Catalogue, DatabaseUnreachableError
+from pixano.datasets.utils.errors import DatasetNotFoundError, LibraryMissingError, NameTakenError
+from pixano.db import Catalogue, DatabaseUnreachableError, set_up_default_library
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.deployment import catalogue_of
 
@@ -34,7 +34,12 @@ def catalogue(tmp_path: Path) -> Catalogue:
 
 
 def _import(
-    catalogue: Catalogue, name: str, mode: str = "create", records: int = 2, namespace: str = "toy"
+    catalogue: Catalogue,
+    name: str,
+    mode: str = "create",
+    records: int = 2,
+    namespace: str = "toy",
+    create_library: bool = False,
 ) -> ImportResult:
     spec = ImportSpec.model_validate(
         {
@@ -45,7 +50,7 @@ def _import(
         }
     )
     data_dir = catalogue.library_dir.parent
-    engine = ImportEngine(data_dir, catalogue, create_library=False)
+    engine = ImportEngine(data_dir, catalogue, create_library=create_library)
     return import_dataset("unused-source", data_dir, spec, importer=ToyImporter(num_records=records), engine=engine)
 
 
@@ -285,6 +290,39 @@ def test_an_engine_reaches_its_library_by_any_path(catalogue: Catalogue, tmp_pat
 
     ImportEngine(tmp_path / "data", catalogue)
     ImportEngine(Path(), catalogue)
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite", "add"])
+@pytest.mark.parametrize("set_up_by", ["the server", "an import"])
+def test_a_library_that_was_lost_is_not_made_again(tmp_path: Path, mode: str, set_up_by: str) -> None:
+    """ARCH-63: a new folder in its place would hide the loss, and an overwrite would forget the dataset."""
+    catalogue = catalogue_of(tmp_path)
+    if set_up_by == "the server":
+        set_up_default_library(catalogue._database, catalogue.library_dir)
+    kept = _import(catalogue, "pets", create_library=True)
+    catalogue.library_dir.rename(tmp_path / "lost")
+
+    with pytest.raises(LibraryMissingError):
+        _import(catalogue, "other" if mode == "create" else "pets", mode, create_library=True)
+
+    assert not catalogue.library_dir.exists()
+    assert [(listed.id, listed.name) for listed in catalogue.list_datasets()] == [(kept.dataset_id, "pets")]
+    (tmp_path / "lost").rename(catalogue.library_dir)
+    assert catalogue.open(kept.dataset_id).num_rows == 2
+
+
+def test_an_import_sets_up_the_library_of_a_new_deployment(tmp_path: Path) -> None:
+    catalogue = catalogue_of(tmp_path)
+    assert not catalogue.library_dir.exists()
+
+    with pytest.raises(LibraryMissingError):
+        _import(catalogue, "pets")
+    with pytest.raises(DatasetNotFoundError):
+        _import(catalogue, "pets", "add", create_library=True)
+    assert not catalogue.library_dir.exists()
+    assert not catalogue.is_library_set_up()
+
+    assert _import(catalogue, "pets", create_library=True).dataset_path.is_relative_to(catalogue.library_dir)
 
 
 def test_a_journal_is_written_whole_or_not_at_all(catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -58,6 +58,7 @@ from pixano.datasets.utils.errors import (
     DatasetNotFoundError,
     DatasetSpecVersionError,
     NameTakenError,
+    require_library,
     unless_library_lost,
 )
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
@@ -380,10 +381,10 @@ class ImportEngine:
             flush_bytes: Approximate byte threshold triggering a buffer flush.
             checkpoint: Called after each committed flush with (cursor, table_counts).
             cancel_check: Polled at flush boundaries; True aborts the job.
-            create_library: Create ``library/`` when it is missing. The server and the ``pixano data``
-                commands say no: they set the library up once, with a record in the production
-                database, and one that is missing after that was lost (ARCH-63). The import is then
-                refused.
+            create_library: Set the library up when no import and no server did yet: its folder, and a
+                record of it in the production database. With that record, a library that is missing was
+                lost, and the import is refused rather than make another in its place (ARCH-63). The
+                server and the ``pixano data`` commands say no: they set it up themselves.
 
         Raises:
             UnsupportedStorageError: The data directory is not a local folder.
@@ -424,7 +425,8 @@ class ImportEngine:
         already-committed work — requires ``importer.supports_resume`` and
         ``deterministic_ids`` (boundary flushes upsert, so replays converge).
         """
-        with unless_library_lost(self.library_dir, required=not self.create_library):
+        required = not self.create_library or self.catalogue.is_library_set_up()
+        with unless_library_lost(self.library_dir, required=required):
             return self._run(importer, source, spec, plan, info, sinks, job_id or shortuuid.uuid(), resume_cursor)
 
     def _run(
@@ -548,7 +550,7 @@ class ImportEngine:
 
         staging_dir.parent.mkdir(parents=True, exist_ok=True)
         if self.create_library:
-            self.library_dir.mkdir(parents=True, exist_ok=True)
+            self.catalogue.set_up_library()
         self._assert_same_filesystem(staging_dir.parent, self.library_dir)
 
         resuming = resume_cursor is not None
@@ -671,10 +673,9 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
-        if self.create_library:
-            self.library_dir.mkdir(parents=True, exist_ok=True)
         entry = find_target(self.catalogue, name, "add")
         assert entry is not None
+        require_library(self.library_dir)  # it holds the dataset: there is none to make
         with dataset_mutation_lock(self.catalogue.folder_of(entry)):
             dataset = self.catalogue.open(entry)
             return self._run_add_locked(

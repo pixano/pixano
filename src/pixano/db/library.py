@@ -24,6 +24,25 @@ from .tables import DefaultLibrary
 logger = logging.getLogger(__name__)
 
 
+def is_default_library_set_up(database: Database, library_dir: Path, *, wait_s: float | None = None) -> bool:
+    """Whether the database has the record of the default library: a folder that is missing was then lost.
+
+    Args:
+        database: The production database, at the current schema.
+        library_dir: `<data_dir>/library`.
+        wait_s: How long to wait for a lock that another holds. None: the usual time of the engine.
+
+    Raises:
+        DatabaseUnreachableError: The database does not answer.
+        DatabaseNotReadyError: The database is no longer at the current schema.
+    """
+    with database.read(wait_s=wait_s) as connection:
+        # In each transaction: a SQLite file may have been restored in place since its schema was checked,
+        # and the record that it has says nothing of its version.
+        require_version(connection, remedy_for(database, library_dir.parent))
+        return connection.scalar(select(DefaultLibrary.id)) is not None
+
+
 def set_up_default_library(
     database: Database,
     library_dir: Path,
@@ -48,16 +67,11 @@ def set_up_default_library(
         DatabaseNotReadyError: The database is no longer at the current schema.
         OSError: The folder cannot be created.
     """
-    remedy = remedy_for(database, library_dir.parent)
-    with database.read(wait_s=wait_s) as connection:
-        # In each transaction: a SQLite file may have been restored in place since its schema was checked,
-        # and the record that it has says nothing of its version.
-        require_version(connection, remedy)
-        if connection.scalar(select(DefaultLibrary.id)) is not None:
-            return
+    if is_default_library_set_up(database, library_dir, wait_s=wait_s):
+        return
     try:
         with database.write(wait_s=wait_s) as connection:
-            require_version(connection, remedy)
+            require_version(connection, remedy_for(database, library_dir.parent))
             # The record first, which only one process can write: another one waits here, then makes
             # nothing, as the folder that the first one made may be lost by then. The folder before the
             # commit: a crash in between leaves a folder that the next start records.
