@@ -43,6 +43,7 @@ def upgrade() -> None:
         incarnations.drop_column("description")
     with op.batch_alter_table("dataset_incarnations") as incarnations:
         incarnations.add_column(sa.Column("revision", sa.Integer(), server_default="0", nullable=False))
+        incarnations.add_column(sa.Column("content_revision", sa.Integer(), server_default="0", nullable=False))
         incarnations.add_column(sa.Column("description", sa.String(), server_default="", nullable=False))
         incarnations.add_column(sa.Column("size", sa.String(), server_default="", nullable=False))
         incarnations.add_column(sa.Column("workspace", sa.String(), server_default="", nullable=False))

@@ -58,6 +58,7 @@ class CatalogueEntry:
         spec_version: The version of its layout.
         num_records: How many records it holds.
         revision: How many times its description changed.
+        content_revision: How many writes there were in its tables.
     """
 
     id: str
@@ -68,6 +69,7 @@ class CatalogueEntry:
     spec_version: int
     num_records: int
     revision: int
+    content_revision: int
 
     @property
     def incarnation(self) -> Incarnation:
@@ -92,7 +94,7 @@ _COLUMNS = {
     **{column: getattr(DatasetRow, column) for column in ("id", "name", "bookmarks")},
     **{
         column: getattr(IncarnationRow, column)
-        for column in ("created_at", "rel_path", "spec_version", "num_records", "revision")
+        for column in ("created_at", "rel_path", "spec_version", "num_records", "revision", "content_revision")
     },
 }
 
@@ -222,7 +224,11 @@ class Catalogue:
             raise DatasetFilesMissingError(entry.id) from error
 
     def current(self, dataset_id: str, opened: Dataset | None) -> Dataset:
-        """The dataset of an ID as it is now: the one that was opened before, unless it changed since.
+        """The dataset of an ID as it is now, whichever process changed it (ARCH-20).
+
+        It is the one that was opened before, unless it was replaced or its description changed since. If only
+        the rows of its tables changed, that one reads them again: it keeps its connection, and what LanceDB
+        remembers of the tables and indexes that did not change.
 
         Args:
             dataset_id: The dataset.
@@ -242,6 +248,7 @@ class Catalogue:
             and opened.incarnation == entry.incarnation
             and opened.description.revision == entry.revision
         ):
+            opened.read_from(entry.content_revision)
             return opened
         return self.open(entry)
 
@@ -364,9 +371,10 @@ class _RowsOfDataset:
         self._database = database
         self.incarnation = incarnation
 
-    def read(self) -> Description:
+    def read(self) -> tuple[Description, int]:
+        query = select(IncarnationRow.content_revision).where(is_row_of(self.incarnation))
         with self._database.read() as connection:
-            return self._read(connection)
+            return self._read(connection), connection.execute(query).scalar_one()
 
     def begin_write(self, revision: int) -> tuple[Sequence[ShownImage], Description | None]:
         query = select(IncarnationRow.revision, IncarnationRow.preview_images).where(is_row_of(self.incarnation))
@@ -390,19 +398,18 @@ class _RowsOfDataset:
             write_rows(connection, self.incarnation, before, changed)
         return changed
 
-    def update(self, contents: Callable[[], Contents]) -> None:
+    def update(self, contents: Callable[[], Contents]) -> int:
         written = contents()
-        values: dict[str, Any] = {}
+        values: dict[str, Any] = {"content_revision": IncarnationRow.content_revision + 1}
         if written.num_records is not None:
             values["num_records"] = written.num_records
         if written.preview is not None:
             values.update(_columns_of(written.preview))
-        if not values:
-            return
+        this = is_row_of(self.incarnation)
         with self._database.write() as connection:
-            changed = connection.execute(update(IncarnationRow).where(is_row_of(self.incarnation)).values(values))
-            if not changed.rowcount:
+            if not connection.execute(update(IncarnationRow).where(this).values(values)).rowcount:
                 raise DatasetReplacedError()
+            return connection.execute(select(IncarnationRow.content_revision).where(this)).scalar_one()
 
     def _read(self, connection: Connection) -> Description:
         description = read_description(connection, self.incarnation)

@@ -189,7 +189,9 @@ class Dataset:
         self._remote_writers = threading.RLock()
         # A space's schema, built once per table and dimension rather than at every change.
         self._embedding_schemas: dict[tuple[str, int], type[LanceModel]] = {}
-        self._hold(registration.read())
+        # Read before any table is opened: a handle is never older than the revision that this instance says.
+        description, self._content_revision = registration.read()
+        self._hold(description)
         self._reading = self._connect()
 
     @property
@@ -215,6 +217,23 @@ class Dataset:
     def incarnation(self) -> Incarnation:
         """Which dataset the catalogue named when it opened this one."""
         return self._registration.incarnation
+
+    def read_from(self, content_revision: int) -> None:
+        """Read the rows of the tables as they now are, if this instance knows an older revision of them only.
+
+        Args:
+            content_revision: The revision that the catalogue says. One that this instance passed changes nothing:
+                whoever read it was late.
+        """
+        if content_revision > self._content_revision:
+            self._forget_tables(content_revision)
+
+    def _forget_tables(self, content_revision: int) -> None:
+        """Open each table again at its next read, at this revision of the rows or a later one."""
+        # Another dict, not this one emptied: a reader that is still opening a table keeps the older one. And before
+        # the revision, or a request in between would find the older tables at the new revision.
+        self._tables = {}
+        self._content_revision = content_revision
 
     def open_again(self) -> "Dataset":
         """Open this very dataset another time, for a job that goes on beside the requests that read this one."""
@@ -268,7 +287,8 @@ class Dataset:
         around several Dataset methods; nesting in the same thread is safe.
 
         When the outermost one ends, the catalogue gets what the write changed of what the library
-        shows beside the description: how many records there are, the preview.
+        shows beside the description: how many records there are, the preview. It then says to every
+        process that holds the dataset open that its rows may have changed (ARCH-20).
 
         Raises:
             DatasetBusyError: Another writer holds the dataset.
@@ -319,7 +339,7 @@ class Dataset:
         else:
             self._tell_catalogue(writing)
         finally:
-            # Another dict, not this one emptied: a reader that is still opening a table keeps the older one.
+            # The tables once more, for a write of which the catalogue could not be told.
             self._writing, self._write_depth, self._tables = None, 0, {}
 
     def _refresh(self) -> Sequence[ShownImage]:
@@ -352,14 +372,15 @@ class Dataset:
         return DatasetReplacedError()
 
     def _tell_catalogue(self, writing: _Writing) -> None:
-        """Give the row of the dataset what a write changed of what the library shows, in one transaction."""
+        """Say in the row of the dataset that a write ended, and what it changed of what the library shows."""
         with self._forgotten_if_replaced():
-            self._registration.update(
+            content_revision = self._registration.update(
                 lambda: Contents(
                     num_records=self.num_rows if writing.rows.change_the_records else None,
                     preview=make_preview(self) if writing.rows.change_the_preview else None,
                 )
             )
+        self._forget_tables(content_revision)
 
     def wrote(self, table_name: str, rows: Sequence[LanceModel] | pa.Table | None = None) -> None:
         """Say which rows of a table a write added or changed, for what the library shows of them.
@@ -894,10 +915,10 @@ class Dataset:
             except TypeError:  # no embedding function
                 pass
         # A cached handle stays on the table version it opened, since the connection sets no
-        # read consistency interval: what another instance or process writes (the worker, the
-        # API) is not seen through it. `write_lock` begins and ends with none, so this instance's own
-        # writes and the reads made under the lock see the latest version, and Dataset-level
-        # cache invalidation drops the whole instance. Any other read may be stale.
+        # read consistency interval: what another instance or process writes (the worker, a command)
+        # is not seen through it, until `Catalogue.current` finds that there was a write and drops it
+        # (`read_from`). `write_lock` begins and ends with none, so this instance's own writes and the
+        # reads made under the lock see the latest version.
         handles[name] = table
         return table
 

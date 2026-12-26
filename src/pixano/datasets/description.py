@@ -50,8 +50,8 @@ class Registration(Protocol):
     def incarnation(self) -> Incarnation:
         """Which dataset was opened."""
 
-    def read(self) -> Description:
-        """The description, as it now is."""
+    def read(self) -> tuple[Description, int]:
+        """The description as it now is, and the revision of the rows of the tables (`update`)."""
 
     def begin_write(self, revision: int) -> tuple[Sequence[ShownImage], Description | None]:
         """What a write begins from.
@@ -77,11 +77,15 @@ class Registration(Protocol):
             DatasetBusyError: Another process changed the description meanwhile. Nothing is written.
         """
 
-    def update(self, contents: Callable[[], Contents]) -> None:
-        """Keep what a write changed of what the library shows beside the description.
+    def update(self, contents: Callable[[], Contents]) -> int:
+        """Say that a write ended, for those who hold the dataset open to read its tables again.
 
         Args:
-            contents: Counts the records and makes the preview, for whom they matter.
+            contents: Counts the records and makes the preview, for whom they matter: what the write changed of
+                what the library shows beside the description.
+
+        Returns:
+            The new revision of the rows of the tables.
         """
 
 
@@ -101,9 +105,9 @@ class Draft:
         info = self._description.info
         return Incarnation(info.id, _moment(info.creation_date))
 
-    def read(self) -> Description:
+    def read(self) -> tuple[Description, int]:
         """The description so far."""
-        return self._description
+        return self._description, 0
 
     def begin_write(self, revision: int) -> tuple[Sequence[ShownImage], Description | None]:
         """Nothing is shown of it yet, and nobody else changes it."""
@@ -114,8 +118,9 @@ class Draft:
         self._description = replace(after, revision=before.revision + 1)
         return self._description
 
-    def update(self, contents: Callable[[], Contents]) -> None:
+    def update(self, contents: Callable[[], Contents]) -> int:
         """Nothing is shown of it yet: `adding` counts its records and makes its preview, once."""
+        return 0
 
 
 def _moment(written: str) -> datetime:

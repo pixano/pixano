@@ -194,13 +194,14 @@ class TestTheDatasetCache:
 
         assert runner._open_dataset(catalogue, "ds") is not opened
 
-    def test_one_whose_rows_alone_changed_is_not(self, library: Path) -> None:
-        """Only the revision of the description says so: a change of the rows of a table opens nothing again."""
+    def test_one_whose_rows_alone_changed_is_kept_and_reads_them(self, library: Path) -> None:
         catalogue = catalogue_of(library)
         opened = runner._open_dataset(catalogue, "ds")
+        records = opened.open_table("records").count_rows()
         catalogue.open("ds").add_records({"records": Record(id="another")})
 
         assert runner._open_dataset(catalogue, "ds") is opened
+        assert opened.open_table("records").count_rows() == records + 1
 
     def test_a_dataset_that_was_replaced_is_opened_again(self, library: Path) -> None:
         """The catalogue alone says so (JOB-93, DATA-67): the folder of the first one is still there."""

@@ -439,6 +439,34 @@ def test_a_preview_that_cannot_be_made_stops_nothing(catalogue: Catalogue, monke
 
 
 # ----------------------------------------------------------------------
+# What a holder reads once another process wrote
+# ----------------------------------------------------------------------
+
+
+def test_who_keeps_a_dataset_reads_the_rows_that_another_wrote(catalogue: Catalogue) -> None:
+    """ARCH-20. Its description did not change: it is not opened again, and keeps what LanceDB remembers."""
+    _add(catalogue, "pets", "one")
+    kept, other = catalogue.open("one"), catalogue.open("one")
+    assert kept.open_table("records").count_rows() == 0
+
+    other.add_data("records", [Record(id="a")])
+
+    assert catalogue.current("one", kept) is kept
+    assert kept.open_table("records").count_rows() == 1
+    other.delete_data("records", ["a"])
+    assert catalogue.current("one", kept).open_table("records").count_rows() == 0
+
+
+def test_who_wrote_last_keeps_the_tables_that_it_opened_since(catalogue: Catalogue) -> None:
+    _add(catalogue, "pets", "one")
+    kept = catalogue.open("one")
+    kept.add_data("records", [Record(id="a")])
+    table = kept.open_table("records")
+
+    assert catalogue.current("one", kept).open_table("records") is table
+
+
+# ----------------------------------------------------------------------
 # What a write changes of what the library shows
 # ----------------------------------------------------------------------
 

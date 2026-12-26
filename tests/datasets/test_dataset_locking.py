@@ -242,7 +242,7 @@ def test_a_remote_dataset_of_the_catalogue_asks_its_row_too(tmp_path, mocker):
         kept: ClassVar[list[Contents]] = []
 
         def read(self):
-            return local.description
+            return local.description, 0
 
         def begin_write(self, revision):
             if self.replaced:
@@ -251,6 +251,7 @@ def test_a_remote_dataset_of_the_catalogue_asks_its_row_too(tmp_path, mocker):
 
         def update(self, contents):
             self.kept.append(contents())
+            return len(self.kept)
 
     local = Dataset.create(tmp_path / "local", DatasetInfo(id="remote", record=Record))
     mocker.patch.object(S3Path, "stat", side_effect=AssertionError("an object store has no stat"))

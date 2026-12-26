@@ -118,6 +118,9 @@ class IncarnationRow(Base):
             that changes one of them makes the mosaic again (DATA-72).
         revision: How many times the description changed. Each change adds one, in its transaction: who keeps
             a dataset open compares it to know that another process changed it (API-2, JOB-93).
+        content_revision: How many writes there were in the tables of the dataset, whatever they changed. Each one
+            adds one as it ends: who keeps a dataset open compares it to know that another process wrote (ARCH-20).
+            Apart from `revision`: a row that a person saves changes nothing of the description.
         description: The text that says what the dataset is.
         size: Its size, as text.
         workspace: The workspace that opens it (`WorkspaceType`).
@@ -136,6 +139,7 @@ class IncarnationRow(Base):
     preview: Mapped[bytes | None]
     preview_images: Mapped[list[dict[str, str]]] = mapped_column(JSON, default=list)
     revision: Mapped[int] = mapped_column(server_default="0")
+    content_revision: Mapped[int] = mapped_column(server_default="0")
     description: Mapped[str] = mapped_column(server_default="")
     size: Mapped[str] = mapped_column(server_default="")
     workspace: Mapped[str] = mapped_column(server_default="")
