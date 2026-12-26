@@ -16,10 +16,10 @@ from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
 from pixano.inference.provider import InferenceProvider
 from tests.assets.sample_data.metadata import ASSETS_DIRECTORY
+from tests.fixtures.datasets.dataset import LIBRARY_DIR, copy_dataset
 from tests.fixtures.deployment import deploy
 
 
-LIBRARY_DIR = ASSETS_DIRECTORY / "library"
 MEDIA_DIR = ASSETS_DIRECTORY / "sample_data"
 
 
@@ -53,9 +53,9 @@ def app_and_settings_with_client(app_and_settings: tuple[FastAPI, Settings]) -> 
 
 @pytest.fixture()
 def app_and_settings_copy(
-    dataset_image_bboxes_keypoint_copy: Dataset,
-    dataset_multi_view_tracking_and_image_copy: Dataset,
-    dataset_vqa_copy: Dataset,
+    dataset_image_bboxes_keypoint: Dataset,
+    dataset_multi_view_tracking_and_image: Dataset,
+    dataset_vqa: Dataset,
     simple_inference_provider_fn_scope: InferenceProvider,
 ) -> tuple[FastAPI, Settings]:
     library_dir = Path(tempfile.mkdtemp())
@@ -67,10 +67,8 @@ def app_and_settings_copy(
         default_inference_provider="mock-provider",
     )
 
-    for dataset in [dataset_image_bboxes_keypoint_copy, dataset_multi_view_tracking_and_image_copy, dataset_vqa_copy]:
-        dataset.info.id = dataset.info.name
-        dataset.info.to_json(dataset._info_file)
-        dataset._move_dataset(library_dir / dataset.info.name)
+    for dataset in [dataset_image_bboxes_keypoint, dataset_multi_view_tracking_and_image, dataset_vqa]:
+        copy_dataset(dataset, library_dir, new_id=dataset.info.name)
 
     @lru_cache
     def get_settings_override():

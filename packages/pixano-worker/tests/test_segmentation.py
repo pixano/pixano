@@ -23,7 +23,6 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 from pixano_worker import runner
@@ -43,6 +42,7 @@ from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record
 
 
@@ -181,7 +181,7 @@ def _make_scene(
     media_root = tmp_path / "media"
     media_root.mkdir()
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Shapes", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -206,9 +206,8 @@ def _make_scene(
 
 
 @pytest.fixture
-def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     library, media_root = _make_scene(tmp_path, monkeypatch, IMAGES)
-    drop_tables(library / DATASET_ID, "mask")
     inference = _Inference({f"{INFERENCE_MEDIA_ROOT}/{file_name}": size for _, file_name, size in IMAGES.values()})
     monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", inference.client)
     media = MediaResolver(str(media_root), INFERENCE_MEDIA_ROOT)
@@ -285,7 +284,6 @@ def _person_masks(
     model: str | None = None,
 ) -> None:
     """A mask filling these corners, on an object: a person's, or a model's when a model is named."""
-    dataset.ensure_annotation_table("mask")
     metadata = json.dumps({"kind": "segmentation", "model": model} if model else {})
     dataset.add_data(
         "masks",
@@ -336,7 +334,7 @@ def _process(scene: _Scene, view_ids: list[str], **params: Any) -> tuple[dict[st
 
 def _masks(scene: _Scene) -> list[CompressedRLE]:
     """Every mask of the dataset, read through an instance opened now."""
-    dataset = Dataset(scene.path)
+    dataset = open_dataset(scene.path)
     return dataset.get_data("masks", limit=None) if "masks" in dataset.info.tables else []
 
 
@@ -381,24 +379,26 @@ class _Tables:
     def __init__(self, *tables: str) -> None:
         self.dataset = SimpleNamespace(info=SimpleNamespace(tables=dict.fromkeys(tables, object)))
 
+    def has_table(self, table_name: str) -> bool:
+        return table_name in self.dataset.info.tables
+
 
 class TestPlanning:
-    def test_a_dataset_without_a_masks_table_is_planned_on_every_image(self, scene: _Scene) -> None:
-        """An older dataset imported with boxes only has none: the job gives it one rather than refusing."""
+    def test_every_image_is_planned(self, scene: _Scene) -> None:
         _box(scene.as_a_person(), "b1", "v1", CAR_PX)
 
         chunks = list(scene.kind.plan(scene.reader(fresh=True), _params(scene)))
 
-        assert "masks" not in Dataset(scene.path).info.tables
         assert [chunk.payload for chunk in chunks] == [{"table": "images", "view_ids": ["v1", "v2"]}]
 
     def test_a_media_type_it_cannot_send_refuses_the_job(self, scene: _Scene) -> None:
         with pytest.raises(ValueError, match="cannot process video"):
             list(scene.kind.plan(scene.reader(fresh=True), _params(scene, media=["image", "video"])))
 
-    @pytest.mark.parametrize("missing", ["bboxes", "entities"])
-    def test_a_dataset_without_boxes_or_objects_is_refused(self, missing: str) -> None:
-        reader = _Tables(*({"bboxes", "entities", "images"} - {missing}))
+    @pytest.mark.parametrize("missing", ["bboxes", "entities", "masks"])
+    def test_a_dataset_that_lacks_a_table_of_the_job_is_refused_by_name(self, missing: str) -> None:
+        """The masks included: no job makes a table (JOB-162)."""
+        reader = _Tables(*({"bboxes", "entities", "images", "masks"} - {missing}))
 
         with pytest.raises(ValueError, match=f"'{missing}'"):
             list(SegmentationKind().plan(reader, SegmentationKind().validate_params({"model": TINY})))  # type: ignore[arg-type]
@@ -734,17 +734,6 @@ class TestAgainstRealLance:
             )
             assert metadata["params"] == {"model": TINY, "media": ["image"], "overlap_threshold": 0.5}
 
-    def test_the_dataset_gains_its_masks_table_as_the_application_sees_it(self, scene: _Scene) -> None:
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        assert json.loads((scene.path / "info.json").read_text())["mask"] is None
-
-        _run(scene)
-
-        opened = scene.as_a_person()
-        assert opened.info.mask is not None and issubclass(opened.info.mask, CompressedRLE)
-        assert json.loads((scene.path / "info.json").read_text())["mask"] is not None
-        assert len(opened.get_data("masks", limit=None)) == 1
-
     def test_a_rerun_doubles_nothing_and_keeps_the_identifiers(self, scene: _Scene) -> None:
         dataset = scene.as_a_person()
         _box(dataset, "b1", "v1", CAR_PX)
@@ -784,7 +773,9 @@ class TestAgainstRealLance:
         _person_masks(
             dataset, "m1", "v1", car, CAR_PX, source_type=source_type, review_status=review_status, model=model
         )
-        before = Dataset(scene.path).get_data("masks", ids=["m1"])[0].model_dump(exclude={"created_at", "updated_at"})
+        before = (
+            open_dataset(scene.path).get_data("masks", ids=["m1"])[0].model_dump(exclude={"created_at", "updated_at"})
+        )
 
         _run(scene)
         _run(scene, "job-2", model=SMALL)
@@ -877,32 +868,6 @@ class TestAgainstRealLance:
         assert outcome.skipped == 1
         assert [mask.entity_id for mask in _masks(scene)] == ["e-b2"]
 
-    def test_a_worker_whose_dataset_predates_the_table_writes_into_it(self, scene: _Scene) -> None:
-        """Planning and preparation ran in one worker; the chunk runs in another, which opened the
-        dataset before the table existed and still holds its metadata without it."""
-        _box(scene.as_a_person(), "b1", "v1", CAR_PX)
-        opened_before = Dataset(scene.path)
-        params = _params(scene)
-        (chunk,) = list(scene.kind.plan(scene.reader(fresh=True), params))
-        scene.kind.prepare(scene.writer(params), params)
-        runner._open_datasets[(catalogue_of(scene.library), DATASET_ID)] = opened_before
-        assert "masks" not in opened_before.info.tables
-
-        result = scene.kind.process(scene.reader(), chunk.payload, params)
-        scene.kind.write(scene.writer(params), result, chunk.payload, params)
-
-        assert [mask.entity_id for mask in _masks(scene)] == ["e-b1"]
-
-    def test_preparing_gives_the_dataset_its_masks_table_once(self, scene: _Scene) -> None:
-        params = _params(scene)
-
-        scene.kind.prepare(scene.writer(params), params)
-        info = (scene.path / "info.json").read_text()
-        scene.kind.prepare(scene.writer(params), params)
-
-        assert "masks" in Dataset(scene.path).info.tables
-        assert (scene.path / "info.json").read_text() == info
-
     def test_replacing_the_previous_masks_clears_the_pending_ones_of_every_model_and_nothing_else(
         self, scene: _Scene
     ) -> None:
@@ -916,16 +881,20 @@ class TestAgainstRealLance:
             mask for mask in person.get_data("masks", limit=None) if mask.entity_id == car and _model_of(mask) == TINY
         ]
         person.update_data("masks", [accepted.model_copy(update={"review_status": "accepted"})])
-        boxes = sorted(box.model_dump_json() for box in Dataset(scene.path).get_data("bboxes", limit=None))
-        entities = sorted(entity.model_dump_json() for entity in Dataset(scene.path).get_data("entities", limit=None))
+        boxes = sorted(box.model_dump_json() for box in open_dataset(scene.path).get_data("bboxes", limit=None))
+        entities = sorted(
+            entity.model_dump_json() for entity in open_dataset(scene.path).get_data("entities", limit=None)
+        )
         params = _params(scene, replace_previous=True)
 
         scene.plan(params, "job-3")
 
         assert [(mask.id, mask.review_status) for mask in _masks(scene)] == [(accepted.id, "accepted")]
-        assert sorted(box.model_dump_json() for box in Dataset(scene.path).get_data("bboxes", limit=None)) == boxes
         assert (
-            sorted(entity.model_dump_json() for entity in Dataset(scene.path).get_data("entities", limit=None))
+            sorted(box.model_dump_json() for box in open_dataset(scene.path).get_data("bboxes", limit=None)) == boxes
+        )
+        assert (
+            sorted(entity.model_dump_json() for entity in open_dataset(scene.path).get_data("entities", limit=None))
             == entities
         )
 
@@ -994,7 +963,7 @@ class _Server:
 def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Scene, Callable[[str], _Server]]:
     """The captured image's dataset, its boxes drawn where the capture prompted, and a way to serve a body."""
     library, media_root = _make_scene(tmp_path, monkeypatch, {"v1": ("r1", "shapes.png", CAPTURED_SIZE)})
-    dataset = Dataset(library / DATASET_ID)
+    dataset = open_dataset(library / DATASET_ID)
     # In pixels, as the capture prompted them: the kind sends them back unchanged.
     for n, corners in enumerate(CAPTURED_BOXES):
         dataset.add_data("entities", [_entity(dataset, id=f"e{n}", record_id="r1", **{CLASS_FIELD: f"shape {n}"})])

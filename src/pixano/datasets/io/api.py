@@ -25,7 +25,7 @@ from pixano.datasets.utils.errors import unless_library_lost
 if TYPE_CHECKING:
     from pixano.datasets.dataset import Dataset
 
-from .engine import ImportEngine, ImportResult
+from .engine import ImportEngine, ImportResult, is_same_folder
 from .errors import SpecValidationError
 from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan
@@ -112,11 +112,11 @@ def import_dataset(
     data_dir: str | Path,
     spec: ImportSpec | None = None,
     *,
+    engine: ImportEngine,
     plan: ImportPlan | None = None,
     info: DatasetInfo | None = None,
     importer: DatasetImporter | None = None,
     sinks: Sequence[ProgressSink] = (),
-    engine: ImportEngine | None = None,
     job_id: str | None = None,
     resume_cursor: dict | None = None,
 ) -> ImportResult:
@@ -124,19 +124,25 @@ def import_dataset(
 
     Args:
         source: Source directory/file, or ``hub://org/repo``.
-        data_dir: The Pixano data directory (holds ``library/``).
+        data_dir: The Pixano data directory (holds ``library/``), which is that of the engine.
         spec: Declarative import spec; defaults apply when omitted.
+        engine: The engine, which has the catalogue of the library: nothing opens a dataset that it does
+            not name (DATA-36). Jobs wire checkpoints/cancellation through it.
         plan: A previously computed plan; re-analyzed when omitted.
         info: Target dataset schema; derived from the workspace preset when omitted.
         importer: Explicit importer instance (advanced; bypasses the registry).
         sinks: Progress sinks (e.g. a tqdm sink).
-        engine: Preconfigured engine (jobs wire checkpoints/cancellation through it).
         job_id: External job id (names the staging dir so crashed builds resume).
         resume_cursor: Last committed cursor; re-enters the importer past done work.
 
     Returns:
         The import result (dataset id/path, per-table row counts).
+
+    Raises:
+        ValueError: The engine imports into another data directory.
     """
+    if not is_same_folder(Path(data_dir), engine.data_dir):
+        raise ValueError("The engine imports into the library of another data directory than the one given.")
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
@@ -157,12 +163,11 @@ def import_dataset(
     if spec.dataset.description:
         info.description = spec.dataset.description
 
-    engine = engine or ImportEngine(Path(data_dir))
     return engine.run(resolved, source_ref, spec, plan, info, sinks=sinks, job_id=job_id, resume_cursor=resume_cursor)
 
 
 def export_dataset(
-    dataset: "Dataset | Path | str",
+    dataset: "Dataset",
     destination: str | Path,
     format: str = "pixano_jsonl",
     media: str = "files",
@@ -176,7 +181,7 @@ def export_dataset(
     exporters (plan P3).
 
     Args:
-        dataset: The dataset, or its directory.
+        dataset: The dataset.
         destination: Destination directory.
         format: ``pixano_jsonl`` or ``coco``.
         media: ``files`` dumps embedded bytes beside the output; ``uris`` writes stored URIs.
@@ -191,8 +196,6 @@ def export_dataset(
         SpecValidationError: An argument is invalid, or the format cannot export.
         LibraryMissingError: The library went away meanwhile.
     """
-    from pixano.datasets.dataset import Dataset
-
     from .formats.coco.exporter import CocoExporter
     from .formats.pixano_jsonl.exporter import PixanoJsonlExporter
     from .reader import RecordBundleReader
@@ -214,7 +217,6 @@ def export_dataset(
     except ValidationError as error:
         raise SpecValidationError(f"Invalid export spec: {error}") from None
 
-    resolved = dataset if isinstance(dataset, Dataset) else Dataset(Path(dataset))
     # One reader applies the review selection, so every format exports the same rows.
     reader = RecordBundleReader(review_statuses=[status.value for status in spec.review_statuses])
     exporter: PixanoJsonlExporter | CocoExporter
@@ -224,5 +226,5 @@ def export_dataset(
         exporter = CocoExporter(media=spec.media, reader=reader)
     else:
         raise SpecValidationError(f"Export format '{format}' is not available; use 'pixano_jsonl' or 'coco'.")
-    with unless_library_lost(resolved.path.parent):
-        return exporter.export(resolved, Path(destination))
+    with unless_library_lost(dataset.path.parent):
+        return exporter.export(dataset, Path(destination))

@@ -16,8 +16,9 @@ import sys
 import time
 from pathlib import Path
 
-from pixano.datasets.io import ImportEngine, ImportSpec, import_dataset
+from pixano.datasets.io import ImportSpec
 from pixano.datasets.io.spec import workspace_preset
+from pixano.datasets.io.testing import import_dataset, import_engine
 from pixano.datasets.workspaces import WorkspaceType
 from tests.datasets.io._toy_importer import ToyImporter
 
@@ -38,7 +39,7 @@ def main() -> None:
         spec,
         importer=ToyImporter(num_records=64, batch_size=4),
         info=info,
-        engine=ImportEngine(data_dir, flush_rows=8, checkpoint=checkpoint),
+        engine=import_engine(data_dir, flush_rows=8, checkpoint=checkpoint),
     )
 
 

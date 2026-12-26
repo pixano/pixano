@@ -13,7 +13,9 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 
-from .errors import PlanMismatchError
+from pixano.datasets.dataset_info import LAYOUT_VERSION
+
+from .errors import PlanMismatchError, ResumeError
 
 
 def local_source_fingerprint(root: Path, dependencies: Iterable[Path] = ()) -> str:
@@ -68,15 +70,38 @@ def verify_import_source(
     spec_fingerprint: str,
     importer: str,
     importer_version: str,
+    dataset_name: str,
+    dataset_fingerprint: str,
     resume: bool,
 ) -> None:
-    """Bind a cursor to its original inputs before the engine opens any dataset."""
+    """Bind a cursor to its original inputs, and to the layout of its rows, before the engine opens any dataset.
+
+    The dataset is one of the inputs: a caller in Python says what it is, which neither the source nor the spec tells.
+
+    Args:
+        state_dir: The state directory of the engine.
+        job_id: The import.
+        source_fingerprint: That of the source, as the importer reads it.
+        spec_fingerprint: That of the spec.
+        importer: The format that the importer reads.
+        importer_version: The version of the importer.
+        dataset_name: The name of the dataset, by which the import finds what it replaces or adds to.
+        dataset_fingerprint: That of the description that a new dataset gets. Empty for one that is there already.
+        resume: Whether the import goes on from a cursor.
+
+    Raises:
+        PlanMismatchError: One of them changed since, or cannot be verified.
+        ResumeError: A release of another layout version began the import (DATA-65).
+    """
     path = state_dir / "sources" / f"{job_id}.json"
     expected = {
         "source_fingerprint": source_fingerprint,
         "spec_fingerprint": spec_fingerprint,
         "importer": importer,
         "importer_version": importer_version,
+        "layout_version": LAYOUT_VERSION,
+        "dataset_name": dataset_name,
+        "dataset_fingerprint": dataset_fingerprint,
     }
     if resume or path.exists():
         try:
@@ -87,6 +112,23 @@ def verify_import_source(
             ) from None
         if not source_fingerprint or not isinstance(original, dict) or not original.get("source_fingerprint"):
             raise PlanMismatchError("This import's source cannot be verified; restart the import instead of resuming.")
+        if original.get("layout_version") != LAYOUT_VERSION:
+            began = original.get("layout_version") or "of an older release"
+            raise ResumeError(
+                f"Job '{job_id}' began at layout version {began}, and this release of Pixano opens only version "
+                f"{LAYOUT_VERSION}: the import cannot resume. Import it again with this release, from its source."
+            )
+        if original.get("dataset_name", dataset_name) != dataset_name:
+            raise PlanMismatchError(
+                f"This import began as the dataset '{original['dataset_name']}', not '{dataset_name}'. Resume it with "
+                "that name (`info`, in Python), or restart the import."
+            )
+        if original.get("dataset_fingerprint", dataset_fingerprint) != dataset_fingerprint:
+            raise PlanMismatchError(
+                f"The dataset '{dataset_name}' is not described as when this import began: its texts, its views or "
+                "the schema of one of its tables differ. Resume it with the same description (`info`, in Python), "
+                "or restart the import."
+            )
         if original != expected:
             raise PlanMismatchError(
                 "The source, import settings, or importer changed after this job started; "

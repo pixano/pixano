@@ -12,8 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec, import_dataset
+from pixano.datasets.io import ImportSpec
+from pixano.datasets.io.testing import import_dataset, open_dataset
 from tests.datasets.io._toy_importer import ToyImporter
 
 
@@ -66,4 +66,4 @@ class TestKillNineAtomicity:
             {"dataset": {"name": "killed_ds", "workspace": "image"}, "format": "toy"}
         )
         result = import_dataset("unused", tmp_path, rerun_spec, importer=ToyImporter(num_records=64, batch_size=4))
-        assert Dataset(result.dataset_path).open_table("records").count_rows() == 64
+        assert open_dataset(result.dataset_path).open_table("records").count_rows() == 64

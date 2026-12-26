@@ -4,12 +4,12 @@
 # License: CECILL-C
 # =====================================
 
-import json
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Dict, List, NewType, Union
 
 from pydantic import BaseModel
+from typing_extensions import Self
 
 
 TableName = NewType("TableName", str)
@@ -41,8 +41,6 @@ class DatasetFeaturesValues(BaseModel):
     """Constraints for the dataset features values.
 
     Attributes:
-        item: Constraints for the dataset item table (legacy name, kept for
-            on-disk compatibility with existing ``features_values.json`` files).
         records: Constraints for the dataset record table.
         views: Constraints for the dataset view tables.
         entities: Constraints for the dataset entity tables.
@@ -51,7 +49,6 @@ class DatasetFeaturesValues(BaseModel):
         embeddings: Constraints for the dataset embedding tables.
     """
 
-    item: ConstraintDict = {}
     records: ConstraintDict = {}
     views: ConstraintDict = {}
     entities: ConstraintDict = {}
@@ -59,14 +56,50 @@ class DatasetFeaturesValues(BaseModel):
     annotations: ConstraintDict = {}
     embeddings: ConstraintDict = {}
 
-    def to_json(self, json_fp: Path) -> None:
-        """Save DatasetFeaturesValues to json file."""
-        json_fp.write_text(json.dumps(self.model_dump(), indent=4), encoding="utf-8")
+    @classmethod
+    def by_group(cls, constraints: Mapping[str, list[Constraint]], groups: Mapping[str, str]) -> Self:
+        """The constraints of some tables, each under the group of its table.
 
-    @staticmethod
-    def from_json(json_fp: Path) -> "DatasetFeaturesValues":
-        """Load DatasetFeaturesValues from json file."""
-        fv_json = json.loads(json_fp.read_text(encoding="utf-8"))
-        fv = DatasetFeaturesValues.model_validate(fv_json)
+        Args:
+            constraints: The constraints, by table.
+            groups: The group of each table. A constraint of a table that has none here is left out.
+        """
+        grouped: dict[str, dict[str, list[Constraint]]] = {}
+        for table, of_table in constraints.items():
+            if groups.get(table) in cls.model_fields:
+                grouped.setdefault(groups[table], {})[table] = of_table
+        return cls.model_validate(grouped)
 
-        return fv
+    def by_table(self) -> dict[str, list[Constraint]]:
+        """The constraints of each table, whatever its group."""
+        return {
+            table: constraints
+            for group in type(self).model_fields
+            for table, constraints in getattr(self, group).items()
+        }
+
+    def without(self, tables: Set[str]) -> Self:
+        """These constraints without those of some tables."""
+        return self.model_copy(
+            update={
+                group: {table: held for table, held in getattr(self, group).items() if table not in tables}
+                for group in type(self).model_fields
+            }
+        )
+
+    def constraining(self, group: str, table: str, constraint: Constraint) -> Self:
+        """These constraints with another one, in place of that of the same field if there is one.
+
+        Raises:
+            ValueError: The tables of this group take none.
+        """
+        if group not in type(self).model_fields:
+            raise ValueError(f"The table {table} takes no constraint.")
+        tables: ConstraintDict = getattr(self, group)
+        held = tables.get(TableName(table), [])
+        if any(other.name == constraint.name for other in held):
+            kept = [constraint if other.name == constraint.name else other for other in held]
+        else:
+            kept = [*held, constraint]
+        changed: ConstraintDict = {**tables, TableName(table): kept}
+        return self.model_copy(update={group: changed})

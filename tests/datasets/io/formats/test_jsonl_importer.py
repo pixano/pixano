@@ -15,7 +15,7 @@ import pytest
 from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, analyze, ffprobe_available
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.ids import namespace_prefix
-from pixano.datasets.io.testing import DatasetImporterTestCase
+from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, IMAGE_PNG_ASSET_URL, VIDEO_MP4_ASSET_URL
 
 
@@ -274,7 +274,6 @@ class TestAnnotationAttrGuards:
         assert not plan.report.is_valid
 
     def test_colliding_annotation_attr_is_a_metadata_error(self, tmp_path: Path):
-        from pixano.datasets.io import import_dataset
         from pixano.datasets.io.errors import MetadataError
 
         # 'confidence' is a declared BBox field, so analyze passes — the kwarg
@@ -286,7 +285,6 @@ class TestAnnotationAttrGuards:
             )
 
     def test_wrong_typed_annotation_attr_is_a_metadata_error(self, tmp_path: Path):
-        from pixano.datasets.io import import_dataset
         from pixano.datasets.io.errors import MetadataError
 
         source = self._source(tmp_path, '{"annotator": {"nested": true}}')

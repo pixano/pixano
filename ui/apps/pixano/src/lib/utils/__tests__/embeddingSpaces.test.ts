@@ -145,11 +145,10 @@ describe("spaceLabel and healthLabel", () => {
 });
 
 describe("canBecomeDefault", () => {
-  it("is a model a search can read, other than the default, while the description can change", () => {
-    expect(canBecomeDefault(SIGLIP, true)).toBe(true);
-    expect(canBecomeDefault(CLIP, true)).toBe(false);
-    expect(canBecomeDefault({ ...SIGLIP, status: "corrupt" }, true)).toBe(false);
-    expect(canBecomeDefault(SIGLIP, false)).toBe(false);
+  it("is a model a search can read, other than the default", () => {
+    expect(canBecomeDefault(SIGLIP)).toBe(true);
+    expect(canBecomeDefault(CLIP)).toBe(false);
+    expect(canBecomeDefault({ ...SIGLIP, status: "corrupt" })).toBe(false);
   });
 });
 
@@ -206,7 +205,6 @@ describe("embeddingsView", () => {
       degraded: false,
       searchedId: SIGLIP.id,
       searchedLabel: "siglip",
-      descriptionReadable: true,
     });
     expect(
       view.rows.map((row) => [row.id, row.isDefault, row.isSearched, row.canBecomeDefault]),
@@ -228,15 +226,6 @@ describe("embeddingsView", () => {
       broken: true,
       detail: "its table is gone",
     });
-  });
-
-  it("lets no model become the default while the description cannot change", () => {
-    const view = embeddingsView(search({ fully_read: false }), [CLIP, SIGLIP], CLIP);
-
-    expect([view.descriptionReadable, view.rows.some((row) => row.canBecomeDefault)]).toEqual([
-      false,
-      false,
-    ]);
   });
 
   it("shows the dataset's own state when it holds no model", () => {
@@ -322,19 +311,6 @@ describe("modelToCompute", () => {
     });
     expect(modelToCompute(CLIP, spaces, [served({ model_path: null })])).toEqual({
       model: "clip",
-      provider: "local",
-    });
-  });
-
-  it("starts again from nothing with the model searched, else the first served, whatever the weights", () => {
-    const servers = [served({ name: "siglip" }), served({ model_path: "ViT-L-14" })];
-
-    expect(modelToCompute(CLIP, spaces, servers, true)).toEqual({
-      model: "clip",
-      provider: "local",
-    });
-    expect(modelToCompute(space({ model_id: "dinov2" }), spaces, servers, true)).toEqual({
-      model: "siglip",
       provider: "local",
     });
   });

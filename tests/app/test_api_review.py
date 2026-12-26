@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.queries import TableQueryBuilder
 from pixano.features import (
     BBox,
@@ -84,7 +85,7 @@ def _mask(mask_id: str, record_id: str, status: str, source: dict[str, str]) -> 
 
 
 def _create(path: Path, info: DatasetInfo, boxes: list[BBox], masks: list[CompressedRLE]) -> Dataset:
-    dataset = Dataset.create(path, info)
+    dataset = create_dataset(path, info)
     dataset.add_records({"records": [Record(id=record_id) for record_id in RECORD_IDS]})
     annotations = [*boxes, *masks]
     entities = [Entity(id=row.entity_id, record_id=row.record_id) for row in annotations]
@@ -198,23 +199,6 @@ class TestNextRecordToReview:
     @pytest.mark.parametrize("status", ["approved", "", "PENDING", "corrected", "rejected"])
     def test_refuses_a_status_that_does_not_exist(self, client: TestClient, status: str):
         assert client.get(NEXT, params={"status": status}).status_code == 422
-
-    def test_creates_no_table_on_a_dataset_without_masks(self):
-        """The scan reads the tables the dataset has. Going through `BaseService.resolve_table`
-        would create every annotation table it asks about."""
-        info = DatasetInfo(
-            id=DATASET_ID, name=DATASET_ID, record=Record, entity=Entity, bbox=BBox, views={"image": Image}
-        )
-        path = Path(tempfile.mkdtemp()) / DATASET_ID
-        dataset = _create(path, info, [_box("box_r1_pending", "r1", "pending", MODEL)], [])
-        client = _client(dataset)
-        tables_before = set(drop_tables(dataset, "mask").info.tables)
-        assert "masks" not in tables_before
-
-        assert _next(client) == {"record_id": "r1", "remaining": 1}
-
-        assert set(Dataset(path).info.tables) == tables_before
-        assert not (path / Dataset._DB_PATH / "masks.lance").exists()
 
     def test_a_kind_no_person_can_review_does_not_hold_the_queue(self):
         """No interface shows a tracklet, a relation or a text span for review. A model's row of
@@ -410,7 +394,7 @@ def _labelled_dataset() -> Dataset:
         classification=Classification,
         views={"image": Image},
     )
-    dataset = Dataset.create(Path(tempfile.mkdtemp()) / DATASET_ID, info)
+    dataset = create_dataset(Path(tempfile.mkdtemp()) / DATASET_ID, info)
     dataset.add_records({"records": [Record(id=record_id) for record_id in RECORD_IDS]})
     objects = {"car": "pending", "bus": "accepted", "cat": "pending"}
     entities = [
@@ -504,12 +488,12 @@ class TestAnEntityEditAccepts:
         dataset = _labelled_dataset()
         client = _client(dataset)
         box_before = _get(client, "bboxes", "box_bus")
-        boxes_version = Dataset(dataset.path).open_table("bboxes").version
+        boxes_version = open_dataset(dataset.path).open_table("bboxes").version
 
         _legacy_entity_edit(client, "e_bus", category="truck")
 
         assert _get(client, "bboxes", "box_bus") == box_before
-        assert Dataset(dataset.path).open_table("bboxes").version == boxes_version
+        assert open_dataset(dataset.path).open_table("bboxes").version == boxes_version
 
     def test_a_model_annotation_without_a_status_is_accepted_too(self):
         """A re-imported model row has no status, since the JSONL does not carry it yet, and reads as
@@ -561,7 +545,7 @@ def _tracked_dataset(frames_of: dict[str, int]) -> Dataset:
         tracklet=Tracklet,
         views={"image": Image},
     )
-    dataset = Dataset.create(Path(tempfile.mkdtemp()) / DATASET_ID, info)
+    dataset = create_dataset(Path(tempfile.mkdtemp()) / DATASET_ID, info)
     dataset.add_records({"records": [Record(id="video")]})
     for name, frames in frames_of.items():
         entity_id, tracklet_id = f"e_{name}", f"t_{name}"
@@ -782,54 +766,3 @@ class TestEachKindsScoreIsTheModels:
             TOP_SCORES,
             "pending",
         )
-
-
-# The spec version of a dataset whose annotation tables have no review status yet.
-SPEC_VERSION_BEFORE_REVIEW = 2
-
-
-def _without_status_column(dataset: Dataset, table_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Put a table back at the layout before review statuses, as a library that could not migrate.
-
-    The dataset says it is at spec version 2, and the migration that would add the column fails,
-    as on a read-only library: the dataset opens at the old layout (`Dataset.__init__`).
-    """
-    dataset.open_table(table_name).drop_columns(["review_status"])
-    info_file = dataset.path / "info.json"
-    info_json = json.loads(info_file.read_text(encoding="utf-8"))
-    info_json["spec_version"] = SPEC_VERSION_BEFORE_REVIEW
-    info_file.write_text(json.dumps(info_json), encoding="utf-8")
-
-    def read_only(_dataset: Dataset) -> None:
-        raise PermissionError("read-only library")
-
-    monkeypatch.setattr(Dataset, "_migrate_storage", read_only)
-
-
-class TestDatasetThatCouldNotMigrate:
-    """A table without the status column: a decision cannot be stored in it, so its rows are
-    outside the review. The API still answers."""
-
-    def test_the_queue_skips_a_table_without_the_column(self, dataset: Dataset, monkeypatch: pytest.MonkeyPatch):
-        _without_status_column(dataset, "masks", monkeypatch)
-        client = _client(dataset)
-
-        # r5's only pending row is a mask. r1 and r3 hold pending boxes.
-        assert _next(client) == {"record_id": "r1", "remaining": 2}
-        assert "review_status" not in Dataset(dataset.path).open_table("masks").schema.names
-
-    def test_an_entity_edit_accepts_nothing_in_a_table_without_the_column(self, monkeypatch: pytest.MonkeyPatch):
-        dataset = _labelled_dataset()
-        _without_status_column(dataset, "bboxes", monkeypatch)
-        client = _client(dataset)
-        boxes_version = Dataset(dataset.path).open_table("bboxes").version
-
-        resp = client.put(f"{BASE}/entities/e_car", json={"category": "truck"})
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["category"] == "truck"
-        # Nothing is written to a table that cannot hold the decision.
-        assert Dataset(dataset.path).open_table("bboxes").version == boxes_version
-        assert _get(client, "bboxes", "box_car")["coords"] == BOX_COORDS
-        # The classifications table has the column: its row is accepted as anywhere else.
-        assert _get(client, "classifications", "cls_car")["review_status"] == "accepted"

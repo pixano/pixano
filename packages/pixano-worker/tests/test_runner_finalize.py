@@ -18,7 +18,6 @@ from typing import Any
 
 import psycopg
 import pytest
-from libraries import catalogue_of
 from pixano_worker import queue, runner
 from pixano_worker.kinds import FakeKind, Registry, TransientError
 from pixano_worker.schema import SCHEMA_NAME
@@ -26,6 +25,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from pixano.api import jobs as app_jobs
+from pixano.datasets.io.testing import catalogue_of
 from pixano.datasets.utils.errors import DatasetBusyError
 from pixano.db import Catalogue
 

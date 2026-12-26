@@ -40,15 +40,9 @@ def get_datasets_info(
         catalogue: The catalogue of the library.
 
     Returns:
-        What the library shows of each dataset. One whose description this build cannot read is left out.
+        What the library shows of each dataset. One that this release cannot describe is left out.
     """
-    result = []
-    for listed in catalogue.list_datasets():
-        try:
-            result.append(DatasetInfoResponse.from_catalogue(listed))
-        except Exception as error:  # noqa: BLE001 - one dataset must not hide the others
-            logger.warning("The description of the dataset '%s' cannot be read, left out: %s", listed.id, error)
-    return result
+    return [DatasetInfoResponse.from_catalogue(listed) for listed in catalogue.list_datasets()]
 
 
 @router.get("/{id}/info", response_model=DatasetInfoResponse, operation_id="get_dataset_info")

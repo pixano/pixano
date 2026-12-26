@@ -24,12 +24,13 @@ from pixano.api.settings import Settings, get_settings
 from pixano.cli import app as command_line
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.dataset_schema import _serialize_table_schema
-from pixano.datasets.io import ImportSpec, SourceRef, SpecValidationError, ffprobe_available, import_dataset
+from pixano.datasets.io import ImportSpec, SourceRef, SpecValidationError, ffprobe_available
 from pixano.datasets.io.formats.coco import CocoImporter
 from pixano.datasets.io.formats.lerobot import LeRobotImporter
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.importer import DatasetImporter
 from pixano.datasets.io.spec import workspace_preset
+from pixano.datasets.io.testing import catalogue_of, create_dataset, import_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, BBox3D, CalibratedImage, CalibratedPointCloud, Entity, Image, Record
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
@@ -59,19 +60,19 @@ EACH_WORKSPACE = [
 
 
 def assert_holds_every_table(path: Path, declared: DatasetInfo) -> None:
-    """Every table is on disk and in its slot of `info.json`, with the schema declared, else its family's own."""
-    written = json.loads((path / Dataset._INFO_FILE).read_text(encoding="utf-8"))
-    dataset = Dataset(path)
+    """Every table is on disk and in its slot of the description, with the schema declared, else its family's own."""
+    dataset = open_dataset(path)
     stored = set(dataset._db_connection.list_tables().tables)
     for family in FAMILIES_OF_EVERY_DATASET:
         schema = getattr(declared, family.slot_name) or family.base_schema
-        assert written[family.slot_name] == _serialize_table_schema(schema)
+        described = getattr(dataset.info, family.slot_name)
+        assert _serialize_table_schema(described) == _serialize_table_schema(schema)
         assert family.table_name in stored
         assert set(dataset.open_table(family.table_name).schema.names) == set(schema.model_fields)
 
 
 def _rows(path: Path, *tables: str) -> list[int]:
-    dataset = Dataset(path)
+    dataset = open_dataset(path)
     return [dataset.open_table(table).count_rows() for table in tables]
 
 
@@ -79,13 +80,13 @@ class TestCreate:
     def test_a_dataset_that_declares_its_records_alone(self, tmp_path: Path) -> None:
         declared = DatasetInfo(name="bare", record=Record)
 
-        dataset = Dataset.create(tmp_path / "bare", declared)
+        dataset = create_dataset(tmp_path / "bare", declared)
 
         assert_holds_every_table(dataset.path, declared)
 
     @pytest.mark.parametrize("declared", EACH_WORKSPACE, ids=[info.workspace.value for info in EACH_WORKSPACE])
     def test_a_dataset_of_each_workspace(self, declared: DatasetInfo, tmp_path: Path) -> None:
-        dataset = Dataset.create(tmp_path / "ds", declared)
+        dataset = create_dataset(tmp_path / "ds", declared)
 
         assert_holds_every_table(dataset.path, declared)
 
@@ -93,7 +94,7 @@ class TestCreate:
         labelled = create_model("LabelledBox", __base__=BBox, label=(str, ""))
         declared = DatasetInfo(name="ds", record=Record, bbox=labelled, views={"image": Image})
 
-        dataset = Dataset.create(tmp_path / "ds", declared)
+        dataset = create_dataset(tmp_path / "ds", declared)
 
         assert "label" in dataset.open_table("bboxes").schema.names
         assert_holds_every_table(dataset.path, declared)
@@ -102,19 +103,19 @@ class TestCreate:
         """An importer reads from it which kinds to import."""
         declared = DatasetInfo(name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
 
-        Dataset.create(tmp_path / "ds", declared)
+        create_dataset(tmp_path / "ds", declared)
 
         assert declared.tables.keys() == {"records", "entities", "bboxes", "images"}
         assert (declared.mask, declared.record_statistics) == (None, None)
 
     def test_a_creation_that_stops_halfway_leaves_no_dataset(self, tmp_path: Path, mocker) -> None:
-        """The library would list one whose tables are declared, and missing."""
+        """The library lists none whose tables are declared, and missing."""
         mocker.patch("lancedb.db.LanceDBConnection.create_table", side_effect=RuntimeError("stopped"))
 
         with pytest.raises(RuntimeError, match="stopped"):
-            Dataset.create(tmp_path / "ds", DatasetInfo(name="ds", record=Record))
+            create_dataset(tmp_path / "ds", DatasetInfo(name="ds", record=Record))
 
-        assert not (tmp_path / "ds" / Dataset._INFO_FILE).exists()
+        assert catalogue_of(tmp_path).list_datasets() == []
 
 
 class TestImport:
@@ -202,8 +203,8 @@ def test_each_way_to_import(import_it: Callable[[Path, Path], None], tmp_path: P
     import_it(source, data_dir)
 
     declared = ImportSpec.from_yaml(source / "dataset.yaml").schema_.compile(WorkspaceType.IMAGE)
-    (made,) = (data_dir / "library").glob("[!.]*/info.json")
-    assert_holds_every_table(made.parent, declared)
+    (made,) = catalogue_of(data_dir / "library").list_datasets()
+    assert_holds_every_table(data_dir / "library" / made.info.id, declared)
 
 
 @pytest.mark.parametrize("mode", ["create", "add"])
@@ -213,11 +214,11 @@ class TestWhatAnImportReads:
     @staticmethod
     def _import(importer: DatasetImporter, source: Path, data_dir: Path, spec: dict, mode: str) -> Path:
         resolved = ImportSpec.model_validate({**spec, "mode": mode})
-        target = data_dir / "library" / resolved.dataset.name
         if mode == "add":
-            Dataset.create(target, importer.resolve_info(resolved, SourceRef.from_string(str(source))))
-        import_dataset(source, data_dir, resolved, importer=importer)
-        return target
+            info = importer.resolve_info(resolved, SourceRef.from_string(str(source)))
+            info.name = resolved.dataset.name
+            create_dataset(data_dir / "library" / info.name, info)
+        return import_dataset(source, data_dir, resolved, importer=importer).dataset_path
 
     def test_coco_imports_the_kinds_declared(self, mode: str, tmp_path: Path) -> None:
         attrs = {"category": "str", "supercategory": "str", "iscrowd": {"type": "bool", "default": False}}

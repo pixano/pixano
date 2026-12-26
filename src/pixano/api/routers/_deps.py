@@ -50,9 +50,9 @@ def get_dataset_dep(
 ) -> Dataset:
     """FastAPI dependency to get a dataset by ID.
 
-    The catalogue is asked each time, in one query: it alone says whether the dataset is there, and which
-    incarnation of it is the current one (DATA-32, DATA-67). The files that still describe the dataset are
-    looked at too: a worker changes them from another process, which no invalidation hook reaches (API-2).
+    The catalogue is asked each time, in one query: it alone says whether the dataset is there, which
+    incarnation of it is the current one, and at which revision its description is (DATA-32, DATA-67). A worker
+    changes them from another process, which no invalidation hook reaches (API-2).
 
     Args:
         dataset_id: Dataset ID from the URL path.
@@ -63,6 +63,7 @@ def get_dataset_dep(
 
     Raises:
         DatasetNotFoundError: The library holds no dataset of this ID. Answered 404.
+        DatasetSpecVersionError: The dataset is of another layout version than this release's. Answered 409.
     """
     opened = _dataset_cache.setdefault(catalogue, {})
     try:

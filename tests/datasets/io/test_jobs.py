@@ -522,6 +522,6 @@ class TestBootRecover:
         job = store.create_job("import")
         store.update_job(job.id, status="running", pid=999_999_999)
 
-        flipped = boot_recover(tmp_path)
+        flipped = boot_recover(tmp_path, catalogue_of(tmp_path))
         assert job.id in flipped
         assert JobStore.for_data_dir(tmp_path).get_job(job.id).status == "interrupted"

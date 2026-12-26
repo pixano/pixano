@@ -40,8 +40,10 @@ from pixano.datasets.io.jobs import (
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
     DatasetNotFoundError,
+    DatasetSpecVersionError,
     LibraryMissingError,
     NameTakenError,
+    TableMissingError,
     unless_library_lost,
 )
 from pixano.datasets.workspaces import WorkspaceType
@@ -251,7 +253,15 @@ def _follow_up_starter(data_dir: Path, catalogue: Catalogue) -> FollowUpStarter:
 DATABASE_TIME_S = 15.0
 """How long a command waits for the production database, before it gives up with nothing done."""
 
-_REFUSED = (PixanoDataError, DatasetBusyError, DatasetNotFoundError, LibraryMissingError, ProductionDatabaseError)
+_REFUSED = (
+    PixanoDataError,
+    DatasetBusyError,
+    DatasetNotFoundError,
+    DatasetSpecVersionError,
+    LibraryMissingError,
+    ProductionDatabaseError,
+    TableMissingError,
+)
 """What a command that works on a dataset is refused with: the message says it all."""
 
 
@@ -311,14 +321,14 @@ def _open_library(
 
 
 def _require_target(catalogue: Catalogue, name: str, mode: str) -> None:
-    """Stop an import whose name is taken, or that adds to a dataset that is not there, before it has a job."""
+    """Stop an import before it has a job: its name is taken, or it adds to a dataset that nothing can open."""
     try:
         find_target(catalogue, name, mode)
     except NameTakenError as error:
         advice = "Give another --name, or --mode add or overwrite"
         typer.echo(f"Error: {error} Nothing was imported. {advice}.", err=True)
         raise typer.Exit(code=1) from None
-    except (PixanoDataError, DatasetNotFoundError, ProductionDatabaseError) as error:
+    except (PixanoDataError, DatasetNotFoundError, DatasetSpecVersionError, ProductionDatabaseError) as error:
         typer.echo(f"Error: {error} Nothing was imported.", err=True)
         raise typer.Exit(code=1) from None
 
@@ -460,10 +470,10 @@ def import_command(
         )
         engine = ImportEngine(
             data_dir,
+            catalogue,
             checkpoint=checkpoint,
             cancel_check=lambda: store.cancel_requested(job.id),
             create_library=False,
-            catalogue=catalogue,
         )
         try:
             result = import_dataset(
@@ -494,7 +504,6 @@ def import_command(
         job.id,
         status="done",
         dataset=result.dataset_id,
-        manifest_path=str(result.manifest_path or ""),
         progress={"phase": "done", "table_counts": result.table_counts, "final": True},
         follow_ups=follow_ups,
     )
@@ -563,13 +572,10 @@ def optimize_dataset(
     dataset: str = typer.Argument(..., help="Dataset name or id in the library."),
 ) -> None:
     """Index the standard filter columns and compact a dataset (fast filtered pagination)."""
-    from pixano.datasets.locking import mark_dataset_mutated
-
     with _open_library(data_dir, "Nothing was changed", to_import=False) as catalogue:
         try:
             ds = catalogue.open(catalogue.resolve(dataset))
             with unless_library_lost(catalogue.library_dir), ds.write_lock():
-                mark_dataset_mutated(ds.path)
                 ds.create_scalar_indexes()
                 for name in ds.info.tables:
                     ds.open_table(name).optimize()

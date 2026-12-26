@@ -176,9 +176,8 @@ without being asked:
 - **Decided.** **The base `comment` field has no card**, like the identifier and the
   timestamps: it is an annotator's note on a record, not data.
 - **Decided.** **An add import's rollback is refused once the statistics job has run**, as
-  it already was once the embeddings job had: the statistics job writes its tables and
-  `info.json`, the embeddings job its tables and `embeddings.json`, which the rollback refuses
-  to undo over (data-import-export spec, amendment of 2026-11-10).
+  it already was once the embeddings job had: both jobs write their tables and the
+  dataset's description, which the rollback refuses to undo over (data-import-export spec, amendment of 2026-11-10).
   Leaving the tables a job derives from the data out of that check would keep the rollback;
   it was not done.
 

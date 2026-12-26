@@ -290,13 +290,9 @@ private helpers, which another kind must not import.
 - **`reader.image_size(table, view)`** — an image's `(width, height)` in pixels, as the dataset
   records it, else from the image's header; `None` when the worker cannot read one. A mask's
   `size` runs the other way, `[height, width]`.
-- **`writer.ensure_table(slot)`** — the canonical table of an annotation slot (`mask` gives
-  `masks`), added to the dataset if it has none, and its name. Call it from `prepare`, and
-  again before writing: a worker whose cached dataset predates the table does not see it. It
-  is idempotent, and refuses a slot that holds no annotations. A table the dataset already
-  declares is answered from its metadata, with no lock and without marking the dataset
-  modified; only creating the table takes the dataset's lock. A kind may instead refuse a
-  dataset without its table, as detection does for boxes.
+
+No kind adds a table: a dataset has every table a job writes from its creation (DATA-54, JOB-162).
+A kind refuses at planning a dataset that lacks one of those it writes, and names it.
 
 The geometry kinds share lives beside them, in `kinds/boxes.py` and `kinds/masks.py`: where a
 box lands in pixels, how much two boxes or two masks overlap, and the checks a mask must pass
@@ -312,8 +308,8 @@ A kind reaches the dataset through these two only. The statistics kind brought
   filter must bound what it reads — a chunk's records, not a whole table.
 - **`reader.image_size(table, view)`** — an image's `(width, height)` in pixels, as the dataset
   records it, else from the image's header; `None` when the worker cannot read one.
-- **`writer.ensure_statistics(definitions)`** — the statistics tables of their levels and a
-  nullable column per statistic, added to the dataset where missing. Call it from `prepare`,
+- **`writer.ensure_statistics(definitions)`** — a nullable column per statistic, added to the
+  statistics tables of their levels where missing. Call it from `prepare`,
   and again before writing. Columns the dataset holds already are answered from its tables,
   without its lock.
 - **`writer.write_statistics(level, rows, columns)`** — the values of these columns, one row

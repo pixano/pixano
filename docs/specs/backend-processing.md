@@ -4,6 +4,8 @@
 **Scope:** the batch processing subsystem: running pre-annotation, statistics and indexing jobs over a whole dataset, in the background, while annotation continues in the interface.
 **Provenance:** the accepted plan is `pixano-plan-developpement-backend`, which defines six steps. This document records the decisions taken while implementing them, so that later work builds on them instead of reopening them. A decision is written where its subject lives, not in the order it was taken.
 
+**Description of a dataset amendment (2026-12-25):** rows of the production database describe a dataset ([DATA-33](../../specs/architecture/data-model.md)). Where this document says `info.json` or `embeddings.json`, read those rows; the worker reads and changes them through the application's SQL layer. A process sees that another one changed a dataset by the revision of its description, and that it wrote in its tables by a second revision, which each write raises as it ends: on any storage, and at its next request, not at the end of the job only (§18, §20). No job adds a table to a dataset, and no dataset is migrated when it is opened.
+
 ---
 
 ## 1. Vocabulary

@@ -28,10 +28,12 @@ from PIL import Image as PILImage
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.features import Image, Record
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.types import EmbeddingInput, EmbeddingOutput, EmbeddingResult, ModelInfo, NDArrayData
+from tests.fixtures.datasets.embeddings import give_dimension
 from tests.fixtures.deployment import deploy
 
 
@@ -97,7 +99,7 @@ def _make_client(dataset: Dataset, provider: MagicMock | None = None) -> TestCli
 
 def _build_dataset(with_embeddings: bool) -> Dataset:
     target = Path(tempfile.mkdtemp()) / "library" / DATASET_ID
-    dataset = Dataset.create(
+    dataset = create_dataset(
         target,
         DatasetInfo(id=DATASET_ID, name=DATASET_ID, description="d", record=Record, views={"image": Image}),
     )
@@ -290,11 +292,7 @@ class TestEmbeddingCorruption:
         return dataset
 
     def _corrupt_dim(self, dataset: Dataset) -> Dataset:
-        sidecar = dataset.path / "embeddings.json"
-        document = json.loads(sidecar.read_text())
-        document["spaces"][0]["dim"] = 16  # stored vectors are DIM=8
-        sidecar.write_text(json.dumps(document))
-        return dataset
+        return give_dimension(dataset, dataset.record_embedding_space()["id"], 16)  # stored vectors are DIM=8
 
     def test_filters_report_missing_table_and_stop_advertising_semantic(self):
         dataset = self._corrupt_missing_table(_build_dataset(with_embeddings=True))
@@ -342,7 +340,7 @@ class TestEmbeddingCorruption:
         spaces = {space["model_id"]: space for space in client.get(f"{BASE}/embedding-spaces").json()}
         assert set(spaces) == {"mock-clip", "another-model"}
         assert (spaces["mock-clip"]["default"], spaces["mock-clip"]["embedded_rows"]) == (True, 0)
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         assert reopened.open_table(reopened.record_embedding_space("mock-clip")["table"]).count_rows() == 12
 
     def test_force_recompute_repairs_a_broken_store(self):
@@ -359,7 +357,7 @@ class TestEmbeddingCorruption:
     def test_force_recompute_repairs_a_dimension_the_description_got_wrong(self):
         """The space keeps its id and the default; its table is made again at the vectors' dimension."""
         dataset = self._corrupt_dim(_build_dataset(with_embeddings=True))
-        held = Dataset(dataset.path).record_embedding_space()
+        held = open_dataset(dataset.path).record_embedding_space()
         client = _make_client(dataset, _make_provider())
 
         job = _computed(client, "mock-clip", force=True)
@@ -367,20 +365,6 @@ class TestEmbeddingCorruption:
         assert job["status"] == "done", job
         (space,) = client.get(f"{BASE}/embedding-spaces").json()
         assert (space["id"], space["dim"], space["default"], space["status"]) == (held["id"], DIM, True, "ready")
-
-    def test_a_description_that_cannot_be_read_entirely_is_computed_again_with_force_only(self):
-        dataset = _build_dataset(with_embeddings=True)
-        (dataset.path / "embeddings.json").write_text("{")
-        client = _make_client(dataset, _make_provider())
-
-        refused = client.post(f"{BASE}/embeddings/compute", json={"model": "mock-clip"})
-        search = client.get(f"{BASE}/filters").json()["search"]
-        job = _computed(client, "mock-clip", force=True)
-
-        assert refused.status_code == 409 and "deletes every model's embeddings" in refused.json()["detail"]
-        assert (search["fully_read"], search["status"]) == (False, "corrupt")
-        assert job["status"] == "done", job
-        assert [space["model_id"] for space in client.get(f"{BASE}/embedding-spaces").json()] == ["mock-clip"]
 
 
 class TestComputeJob:
@@ -520,13 +504,13 @@ class TestSeveralModels:
     def test_recomputing_a_model_with_force_empties_that_model_only(self):
         dataset = _build_dataset(with_embeddings=True)
         siglip = _with_a_second_model(dataset)
-        held = Dataset(dataset.path).record_embedding_space("mock-clip")
+        held = open_dataset(dataset.path).record_embedding_space("mock-clip")
         client = _make_client(dataset, _make_provider())
 
         job = _computed(client, "mock-clip", force=True)
 
         assert job["status"] == "done", job
-        reopened = Dataset(dataset.path)
+        reopened = open_dataset(dataset.path)
         clip = reopened.record_embedding_space("mock-clip")
         assert (clip["id"], reopened.record_embedding_space()["id"]) == (held["id"], held["id"])
         assert reopened.record_embedding_health(clip["id"])["status"] == "ready"
@@ -548,7 +532,7 @@ class TestSeveralModels:
     def test_deleting_the_default_hands_it_to_the_model_left(self):
         dataset = _build_dataset(with_embeddings=True)
         _with_a_second_model(dataset)
-        default = Dataset(dataset.path).record_embedding_space()
+        default = open_dataset(dataset.path).record_embedding_space()
         client = _make_client(dataset, _make_provider())
 
         client.delete(f"{BASE}/embedding-spaces/{default['id']}")
@@ -571,20 +555,6 @@ class TestSeveralModels:
             resp = client.put(f"{BASE}/embedding-spaces/default", json={"space_id": siglip["id"]})
 
         assert (resp.status_code, resp.json()["detail"]["code"]) == (409, "dataset_busy")
-
-    def test_a_description_that_cannot_be_read_entirely_changes_through_force_only(self):
-        dataset = _build_dataset(with_embeddings=True)
-        siglip = _with_a_second_model(dataset)
-        sidecar = dataset.path / "embeddings.json"
-        document = json.loads(sidecar.read_text())
-        document["version"] = 99
-        sidecar.write_text(json.dumps(document))
-        client = _make_client(dataset)
-
-        resp = client.put(f"{BASE}/embedding-spaces/default", json={"space_id": siglip["id"]})
-
-        assert resp.status_code == 409
-        assert "force=true" in resp.json()["detail"]
 
     def test_a_text_search_is_refused_when_the_inference_serves_other_weights(self):
         """Embedded by other weights than the stored vectors, the query would rank them by nothing."""

@@ -271,7 +271,8 @@ class Database:
             dialect, connect = "sqlite+pysqlite://", self._connect_sqlite
         else:
             dialect, connect = "postgresql+psycopg://", self._connect_postgresql
-            # Whatever the server's default: whoever waited for a lock must see what its holder did.
+            # Whatever the server's default: whoever waited for a lock must see what its holder did. Who only
+            # reads waits for none (`read`).
             options["isolation_level"] = "READ COMMITTED"
         engine = create_engine(
             dialect,
@@ -354,7 +355,7 @@ class Database:
 
     @contextmanager
     def read(self, *, wait_s: float | None = None) -> Iterator[Connection]:
-        """A transaction that only reads.
+        """A transaction that only reads, and that reads one state: what others commit meanwhile is not in it.
 
         Args:
             wait_s: As for `write`.
@@ -384,7 +385,9 @@ class Database:
 
     @contextmanager
     def _transaction(self, *, writes: bool, wait_s: float | None = None) -> Iterator[Connection]:
-        options = {_WRITES: writes, _WAIT_S: self._within_limit(wait_s)}
+        options: dict[str, Any] = {_WRITES: writes, _WAIT_S: self._within_limit(wait_s)}
+        if not writes and not self.is_sqlite:
+            options["isolation_level"] = "REPEATABLE READ"
         try:
             with self.engine.connect().execution_options(**options) as connection, connection.begin():
                 if wait_s is not None and not self.is_sqlite:

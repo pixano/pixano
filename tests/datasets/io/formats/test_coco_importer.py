@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 import pixano.datasets.io.formats.coco.importer as coco_importer
-from pixano.datasets import Dataset
 from pixano.datasets.io import (
     FORMATS,
     ImportSpec,
@@ -22,12 +21,11 @@ from pixano.datasets.io import (
     SourceRef,
     SpecValidationError,
     analyze,
-    import_dataset,
 )
-from pixano.datasets.io.engine import ImportEngine, state_dir
+from pixano.datasets.io.engine import state_dir
 from pixano.datasets.io.formats.coco import CocoImporter
 from pixano.datasets.io.ids import namespace_prefix
-from pixano.datasets.io.testing import DatasetImporterTestCase
+from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset, import_engine, open_dataset
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
 
 
@@ -140,7 +138,7 @@ class TestCocoImporter:
         result = import_dataset(source, tmp_path / "data", _spec("coco_kp"), importer=CocoImporter())
         from pixano.datasets import Dataset
 
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
         keypoints = dataset.get_data("keypoints")[0]
         assert keypoints.template_id == "coco-17"
         assert keypoints.states == ["visible", "invisible", "hidden"]
@@ -158,7 +156,7 @@ class TestCocoImporter:
         result = import_dataset(source, tmp_path / "data", _spec("coco_score"), importer=CocoImporter())
 
         # Each box is found by its x in pixels, never by the confidence under test.
-        boxes = Dataset(result.dataset_path).get_data("bboxes")
+        boxes = open_dataset(result.dataset_path).get_data("bboxes")
         confidences = {round(box.coords[0] * 586): box.confidence for box in boxes}
         assert confidences == pytest.approx({10: 0.42, 20: 0.0, 30: 1.0})
 
@@ -188,7 +186,7 @@ class TestCocoImporter:
         ]
         with pytest.raises(SpecValidationError, match="Analysis found 1 error"):
             import_dataset(source, tmp_path / "data", _spec("coco_bad_score"))
-        assert not (tmp_path / "data").exists()
+        assert not (tmp_path / "data" / "library").exists()
 
     @pytest.mark.parametrize(
         "score",
@@ -235,7 +233,7 @@ class TestCocoImporter:
         source = _score_source(tmp_path, [{"bbox": [10, 10, 100, 200], "score": 0.42}])
         result = import_dataset(source, tmp_path / "data", _spec("coco_decimal"), importer=CocoImporter())
 
-        (box,) = Dataset(result.dataset_path).get_data("bboxes")
+        (box,) = open_dataset(result.dataset_path).get_data("bboxes")
         assert box.confidence == pytest.approx(0.42)
 
     def test_unknown_category_is_an_analyze_error(self, tmp_path: Path):
@@ -271,7 +269,7 @@ class TestCocoImporter:
         result = import_dataset(source, tmp_path / "data", spec, importer=CocoImporter())
         from pixano.datasets import Dataset
 
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
         assert dataset.get_data("images")[0].uri == "https://cdn.example.com/a.jpg"
         assert dataset.info.storage_mode == "filesystem"
 
@@ -291,7 +289,7 @@ class TestCocoRoundTrip:
         assert all("pixano_id" in image for image in document["images"])
 
         result = import_dataset(exported, tmp_path / "data2", _spec("coco_rt"), importer=CocoImporter())
-        second = Dataset(result.dataset_path)
+        second = open_dataset(result.dataset_path)
         for table, expected in EXPECTED_COUNTS.items():
             assert second.open_table(table).count_rows() == expected, table
 
@@ -317,9 +315,8 @@ class TestDefaultDatasetName:
 
         spec = ImportSpec.model_validate({"format": "coco"})  # no name anywhere
         result = import_dataset(source, tmp_path / "data", spec, importer=CocoImporter())
-        dataset = Dataset(result.dataset_path)
+        dataset = open_dataset(result.dataset_path)
         assert dataset.info.name == "2014"
-        assert result.dataset_path.name == "2014"
 
 
 class TestCocoWorkspaceDefault:
@@ -329,7 +326,7 @@ class TestCocoWorkspaceDefault:
 
         spec = ImportSpec.model_validate({"format": "coco"})
         result = import_dataset(FIXTURE, tmp_path / "data", spec, importer=CocoImporter())
-        assert Dataset(result.dataset_path).info.workspace == WorkspaceType.IMAGE
+        assert open_dataset(result.dataset_path).info.workspace == WorkspaceType.IMAGE
 
 
 class _InterruptedCoco(CocoImporter):
@@ -361,7 +358,7 @@ class TestCocoResume:
                 _spec(),
                 importer=importer,
                 job_id="cocojob",
-                engine=ImportEngine(
+                engine=import_engine(
                     data_dir, flush_rows=1, checkpoint=lambda cursor, counts: cursors.append(dict(cursor))
                 ),
             )
@@ -384,4 +381,4 @@ class TestCocoResume:
         cursor = self._interrupt(data_dir, _InterruptedCoco())
 
         result = import_dataset(FIXTURE, data_dir, _spec(), job_id="cocojob", resume_cursor=cursor)
-        assert Dataset(result.dataset_path).open_table("records").count_rows() == 3
+        assert open_dataset(result.dataset_path).open_table("records").count_rows() == 3

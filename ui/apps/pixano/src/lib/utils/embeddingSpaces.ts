@@ -71,11 +71,6 @@ export interface EmbeddingsView {
   /** The model a search reads, empty while the dataset holds none. */
   searchedId: string;
   searchedLabel: string;
-  /**
-   * Whether the dataset's description of its embeddings was read entirely: if not, nothing changes
-   * it but computing them again from nothing, which deletes every model's embeddings first.
-   */
-  descriptionReadable: boolean;
 }
 
 /** Whether a search can read embeddings of this health. */
@@ -149,14 +144,11 @@ export function healthLabel(status: string): string {
 }
 
 /**
- * Whether a model can be made the default: a search can read it — a broken default would leave
- * every search naming no model without results —, and the description can change.
+ * Whether a model can be made the default: a search can read it. A broken default would leave
+ * every search naming no model without results.
  */
-export function canBecomeDefault(
-  space: EmbeddingSpaceStatusResponse,
-  descriptionReadable: boolean,
-): boolean {
-  return !space.default && isSearchable(space) && descriptionReadable;
+export function canBecomeDefault(space: EmbeddingSpaceStatusResponse): boolean {
+  return !space.default && isSearchable(space);
 }
 
 /**
@@ -179,7 +171,6 @@ export function embeddingsView(
   spaces: EmbeddingSpaceStatusResponse[],
   searched: EmbeddingSpaceStatusResponse | undefined,
 ): EmbeddingsView {
-  const descriptionReadable = search?.fully_read ?? true;
   const status = searched?.status ?? search?.status ?? "absent";
   return {
     status,
@@ -197,7 +188,7 @@ export function embeddingsView(
       embeddedMedia: space.embedded_rows,
       isDefault: space.default,
       isSearched: space.id === searched?.id,
-      canBecomeDefault: canBecomeDefault(space, descriptionReadable),
+      canBecomeDefault: canBecomeDefault(space),
     })),
     choices: spaceChoices(spaces, searched).map((space) => ({
       id: space.id,
@@ -208,7 +199,6 @@ export function embeddingsView(
     })),
     searchedId: searched?.id ?? "",
     searchedLabel: searched ? spaceLabel(searched, spaces) : "",
-    descriptionReadable,
   };
 }
 
@@ -244,8 +234,6 @@ function writtenSpace(
  * The model the explorer's own computation computes, and the server to compute it on.
  *
  * - No model computed yet: the first the inference serves.
- * - Starting again from nothing (`startAgain`), every model's embeddings deleted first: the
- *   searched model if the inference serves it, else the first it serves — the weights no matter.
  * - Otherwise the searched model, on a server that serves it with weights whose vectors go to its
  *   embeddings; refused when none does, since they would go to another model's.
  */
@@ -253,15 +241,13 @@ export function modelToCompute(
   searched: EmbeddingSpaceStatusResponse | undefined,
   spaces: EmbeddingSpaceStatusResponse[],
   served: ServedModel[],
-  startAgain = false,
 ): ModelToCompute {
-  const named = served.filter((model) => model.name === searched?.model_id);
-  if (searched === undefined || startAgain) {
-    const chosen = named[0] ?? served[0];
-    return chosen
-      ? { model: chosen.name, provider: chosen.provider_name }
+  if (searched === undefined) {
+    return served.length > 0
+      ? { model: served[0].name, provider: served[0].provider_name }
       : { refusal: "The inference serves no embedding model." };
   }
+  const named = served.filter((model) => model.name === searched.model_id);
   if (named.length === 0) {
     return { refusal: `The inference does not serve model '${searched.model_id}'.` };
   }

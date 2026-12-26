@@ -16,12 +16,13 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 from httpx import Response
-from sqlalchemy import event, update
+from sqlalchemy import update
 
 from pixano.api.settings import Settings
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.db.tables import IncarnationRow
+from pixano.db.tables import LanceTableRow
 from pixano.schemas import Image, Record
 from tests.fixtures.deployment import deploy
 
@@ -32,13 +33,13 @@ def library(tmp_path: Path) -> Path:
     library = tmp_path / "data" / "library"
     library.mkdir(parents=True)
     for id, name in (("ds1", "my-pets"), ("ds2", "my_pets")):
-        dataset = Dataset.create(library / id, DatasetInfo(id=id, name=name, record=Record, views={"image": Image}))
+        dataset = create_dataset(library / id, DatasetInfo(id=id, name=name, record=Record, views={"image": Image}))
         dataset.add_data("records", [Record(id="r1")])
     encoded = io.BytesIO()
     PIL.Image.new("RGB", (40, 20), "red").save(encoded, "JPEG")
     image = Image(id="i1", record_id="r1", logical_name="image", width=40, height=20, format="JPEG")
     image.raw_bytes = encoded.getvalue()
-    Dataset(library / "ds1").add_data("images", [image])
+    open_dataset(library / "ds1").add_data("images", [image])
     return library
 
 
@@ -56,12 +57,10 @@ def _files(folder: Path) -> dict[str, int]:
 # ----------------------------------------------------------------------
 
 
-def test_the_library_is_listed_by_one_query_without_opening_a_dataset(
+def test_the_library_is_listed_without_opening_a_dataset(
     library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before = _files(library)
-    queries: list[str] = []
-    event.listen(client.app.state.database.engine, "before_cursor_execute", lambda *args: queries.append(args[2]))
     monkeypatch.setattr(Dataset, "__init__", lambda *args, **options: pytest.fail("a dataset was opened"))
 
     listed = client.get("/datasets").json()
@@ -70,7 +69,6 @@ def test_the_library_is_listed_by_one_query_without_opening_a_dataset(
         ("ds1", "my-pets", 1),
         ("ds2", "my_pets", 1),
     ]
-    assert len([query for query in queries if "datasets" in query]) == 1, queries
     assert _files(library) == before
 
 
@@ -84,11 +82,9 @@ def test_the_preview_of_a_dataset_comes_with_it(client: TestClient) -> None:
 
 
 def test_a_description_that_cannot_be_read_hides_no_other_dataset(client: TestClient) -> None:
-    unreadable = {"record": {"base": "NoSuchSchema"}}
+    of_records = (LanceTableRow.dataset_id == "ds1", LanceTableRow.slot == "record")
     with client.app.state.database.write() as connection:
-        connection.execute(
-            update(IncarnationRow).where(IncarnationRow.dataset_id == "ds1").values(description=unreadable)
-        )
+        connection.execute(update(LanceTableRow).where(*of_records).values(schema={"base": "NoSuchSchema"}))
 
     assert [info["id"] for info in client.get("/datasets").json()] == ["ds2"]
 

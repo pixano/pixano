@@ -28,8 +28,7 @@ from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import DATABASE_NOT_CHECKED_YET, STORAGE_NOT_PREPARED_YET
 from pixano.cli import app as cli
-from pixano.datasets import Dataset
-from pixano.datasets.io import import_dataset
+from pixano.datasets import io
 from pixano.datasets.utils.errors import LIBRARY_MISSING
 from pixano.db import (
     Database,
@@ -41,6 +40,7 @@ from pixano.db import (
 )
 from tests.datasets.io import test_hardening as hardening
 from tests.fixtures.deployment import deploy
+from tests.fixtures.storage import count_stored
 
 
 UNREACHABLE_DATABASE_URL = "postgresql://pixano@127.0.0.1:1/pixano"
@@ -72,15 +72,6 @@ def down(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
     monkeypatch.setattr(startup, "check_schema", check_schema)
     monkeypatch.setattr(startup, "RETRY_S", 0.01)
     return switch
-
-
-def _to_an_older_layout(dataset: Path) -> str:
-    """Make the next one that opens a dataset upgrade it; return the dataset's id."""
-    info_file = dataset / "info.json"
-    info = json.loads(info_file.read_text(encoding="utf-8"))
-    info.pop("spec_version", None)
-    info_file.write_text(json.dumps(info), encoding="utf-8")
-    return info["id"]
 
 
 class TestADatabaseThatIsNotReady:
@@ -713,25 +704,20 @@ class TestStorageBeforeTheDatabaseIsChecked:
 
     @pytest.fixture
     def data_dir(self, tmp_path: Path) -> Path:
-        """Work for a server that starts, and for one that is read: a crashed overwrite, an old layout."""
+        """Work for a server that starts: an overwrite that a crash cut off."""
         data_dir = tmp_path / "data"
-        # First: an import finishes the overwrite that it finds.
-        import_dataset(
-            tmp_path / "s2", data_dir, hardening._spec("old"), importer=hardening.ToyImporter(num_records=1)
-        )
-        target, _, trash, _ = hardening.TestOverwriteSwapCrashCells()._seed(tmp_path)
-        target.rename(trash)
+        self.crashed = hardening.crash_an_overwrite(data_dir)
         return data_dir
 
     def test_every_route_of_the_api_is_refused(self, data_dir: Path, down: dict[str, bool]) -> None:
-        """The reads too: opening a dataset of an older layout upgrades it."""
-        old = _to_an_older_layout(data_dir / "library" / "old")
+        """The reads too."""
+        dataset_id = self.crashed.target.name
         client = _client_of(Settings(data_dir=data_dir))
         before = _files(data_dir)
 
         for method, path in [
             ("GET", "/datasets"),
-            ("GET", f"/datasets/{old}/records"),
+            ("GET", f"/datasets/{dataset_id}/records"),
             ("POST", "/statistics/definitions"),
             ("POST", "/io/uploads"),
             ("POST", "/io/imports"),
@@ -750,11 +736,11 @@ class TestStorageBeforeTheDatabaseIsChecked:
         self, data_dir: Path, down: dict[str, bool]
     ) -> None:
         stopped: list[bool] = []
-        _to_an_older_layout(data_dir / "library" / "old")
         before = _files(data_dir)
 
-        # No `pixano init` was run: the database that answers is refused.
-        with _client_of(Settings(data_dir=data_dir), create_app, stop=lambda: stopped.append(True)) as client:
+        # No `pixano init` was run on the database that answers: it is refused.
+        other = Settings(data_dir=data_dir, PIXANO_DATABASE_URL=default_database_url(data_dir.with_name("other")))
+        with _client_of(other, create_app, stop=lambda: stopped.append(True)) as client:
             down["on"] = False
             _until(lambda: bool(stopped))
             assert client.get("/datasets").status_code == 503
@@ -764,12 +750,12 @@ class TestStorageBeforeTheDatabaseIsChecked:
     def test_the_recovery_is_done_before_the_first_answer(self, data_dir: Path, down: dict[str, bool]) -> None:
         with _client_of(Settings(data_dir=data_dir)) as client:
             assert client.get("/datasets").status_code == 503
-            assert not (data_dir / "library" / "ds").exists()
+            assert not self.crashed.target.exists()
 
             down["on"] = False
             _until(lambda: client.get("/datasets").status_code == 200)
 
-            assert Dataset(data_dir / "library" / "ds").open_table("records").count_rows() == 5
+            assert count_stored(self.crashed.target, "records") == 3
             assert list((data_dir / ".pixano" / "journal").iterdir()) == []
 
 

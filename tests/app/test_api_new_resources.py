@@ -12,7 +12,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pixano.api.settings import Settings, get_settings
-from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets import DatasetInfo
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.schemas import Classification, Entity, Image, Record, Relation
 from tests.fixtures.deployment import deploy
@@ -33,7 +34,7 @@ def client_with_classification_dataset() -> TestClient:
         relation=Relation,
         views={"image": Image},
     )
-    dataset = Dataset.create(library_dir / DATASET_ID, info)
+    dataset = create_dataset(library_dir / DATASET_ID, info)
     dataset.merge_records(
         {"records": Record(id="rec1"), "entities": Entity(id="ent1", record_id="rec1")},
         check_integrity="none",
@@ -108,7 +109,7 @@ class TestNewResourceRouters:
             )
         assert response.status_code == 409, response.text
         assert response.json()["detail"]["code"] == "dataset_busy"
-        assert Dataset(path).get_data("entities", ids="blocked") is None
+        assert open_dataset(path).get_data("entities", ids="blocked") is None
 
     def test_classifications_crud(self, client_with_classification_dataset: TestClient):
         _crud_cycle(

@@ -52,4 +52,4 @@ def get_dataset_overview(
     try:
         return dataset_overview(dataset, cross_filter, by_split=by_split, registry=registry)
     except InvalidRecordFilter as error:
-        raise refused(error, bool(where)) from None
+        raise refused(error, bool(where), dataset) from None

@@ -15,11 +15,15 @@ from typing import Any
 import pyarrow as pa
 import pytest
 from lancedb.merge import LanceMergeInsertBuilder
+from sqlalchemy import select, update
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import ImportSpec, SpecValidationError, resolve_dataset_info
 from pixano.datasets.io.reader import RecordBundleReader
 from pixano.datasets.io.spec import SchemaSpec
+from pixano.datasets.io.testing import catalogue_of, create_dataset, is_outdated, open_dataset
+from pixano.datasets.utils.errors import DatasetAccessError
+from pixano.db.tables import StatisticRow
 from pixano.schemas import BBox, Entity, EntityStatistics, Image, Record, RecordStatistics
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
@@ -32,15 +36,11 @@ ENTITY_TABLE = "entity_statistics"
 
 def _dataset(tmp_path: Path) -> Dataset:
     target = tmp_path / "ds"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         target, DatasetInfo(id="ds", name="ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
     )
     dataset.add_records({"records": [Record(id="r1"), Record(id="r2")]})
     return dataset
-
-
-def _info_json(dataset: Dataset) -> dict:
-    return json.loads((dataset.path / "info.json").read_text(encoding="utf-8"))
 
 
 BOTH_COUNTS = {"bbox_count": "int", "mask_count": "int"}
@@ -75,14 +75,15 @@ def _computed(element: str = "bbox", job_id: str = "job-1") -> ComputedStatistic
 
 
 class TestEnsureStatisticColumns:
-    def test_gives_an_older_dataset_the_table_of_the_level_and_declares_it(self, tmp_path: Path) -> None:
-        dataset = drop_tables(_dataset(tmp_path), RECORD_TABLE)
+    def test_a_dataset_without_the_table_of_the_level_gets_none(self, tmp_path: Path) -> None:
+        """A dataset has its tables from its creation (DATA-54)."""
+        dataset = drop_tables(_dataset(tmp_path), "record_statistics")
 
-        assert dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"}) == RECORD_TABLE
+        with pytest.raises(DatasetAccessError, match=RECORD_TABLE):
+            dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
 
-        assert dataset.info.record_statistics is RecordStatistics
-        assert _info_json(dataset)["record_statistics"] == {"base": "RecordStatistics", "fields": {}}
-        assert Dataset(dataset.path).info.tables[RECORD_TABLE] is RecordStatistics
+        assert RECORD_TABLE not in dataset._db_connection.list_tables().tables
+        assert open_dataset(dataset.path).info.record_statistics is None
 
     def test_a_column_per_statistic_typed_as_its_values_and_nullable(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
@@ -110,14 +111,14 @@ class TestEnsureStatisticColumns:
         ]
 
     def test_columns_already_there_write_nothing(self, tmp_path: Path) -> None:
-        """To be called by every chunk of a job: a rewrite of info.json would make the API reopen the dataset."""
+        """To be called by every chunk of a job: a change of the description would make the API reopen the dataset."""
         dataset = _dataset(tmp_path)
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
-        held = Dataset(dataset.path)
+        held = open_dataset(dataset.path)
 
-        Dataset(dataset.path).ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
+        open_dataset(dataset.path).ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
 
-        assert not held.is_stale()
+        assert not is_outdated(held)
 
     def test_a_column_of_another_type_is_refused(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
@@ -242,15 +243,13 @@ class TestEnsureStatisticColumns:
 
 
 class TestRecordComputedStatistics:
-    def test_what_a_job_computed_is_kept_in_info_json(self, tmp_path: Path) -> None:
+    def test_what_a_job_computed_is_kept_in_the_description(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
         computed = _computed()
 
         dataset.record_computed_statistics([computed])
 
-        reopened = Dataset(dataset.path)
-        assert reopened.info.statistics == [computed]
-        assert _info_json(dataset)["statistics"][0]["computed_at"] == "2026-11-04T00:00:00Z"
+        assert open_dataset(dataset.path).info.statistics == [computed]
 
     def test_a_statistic_computed_again_replaces_the_previous_and_keeps_the_others(self, tmp_path: Path) -> None:
         dataset = _dataset(tmp_path)
@@ -259,7 +258,7 @@ class TestRecordComputedStatistics:
         dataset.record_computed_statistics([_computed("bbox", "job-2")])
 
         assert [
-            (statistic.definition.name, statistic.job_id) for statistic in Dataset(dataset.path).info.statistics
+            (statistic.definition.name, statistic.job_id) for statistic in open_dataset(dataset.path).info.statistics
         ] == [
             ("entity_count", "job-1"),
             ("bbox_count", "job-2"),
@@ -274,40 +273,31 @@ class TestRecordComputedStatistics:
             ("bbox_count", "job-2")
         ]
 
-    def test_written_whole_with_the_rest_of_the_info_and_read_back(self, tmp_path: Path) -> None:
-        dataset = _dataset(tmp_path)
-        dataset.record_computed_statistics([_computed()])
-        info_file = tmp_path / "info.json"
-
-        dataset.info.to_json(info_file)
-
-        assert DatasetInfo.from_json(info_file).statistics == dataset.info.statistics
-
     def test_one_that_no_longer_reads_does_not_keep_the_dataset_from_opening(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Composed under a rule changed since: the dataset opens, without it."""
         dataset = _dataset(tmp_path)
-        dataset.record_computed_statistics([_computed()])
-        info = _info_json(dataset)
-        outdated = json.loads(json.dumps(info["statistics"][0]))
+        dataset.record_computed_statistics([_computed(), _computed("mask")])
+        outdated = _computed("mask").model_dump(mode="json")
         outdated["definition"]["choices"]["origin"] = "an origin no longer known"
-        info["statistics"].append(outdated)
-        (dataset.path / "info.json").write_text(json.dumps(info), encoding="utf-8")
+        with catalogue_of(tmp_path)._database.write() as connection:
+            this = StatisticRow.name == "mask_count"
+            assert connection.execute(update(StatisticRow).where(this).values(computed=outdated)).rowcount == 1
 
-        with caplog.at_level(logging.WARNING, logger="pixano.datasets.dataset_info"):
-            reopened = Dataset(dataset.path)
+        with caplog.at_level(logging.WARNING, logger="pixano.db.descriptions"):
+            reopened = open_dataset(dataset.path)
 
         assert [statistic.definition.name for statistic in reopened.info.statistics] == ["bbox_count"]
-        assert any("no longer reads" in record.getMessage() for record in caplog.records)
+        assert any("does not read" in record.getMessage() for record in caplog.records)
 
         # Another statistic recorded since keeps the one this build no longer reads, as written.
         reopened.record_computed_statistics([_computed("entity")])
-        assert [entry["definition"]["choices"].get("origin") for entry in _info_json(dataset)["statistics"]] == [
-            None,
-            "an origin no longer known",
-            None,
-        ]
+        with catalogue_of(tmp_path)._database.read() as connection:
+            held = select(StatisticRow.name, StatisticRow.computed).order_by(StatisticRow.position)
+            rows = connection.execute(held).all()
+        assert {name for name, _ in rows} == {"bbox_count", "mask_count", "entity_count"}
+        assert dict(rows)["mask_count"] == outdated
 
 
 class TestStatisticsStayWithTheDataset:
@@ -317,7 +307,7 @@ class TestStatisticsStayWithTheDataset:
         dataset = _dataset(tmp_path)
         dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"bbox_count": "int"})
 
-        spec = SchemaSpec.from_dataset_info(Dataset(dataset.path).info)
+        spec = SchemaSpec.from_dataset_info(open_dataset(dataset.path).info)
 
         assert "bbox" in spec.annotations
         assert {RECORD_TABLE, ENTITY_TABLE}.isdisjoint(spec.annotations)
@@ -329,7 +319,7 @@ class TestStatisticsStayWithTheDataset:
             pa.table({"id": ["r1"], "record_id": ["r1"], "bbox_count": pa.array([1], pa.int64())})
         )
 
-        bundles = list(RecordBundleReader().iter_bundles(Dataset(dataset.path)))
+        bundles = list(RecordBundleReader().iter_bundles(open_dataset(dataset.path)))
 
         assert all(RECORD_TABLE not in bundle.components for bundle in bundles)
 

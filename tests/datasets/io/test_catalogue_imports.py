@@ -17,8 +17,8 @@ from pixano.datasets import Dataset
 from pixano.datasets.io import ImportEngine, ImportResult, ImportSpec, ResumeError, SpecValidationError, import_dataset
 from pixano.datasets.io import engine as engine_module
 from pixano.datasets.io.engine import replay_journals, state_dir
-from pixano.datasets.utils.errors import DatasetNotFoundError, NameTakenError
-from pixano.db import Catalogue, DatabaseUnreachableError
+from pixano.datasets.utils.errors import DatasetNotFoundError, LibraryMissingError, NameTakenError
+from pixano.db import Catalogue, DatabaseUnreachableError, set_up_default_library
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.deployment import catalogue_of
 
@@ -34,7 +34,12 @@ def catalogue(tmp_path: Path) -> Catalogue:
 
 
 def _import(
-    catalogue: Catalogue, name: str, mode: str = "create", records: int = 2, namespace: str = "toy"
+    catalogue: Catalogue,
+    name: str,
+    mode: str = "create",
+    records: int = 2,
+    namespace: str = "toy",
+    create_library: bool = False,
 ) -> ImportResult:
     spec = ImportSpec.model_validate(
         {
@@ -45,7 +50,7 @@ def _import(
         }
     )
     data_dir = catalogue.library_dir.parent
-    engine = ImportEngine(data_dir, create_library=False, catalogue=catalogue)
+    engine = ImportEngine(data_dir, catalogue, create_library=create_library)
     return import_dataset("unused-source", data_dir, spec, importer=ToyImporter(num_records=records), engine=engine)
 
 
@@ -243,12 +248,81 @@ class TestCrash:
         with monkeypatch.context() as patch:
             patch.setattr(catalogue, "find", unreachable)
             replay_journals(catalogue.library_dir.parent, catalogue)
-        replay_journals(catalogue.library_dir.parent)
         assert _left(catalogue) == left
 
         replay_journals(catalogue.library_dir.parent, catalogue)
         assert _left(catalogue) == []
         assert len(catalogue.list_datasets()) == 1
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+def test_an_engine_takes_the_catalogue_of_its_own_library_only(
+    catalogue: Catalogue, tmp_path: Path, mode: str
+) -> None:
+    """It would put the folder in one library, its row in another, and delete what an overwrite replaces."""
+    before = _import(catalogue, "pets", records=3)
+    elsewhere = tmp_path / "elsewhere"
+    journal = state_dir(elsewhere) / "journal" / "job.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}")
+
+    with pytest.raises(ValueError, match="another library"):
+        ImportEngine(elsewhere, catalogue)
+    with pytest.raises(ValueError, match="another library"):
+        replay_journals(elsewhere, catalogue)
+    with pytest.raises(ValueError, match="another data directory"):
+        import_dataset(
+            "unused-source",
+            elsewhere,
+            ImportSpec.model_validate({"dataset": {"name": "pets"}, "format": "toy", "mode": mode}),
+            importer=ToyImporter(num_records=1),
+            engine=ImportEngine(tmp_path, catalogue),
+        )
+
+    assert catalogue.open(before.dataset_id).open_table("records").count_rows() == 3
+    assert [path.name for path in elsewhere.rglob("*") if path.is_file()] == ["job.json"]
+
+
+def test_an_engine_reaches_its_library_by_any_path(catalogue: Catalogue, tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "library").symlink_to(catalogue.library_dir)
+    monkeypatch.chdir(tmp_path)
+
+    ImportEngine(tmp_path / "data", catalogue)
+    ImportEngine(Path(), catalogue)
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite", "add"])
+@pytest.mark.parametrize("set_up_by", ["the server", "an import"])
+def test_a_library_that_was_lost_is_not_made_again(tmp_path: Path, mode: str, set_up_by: str) -> None:
+    """ARCH-63: a new folder in its place would hide the loss, and an overwrite would forget the dataset."""
+    catalogue = catalogue_of(tmp_path)
+    if set_up_by == "the server":
+        set_up_default_library(catalogue._database, catalogue.library_dir)
+    kept = _import(catalogue, "pets", create_library=True)
+    catalogue.library_dir.rename(tmp_path / "lost")
+
+    with pytest.raises(LibraryMissingError):
+        _import(catalogue, "other" if mode == "create" else "pets", mode, create_library=True)
+
+    assert not catalogue.library_dir.exists()
+    assert [(listed.id, listed.name) for listed in catalogue.list_datasets()] == [(kept.dataset_id, "pets")]
+    (tmp_path / "lost").rename(catalogue.library_dir)
+    assert catalogue.open(kept.dataset_id).num_rows == 2
+
+
+def test_an_import_sets_up_the_library_of_a_new_deployment(tmp_path: Path) -> None:
+    catalogue = catalogue_of(tmp_path)
+    assert not catalogue.library_dir.exists()
+
+    with pytest.raises(LibraryMissingError):
+        _import(catalogue, "pets")
+    with pytest.raises(DatasetNotFoundError):
+        _import(catalogue, "pets", "add", create_library=True)
+    assert not catalogue.library_dir.exists()
+    assert not catalogue.is_library_set_up()
+
+    assert _import(catalogue, "pets", create_library=True).dataset_path.is_relative_to(catalogue.library_dir)
 
 
 def test_a_journal_is_written_whole_or_not_at_all(catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,12 +381,12 @@ def test_an_add_that_is_resumed_writes_nothing_into_the_dataset_that_replaced_it
             "ids": {"namespace": "more"},
         }
     )
-    options = {"create_library": False, "catalogue": catalogue, "flush_rows": 4}
+    options = {"create_library": False, "flush_rows": 4}
     with pytest.raises(_Crash):
-        engine = ImportEngine(data_dir, checkpoint=crash, **options)
+        engine = ImportEngine(data_dir, catalogue, checkpoint=crash, **options)
         import_dataset("unused-source", data_dir, spec, importer=ToyImporter(12), engine=engine, job_id="job-1")
     new = _import(catalogue, "pets", mode="overwrite", records=3)
-    before = Dataset(new.dataset_path).open_table("records").version
+    before = catalogue.open(new.dataset_id).open_table("records").version
 
     with pytest.raises(ResumeError):
         import_dataset(
@@ -320,11 +394,10 @@ def test_an_add_that_is_resumed_writes_nothing_into_the_dataset_that_replaced_it
             data_dir,
             spec,
             importer=ToyImporter(12),
-            engine=ImportEngine(data_dir, **options),
+            engine=ImportEngine(data_dir, catalogue, **options),
             job_id="job-1",
             resume_cursor=cursors[0],
         )
 
-    records = Dataset(new.dataset_path).open_table("records")
+    records = catalogue.open(new.dataset_id).open_table("records")
     assert (records.count_rows(), records.version) == (3, before)
-    assert json.loads((new.dataset_path / "info.json").read_text())["id"] == new.dataset_id

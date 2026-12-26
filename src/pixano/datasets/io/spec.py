@@ -119,7 +119,7 @@ def _attr_field(attr_name: str, value: Any) -> tuple[Any, Any]:
         return annotation, payload["default"]
     if payload.get("collection"):
         # A plain [] default (pydantic v2 deep-copies) — default_factory does not
-        # survive the info.json manifest dialect.
+        # survive the document that a schema is stored as.
         return annotation, []
     if type_name in _ZERO_DEFAULTS:
         return annotation, _ZERO_DEFAULTS[type_name]

@@ -106,10 +106,6 @@ export class DatasetInfo implements DatasetInfoType {
 
 export interface Dataset {
   id: string;
-  path: string;
-  previews_path: string;
-  media_dir: string;
-  thumbnail: string;
   schema: DatasetSchema;
   featureValues: object; //not used right now, maybe we will make a real type if needed
   info: DatasetInfo;

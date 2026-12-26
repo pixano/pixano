@@ -154,10 +154,6 @@ export function toDatasetSchema(dto: DatasetResponse): DatasetSchema {
 export function toDataset(dto: DatasetResponse): Dataset {
   return {
     id: dto.id,
-    path: dto.path,
-    previews_path: dto.previews_path,
-    media_dir: dto.path,
-    thumbnail: dto.thumbnail,
     schema: toDatasetSchema(dto),
     featureValues: dto.feature_values,
     info: toDatasetInfo(dto.info),

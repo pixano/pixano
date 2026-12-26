@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.schemas import BBox, Entity, Image, Record, SchemaGroup
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from tests.fixtures.deployment import deploy
@@ -26,7 +27,7 @@ ROUTE = "/datasets/counted"
 def dataset(tmp_path: Path) -> Dataset:
     """A dataset as an import of boxes makes it, before its first row."""
     info = DatasetInfo(id="counted", name="counted", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
-    return Dataset.create(tmp_path / "library" / "counted", info)
+    return create_dataset(tmp_path / "library" / "counted", info)
 
 
 @pytest.fixture

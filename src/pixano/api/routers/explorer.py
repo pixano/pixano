@@ -29,6 +29,7 @@ from pixano.api.routers._deps import get_dataset_dep
 from pixano.api.routers.data_io import _data_dir
 from pixano.api.routers.records import _resolve_view_previews
 from pixano.api.settings import Settings, get_settings
+from pixano.api.storage_errors import said_to_a_client
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import JobStore
 from pixano.datasets.utils.errors import DatasetAccessError
@@ -68,8 +69,7 @@ class ComputeEmbeddingsRequest(BaseModel):
     """Start a record-embedding computation job.
 
     The model's vectors go to its own space, beside the other models'. ``force`` empties that
-    model's space first — to compute it again from nothing, or to repair it —, or every model's
-    when the dataset's `embeddings.json` cannot be read entirely.
+    model's space first, to compute it again from nothing or to repair it.
     """
 
     model: str
@@ -193,7 +193,6 @@ def get_filter_schema(
             total_records=int(health["records"]),
             total_media=int(health["media"]),
             spaces=spaces,
-            fully_read=dataset.record_embeddings_fully_read(),
         ),
     )
 
@@ -291,7 +290,10 @@ async def search_records(
         except Exception as exc:  # noqa: BLE001 - corrupt storage → actionable 503
             raise HTTPException(
                 status_code=503,
-                detail=f"Record embeddings could not be read ({exc}). Recompute the embeddings.",
+                detail=(
+                    f"Record embeddings could not be read ({said_to_a_client(exc, dataset)}). "
+                    "Recompute the embeddings."
+                ),
             ) from exc
         if not query_vectors:
             raise HTTPException(status_code=404, detail=f"Record '{body.similar_to}' has no embedding.")
@@ -329,10 +331,10 @@ async def search_records(
     except (FileNotFoundError, OSError) as err:
         raise HTTPException(
             status_code=503,
-            detail=f"Record embeddings are unavailable ({err}). Recompute the embeddings.",
+            detail=f"Record embeddings are unavailable ({said_to_a_client(err, dataset)}). Recompute the embeddings.",
         ) from err
     except (ValueError, RuntimeError) as err:
-        raise HTTPException(status_code=400, detail=f"Search failed. {err}") from None
+        raise HTTPException(status_code=400, detail=f"Search failed. {said_to_a_client(err, dataset)}") from None
 
     record_ids = [record.id for record in records]
     previews = _resolve_view_previews(dataset_id, dataset, record_ids) if record_ids else {}
@@ -409,8 +411,8 @@ def set_default_embedding_space(
     _held_space(dataset, body.space_id)
     try:
         space = dataset.set_default_record_embedding_space(body.space_id)
-    except DatasetAccessError as err:
-        raise HTTPException(status_code=409, detail=_unchangeable(err)) from None
+    except DatasetAccessError as err:  # deleted since it was looked up
+        raise HTTPException(status_code=404, detail=str(err)) from None
     return _space_status(dataset, {**space, "default": True})
 
 
@@ -426,15 +428,7 @@ def set_default_embedding_space(
 def delete_embedding_space(dataset_id: str, space_id: str, dataset: Dataset = Depends(get_dataset_dep)) -> None:
     """Delete one space's embeddings."""
     _held_space(dataset, space_id)
-    try:
-        dataset.drop_record_embeddings(space_id)
-    except DatasetAccessError as err:
-        raise HTTPException(status_code=409, detail=_unchangeable(err)) from None
-
-
-def _unchangeable(error: DatasetAccessError) -> str:
-    """Why the dataset's embeddings cannot change, and the one way out the API offers."""
-    return f"{error} Compute the embeddings again with force=true: it deletes every model's embeddings first."
+    dataset.drop_record_embeddings(space_id)
 
 
 def _held_space(dataset: Dataset, space_id: str) -> None:
@@ -472,15 +466,7 @@ def compute_record_embeddings(
         raise HTTPException(status_code=404, detail=f"Unknown inference provider '{body.provider_name}'")
 
     # Another model's vectors go to a space of their own: only the model's own space, broken, asks
-    # for force — which empties that space, or every model's when the description cannot be read.
-    if not body.force and not dataset.record_embeddings_fully_read():
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "The dataset's embeddings.json cannot be read entirely, so no computation changes it. "
-                "Compute with force=true, which deletes every model's embeddings first, or repair the file."
-            ),
-        )
+    # for force, which empties that space.
     # Two checkpoints of one name: the computation, told which the inference serves, checks its own.
     of_name = [space for space in dataset.record_embedding_spaces() if space["model_id"] == body.model]
     health = dataset.record_embedding_health(of_name[0]["id"]) if len(of_name) == 1 else None

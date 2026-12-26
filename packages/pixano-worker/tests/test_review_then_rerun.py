@@ -25,7 +25,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_worker import runner
 from pixano_worker.kinds import DetectionKind
@@ -37,8 +36,9 @@ from pixano.api.resources import BBOX_RESOURCE, ENTITY_RESOURCE
 from pixano.api.service import BaseService
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.io import ImportSpec, export_dataset, import_dataset
+from pixano.datasets.io import ImportSpec, export_dataset
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
+from pixano.datasets.io.testing import catalogue_of, create_dataset, import_dataset, open_dataset
 from pixano.schemas import BBox, Entity, Image, Record, label_field_of
 
 
@@ -139,7 +139,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
     PILImage.new("RGB", (WIDTH, HEIGHT)).save(media_root / IMAGE_FILE)
 
     library = tmp_path / "library"
-    created = Dataset.create(
+    created = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Review", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -286,7 +286,7 @@ def _label_field(dataset: Dataset) -> str:
 
 def _stored_boxes(library: Path) -> list[_Box]:
     """Every box of the dataset, with its entity and class, read through a newly opened instance."""
-    dataset = Dataset(library / DATASET_ID)
+    dataset = open_dataset(library / DATASET_ID)
     field = _label_field(dataset)
     entities = {entity.id: entity for entity in dataset.get_data("entities", limit=None)}
     return [
@@ -367,7 +367,7 @@ class TestReviewThenRerun:
         ]
         # The rejected box is gone, and its entity with it, since nothing else named it.
         rejected = detected["rejected"]
-        stored = Dataset(reviewed.application_dataset.path)
+        stored = open_dataset(reviewed.application_dataset.path)
         assert stored.get_data("bboxes", ids=[rejected.row.id]) == []
         assert stored.get_data("entities", ids=[rejected.entity.id]) == []
 
@@ -435,12 +435,12 @@ class TestAReimportedDetection:
         """Nobody reviewed them, as the application reads them. `replace_previous` left them, and
         the record held the first model's boxes and the second one's at the same places."""
         _run_detection(deployment, "job-1")
-        exported = export_dataset(Dataset(deployment.library / DATASET_ID), tmp_path / "exported", media="uris")
+        exported = export_dataset(open_dataset(deployment.library / DATASET_ID), tmp_path / "exported", media="uris")
         spec = ImportSpec.from_yaml(exported / "dataset.yaml")
         # The image's absolute path, as the worker resolves it, rather than one under a server.
         spec.media.uri_prefix = "/"
         imported = import_dataset(exported, tmp_path / "data", spec, importer=PixanoJsonlImporter()).dataset_path
-        reimported = Dataset(imported)
+        reimported = open_dataset(imported)
         assert {(box.source_type, box.review_status) for box in reimported.get_data("bboxes", limit=None)} == {
             ("model", "")
         }
@@ -454,7 +454,7 @@ class TestAReimportedDetection:
             dataset_id=reimported.info.id,
         )
 
-        boxes = Dataset(imported).get_data("bboxes", limit=None)
+        boxes = open_dataset(imported).get_data("bboxes", limit=None)
         assert len(boxes) == len(DETECTIONS)
         assert all(OTHER_MODEL in box.source_metadata and box.review_status == "pending" for box in boxes)
 

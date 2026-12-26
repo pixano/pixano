@@ -14,7 +14,6 @@ from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import (
-    ImportEngine,
     ImportPlan,
     ImportSpec,
     MetadataError,
@@ -22,12 +21,12 @@ from pixano.datasets.io import (
     analyze,
     export_dataset,
     ffprobe_available,
-    import_dataset,
 )
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.formats.pixano_jsonl.exporter import PixanoJsonlExporter
 from pixano.datasets.io.reader import RecordBundleReader
 from pixano.datasets.io.spec import resolve_dataset_info
+from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, BBox3D, Entity, EntityDynamicState, Image, Record, Relation, Tracklet
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
@@ -54,12 +53,14 @@ def _import(source: Path, data_dir: Path, name: str, spec_overrides: dict | None
     payload = {**SPECS[name], "ids": {"namespace": name}, **(spec_overrides or {})}
     spec = ImportSpec.model_validate(payload)
     result = import_dataset(source, data_dir, spec, importer=PixanoJsonlImporter())
-    return Dataset(result.dataset_path)
+    return open_dataset(result.dataset_path)
 
 
 def _import_by_its_own_spec(exported: Path, data_dir: Path) -> Dataset:
     """Import an export as the command line and the interface do: by the `dataset.yaml` it holds."""
-    return Dataset(import_dataset(exported, data_dir, ImportSpec.from_yaml(exported / "dataset.yaml")).dataset_path)
+    return open_dataset(
+        import_dataset(exported, data_dir, ImportSpec.from_yaml(exported / "dataset.yaml")).dataset_path
+    )
 
 
 ROUND_TRIP_CORPORA = sorted(SPECS)
@@ -211,7 +212,7 @@ class TestGoldenRoundTrips:
         )
         spec = ImportSpec.model_validate({"format": "pixano_jsonl", "dataset": {"name": "ts", "workspace": "image"}})
         result = import_dataset(tmp_path / "src", tmp_path / "data", spec, importer=PixanoJsonlImporter())
-        rec = Dataset(result.dataset_path).get_data("records")[0]
+        rec = open_dataset(result.dataset_path).get_data("records")[0]
         assert rec.created_at == datetime(2020, 1, 2, 3, 4, 5)
         assert rec.status == "validated"
 
@@ -234,7 +235,7 @@ class TestKindsAnExportDeclares:
         split.mkdir(parents=True)
         (split / "metadata.jsonl").write_text("\n".join(map(json.dumps, lines)), encoding="utf-8")
         spec = {"dataset": {"name": "boxes", "workspace": "image"}, "media": {"mode": "uri"}}
-        return Dataset(
+        return open_dataset(
             import_dataset(tmp_path / "src", tmp_path / "data", ImportSpec.model_validate(spec)).dataset_path
         )
 
@@ -273,7 +274,7 @@ class TestKindsAnExportDeclares:
             spec = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
             spec = {**spec, "mode": "add", "schema": {**spec["schema"], "annotations": list(kinds)}}
             spec_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
-            engine = ImportEngine(tmp_path / "data", flush_rows=1)
+            engine = import_engine(tmp_path / "data", flush_rows=1)
             import_dataset(exported, tmp_path / "data", ImportSpec.from_yaml(spec_file), engine=engine)
 
         files = sorted(dataset.path.rglob("*"))
@@ -282,7 +283,7 @@ class TestKindsAnExportDeclares:
         assert sorted(dataset.path.rglob("*")) == files  # a write adds some
 
         add_declaring("bbox", "mask")
-        ids = _sorted_ids(Dataset(dataset.path))
+        ids = _sorted_ids(open_dataset(dataset.path))
         assert (len(ids["bboxes"]), len(ids["masks"])) == (2, 1)
 
     @pytest.mark.parametrize("schema", [Tracklet, create_model("Track", __base__=Tracklet)])
@@ -372,12 +373,14 @@ class TestKindsAnExportDeclares:
 
         class AddedMeanwhile(RecordBundleReader):
             def iter_bundles(self, *args, **kwargs):
-                Dataset(dataset.path).add_records(added)  # as another process does
+                open_dataset(dataset.path).add_records(added)  # as another process does
                 return super().iter_bundles(*args, **kwargs)
 
-        exported = PixanoJsonlExporter(reader=AddedMeanwhile()).export(Dataset(dataset.path), tmp_path / "exported")
+        exported = PixanoJsonlExporter(reader=AddedMeanwhile()).export(
+            open_dataset(dataset.path), tmp_path / "exported"
+        )
 
-        ids = _sorted_ids(Dataset(dataset.path))
+        ids = _sorted_ids(open_dataset(dataset.path))
         assert len(ids["bboxes"]) == 2
         assert _sorted_ids(_import_by_its_own_spec(exported, tmp_path / "again")) == ids
 
@@ -451,7 +454,7 @@ class TestExportByReviewStatus:
         exported = export_dataset(review_dataset, tmp_path / "out", review_statuses=REVIEWED)
 
         spec = ImportSpec.from_yaml(exported / "dataset.yaml")
-        reimported = Dataset(
+        reimported = open_dataset(
             import_dataset(exported, tmp_path / "data", spec, importer=PixanoJsonlImporter()).dataset_path
         )
 
@@ -610,7 +613,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         was filtered as a pending model row, and the re-import derived another under a new id."""
         spec = ImportSpec.model_validate(TRACK_SPEC)
         source = _track_source(tmp_path / "src")
-        dataset = Dataset(import_dataset(source, tmp_path / "data", spec).dataset_path)
+        dataset = open_dataset(import_dataset(source, tmp_path / "data", spec).dataset_path)
         assert {(row.id, row.source_type, row.review_status) for row in dataset.get_data("tracklets")} == {
             ("t_bear", "model", ""),
             ("t_fox", "model", ""),
@@ -625,7 +628,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         )
 
         exported = export_dataset(dataset, tmp_path / "out", review_statuses=["accepted"])
-        reimported = Dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
+        reimported = open_dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
 
         # The fox lost every box, so it goes, and its tracklet with it.
         assert [row.id for row in reimported.get_data("tracklets")] == ["t_bear"]
@@ -641,7 +644,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         stamps the tracklet ground truth. The fox's tracklet went with the fox once its boxes were
         left out."""
         spec = ImportSpec.model_validate(TRACK_SPEC)
-        dataset = Dataset(import_dataset(_track_source(tmp_path / "src"), tmp_path / "data", spec).dataset_path)
+        dataset = open_dataset(import_dataset(_track_source(tmp_path / "src"), tmp_path / "data", spec).dataset_path)
         (fox_track,) = dataset.get_data("tracklets", ids=["t_fox"])
         fox_track.source_type = source_type
         dataset.update_data("tracklets", [fox_track])
@@ -655,7 +658,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         )
 
         exported = export_dataset(dataset, tmp_path / "out", review_statuses=["accepted"])
-        reimported = Dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
+        reimported = open_dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
 
         assert sorted(row.id for row in reimported.get_data("tracklets")) == ["t_bear", "t_fox"]
         assert sorted(row.id for row in reimported.get_data("entities")) == ["e_bear", "e_fox"]
@@ -678,7 +681,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
 def _tracked_object_with_a_relation(path: Path, tracklet_source: str) -> Dataset:
     """An object whose only box is pending, with its tracklet and dynamic state, and a person's
     relation from their own box to the object's tracklet."""
-    dataset = Dataset.create(
+    dataset = create_dataset(
         path,
         DatasetInfo(
             name="relation_ds",

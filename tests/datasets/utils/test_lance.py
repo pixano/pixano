@@ -25,11 +25,13 @@ import pytest
 from lancedb.permutation import Permutation
 from lancedb.table import LanceTable
 
-from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets import DatasetInfo
 from pixano.datasets import dataset as dataset_module
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.datasets.utils import lance
-from pixano.datasets.utils.errors import DatasetReplacedError
+from pixano.datasets.utils.errors import DatasetFilesMissingError, DatasetReplacedError
 from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
+from pixano.db import Catalogue
 from pixano.schemas import Record
 from tests.fixtures.steps import run_until
 
@@ -214,7 +216,7 @@ def test_a_database_that_is_taken_away_as_it_is_opened_is_not_made_again(
     if without_paths:
         monkeypatch.setattr(sys, "platform", "win32")
     library = tmp_path / "library"
-    Dataset.create(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    create_dataset(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
     db, away = library / "ds" / "db", tmp_path / "away"
 
     def read() -> None:
@@ -238,15 +240,15 @@ def test_a_database_that_is_taken_away_as_it_is_opened_is_not_made_again(
 def test_a_dataset_whose_database_goes_as_it_is_opened_is_not_found(tmp_path: Path) -> None:
     """Rather than kept without one: it would then be written, or read as empty, once a database is there."""
     library = tmp_path / "library"
-    Dataset.create(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+    create_dataset(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
     db, away = library / "ds" / "db", tmp_path / "away"
     outcomes = set()
 
     def read() -> None:
         try:
-            assert Dataset(library / "ds").num_rows == 0
+            assert open_dataset(library / "ds").num_rows == 0
             outcomes.add("read")
-        except (FileNotFoundError, DatasetReplacedError) as error:
+        except (DatasetFilesMissingError, DatasetReplacedError) as error:
             outcomes.add(type(error).__name__)
         except Exception as error:
             outcomes.add(repr(error))
@@ -257,7 +259,7 @@ def test_a_dataset_whose_database_goes_as_it_is_opened_is_not_found(tmp_path: Pa
                 break
             assert not db.exists()
             away.rename(db)
-    assert outcomes == {"read", "FileNotFoundError", "DatasetReplacedError"}
+    assert outcomes == {"read", "DatasetFilesMissingError", "DatasetReplacedError"}
 
 
 def test_nothing_is_written_through_a_connection_to_read(library: Path) -> None:
@@ -298,7 +300,7 @@ def test_a_table_goes_on_without_the_connection_that_opened_it(library: Path) ->
 
 
 def test_so_does_a_stream_whatever_is_opened_meanwhile(tmp_path: Path, library: Path) -> None:
-    """`for batch in Dataset(path).open_table(name).search().to_batches()` keeps nothing else."""
+    """`for batch in open_dataset(path).open_table(name).search().to_batches()` keeps nothing else."""
     db = connect_in_library(library, "ds/db", create=True)
     table = db.create_table("rows", data=_noise(0))
     for part in range(1, 20):
@@ -493,7 +495,7 @@ def test_libraries_that_a_script_makes_and_drops_are_let_go(tmp_path: Path) -> N
     for number in range(3 * lance._LOOK_FROM):
         library = tmp_path / str(number)
         library.mkdir()
-        dataset = Dataset.create(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
+        dataset = create_dataset(library / "ds", DatasetInfo(id="ds", name="ds", record=Record))
         dataset.add_records({"records": [Record(id="r1")]})
         assert [row.id for row in dataset.get_data("records")] == ["r1"]
         shutil.rmtree(library)
@@ -555,11 +557,11 @@ def test_a_system_without_such_a_path_gets_the_folder(
 def test_a_dataset_is_opened_from_one_of_its_own_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """LanceDB reads `..` as text, and the path that names a folder itself has another folder above it."""
     (tmp_path / "library").mkdir()
-    path = Dataset.create(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record)).path
+    path = create_dataset(tmp_path / "library" / "ds", DatasetInfo(id="ds", name="ds", record=Record)).path
     monkeypatch.chdir(path / "db")
 
-    dataset = Dataset(Path(".."))
+    dataset = Catalogue(catalogue_of(path.parent)._database, Path("../..")).open("ds")
     dataset.add_records({"records": [Record(id="r1")]})
 
     assert [row.id for row in dataset.get_data("records")] == ["r1"]
-    assert [row.id for row in Dataset(path).get_data("records")] == ["r1"]
+    assert [row.id for row in open_dataset(path).get_data("records")] == ["r1"]

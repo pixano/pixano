@@ -7,36 +7,34 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
-import os
 import re
-import stat
 import threading
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, List, Literal, NamedTuple, Sequence, Union, cast, overload
+from typing import Any, Callable, ClassVar, List, Literal, NamedTuple, Sequence, Union, cast, overload
 
 import lancedb
 import numpy as np
 import polars as pl
 import pyarrow as pa
 import shortuuid
-from lancedb.common import DATA
 from lancedb.pydantic import LanceModel
 from lancedb.table import LanceTable
 from pydantic import create_model
 from s3path import S3Path
 
-from pixano.datasets.contents import Contents, Incarnation, Registration, ShownImage, WrittenRows, make_preview
+from pixano.datasets.contents import Contents, Incarnation, ShownImage, WrittenRows, make_preview
+from pixano.datasets.description import Description, Draft, Registration
 from pixano.datasets.queries import TableQueryBuilder
 from pixano.datasets.utils.errors import (
     DatasetAccessError,
     DatasetPaginationError,
     DatasetReplacedError,
+    TableMissingError,
     unless_library_lost,
 )
 from pixano.datasets.utils.integrity import (
@@ -46,18 +44,15 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library, connect_to
+from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
 from pixano.schemas import (
     Conversation,
-    Entity,
     Message,
     Record,
     SchemaGroup,
     ViewEmbedding,
     build_record_embedding_schema,
     canonical_table_name_for_slot,
-    is_entity_annotation,
-    is_video,
     is_view_embedding,
     media_type_of,
     statistics_slot,
@@ -68,10 +63,9 @@ from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import COLUMN_NAME_PATTERN, MAX_COLUMN_NAME_LENGTH, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list, unique_list
 
-from .dataset_features_values import Constraint, ConstraintDict, DatasetFeaturesValues, TableName
-from .dataset_info import DatasetInfo
-from .dataset_schema import _serialize_table_schema
-from .dataset_stat import DatasetStatistic, SplitStatusCount
+from .dataset_features_values import Constraint, DatasetFeaturesValues, TableName
+from .dataset_info import LAYOUT_VERSION, DatasetInfo
+from .dataset_stat import SplitStatusCount
 from .embedding_spaces import (
     DEFAULT_INDEX_TYPE,
     DEFAULT_METRIC,
@@ -82,10 +76,6 @@ from .embedding_spaces import (
     is_embeddings_table,
 )
 from .locking import dataset_mutation_lock, dataset_write
-
-
-if TYPE_CHECKING:
-    pass
 
 
 logger = logging.getLogger(__name__)
@@ -126,31 +116,56 @@ def _validate_raise_or_warn(raise_or_warn: str) -> None:
         raise ValueError(f"raise_or_warn must be 'raise', 'warn' or 'none', got '{raise_or_warn}'")
 
 
-def _computed_statistic_key(entry: Any) -> tuple[Any, Any] | None:
-    """The level and name of a computed statistic as `info.json` writes it, whether it reads or not."""
-    definition = entry.get("definition") if isinstance(entry, dict) else None
-    return (definition.get("level"), definition.get("name")) if isinstance(definition, dict) else None
+class _Held(NamedTuple):
+    """What an instance holds of its description, replaced whole: a reader never sees one without the other.
 
-
-#: What a file the dataset writes asks the system for: the process's umask narrows it, as for any new file.
-_NEW_FILE_MODE = 0o666
-#: The stamp of a file an instance could not read: equal to no file's, so that its holder reads it again.
-_UNREAD = object()
-
-
-def _file_stamp(path: Path) -> object:
-    """What tells a file's versions apart — its inode, modification time and size —; None when it does not exist.
-
-    The three together tell apart far more versions than the modification time alone, which a coarse
-    clock gives two writes within one tick. A file that cannot be examined stamps `_UNREAD`.
+    Attributes:
+        description: The description, at its revision.
+        info: Its info, whose tables are also those of the embedding spaces.
     """
-    try:
-        status = path.stat()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return _UNREAD
-    return (status.st_ino, status.st_mtime_ns, status.st_size)
+
+    description: Description
+    info: DatasetInfo
+
+
+class _Changes:
+    """Whether a write changed a table, by the version of each one that it opened.
+
+    So nobody has to say it: a method that forgot to, or a caller who writes through an open table, would leave
+    the others with the rows from before the write.
+    """
+
+    def __init__(self) -> None:
+        """Begin a write."""
+        self._opened: list[tuple[LanceTable, int]] = []
+        self._made_a_table = False
+
+    def open(self, table: LanceTable) -> None:
+        """The write opened a table."""
+        self._opened.append((table, table.version))
+
+    def make(self) -> None:
+        """The write made a table, empty, maybe in place of another."""
+        self._made_a_table = True
+
+    def tell(self) -> None:
+        """Whoever holds the dataset is told of the changes so far."""
+        self._opened = [(table, table.version) for table, _ in self._opened]
+        self._made_a_table = False
+
+    def __bool__(self) -> bool:
+        """Whether a table changed that nobody was told of."""
+        return self._made_a_table or any(self._is_changed(table, version) for table, version in self._opened)
+
+    @staticmethod
+    def _is_changed(table: LanceTable, version: int) -> bool:
+        if table.version == version:
+            return False
+        try:
+            table.checkout_latest()  # it may only have looked at an older version, as a rollback does first
+        except Exception:  # noqa: BLE001 - the table is gone, or cannot be read: others are to look again
+            return True
+        return table.version != version
 
 
 class _Writing(NamedTuple):
@@ -160,39 +175,15 @@ class _Writing(NamedTuple):
         thread: The thread.
         connection: Its connection, to the folder of the database itself.
         tables: The tables that it opened.
-        info: What `info.json` was when it began (`_file_stamp`).
         rows: The rows that it wrote or deleted, for what the library shows of them.
+        changes: Whether it changed a table, for whoever else holds the dataset.
     """
 
     thread: int
     connection: lancedb.DBConnection
     tables: dict[str, LanceTable]
-    info: object
     rows: WrittenRows
-
-
-def _replace_file(path: Path, content: str, permissions: int | None = None) -> None:
-    """Write a file of a local disk so that a reader sees its old content or its new one, never half of it.
-
-    The content goes to a temporary file of its own in the same directory — the rename stays within
-    one filesystem, so it is atomic — renamed over `path` once on disk. The file gets `permissions`
-    when given — those it had —, else those of any new file the process writes: the application and a
-    worker may run as two users, and a file narrowed to its owner would be unreadable to the other.
-    """
-    tmp_path = path.with_name(f"{path.name}.{shortuuid.uuid()}.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _NEW_FILE_MODE)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-            tmp_file.write(content)
-            # On disk before the rename: a crash between them leaves the old file, never an empty one.
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        if permissions is not None:
-            tmp_path.chmod(permissions)
-        tmp_path.replace(path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    changes: _Changes
 
 
 def _is_nested(query: Sequence[float] | Sequence[Sequence[float]]) -> bool:
@@ -203,7 +194,8 @@ def _is_nested(query: Sequence[float] | Sequence[Sequence[float]]) -> bool:
 class Dataset:
     """The Pixano Dataset.
 
-    It is a collection of tables that can be queried and manipulated with LanceDB.
+    It is a collection of tables that can be queried and manipulated with LanceDB. What they are is in the
+    catalogue (DATA-33), which alone opens a dataset: `pixano.db.Catalogue.open`.
 
     Tables are defined by the :class:`DatasetInfo` ``tables`` mapping, which maps
     table names to :class:`LanceModel` schema classes. The main table is always
@@ -212,119 +204,142 @@ class Dataset:
 
     Attributes:
         path: Path to the dataset.
-        info: Dataset info (including table→schema mapping).
-        features_values: Dataset features values.
-        stats: Dataset statistics.
-        thumbnail: Dataset thumbnail base 64 URL.
     """
 
     _DB_PATH: str = "db"
-    _PREVIEWS_PATH: str = "previews"
-    _INFO_FILE: str = "info.json"
-    _FEATURES_VALUES_FILE: str = "features_values.json"
-    _EMBEDDINGS_FILE: str = "embeddings.json"
-    _STAT_FILE: str = "stats.json"
-    _THUMB_FILE: str = "preview.png"
 
     path: Path
-    info: DatasetInfo
-    stats: list[DatasetStatistic] = []
-    thumbnail: Path
 
-    def __init__(self, path: Path, registration: Registration | None = None):
+    def __init__(self, path: Path, registration: Registration):
         """Open the dataset of a folder.
 
         Args:
             path: Path to the dataset.
-            registration: Its row in the catalogue, when it was found there (`pixano.db.Catalogue.open`): the row
-                then says, before each write, whether the dataset was replaced, and gets what the library shows
-                of it. A folder is opened without one too: nothing then tells that it was replaced.
+            registration: Its rows in the catalogue (`pixano.db.Catalogue.open`), which describe it. They then say,
+                before each write, whether the dataset was replaced, and get what the write changed of them.
+
+        Raises:
+            DatasetSpecVersionError: Its layout is of another version than the one that this release opens.
+            DatasetReplacedError: It was replaced or deleted since it was found.
+            FileNotFoundError: Its folder is missing.
         """
         self.path = path
         self._registration = registration
-
-        self._info_file = self.path / self._INFO_FILE
+        self._db_path = self.path / self._DB_PATH
         self._tables: dict[str, LanceTable] = {}
         self._writing: _Writing | None = None
-        self._features_values_file = self.path / self._FEATURES_VALUES_FILE
-        self._embeddings_file = self.path / self._EMBEDDINGS_FILE
-        self._embedding_spaces = EmbeddingSpaces()
-        # A space's schema, built once per table and dimension rather than at every write's refresh.
-        self._embedding_schemas: dict[tuple[str, int], type[LanceModel]] = {}
-        # What `embeddings.json` was when this instance last read or wrote it (`_file_stamp`).
-        self._embeddings_stamp: object = None
-        self._stat_file = self.path / self._STAT_FILE
-        self._thumb_file = self.path / self._THUMB_FILE
-        self._db_path = self.path / self._DB_PATH
-
-        self._info_mtime_ns = None
-        if not isinstance(self.path, S3Path):
-            # Before it is read: what changes meanwhile is then read again.
-            self._info_mtime_ns = self._info_file.stat().st_mtime_ns
         self._write_depth = 0
         self._remote_writers = threading.RLock()
-        self.info = DatasetInfo.from_json(self._info_file)
-        validate_canonical_table_map(self.info.tables)
-        # The embeddings tables are internal to the search engine (not part of the public dataset
-        # schema), so they are described in a sidecar and re-injected here after the canonical
-        # check — DatasetInfo does not round-trip them.
-        self._load_record_embedding_spaces()
-        self.features_values = DatasetFeaturesValues.from_json(self._features_values_file)
-        self.stats = DatasetStatistic.from_json(self._stat_file) if self._stat_file.is_file() else []
-        self.thumbnail = self._thumb_file
-        self.previews_path = self.path / self._PREVIEWS_PATH
-
+        # A space's schema, built once per table and dimension rather than at every change.
+        self._embedding_schemas: dict[tuple[str, int], type[LanceModel]] = {}
+        # Read before any table is opened: a handle is never older than the revision that this instance says.
+        description, self._content_revision = registration.read()
+        self._hold(description)
         self._reading = self._connect()
-        if self.info.spec_version < self._CURRENT_SPEC_VERSION:
-            try:
-                # Concurrent openers should observe the finished upgrade, not
-                # fall back to an obsolete schema while another opener writes.
-                with dataset_mutation_lock(self.path, timeout=5):
-                    with self.write_lock():
-                        if self.info.spec_version < self._CURRENT_SPEC_VERSION:
-                            self._migrate_storage()
-            except Exception as exc:
-                # A read-only dataset stays readable at the old layout; writes will
-                # surface the missing columns explicitly.
-                logger.warning(
-                    "Dataset %s: spec version %d migration failed, continuing unmigrated: %s",
-                    self.path,
-                    self._CURRENT_SPEC_VERSION,
-                    exc,
-                )
 
     @property
-    def incarnation(self) -> Incarnation | None:
-        """Which dataset the catalogue named when it opened this one. None when it did not."""
-        return self._registration.incarnation if self._registration else None
+    def info(self) -> DatasetInfo:
+        """What the dataset is, with the schema of each of its tables. Changed only by the methods that say so."""
+        return self._held.info
+
+    @property
+    def features_values(self) -> DatasetFeaturesValues:
+        """The values that some fields of the dataset allow."""
+        return self._held.description.constraints
+
+    @property
+    def _embedding_spaces(self) -> EmbeddingSpaces:
+        return self._held.description.spaces
+
+    @property
+    def description(self) -> Description:
+        """The description that this instance holds."""
+        return self._held.description
+
+    @property
+    def incarnation(self) -> Incarnation:
+        """Which dataset the catalogue named when it opened this one."""
+        return self._registration.incarnation
+
+    def read_from(self, content_revision: int) -> None:
+        """Read the rows of the tables as they now are, if this instance knows an older revision of them only.
+
+        Args:
+            content_revision: The revision that the catalogue says. One that this instance passed changes nothing:
+                whoever read it was late.
+        """
+        if content_revision > self._content_revision:
+            self._forget_tables(content_revision)
+
+    def _forget_tables(self, content_revision: int) -> None:
+        """Open each table again at its next read, at this revision of the rows or a later one."""
+        # Another dict, not this one emptied: a reader that is still opening a table keeps the older one. And before
+        # the revision, or a request in between would find the older tables at the new revision.
+        self._tables = {}
+        self._content_revision = content_revision
+
+    def enter_library(self, path: Path, registration: Registration) -> None:
+        """Go on as the dataset that the catalogue now names: what this instance writes from now on goes to its rows.
+
+        Args:
+            path: Its folder in the library, where it may have been moved.
+            registration: Its rows, which hold the description of this instance, at its revision.
+
+        Raises:
+            FileNotFoundError: Its folder is not there.
+        """
+        moved, self.path = path != self.path, path
+        self._registration = registration
+        self._db_path = path / self._DB_PATH
+        if moved:
+            self._reading = self._connect()
+            self._tables = {}
 
     def open_again(self) -> "Dataset":
         """Open this very dataset another time, for a job that goes on beside the requests that read this one."""
-        return type(self)(self.path, registration=self._registration)
+        return type(self)(self.path, self._registration)
 
-    def is_stale(self) -> bool:
-        """Whether another process changed this dataset's metadata since it was read here.
+    def _hold(self, description: Description) -> None:
+        """Hold this description from now on.
 
-        A long-lived holder — the API's cache — asks before serving a request: a job that gives
-        the entities a new field rewrites `info.json`, and reading with the schema read before
-        would leave that field out; a job that adds a model's embeddings rewrites
-        `embeddings.json`. Two `stat` calls. One whose `embeddings.json` this instance could not
-        read counts as changed.
-
-        It does not say that the dataset was replaced: only the catalogue knows it, and whoever keeps
-        a dataset compares its `incarnation` with the one that the catalogue names (DATA-67).
-
-        A dataset on S3 is never reported changed: there is no `stat` to compare, so its
-        holder serves the schema it first read until it drops the dataset — when a job ends,
-        for the API (docs/specs/backend-processing.md §20).
+        The embeddings tables are internal to the search engine, and no part of the public schema of the dataset:
+        its spaces declare them, and `info.tables` lists them after the others.
         """
-        if isinstance(self.path, S3Path):
-            return False
+        tables = dict(description.info.tables)
+        for space in description.spaces.spaces:
+            key = (space.table, space.dim)
+            if key not in self._embedding_schemas:
+                self._embedding_schemas[key] = build_record_embedding_schema(space.dim)
+            tables[space.table] = self._embedding_schemas[key]
+        for gone in self._table_handles.keys() - tables.keys():
+            self._table_handles.pop(gone, None)
+        self._held = _Held(description, description.info.model_copy(update={"tables": tables}))
+
+    def _redescribe(self, **changes: Any) -> None:
+        """Change the description, in one transaction. The caller holds the write lock.
+
+        Args:
+            **changes: The new `info`, `spaces` or `constraints`, made from those of `self.description`.
+
+        Raises:
+            DatasetReplacedError: The dataset was replaced since it was opened.
+            DatasetBusyError: Another process changed the description meanwhile, which only S3 allows.
+        """
+        before = self.description
+        with self._forgotten_if_replaced():
+            after = self._registration.change(before, before.changed(**changes))
+        self._hold(after)
+        if (writing := self._own_write()) is not None:
+            writing.changes.tell()  # who holds the dataset opens it again, for its new description
+
+    @contextmanager
+    def _forgotten_if_replaced(self) -> Iterator[None]:
+        """Tell whoever keeps the dataset open to open it again, if the block finds that it was replaced (DATA-67)."""
         try:
-            info_mtime = self._info_file.stat().st_mtime_ns
-        except FileNotFoundError:
-            return True
-        return info_mtime != self._info_mtime_ns or _file_stamp(self._embeddings_file) != self._embeddings_stamp
+            yield
+        except DatasetReplacedError:
+            self.invalidate_caches(self.info.id)
+            raise
 
     @contextmanager
     def write_lock(self):
@@ -334,7 +349,10 @@ class Dataset:
         around several Dataset methods; nesting in the same thread is safe.
 
         When the outermost one ends, the catalogue gets what the write changed of what the library
-        shows: how many records there are, the description, the preview.
+        shows beside the description: how many records there are, the preview. It then says to every
+        process that holds the dataset open that its rows changed (ARCH-20). A write that changed no
+        table, or only the description, ends there: a transaction more could fail, and say of a
+        change that was made that it was not (DATA-33).
 
         Raises:
             DatasetBusyError: Another writer holds the dataset.
@@ -342,12 +360,9 @@ class Dataset:
                 is written.
         """
         if isinstance(self.path, S3Path):
-            # Remote Dataset access predates local add/rollback jobs. Keep its
-            # existing semantics; a filesystem lock cannot protect S3 writers.
-            if self._registration is None:
-                yield
-                return
-            # Those of this process take turns all the same: what each one wrote goes to its own row.
+            # A filesystem lock cannot protect S3 writers: two processes that change the description at once are
+            # told apart by its revision (`_redescribe`), and nothing does for the rows of a table. The threads of
+            # this process take turns all the same: what each one wrote goes to the rows of the dataset.
             with self._remote_writers:
                 if self._write_depth:
                     yield
@@ -368,17 +383,10 @@ class Dataset:
 
         By its name, LanceDB would make again the folder of a library that is lost meanwhile (ARCH-63).
         """
-        shown = self._require_current()
+        shown = self._refresh()
         remote = isinstance(self.path, S3Path)
-        if not remote:
-            self._refresh_info()
-        writing = _Writing(
-            threading.get_ident(),
-            self._reading if remote else self._connect_to_database(),
-            {},
-            _UNREAD if remote else _file_stamp(self._info_file),
-            WrittenRows(shown),
-        )
+        connection = self._reading if remote else self._connect_to_database()
+        writing = _Writing(threading.get_ident(), connection, {}, WrittenRows(shown), _Changes())
         self._writing, self._write_depth = writing, 1
         try:
             yield
@@ -395,40 +403,25 @@ class Dataset:
         else:
             self._tell_catalogue(writing)
         finally:
-            # Another dict, not this one emptied: a reader that is still opening a table keeps the older one.
+            # The tables once more, for a write of which the catalogue could not be told.
             self._writing, self._write_depth, self._tables = None, 0, {}
-            if not remote:
-                with suppress(FileNotFoundError):  # gone with its library: it is stale
-                    self._info_mtime_ns = self._info_file.stat().st_mtime_ns
 
-    def _require_current(self) -> tuple[ShownImage, ...]:
-        """Refuse a dataset that was replaced since it was opened, by what its row says (DATA-67).
+    def _refresh(self) -> Sequence[ShownImage]:
+        """Refuse a dataset that was replaced since it was opened, and hold its description as it now is.
 
         Returns:
-            The images that its preview shows. None of them without a row.
+            The images that its preview shows.
         """
-        try:
-            return self._registration.preview_images() if self._registration else ()
-        except DatasetReplacedError:
-            # Whoever keeps it open is to open it again.
-            self.invalidate_caches(self.info.id)
-            raise
+        with self._forgotten_if_replaced():
+            shown, changed = self._registration.begin_write(self.description.revision)
+        if changed is not None:
+            self._hold(changed)
+        return shown
 
-    def _refresh_info(self) -> None:
-        """Read again what describes the dataset, which another process may have changed."""
-        try:
-            current_mtime = self._info_file.stat().st_mtime_ns
-        except FileNotFoundError as error:
-            raise self._gone() from error
-        current_info = self.info
-        if current_mtime != self._info_mtime_ns:
-            current_info = DatasetInfo.from_json(self._info_file)
-            if current_info.id != self.info.id:  # opened from its folder, which is another dataset's by now
-                raise self._gone()
-        self.features_values = DatasetFeaturesValues.from_json(self._features_values_file)
-        # The info read replaces the one held only once it declares the embeddings tables: a
-        # search on another thread never finds them gone.
-        self._load_record_embedding_spaces(into=current_info)
+    def _require_current(self) -> None:
+        """Refuse a dataset that was replaced. What a writer on another thread holds stays as it is."""
+        with self._forgotten_if_replaced():
+            self._registration.begin_write(self.description.revision)
 
     def _connect_to_database(self) -> lancedb.DBConnection:
         """Connect to the folder of the database itself."""
@@ -442,28 +435,18 @@ class Dataset:
         self.invalidate_caches(self.info.id)
         return DatasetReplacedError()
 
-    def read_description(self) -> dict[str, Any]:
-        """Read `info.json` as it is written, with what this build cannot read of it."""
-        return json.loads(self._info_file.read_text(encoding="utf-8"))
-
     def _tell_catalogue(self, writing: _Writing) -> None:
-        """Give the row of the dataset what a write changed of what the library shows, in one transaction."""
-        if self._registration is None:
+        """Say in the row of the dataset that a write changed its tables, and what the library shows of them."""
+        if not (writing.rows.change_the_records or writing.rows.change_the_preview or writing.changes):
             return
-        description = None
-        if writing.info is _UNREAD or _file_stamp(self._info_file) != writing.info:
-            description = self.read_description()
-        contents = Contents(
-            num_records=self.num_rows if writing.rows.change_the_records else None,
-            description=description,
-            preview=make_preview(self) if writing.rows.change_the_preview else None,
-        )
-        try:
-            self._registration.update(contents)
-        except DatasetReplacedError:
-            # As before a write (`_require_current`).
-            self.invalidate_caches(self.info.id)
-            raise
+        with self._forgotten_if_replaced():
+            content_revision = self._registration.update(
+                lambda: Contents(
+                    num_records=self.num_rows if writing.rows.change_the_records else None,
+                    preview=make_preview(self) if writing.rows.change_the_preview else None,
+                )
+            )
+        self._forget_tables(content_revision)
 
     def wrote(self, table_name: str, rows: Sequence[LanceModel] | pa.Table | None = None) -> None:
         """Say which rows of a table a write added or changed, for what the library shows of them.
@@ -475,12 +458,12 @@ class Dataset:
             table_name: The table.
             rows: The rows. None when any of them may have changed.
         """
-        if self._writing is not None and self._registration is not None:
+        if self._writing is not None:
             self._writing.rows.write(table_name, self.info.tables.get(table_name), rows)
 
     def _deleted(self, table_name: str, ids: Iterable[str]) -> None:
         """Say which rows of a table a write deleted."""
-        if self._writing is not None and self._registration is not None:
+        if self._writing is not None:
             self._writing.rows.delete(table_name, self.info.tables.get(table_name), ids)
 
     def _own_write(self) -> _Writing | None:
@@ -501,46 +484,25 @@ class Dataset:
         return writing.tables if writing else self._tables
 
     # ------------------------------------------------------------------
-    # Storage-layout migrations
+    # Changing the description
     # ------------------------------------------------------------------
 
-    _CURRENT_SPEC_VERSION: int = 4
-
     @dataset_write
-    def _migrate_storage(self) -> None:
-        """Bring an older on-disk layout up to the current spec version.
-
-        Versions 2 and 3 add columns that their schemas expect, backfilled with the value the
-        schema defaults to: version 2 the ``Video`` time window, version 3 the
-        ``review_status`` of entity annotations. Version 4 stores the real end of each
-        ``Video`` window instead of the ``-1.0`` end-of-media marker (DATA-13). Every step is
-        idempotent, so a dataset opened at version 1 goes through all three.
-
-        Local openers serialize the upgrade and refresh the metadata before
-        calling this method. External ``add_columns`` races converge by
-        re-reading the table schema. The ``info.json`` rewrite is atomic and
-        idempotent (all writers produce identical content).
-        """
-        if self.info.spec_version < 2:
-            self._backfill_columns(is_video, {"from_timestamp": "0.0", "to_timestamp": "-1.0"})
-        if self.info.spec_version < 3:
-            self._backfill_columns(is_entity_annotation, {"review_status": "''"})
-        if self.info.spec_version < 4:
-            self._end_open_video_windows()
-
-        self._patch_info_json({"spec_version": self._CURRENT_SPEC_VERSION})
-        self.info.spec_version = self._CURRENT_SPEC_VERSION
+    def set_storage_mode(self, storage_mode: Literal["filesystem", "embedded", "mixed"]) -> None:
+        """Say where the bytes of the media of the dataset are."""
+        if storage_mode != self.info.storage_mode:
+            self._redescribe(info=self.description.info.model_copy(update={"storage_mode": storage_mode}))
 
     @dataset_write
     def ensure_entity_text_field(self, name: str) -> None:
         """Give the dataset's entities a text field, empty for the entities already there.
 
         For a job that writes a class on the objects it detects, on a dataset whose entities
-        have nowhere to hold one — nuScenes as imported, a dataset of plain images. The schema
-        class gains the field, the table gains the column, and `info.json` is rewritten, so the
-        interface offers the field like any other. Idempotent: a field already declared, with its
-        column, is left as it is and nothing is written — a rewrite of `info.json` would make every
-        other holder of the dataset stale (`is_stale`), and a job calls this once per chunk.
+        have nowhere to hold one — nuScenes as imported, a dataset of plain images. The table gains
+        the column, and the schema that the description declares gains the field, so the interface
+        offers it like any other. Idempotent: a field already declared, with its column, is left as it
+        is and nothing is written — a change of the description would make every other holder of the
+        dataset open it again, and a job calls this once per chunk.
 
         Args:
             name: The field to add, typed as text.
@@ -548,20 +510,40 @@ class Dataset:
         Raises:
             DatasetAccessError: The dataset declares no entities.
         """
-        declared = self.info.entity
-        if declared is None:
+        schema = self.info.entity
+        if schema is None:
             raise DatasetAccessError(f"Dataset {self.id} declares no entities.")
-        schema: type[Entity] = declared
         table_name = canonical_table_name_for_slot("entity")
-        if name in schema.model_fields and name in self.open_table(table_name).schema.names:
+        # The column before its declaration: a crash in between leaves one that nobody reads, which the next
+        # call finds, rather than a field that every read asks for and that is missing.
+        self._add_missing_columns(table_name, {name: "''"})
+        if name in schema.model_fields:
             return
-        if name not in schema.model_fields:
-            schema = create_model(schema.__name__, __base__=schema, **{name: (str, "")})  # type: ignore[call-overload]
-            self.info.entity = schema
-            self.info.tables[table_name] = schema
+        extended = create_model(schema.__name__, __base__=schema, **{name: (str, "")})  # type: ignore[call-overload]
+        info = self.description.info
+        tables = {**info.tables, table_name: extended}
+        self._redescribe(info=info.model_copy(update={"entity": extended, "tables": tables}))
+
+    def _add_missing_columns(self, table_name: str, columns: dict[str, str]) -> None:
+        """Add those of these columns that a table lacks.
+
+        Args:
+            table_name: The table.
+            columns: Column name to the SQL expression of its value in the rows already there.
+        """
+        table = self.open_table(table_name)
+        missing = {column: value for column, value in columns.items() if column not in table.schema.names}
+        if not missing:
+            return
+        try:
+            table.add_columns(missing)
+        except Exception:
+            self._table_handles.pop(table_name, None)  # the live schema, not that of a cached handle
+            # Another process may have added them meanwhile: only those still missing are an error.
+            if set(missing) - set(self.open_table(table_name).schema.names):
+                raise
+        finally:
             self._table_handles.pop(table_name, None)
-        self._backfill_columns(lambda candidate: candidate is schema, {name: "''"})
-        self._patch_info_json({"entity": _serialize_table_schema(schema)})
 
     #: The Arrow type of a statistic's values, by the statistic's value type, and its null as LanceDB
     #: adds a column filled with it.
@@ -591,16 +573,12 @@ class Dataset:
 
     @dataset_write
     def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> str:
-        """Give the dataset the statistics table of a level, with a column per statistic.
+        """Give the statistics table of a level a column per statistic.
 
-        For a job computing statistics (backend-processing §22). The table is created empty the
-        first time, with its base schema, and declared in `info.json`; each column missing is added,
-        null for every row already there, typed as its statistic's values. Idempotent: what is there
-        already is left as it is, and `info.json` is not rewritten, so that a holder of the dataset is
-        not made to reopen it.
-
-        Under the write lock, `info.json` is read again when another instance changed it, and a
-        column another process added meanwhile is found rather than added twice.
+        For a job computing statistics (backend-processing §22). Each column missing is added, null for
+        every row already there, typed as its statistic's values. Idempotent: what is there already is
+        left as it is. The description does not change: it says which statistics were computed, once they are
+        (`record_computed_statistics`).
 
         Args:
             level: The level of the statistics, which picks the table.
@@ -612,38 +590,15 @@ class Dataset:
         Raises:
             ValueError: A column is no statistic's, holds values of another type, or is one every row
                 carries.
+            DatasetAccessError: The dataset has no such table: it is made with the dataset only (DATA-54).
         """
         family = self._statistics_family(level)
-        slot = family.slot_name
         table_name = family.table_name
         self._check_statistic_columns(columns, set(family.base_schema.model_fields))
-        if table_name not in self.info.tables:
-            schema = family.base_schema
-            # The table before its declaration: a crash in between leaves an undeclared table, which
-            # the next call opens through `exist_ok`, rather than a declared table that is missing.
-            self._db_connection.create_table(name=table_name, schema=schema, exist_ok=True, embedding_functions=None)
-            setattr(self.info, slot, schema)
-            self.info.tables[table_name] = schema
-            self._patch_info_json({slot: _serialize_table_schema(schema)})
-            logger.info("Dataset %s: created the '%s' table", self.id, table_name)
-
-        schema = self.open_table(table_name).schema
-        self._check_statistic_types(table_name, schema, columns)
-        missing = {
-            column: self._STATISTIC_NULLS[value_type]
-            for column, value_type in columns.items()
-            if column not in schema.names
-        }
-        if missing:
-            try:
-                self.open_table(table_name).add_columns(missing)
-            except Exception:
-                # Another process may have added them meanwhile: only those still missing are an error.
-                self._table_handles.pop(table_name, None)
-                if set(missing) - set(self.open_table(table_name).schema.names):
-                    raise
-            finally:
-                self._table_handles.pop(table_name, None)
+        self._check_statistic_types(table_name, self.open_table(table_name).schema, columns)
+        self._add_missing_columns(
+            table_name, {column: self._STATISTIC_NULLS[value_type] for column, value_type in columns.items()}
+        )
         return table_name
 
     @dataset_write
@@ -755,146 +710,22 @@ class Dataset:
     def record_computed_statistics(self, computed: list[ComputedStatistic]) -> None:
         """Keep what a job computed: each statistic replaces the one of the same level and name.
 
-        The entries of `info.json` this build no longer reads — composed under a rule changed since,
-        left out of `info.statistics` — are kept as they are written: their columns may hold values
-        still, and they say what those are.
+        Those that this release does not read, composed under a rule changed since and left out of
+        `info.statistics`, keep their rows: their columns may hold values still, and the rows say what
+        those are.
 
         Args:
             computed: The statistics whose values the job computed; of two of the same level and
                 name, the last.
         """
-        computed = list(
-            {(statistic.definition.level, statistic.definition.name): statistic for statistic in computed}.values()
-        )
-        replaced = {(statistic.definition.level, statistic.definition.name) for statistic in computed}
-        self.info.statistics = [
-            *(
-                statistic
-                for statistic in self.info.statistics
-                if (statistic.definition.level, statistic.definition.name) not in replaced
-            ),
-            *computed,
-        ]
-        written = json.loads(self._info_file.read_text(encoding="utf-8")).get("statistics") or []
-        replaced_keys = {(level.value, name) for level, name in replaced}
-        self._patch_info_json(
-            {
-                "statistics": [
-                    *(entry for entry in written if _computed_statistic_key(entry) not in replaced_keys),
-                    *(statistic.model_dump(mode="json") for statistic in computed),
-                ]
-            }
-        )
 
-    @dataset_write
-    def ensure_annotation_table(self, slot: str) -> str:
-        """Give the dataset the annotation table of a slot it does not declare yet.
+        def key(statistic: ComputedStatistic) -> tuple[StatisticLevel, str]:
+            return statistic.definition.level, statistic.definition.name
 
-        For a job that writes a kind of annotation the dataset was not built with — masks on a
-        dataset of boxes. The table is created empty, with the slot's base schema, and the slot
-        is declared in `info.json`, so the interface and the next opener see it like any other.
-        Idempotent: a slot already declared, whatever its schema, is left as it is and
-        `info.json` is not rewritten, so a holder of the dataset is not made to reopen it.
-
-        Under the write lock, `info.json` is read again when another instance changed it: a
-        table that the API created meanwhile is found, not created twice.
-
-        Args:
-            slot: The `DatasetInfo` slot of an annotation family, such as `mask`.
-
-        Returns:
-            The table's name.
-
-        Raises:
-            ValueError: The slot names no annotation family.
-        """
-        family = canonical_family_spec_for_slot(slot)
-        if family.schema_group is not SchemaGroup.ANNOTATION:
-            raise ValueError(f"Slot '{slot}' holds no annotations, so a job cannot add its table.")
-        table_name = family.table_name
-        if table_name in self.info.tables:
-            return table_name
-
-        schema = family.base_schema
-        # The table before its declaration: a crash in between leaves an undeclared table, which
-        # the next call opens through `exist_ok`, rather than a declared table that is missing.
-        self._db_connection.create_table(name=table_name, schema=schema, exist_ok=True, embedding_functions=None)
-        setattr(self.info, slot, schema)
-        self.info.tables[table_name] = schema
-        self._patch_info_json({slot: _serialize_table_schema(schema)})
-        logger.info("Dataset %s: created the '%s' table for the '%s' slot", self.id, table_name, slot)
-        return table_name
-
-    def _patch_info_json(self, fields: dict[str, Any]) -> None:
-        """Set top-level fields of `info.json`, leaving the rest of the document as written.
-
-        Re-serializing `self.info` would persist what `DatasetInfo.from_json` dropped: the views
-        whose schema this build cannot deserialize. The raw document keeps them. On a local
-        disk, the file is replaced whole (`_replace_file`), so a reader never sees a half-written
-        file, and keeps its permissions. Callers hold the write lock, since another writer's
-        read-modify-write would race this one.
-
-        Args:
-            fields: The top-level fields to set, already serialized.
-        """
-        info_json = json.loads(self._info_file.read_text(encoding="utf-8"))
-        info_json.update(fields)
-        content = json.dumps(info_json, indent=4)
-        if isinstance(self._info_file, S3Path):
-            # An object store replaces an object whole, so no reader sees half of it; and it has
-            # neither a directory to hold a temporary file nor permissions to keep.
-            self._info_file.write_text(content, encoding="utf-8")
-            return
-        _replace_file(self._info_file, content, stat.S_IMODE(self._info_file.stat().st_mode))
-
-    def _end_open_video_windows(self) -> None:
-        """Replace the ``-1.0`` end-of-media marker of every video window with its real end.
-
-        The end becomes ``from_timestamp + duration``, or null when the duration is unknown (0),
-        which needs the column to accept nulls: a layout older than version 4 declares it
-        non-nullable. Idempotent: a nullable column is left as it is, and no row is negative once
-        the step has run.
-        """
-        for table_name, schema_cls in self.info.tables.items():
-            if not is_video(schema_cls):
-                continue
-            table = self.open_table(table_name)
-            try:
-                if not table.schema.field("to_timestamp").nullable:
-                    table.alter_columns({"path": "to_timestamp", "nullable": True})
-                table.update(
-                    where="to_timestamp < 0 AND duration > 0",
-                    values_sql={"to_timestamp": "from_timestamp + duration"},
-                )
-                table.update(where="to_timestamp < 0", values_sql={"to_timestamp": "CAST(NULL AS DOUBLE)"})
-            finally:
-                self._table_handles.pop(table_name, None)
-
-    def _backfill_columns(self, applies_to: Callable[[type], bool], columns: dict[str, str]) -> None:
-        """Add the columns missing from every table whose schema ``applies_to`` selects.
-
-        Args:
-            applies_to: Which table schemas get the columns.
-            columns: Column name to the SQL expression of its backfilled value.
-        """
-        for table_name, schema_cls in self.info.tables.items():
-            if not applies_to(schema_cls):
-                continue
-            table = self.open_table(table_name)
-            missing = {column: expr for column, expr in columns.items() if column not in table.schema.names}
-            if not missing:
-                continue
-            try:
-                table.add_columns(missing)
-            except Exception:
-                self._table_handles.pop(table_name, None)  # re-read the live schema, not a cached handle
-                still_missing = [
-                    column for column in missing if column not in self.open_table(table_name).schema.names
-                ]
-                if still_missing:
-                    raise
-            finally:
-                self._table_handles.pop(table_name, None)
+        latest = {key(statistic): statistic for statistic in computed}
+        info = self.description.info
+        kept = [statistic for statistic in info.statistics if key(statistic) not in latest]
+        self._redescribe(info=info.model_copy(update={"statistics": [*kept, *latest.values()]}))
 
     # ------------------------------------------------------------------
     # Factory
@@ -906,11 +737,11 @@ class Dataset:
         path: Path,
         info: DatasetInfo,
     ) -> "Dataset":
-        """Create a new dataset on disk.
+        """Create a new dataset on disk, which no catalogue names yet.
 
-        This initialises the directory structure, writes ``info.json`` and
-        ``features_values.json``, creates the LanceDB database and returns the
-        opened :class:`Dataset`.
+        This makes its folder and its LanceDB database, and returns the opened :class:`Dataset`. Its
+        description is only in memory until `pixano.db.Catalogue.adding` puts the dataset in the library,
+        with its rows: nothing can open it before that, but `open_draft`.
 
         The database gets an empty table for every entry in ``info.tables``,
         and for every other family a person or a job may write into (DATA-54):
@@ -922,7 +753,8 @@ class Dataset:
                 is created (with parents) and **must not already exist**.
             info: Dataset information including the ``tables`` mapping, left
                 as it is but for its ``id``: when empty, a random ID is
-                generated.
+                generated. Whatever layout version it says, the dataset is at
+                the one of this release.
 
         Returns:
             The newly created dataset.
@@ -950,14 +782,10 @@ class Dataset:
         # Auto-generate ID if not provided
         if not info.id:
             info.id = shortuuid.uuid()
-        info = info.with_tables_of_every_dataset()
+        info = cls._as_created(info)
 
         # In the library that the lock found, and never with another one.
         path.mkdir()
-
-        # Write empty features_values.json
-        features_values_file = path / cls._FEATURES_VALUES_FILE
-        DatasetFeaturesValues().to_json(features_values_file)
 
         # Create LanceDB database and tables
         db = cls._connect_to(path, create=True)
@@ -975,10 +803,31 @@ class Dataset:
             else:
                 db.create_table(table_name, schema=schema)
 
-        # Write info.json last: it makes the folder a dataset, which holds every table it declares
-        info.to_json(path / cls._INFO_FILE)
+        return cls(path, Draft(Description(info)))
 
-        return cls(path)
+    @staticmethod
+    def _as_created(info: DatasetInfo) -> DatasetInfo:
+        """What a dataset created from this info is: with the tables of every dataset, at this release's layout."""
+        return info.with_tables_of_every_dataset().model_copy(update={"spec_version": LAYOUT_VERSION})
+
+    @classmethod
+    def open_draft(cls, path: Path, info: DatasetInfo) -> "Dataset":
+        """Open again a dataset that `create` made and that no catalogue names yet, for an import that resumes.
+
+        Args:
+            path: Its directory.
+            info: The information that it was created with, which nothing on disk tells.
+
+        Returns:
+            The dataset, as `create` returned it.
+
+        Raises:
+            FileNotFoundError: The directory, or a table that the dataset declares, is missing.
+        """
+        dataset = cls(path, Draft(Description(cls._as_created(info))))
+        if missing := dataset.info.tables.keys() - set(dataset._db_connection.list_tables().tables):
+            raise FileNotFoundError(f"The dataset being built lacks the tables {sorted(missing)}.")
+        return dataset
 
     @property
     def id(self) -> str:
@@ -1063,73 +912,6 @@ class Dataset:
                 path = path.resolve()
         return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}", create=create)
 
-    @dataset_write
-    def create_table(
-        self,
-        name: str,
-        schema: type[LanceModel],
-        data: DATA | None = None,
-        mode: str = "create",
-        exist_ok: bool = False,
-        on_bad_vectors: str = "error",
-        fill_value: float = 0.0,
-    ) -> LanceTable:
-        """Add a table to the dataset.
-
-        Args:
-            name: Table name.
-            schema: Table schema (must be a LanceModel subclass).
-            data: Table data.
-            mode: Table mode ('create', 'overwrite').
-            exist_ok: If True, do not raise an error if the table already exists.
-            on_bad_vectors: Raise an error, drop or fill bad vectors ("error", "drop", "fill").
-            fill_value: Value to fill bad vectors.
-
-        Returns:
-            The table created.
-        """
-        # Override blob columns to large_binary for media-type tables
-        arrow_schema = self._override_blob_columns_schema(name, schema)
-
-        table = self._db_connection.create_table(
-            name=name,
-            schema=arrow_schema if arrow_schema is not None else schema,
-            data=data,
-            mode=mode,
-            exist_ok=exist_ok,
-            on_bad_vectors=on_bad_vectors,
-            fill_value=fill_value,
-            embedding_functions=None,
-        )
-
-        # Register in info and persist
-        self.info.tables[name] = schema
-        self.info.to_json(self._info_file)
-        self.wrote(name)
-
-        return table
-
-    def _override_blob_columns_schema(self, table_name: str, schema: type[LanceModel]) -> pa.Schema | None:
-        """Override blob columns to pa.large_binary() in Arrow schema.
-
-        Args:
-            table_name: The table name.
-            schema: The schema class.
-
-        Returns:
-            The modified Arrow schema, or None if no overrides needed.
-        """
-        blob_cols = self._get_blob_columns(table_name, schema)
-        if not blob_cols:
-            return None
-        arrow_schema = schema.to_arrow_schema()
-        modified = False
-        for i, field in enumerate(arrow_schema):
-            if field.name in blob_cols:
-                arrow_schema = arrow_schema.set(i, pa.field(field.name, pa.large_binary()))
-                modified = True
-        return arrow_schema if modified else None
-
     def _get_blob_columns(self, table_name: str, schema: type[LanceModel] | None = None) -> set[str]:
         """Get blob column names for a table.
 
@@ -1179,6 +961,11 @@ class Dataset:
 
         Returns:
             Dataset table.
+
+        Raises:
+            DatasetAccessError: The dataset declares no such table.
+            TableMissingError: It declares the table, whose files are missing.
+            DatasetReplacedError: The files of the whole dataset are gone.
         """
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
@@ -1187,7 +974,7 @@ class Dataset:
         # table that was opened before it.
         handles = self._table_handles
         cached = handles.get(name)
-        if cached is not None:
+        if cached is not None and self._has_files(name):
             return cached
         table = self._open(name)
 
@@ -1199,11 +986,13 @@ class Dataset:
             except TypeError:  # no embedding function
                 pass
         # A cached handle stays on the table version it opened, since the connection sets no
-        # read consistency interval: what another instance or process writes (the worker, the
-        # API) is not seen through it. `write_lock` begins and ends with none, so this instance's own
-        # writes and the reads made under the lock see the latest version, and Dataset-level
-        # cache invalidation drops the whole instance. Any other read may be stale.
+        # read consistency interval: what another instance or process writes (the worker, a command)
+        # is not seen through it, until `Catalogue.current` finds that there was a write and drops it
+        # (`read_from`). `write_lock` begins and ends with none, so this instance's own writes and the
+        # reads made under the lock see the latest version.
         handles[name] = table
+        if (writing := self._own_write()) is not None:
+            writing.changes.open(table)
         return table
 
     def open_latest_table(self, name: str) -> LanceTable:
@@ -1223,17 +1012,26 @@ class Dataset:
             raise DatasetAccessError(f"Table {name} not found in dataset")
         return self._open(name)
 
+    def _has_files(self, name: str) -> bool:
+        """Whether a table that is open still has its files. On S3, which would be asked each time, it is believed."""
+        if isinstance(self.path, S3Path):
+            return True
+        return (folder_of(self._db_connection) / f"{name}.lance").is_dir()
+
     def _open(self, name: str) -> LanceTable:
         """Open a table by the connection of this thread.
 
         Raises:
             DatasetReplacedError: The files of the dataset are gone, which is why the table cannot be opened.
+            TableMissingError: Those of the table alone are.
         """
         try:
             return self._db_connection.open_table(name)
         except Exception as error:
             if not isinstance(self.path, S3Path) and not self._db_path.is_dir():
                 raise self._gone() from error
+            if isinstance(error, ValueError):  # what LanceDB raises of a table that is not there, and of no other
+                raise TableMissingError(self.id, name) from error
             raise
 
     @contextmanager
@@ -2019,19 +1817,17 @@ class Dataset:
     def _in_table_order(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
         """Give an upsert its columns in the order the table stores them.
 
-        A column added by a storage migration lands at the end of the Lance schema, while the
-        pydantic schema may declare it in the middle — ``review_status`` sits after
-        ``view_id``. Lance's ``merge_insert`` does not match columns by name once the ``id``
+        A column added to a table lands at the end of the Lance schema, while the pydantic schema
+        may declare it elsewhere. Lance's ``merge_insert`` does not match columns by name once the ``id``
         index covers fragments written in the other order: the upsert then fails, or corrupts
         the match ("fragment id does not exist", "ambiguous merge insert"). Rows whose schema
         already matches the table are passed through untouched.
 
         Only data holding exactly the table's columns is reordered. Rebuilding rows against
         the table's schema would drop every field the table lacks and null every column the
-        rows lack: on a dataset whose migration failed, a write carrying a review status would
-        be answered as stored and lose it. Any other set of columns reaches Lance as it came,
-        which refuses a column the table does not store and leaves alone a column the rows do
-        not carry.
+        rows lack: the write would be answered as stored, and lose them. Any other set of columns
+        reaches Lance as it came, which refuses a column the table does not store and leaves
+        alone a column the rows do not carry.
         """
         names = table.schema.names
         if isinstance(data, pa.Table):
@@ -2320,103 +2116,6 @@ class Dataset:
     # Record-level embeddings & semantic search
     # ------------------------------------------------------------------
 
-    def _load_record_embedding_spaces(self, into: DatasetInfo | None = None) -> None:
-        """Read the embedding spaces from `embeddings.json`, and declare each space's table in `info.tables`.
-
-        A document that cannot be read — not JSON, no space it can read — degrades to "no embeddings"
-        instead of raising: a broken embeddings file must never make the whole dataset unloadable.
-        Neither it nor one read in part (`EmbeddingSpaces.fully_read`) is rewritten by any write but the
-        deletion of every model's embeddings. A file that cannot be opened — a transient error, its
-        permissions — leaves the spaces held as they were, not to be rewritten either, and this instance
-        stale (`is_stale`), so that its holder reads it again.
-
-        Args:
-            into: The info to declare the tables in and then hold — one `write_lock` just read —;
-                the one held when None.
-        """
-        remote = isinstance(self._embeddings_file, S3Path)
-        # Stamped before it is read: a file replaced in between leaves this instance stale, not wrong.
-        stamp = None if remote else _file_stamp(self._embeddings_file)
-        try:
-            content = self._embeddings_file.read_bytes() if self._embeddings_file.is_file() else None
-        except OSError as exc:
-            logger.warning("Dataset %s: cannot read %s: %s", self.path, self._EMBEDDINGS_FILE, exc)
-            self._adopt_embedding_spaces(dataclasses.replace(self._embedding_spaces, fully_read=False), into)
-            self._embeddings_stamp = _UNREAD
-            return
-        spaces = EmbeddingSpaces()
-        if content is not None:
-            try:
-                spaces = EmbeddingSpaces.from_document(json.loads(content.decode("utf-8")))
-            except ValueError as exc:  # json.JSONDecodeError and UnicodeDecodeError are ones
-                logger.warning("Dataset %s: ignoring unreadable %s: %s", self.path, self._EMBEDDINGS_FILE, exc)
-                spaces = EmbeddingSpaces(fully_read=False)
-        self._adopt_embedding_spaces(spaces, into)
-        self._embeddings_stamp = stamp
-
-    def _adopt_embedding_spaces(self, spaces: EmbeddingSpaces, into: DatasetInfo | None = None) -> None:
-        """Hold these spaces, their tables declared in `info.tables` in place of the previous ones'.
-
-        `info.tables` is replaced whole, not changed in place, and an info just read is held only
-        once it declares the tables: a request reading them on another thread sees the tables before
-        or after, never one gone in between.
-
-        Args:
-            spaces: The spaces to hold.
-            into: The info to declare the tables in and then hold; the one held when None.
-        """
-        info = self.info if into is None else into
-        held = {space.table for space in self._embedding_spaces.spaces}
-        tables = {name: schema for name, schema in info.tables.items() if name not in held}
-        for space in spaces.spaces:
-            key = (space.table, space.dim)
-            if key not in self._embedding_schemas:
-                self._embedding_schemas[key] = build_record_embedding_schema(space.dim)
-            tables[space.table] = self._embedding_schemas[key]
-        for gone in held - {space.table for space in spaces.spaces}:
-            self._table_handles.pop(gone, None)
-        info.tables = tables
-        self.info = info
-        self._embedding_spaces = spaces
-
-    def _writable_spaces(self) -> EmbeddingSpaces:
-        """The spaces a write of the description starts from: read again on S3, which no lock refreshes.
-
-        Raises:
-            DatasetAccessError: `embeddings.json` could not be read entirely: rewritten, it would lose
-                the spaces this build left out.
-        """
-        if isinstance(self._embeddings_file, S3Path):
-            self._load_record_embedding_spaces()
-        if not self._embedding_spaces.fully_read:
-            raise DatasetAccessError(
-                f"Dataset {self.id}: {self._EMBEDDINGS_FILE} cannot be read entirely, so it is not rewritten. "
-                "Repair it, or delete every model's embeddings to compute them again."
-            )
-        return self._embedding_spaces
-
-    def _save_embedding_spaces(self, spaces: EmbeddingSpaces) -> None:
-        """Write these spaces to `embeddings.json` and hold them; no space left removes the file.
-
-        On a local disk the file is replaced whole (`_replace_file`), so a reader never sees half of
-        it, and keeps its permissions; a new one gets those of any file the process writes, as
-        `embeddings.json` always did. Callers hold the write lock.
-        """
-        remote = isinstance(self._embeddings_file, S3Path)
-        if not spaces.spaces:
-            self._embeddings_file.unlink(missing_ok=True)
-        elif remote:
-            # An object store replaces an object whole, and has no permissions to keep.
-            self._embeddings_file.write_text(json.dumps(spaces.to_document(), indent=4), encoding="utf-8")
-        else:
-            try:
-                permissions: int | None = stat.S_IMODE(self._embeddings_file.stat().st_mode)
-            except FileNotFoundError:
-                permissions = None
-            _replace_file(self._embeddings_file, json.dumps(spaces.to_document(), indent=4), permissions)
-        self._adopt_embedding_spaces(spaces)
-        self._embeddings_stamp = None if remote else _file_stamp(self._embeddings_file)
-
     def _embedding_space(self, model: str | None) -> EmbeddingSpace:
         """The space a reader names — its id or its model's name —, the default one when none is named.
 
@@ -2463,13 +2162,6 @@ class Dataset:
     def has_record_embeddings(self, model: str | None = None) -> bool:
         """Whether this dataset has embeddings: of the model named — its space's id or its name —, or any."""
         return self._embedding_spaces.find(model) is not None
-
-    def record_embeddings_fully_read(self) -> bool:
-        """Whether `embeddings.json` was read entirely; if not, no write but deleting every model's changes it.
-
-        For a caller about to compute embeddings, to refuse before computing what it could not write.
-        """
-        return self._embedding_spaces.fully_read
 
     def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
         """One model's embedding space — its id, table, model, checkpoint, dimension, metric —, or None.
@@ -2521,9 +2213,8 @@ class Dataset:
         Returns:
             ``{"status", "id", "model_id", "checkpoint", "dim", "rows", "records", "media",
             "embedded_media", "detail"}`` where status is one of ``absent`` (no such space),
-            ``missing_table``, ``empty``, ``dim_mismatch``, ``corrupt`` (a table, or `embeddings.json`
-            when it names no such space, that cannot be read), ``partial`` (fewer media embedded than
-            media) or ``ready``.
+            ``missing_table``, ``empty``, ``dim_mismatch``, ``corrupt`` (a table that cannot be read),
+            ``partial`` (fewer media embedded than media) or ``ready``.
         """
         space = self._embedding_spaces.find(model)
         base: dict[str, Any] = {
@@ -2539,11 +2230,6 @@ class Dataset:
             "detail": None,
         }
         if space is None:
-            if not self._embedding_spaces.fully_read:
-                # Broken rather than absent: a computation would be refused, a recomputation from
-                # nothing repairs it.
-                detail = f"{self._EMBEDDINGS_FILE} cannot be read entirely."
-                return {**base, "status": "corrupt", "detail": detail}
             return base
         base.update(id=space.id, model_id=space.model_id, checkpoint=space.checkpoint, dim=space.dim)
 
@@ -2552,14 +2238,14 @@ class Dataset:
                 return {**base, "status": "missing_table", "detail": "The embeddings table is missing."}
             table = self.open_table(space.table)
         except Exception as exc:  # noqa: BLE001 - corrupt storage must degrade, not raise
-            return {**base, "status": "corrupt", "detail": f"The embeddings table cannot be opened: {exc}"}
+            return self._unreadable_embeddings(base, exc)
 
         try:
             rows = table.count_rows()
             vector_field = table.schema.field("vector")
             stored_dim = getattr(vector_field.type, "list_size", None)
         except Exception as exc:  # noqa: BLE001
-            return {**base, "status": "corrupt", "detail": f"The embeddings table cannot be read: {exc}"}
+            return self._unreadable_embeddings(base, exc)
 
         base["rows"] = rows
         if rows == 0:
@@ -2577,7 +2263,7 @@ class Dataset:
         try:
             view_ids = table.search().select(["view_id"]).limit(rows).to_arrow().column("view_id").to_pylist()
         except Exception as exc:  # noqa: BLE001
-            return {**base, "status": "corrupt", "detail": f"The embeddings table cannot be read: {exc}"}
+            return self._unreadable_embeddings(base, exc)
         base["embedded_media"] = len({view_id for view_id in view_ids if view_id})
         if base["embedded_media"] < base["media"]:
             return {
@@ -2586,6 +2272,11 @@ class Dataset:
                 "detail": f"{base['embedded_media']} of {base['media']} media embedded.",
             }
         return {**base, "status": "ready"}
+
+    def _unreadable_embeddings(self, health: dict[str, Any], error: Exception) -> dict[str, Any]:
+        """The health of a space whose table cannot be read. Why is for the log: the error names files (API-100)."""
+        logger.warning("The embeddings of model %s of dataset %s: %s", health["model_id"], self.id, error)
+        return {**health, "status": "corrupt", "detail": "The embeddings table cannot be read."}
 
     def _still_image_count(self) -> int:
         """How many still images the dataset holds — the media an embedding job covers today.
@@ -2613,29 +2304,25 @@ class Dataset:
         When the default model goes, the first one left becomes the default.
 
         Args:
-            space_id: The space's id; every model's when None — the only write a description that
-                cannot be read entirely allows, the tables it no longer names included. A space the
-                dataset does not hold leaves it as it is.
+            space_id: The space's id; every model's when None, with the embeddings tables that no space
+                names any more. A space the dataset does not hold leaves it as it is.
 
         Raises:
             ValueError: The id is empty: every model's is None, not an empty name.
-            DatasetAccessError: `embeddings.json` cannot be read entirely, and one space is named.
         """
         if space_id is None:
-            held = {space.table for space in self._embedding_spaces.spaces}
-            # A table `info.json` declares is the dataset's, whatever its name.
-            declared = set(self.info.tables) - held
             listed = set(self._db_connection.list_tables().tables)
-            self._save_embedding_spaces(EmbeddingSpaces())
-            self._drop_embedding_tables({name for name in held | listed if is_embeddings_table(name)} - declared)
+            if self._embedding_spaces.spaces:
+                self._redescribe(spaces=EmbeddingSpaces())
+            self._drop_embedding_tables({name for name in listed if is_embeddings_table(name)})
             return
         if not space_id:
             raise ValueError("An embedding space is named by its id; every model's is None.")
-        spaces = self._writable_spaces()
+        spaces = self._embedding_spaces
         space = spaces.get(space_id)
         if space is None:
             return
-        self._save_embedding_spaces(spaces.without(space.id))
+        self._redescribe(spaces=spaces.without(space.id))
         self._drop_embedding_tables({space.table})
 
     @dataset_write
@@ -2665,12 +2352,11 @@ class Dataset:
             The space emptied, or None when the dataset holds none of that model.
 
         Raises:
-            DatasetAccessError: `embeddings.json` cannot be read entirely.
             AmbiguousModelError: No checkpoint told, and a space of that name records one; or several
                 spaces match.
         """
         checkpoint = checkpoint or ""
-        spaces = self._writable_spaces()
+        spaces = self._embedding_spaces
         if not checkpoint:
             told = [space.checkpoint for space in spaces.spaces if space.model_id == model_id and space.checkpoint]
             if told:
@@ -2689,7 +2375,7 @@ class Dataset:
         )
         self._create_embedding_table(emptied, mode="overwrite")
         if emptied != space:
-            self._save_embedding_spaces(spaces.replacing(emptied))
+            self._redescribe(spaces=spaces.replacing(emptied))
         return emptied.as_document()
 
     def _drop_embedding_tables(self, names: set[str]) -> None:
@@ -2732,19 +2418,19 @@ class Dataset:
 
         Raises:
             DatasetAccessError: The dataset holds that very model — name and checkpoint — at another
-                dimension, or its `embeddings.json` cannot be read entirely.
+                dimension.
             AmbiguousModelError: No checkpoint told, and several spaces of that name at that dimension.
         """
         checkpoint = checkpoint or ""
         dim = int(dim)
-        spaces = self._writable_spaces()
+        spaces = self._embedding_spaces
         space = spaces.matching(model_id, checkpoint, dim, strict=True)
         if space is None:
             space = spaces.new_space(model_id, checkpoint, dim, metric, source_view, index_type)
             # A table of that name no description names holds nothing to keep: one a run created before
             # failing to record its space, or one a deletion could not drop.
             self._create_embedding_table(space, mode="overwrite")
-            self._save_embedding_spaces(spaces.with_space(space))
+            self._redescribe(spaces=spaces.with_space(space))
             return space.as_document()
         if space.dim != dim:
             raise DatasetAccessError(
@@ -2754,17 +2440,19 @@ class Dataset:
         if checkpoint and not space.checkpoint:
             spaces = spaces.with_checkpoint(space, checkpoint)
             space = spaces.get(space.id) or space
-            self._save_embedding_spaces(spaces)
+            self._redescribe(spaces=spaces)
         if space.table not in self._db_connection.list_tables().tables:
             self._create_embedding_table(space, mode="create")
         return space.as_document()
 
     def _create_embedding_table(self, space: EmbeddingSpace, mode: str) -> None:
-        """Create a space's table, empty, without rewriting `info.json`: `embeddings.json` declares it."""
+        """Create a space's table, empty. The space, in the description, declares it."""
         self._db_connection.create_table(
             name=space.table, schema=build_record_embedding_schema(space.dim), mode=mode, embedding_functions=None
         )
         self._table_handles.pop(space.table, None)
+        if (writing := self._own_write()) is not None:
+            writing.changes.make()
 
     @dataset_write
     def set_default_record_embedding_space(self, space_id: str) -> dict[str, Any]:
@@ -2778,17 +2466,16 @@ class Dataset:
 
         Raises:
             ValueError: The id is empty.
-            DatasetAccessError: The dataset has no space of this id, or its `embeddings.json` cannot be
-                read entirely.
+            DatasetAccessError: The dataset has no space of this id.
         """
         if not space_id:
             raise ValueError("An embedding space is named by its id.")
-        spaces = self._writable_spaces()
+        spaces = self._embedding_spaces
         space = spaces.get(space_id)
         if space is None:
             raise DatasetAccessError(f"Dataset {self.id} has no embedding space '{space_id}'.")
         if spaces.default != space.id:
-            self._save_embedding_spaces(spaces.with_default(space.id))
+            self._redescribe(spaces=spaces.with_default(space.id))
         return space.as_document()
 
     @dataset_write
@@ -2821,12 +2508,11 @@ class Dataset:
             The new space's description: the table to write the vectors to is its own.
 
         Raises:
-            DatasetAccessError: The dataset's `embeddings.json` cannot be read entirely.
             AmbiguousModelError: No checkpoint told, and several spaces of that name at that dimension.
         """
         checkpoint = checkpoint or ""
         dim = int(dim)
-        spaces = self._writable_spaces()
+        spaces = self._embedding_spaces
         replaced = spaces.matching(model_id, checkpoint, dim, strict=True)
         kept = spaces.without(replaced.id) if replaced is not None else spaces
         # A space of its own, not `ensure_record_embedding_space`'s: a caller that does not tell its
@@ -2836,7 +2522,7 @@ class Dataset:
         if replaced is not None and replaced.id == spaces.default:
             updated = updated.with_default(space.id)
         self._create_embedding_table(space, mode="overwrite")
-        self._save_embedding_spaces(updated)
+        self._redescribe(spaces=updated)
         if replaced is not None and replaced.table != space.table:
             self._drop_embedding_tables({replaced.table})
         return space.as_document()
@@ -2871,8 +2557,7 @@ class Dataset:
 
         Raises:
             ValueError: No row.
-            DatasetAccessError: The dataset holds that very model at another dimension, or its
-                `embeddings.json` cannot be read entirely.
+            DatasetAccessError: The dataset holds that very model at another dimension.
             AmbiguousModelError: No checkpoint told, and several spaces of that name at that dimension.
         """
         if not rows:
@@ -3107,22 +2792,5 @@ class Dataset:
         if len(kinds) != 1:
             raise ValueError(f"Table {table} does not exist in schema")
 
-        constraint_dict: ConstraintDict = getattr(self.features_values, kinds[0])
-
-        # Ensure the list exists for the given table
-        if table not in constraint_dict:
-            constraint_dict[table] = []
-
-        # Check if the field already has a constraint -> update it if so
-        for constraint in constraint_dict[table]:
-            if constraint.name == field_name:
-                constraint.restricted = restricted
-                constraint.values = values
-                self.features_values.to_json(self._features_values_file)
-                return
-
-        # Otherwise, add a new constraint
-        constraint_dict[table].append(Constraint(name=field_name, restricted=restricted, values=values))
-
-        # Save json
-        self.features_values.to_json(self._features_values_file)
+        constraint = Constraint(name=field_name, restricted=restricted, values=values)
+        self._redescribe(constraints=self.features_values.constraining(kinds[0], table, constraint))

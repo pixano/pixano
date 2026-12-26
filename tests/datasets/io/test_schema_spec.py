@@ -11,6 +11,7 @@ import pytest
 from pixano.datasets import DatasetInfo
 from pixano.datasets.dataset_schema import _deserialize_table_schema, _serialize_table_schema
 from pixano.datasets.io import ImportSpec, SchemaSpec, SpecValidationError, resolve_dataset_info, workspace_preset
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, Image, Record
 
@@ -50,17 +51,15 @@ class TestSchemaSpecCompile:
         assert set(info.tables) == {"records", "images", "entities", "bboxes", "multi_paths"}
         assert info.keypoint is None  # the annotations list replaced the preset's slots
 
-    def test_compiled_info_round_trips_through_info_json(self, tmp_path: Path):
+    def test_compiled_info_round_trips_through_the_catalogue(self, tmp_path: Path):
         schema = SchemaSpec.model_validate({"entity": {"attrs": {"category": "str"}}, "annotations": ["bbox"]})
         info = schema.compile(WorkspaceType.IMAGE)
         info.name = "compiled"
 
-        json_file = tmp_path / "info.json"
-        info.to_json(json_file)
-        loaded = DatasetInfo.from_json(json_file)
+        loaded = create_dataset(tmp_path / "ds", info).info
 
         assert "category" in loaded.entity.model_fields
-        assert _infos_field_identical(info, loaded)
+        assert all(_schemas_field_identical(info.tables[name], loaded.tables[name]) for name in info.tables)
 
     def test_unknown_view_kind_and_slot(self):
         with pytest.raises(SpecValidationError, match="unknown kind 'hologram'"):

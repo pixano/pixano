@@ -17,6 +17,7 @@ import numpy as np
 import PIL.Image
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, CompressedRLE, Entity, EntityDynamicState, Image, Record, Relation
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
@@ -97,7 +98,7 @@ def build_review_dataset(path: Path) -> Dataset:
     with PIL.Image.open(IMAGE_JPG_ASSET_URL) as picture:
         width, height = picture.size
 
-    dataset = Dataset.create(
+    dataset = create_dataset(
         path,
         DatasetInfo(
             name=REVIEW_DATASET_NAME,

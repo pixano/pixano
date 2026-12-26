@@ -386,13 +386,11 @@ class _PlanningReader:
         space: dict[str, Any] | None = None,
         images: int = 8,
         point_clouds: int = 3,
-        fully_read: bool = True,
         spaces: list[dict[str, Any]] | None = None,
     ) -> None:
         held = spaces if spaces is not None else ([space] if space is not None else [])
         self.dataset = SimpleNamespace(
             record_embedding_space=lambda model=None: space,
-            record_embeddings_fully_read=lambda: fully_read,
             record_embedding_spaces=lambda: held,
         )
         self._ids = {
@@ -442,11 +440,6 @@ class TestTheEmbeddingsAlreadyThere:
         spaces = [{"model_id": "clip", "checkpoint": "a"}, {"model_id": "clip", "checkpoint": "b"}]
 
         assert _plan(_PlanningReader(spaces=spaces), kind=EmbeddingsKind("http://inference", ""))
-
-    def test_a_description_that_cannot_be_read_entirely_fails_the_planning(self, inference: _Inference) -> None:
-        """Refused before the inference runs over the whole dataset: no chunk could write its vectors."""
-        with pytest.raises(ValueError, match="cannot be read entirely"):
-            _plan(_PlanningReader(fully_read=False))
 
 
 class TestPlanningByMedium:

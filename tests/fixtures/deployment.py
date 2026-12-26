@@ -27,7 +27,7 @@ from s3path import S3Path
 
 from pixano.api.main import create_app
 from pixano.api.settings import Settings
-from pixano.datasets import Dataset
+from pixano.datasets.io import testing
 from pixano.db import (
     Catalogue,
     Database,
@@ -49,6 +49,7 @@ _opened: WeakSet[Database] = WeakSet()
 
 def close_databases() -> None:
     """Give back the connections of every database that is open here. One that is still used connects again."""
+    testing.close_databases()
     for database in list(_opened):
         database.close()
 
@@ -97,43 +98,30 @@ def _is_temporary(folder: Path | S3Path) -> bool:
     return not isinstance(folder, S3Path) and folder.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
 
 
-def put_in_library(catalogue: Catalogue, *folders: str) -> None:
-    """Give a row to datasets that a test made in the folder of the library. No folder names all of them."""
-    known = {catalogue.folder_of(entry) for entry in catalogue.list_datasets()}
-    made = sorted(info.parent.name for info in catalogue.library_dir.glob("[!.]*/info.json"))
-    for folder in folders or made:
-        path = catalogue.library_dir / folder
-        if path not in known:
-            with catalogue.adding(Dataset(path), folder):
-                pass
-
-
 def catalogue_of(data_dir: Path) -> Catalogue:
-    """The catalogue of a data directory, in its SQLite file, once it names what a test made in its library."""
-    database = Database(default_database_url(data_dir), create=True)
-    set_up_database(database, wait_s=0)
-    _opened.add(database)
-    catalogue = Catalogue(database, data_dir / "library")
-    put_in_library(catalogue)
-    return catalogue
+    """The catalogue of the library of a data directory."""
+    return testing.catalogue_of(data_dir / "library")
 
 
 def deploy(settings: Settings) -> FastAPI:
-    """The app of a deployment, once `pixano init` was run on it, whose library holds what a test made in its folder.
+    """The app of a deployment, once `pixano init` was run on it, whose library holds what a test put in it.
 
     A deployment whose PostgreSQL does not answer is deployed as it is: its server starts, and waits.
     """
+    library_dir = settings.library_dir
     if not settings.database_url or is_sqlite(settings.database_url):
         if ON_POSTGRESQL:
             settings.database_url = _empty_schema()
+        elif not isinstance(library_dir, S3Path) and _is_temporary(library_dir):
+            settings.database_url = testing.database_url_of(library_dir)
         elif not _is_temporary(settings.data_dir):
             # The folder the tests run in, where a test names none. Never a folder that somebody uses.
             settings.database_url = default_database_url(Path(tempfile.mkdtemp()))
     database = Database(settings.database_url, create=True)
     try:
         set_up_database(database, wait_s=0)
-        if not isinstance(settings.library_dir, S3Path):
-            put_in_library(Catalogue(database, settings.library_dir))
+        if not isinstance(library_dir, S3Path) and _is_temporary(library_dir):
+            testing.move_to_database(library_dir, settings.database_url)
     except DatabaseUnreachableError:
         pass
     finally:

@@ -16,7 +16,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-from libraries import catalogue_of
 from pixano_worker import runner
 from pixano_worker.kinds import OWN_FORM_MARKER, StatisticsKind
 from pixano_worker.media import MediaResolver
@@ -24,7 +23,18 @@ from pydantic import ValidationError, create_model
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame
+from pixano.datasets.io.testing import catalogue_of, create_dataset
+from pixano.datasets.utils.errors import TableMissingError
+from pixano.schemas import (
+    BBox,
+    CompressedRLE,
+    Entity,
+    EntityStatistics,
+    Image,
+    Record,
+    RecordStatistics,
+    SequenceFrame,
+)
 from pixano.statistics import definitions as definitions_module
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.defaults import DEFAULT_STATISTIC_CHOICES
@@ -107,7 +117,7 @@ def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay apart.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Shapes", record=Record, entity=VocEntity, bbox=BBox, views={"image": Image}),
     )
@@ -229,9 +239,9 @@ class TestValues:
             (StatisticLevel.RECORD, "bbox_count", "job-7"),
             (StatisticLevel.ENTITY, "bbox_count", "job-7"),
         ]
-        info = json.loads((library / DATASET_ID / "info.json").read_text())
-        assert info["record_statistics"] == {"base": "RecordStatistics", "fields": {}}
-        assert info["entity_statistics"] == {"base": "EntityStatistics", "fields": {}}
+        # The columns are the values' own: the schema that the dataset declares does not name them.
+        assert dataset.info.record_statistics is RecordStatistics
+        assert dataset.info.entity_statistics is EntityStatistics
 
 
 class TestRerun:
@@ -454,11 +464,23 @@ class TestRefused:
         with pytest.raises(ValueError, match="does not hold"):
             _run(library, [BOX_COUNT, MASK_COUNT])
 
+    @pytest.mark.parametrize("level", ["record", "entity"])
+    def test_a_dataset_without_a_table_to_hold_them(
+        self, library: Path, drop_tables: Callable[..., None], level: str
+    ) -> None:
+        """No job makes a table (JOB-162)."""
+        drop_tables(library / DATASET_ID, f"{level}_statistics")
+
+        with pytest.raises(ValueError, match=f"no '{level}_statistics' table to write statistics into"):
+            _run(library, [BOX_COUNT, BOXES_PER_OBJECT])
+
     def test_a_table_that_cannot_be_read_fails_what_measures_it_and_nothing_else(self, library: Path) -> None:
         shutil.rmtree(library / DATASET_ID / Dataset._DB_PATH / "masks.lance")
 
         _run(library, [BOX_COUNT])
-        with pytest.raises(ValueError, match="'masks'"):  # the storage's reason, not that the dataset holds no mask
+        with pytest.raises(
+            TableMissingError, match="'masks'"
+        ):  # the storage's reason, not that the dataset holds no mask
             _run(library, [BOX_COUNT, MASK_COUNT], job_id="job-2")
 
         assert {record: row["bbox_count"] for record, row in _rows(library, "record_statistics").items()} == {
@@ -525,7 +547,7 @@ class TestVideo:
     def test_a_box_on_a_frame_is_measured_against_the_frame(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
         library = tmp_path / "library"
-        dataset = Dataset.create(
+        dataset = create_dataset(
             library / "clips",
             DatasetInfo(
                 id="clips", name="Clips", record=Record, entity=Entity, bbox=BBox, views={"video": SequenceFrame}
@@ -561,7 +583,7 @@ class TestVideo:
         info = DatasetInfo(
             id="clips", name="Clips", record=Record, entity=Entity, bbox=BBox, views={"video": SequenceFrame}
         )
-        dataset = Dataset.create(library / "clips", info)
+        dataset = create_dataset(library / "clips", info)
         dataset.add_records({"records": [Record(id="r1")]})
         frames = [
             SequenceFrame(

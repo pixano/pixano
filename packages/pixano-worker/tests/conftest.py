@@ -18,7 +18,7 @@ import pytest
 from pixano_worker import runner
 from pixano_worker.schema import SCHEMA_NAME, ensure_schema
 
-from pixano.datasets import Dataset
+from pixano.datasets.io.testing import open_dataset
 from pixano.schemas import canonical_table_name_for_slot
 
 
@@ -103,11 +103,11 @@ def _writing(path: Path, dataset_id: str | None = None) -> Iterator[threading.Ev
 
     def write() -> None:
         if dataset_id is None:
-            with Dataset(path).write_lock():
+            with open_dataset(path).write_lock():
                 holding.set()
                 done.wait(LOCK_HANDOVER_TIMEOUT_S)
             return
-        with runner._write_lock(dataset_id), Dataset(path).write_lock():
+        with runner._write_lock(dataset_id), open_dataset(path).write_lock():
             holding.set()
             done.wait(LOCK_HANDOVER_TIMEOUT_S)
 
@@ -128,19 +128,18 @@ def writing() -> Callable[..., AbstractContextManager[threading.Event]]:
 
 
 def _drop_tables(path: Path, *slots: str) -> None:
-    """Take the tables of these slots from the dataset at `path`, and their declaration.
-
-    An older Pixano made datasets without the tables their schema did not declare, and a job gives
-    such a dataset those it writes into.
-    """
-    dataset = Dataset(path)
+    """Take the tables of these slots from the dataset at `path`, and their declaration."""
+    dataset = open_dataset(path)
+    names = {canonical_table_name_for_slot(slot) for slot in slots}
     with dataset.write_lock():
-        for slot in slots:
-            dataset._db_connection.drop_table(canonical_table_name_for_slot(slot))
-        dataset._patch_info_json(dict.fromkeys(slots))
+        for name in names:
+            dataset._db_connection.drop_table(name)
+        info = dataset.description.info
+        kept = {name: schema for name, schema in info.tables.items() if name not in names}
+        dataset._redescribe(info=info.model_copy(update={**dict.fromkeys(slots), "tables": kept}))
 
 
 @pytest.fixture
 def drop_tables() -> Callable[..., None]:
-    """Make a dataset one an older Pixano made, without the tables of some slots (`_drop_tables`)."""
+    """Take the tables of some slots from a dataset, which every dataset has (`_drop_tables`)."""
     return _drop_tables

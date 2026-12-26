@@ -21,7 +21,6 @@ import httpx
 import numpy as np
 import psycopg
 import pytest
-from libraries import catalogue_of
 from PIL import Image as PILImage
 from pixano_inference.client import SyncPixanoInferenceClient
 from pixano_inference.schemas import NDArrayFloat
@@ -34,6 +33,7 @@ from psycopg.types.json import Jsonb
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.schemas import Image, Record
 
 
@@ -92,7 +92,7 @@ def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Medi
     media_root = tmp_path / "media"
     media_root.mkdir()
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID, DatasetInfo(id=DATASET_ID, name="Photos", record=Record, views={"image": Image})
     )
     dataset.add_records({"records": [Record(id=f"rec-{n}") for n in range(IMAGES)]})
@@ -178,7 +178,7 @@ class TestTheJobIndexesItsVectors:
         job = await _embed(db, adb, registry, library)
 
         assert _outcome(db, job) == ("done", "done")
-        dataset = Dataset(library[0] / DATASET_ID)
+        dataset = open_dataset(library[0] / DATASET_ID)
         assert _indexes(dataset) == {"record_id": "BTree", "vector": "IvfSq"}
         records, _ = dataset.search_records(_vector_of("img-42.png"), k=1)
         assert [record.id for record in records] == ["rec-42"]
@@ -194,7 +194,7 @@ class TestTheJobIndexesItsVectors:
         job = await _embed(db, adb, registry, library)
 
         assert _outcome(db, job) == ("done", "done")
-        assert _indexes(Dataset(library[0] / DATASET_ID)) == {"record_id": "BTree"}
+        assert _indexes(open_dataset(library[0] / DATASET_ID)) == {"record_id": "BTree"}
 
     async def test_an_index_that_fails_to_build_is_tried_again_later(
         self,
@@ -235,7 +235,7 @@ class TestTheJobIndexesItsVectors:
             pass
 
         assert _outcome(db, job) == ("done", "done")
-        assert _indexes(Dataset(path / DATASET_ID)) == {"record_id": "BTree", "vector": "IvfSq"}
+        assert _indexes(open_dataset(path / DATASET_ID)) == {"record_id": "BTree", "vector": "IvfSq"}
 
 
 class TestBesideAnotherModel:
@@ -249,7 +249,9 @@ class TestBesideAnotherModel:
             {"id": f"dino-{n}", "record_id": f"rec-{n}", "view_id": f"img-{n}", "vector": [1.0] * self.OTHER_DIM}
             for n in range(IMAGES)
         ]
-        return Dataset(library[0] / DATASET_ID).upsert_record_embeddings(self.OTHER_MODEL, self.OTHER_CHECKPOINT, rows)
+        return open_dataset(library[0] / DATASET_ID).upsert_record_embeddings(
+            self.OTHER_MODEL, self.OTHER_CHECKPOINT, rows
+        )
 
     @staticmethod
     def _space(dataset: Dataset, model: str) -> dict[str, Any]:
@@ -275,7 +277,7 @@ class TestBesideAnotherModel:
         job = await _embed(db, adb, registry, library)
 
         assert _outcome(db, job) == ("done", "done")
-        dataset = Dataset(library[0] / DATASET_ID)
+        dataset = open_dataset(library[0] / DATASET_ID)
         clip = self._space(dataset, "clip")
         assert (clip["checkpoint"], clip["table"] != other["table"]) == ("MobileCLIP2-S2", True)
         assert self._indexed(dataset, clip) == {"record_id": "BTree", "vector": "IvfSq"}
@@ -296,7 +298,7 @@ class TestBesideAnotherModel:
         job = await _embed(db, adb, registry, library, replace_existing_embeddings=True)
 
         assert _outcome(db, job) == ("done", "done")
-        dataset = Dataset(library[0] / DATASET_ID)
+        dataset = open_dataset(library[0] / DATASET_ID)
         assert [space["model_id"] for space in dataset.record_embedding_spaces()] == [self.OTHER_MODEL, "clip"]
         assert dataset.open_table(other["table"]).count_rows() == IMAGES
         assert dataset.open_table(self._space(dataset, "clip")["table"]).count_rows() == IMAGES

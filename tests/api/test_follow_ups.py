@@ -17,7 +17,6 @@ import pytest
 from pixano.api.jobs import follow_ups as follow_ups_module
 from pixano.api.jobs.follow_ups import (
     EMBEDDINGS_KIND,
-    EMBEDDINGS_UNREADABLE,
     FITTING_FAILED,
     NO_IMAGE,
     NO_MODEL,
@@ -38,6 +37,7 @@ from pixano.api.jobs.follow_ups import (
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.jobs import FollowUp
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.statistic_choices import default_statistics
 from pixano.datasets.utils.errors import DatasetNotFoundError
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, SequenceFrame, Text, Video
@@ -55,7 +55,7 @@ DEFAULT_EMBEDDINGS = FollowUp(kind=EMBEDDINGS_KIND, params={"model": "clip"}, de
 
 def _dataset(data_dir: Path, views: dict) -> Dataset:
     """A dataset as an import leaves it, with the views given."""
-    return Dataset.create(
+    return create_dataset(
         data_dir / "library" / "photos", DatasetInfo(id="photos", name="Photos", record=Record, views=views)
     )
 
@@ -267,21 +267,6 @@ class TestStartingTheEmbeddings:
 
         assert outcome.params == {"model": "clip"} and outcome.job_id
 
-    def test_a_description_that_cannot_be_read_entirely_takes_no_job(
-        self, embeddings_declared: str, tmp_path: Path
-    ) -> None:
-        """The worker would refuse each, one failed job per model for one cause."""
-        dataset = _dataset(tmp_path, {"image": Image})
-        dataset.create_record_embedding_table(dim=4, model_id="siglip")
-        sidecar = dataset.path / "embeddings.json"
-        document = json.loads(sidecar.read_text())
-        sidecar.write_text(json.dumps({**document, "version": 99}))
-
-        [(outcome,)] = submit_follow_ups(embeddings_declared, catalogue_of(tmp_path), "photos", [EMBEDDINGS])
-
-        assert outcome.error == f"not queued: {EMBEDDINGS_UNREADABLE}"
-        assert queued_jobs(embeddings_declared) == []
-
     @pytest.mark.parametrize(
         "views", [{"text": Text}, {"video": Video, "frames": SequenceFrame}], ids=["text", "a video's frames"]
     )
@@ -384,7 +369,7 @@ def _annotated(data_dir: Path) -> Dataset:
         mask=CompressedRLE,
         views={"image": Image},
     )
-    dataset = Dataset.create(data_dir / "library" / "photos", info)
+    dataset = create_dataset(data_dir / "library" / "photos", info)
     dataset.add_records({"records": [Record(id="r1")]})
     dataset.add_data("entities", [Entity(id="e1", record_id="r1")], raise_or_warn="none")
     box = BBox(id="b1", record_id="r1", entity_id="e1", coords=[0, 0, 1, 1], format="xywh", is_normalized=True)

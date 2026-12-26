@@ -17,6 +17,7 @@ from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets import statistic_choices as choices_module
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.statistic_choices import (
     choices_for,
     computed_statistics,
@@ -73,7 +74,7 @@ def _dataset(
     **slots,
 ) -> Dataset:
     info = DatasetInfo(id="ds", name="ds", record=Record, entity=entity, views={"image": Image}, **slots)
-    dataset = Dataset.create(target / "ds", info)
+    dataset = create_dataset(target / "ds", info)
     dataset.add_records({"records": [Record(id="r1")]})
     if entity is not None and categories:
         entities = [
@@ -155,9 +156,8 @@ class TestChoicesFor:
     def test_values_are_read_again_once_the_dataset_is_made_again(self, tmp_path: Path) -> None:
         """A dataset made again under its identifier counts its tables' versions from the start."""
         assert choices_for(_dataset(tmp_path, bbox=BBox)).attributes[0].values == ["cat", "dog"]
-        shutil.rmtree(tmp_path / "ds")
 
-        again = _dataset(tmp_path, categories=("owl", "elk", "owl", ""), bbox=BBox)
+        again = _dataset(tmp_path / "again", categories=("owl", "elk", "owl", ""), bbox=BBox)
 
         assert choices_for(again).attributes[0].values == ["elk", "owl"]
 
