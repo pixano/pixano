@@ -44,7 +44,7 @@ import type { KeypointAnnotation } from "$lib/types/shapeTypes";
 import { ToolType } from "$lib/types/tools";
 import type { MView as MediaViews } from "$lib/types/workspace";
 import { mapBBoxForDisplay, mapKeypointsForDisplay } from "$lib/utils/annotationMapping";
-import { applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
+import { applyEditSourceFields, applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
 import { appendAnnotationsSorted } from "$lib/utils/entityOperations";
 import { boxLinearInterpolation, keypointsLinearInterpolation } from "$lib/utils/interpolation";
 import { saveTo } from "$lib/utils/saveItemUtils";
@@ -211,7 +211,7 @@ export function glueTracklets(tracklet: Tracklet, neighbor: Tracklet, entityId: 
     nextEntities,
   );
 
-  applyPixanoSourceFields(survivor);
+  applyEditSourceFields(survivor);
   saveTo("update", survivor);
   for (const child of moved) saveTo("update", child);
   saveTo("delete", neighbor);
@@ -378,7 +378,7 @@ export function retimeKeyframe(
     // The entity's state row of the old frame no longer describes it.
     data.entity_dynamic_state_id = "";
     child.ui.frame_index = ref.target;
-    applyPixanoSourceFields(child);
+    applyEditSourceFields(child);
   }
   for (const trackPlan of plan.tracks) {
     if (!trackPlan.rangeChanged) continue;
@@ -395,7 +395,7 @@ export function retimeKeyframe(
     tracklet.data.end_frame = trackPlan.end;
     tracklet.data.start_timestamp = timestamps.start_timestamp;
     tracklet.data.end_timestamp = timestamps.end_timestamp;
-    applyPixanoSourceFields(tracklet);
+    applyEditSourceFields(tracklet);
     saveTo("update", tracklet);
   }
 

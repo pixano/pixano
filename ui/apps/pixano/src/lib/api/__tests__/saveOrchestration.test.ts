@@ -390,3 +390,68 @@ describe("an update of a row gone", () => {
     expect(queue.mutations.map((entry) => entry.target.id)).toEqual(["box"]);
   });
 });
+
+describe("the delete of an entity that spares it while a row names it", () => {
+  // A Reject deletes the rejected row's entity only when no stored row names it (UI-32, API-35).
+  const deleteIfUnnamed = (id: string): ResourceMutation => ({
+    ...mutation("entities", id, "delete"),
+    onlyIfUnnamed: true,
+  });
+  const kept = () => new Response(JSON.stringify({ deleted: false }), { status: 200 });
+
+  it("asks the server to delete the entity only when no stored row names it", async () => {
+    const queue = createSaveQueue();
+    queue.stage(deleteIfUnnamed("dog"));
+    fetchMock.mockResolvedValueOnce(kept());
+
+    await persistSaveItems(queue, "ds");
+
+    expect(requests()).toEqual([
+      { url: "/datasets/ds/entities/dog?only_if_unnamed=true", method: "DELETE", body: undefined },
+    ]);
+    expect(queue.mutations).toEqual([]);
+  });
+
+  it("sends an edit of the entity staged before it first, since the server may keep it", async () => {
+    const queue = createSaveQueue();
+    queue.stage(mutation("entities", "dog", "update", { category: "wolf" }));
+    queue.stage(deleteIfUnnamed("dog"));
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "dog" }), { status: 200 }))
+      .mockResolvedValueOnce(kept());
+
+    await persistSaveItems(queue, "ds");
+
+    expect(requests()).toEqual([
+      { url: "/datasets/ds/entities/dog", method: "PUT", body: { category: "wolf" } },
+      { url: "/datasets/ds/entities/dog?only_if_unnamed=true", method: "DELETE", body: undefined },
+    ]);
+    expect(queue.mutations).toEqual([]);
+  });
+
+  it("drops the edit staged before it of an entity already gone, as its delete does", async () => {
+    const queue = createSaveQueue();
+    queue.stage(mutation("entities", "dog", "update", { category: "wolf" }));
+    queue.stage(deleteIfUnnamed("dog"));
+    const gone = () => response(404, "Resource 'dog' not found in 'entities'.");
+    fetchMock.mockResolvedValueOnce(gone()).mockResolvedValueOnce(gone());
+
+    await persistSaveItems(queue, "ds");
+
+    expect(requests().map(({ method }) => method)).toEqual(["PUT", "DELETE"]);
+    expect(queue.mutations).toEqual([]);
+  });
+
+  it.each([
+    ["before", [deleteIfUnnamed("dog"), mutation("entities", "dog", "delete")]],
+    ["after", [mutation("entities", "dog", "delete"), deleteIfUnnamed("dog")]],
+  ])("gives way to a delete whatever names the entity, staged %s it", async (_, staged) => {
+    const queue = createSaveQueue();
+    for (const entry of staged) queue.stage(entry);
+    fetchMock.mockResolvedValueOnce(response(204));
+
+    await persistSaveItems(queue, "ds");
+
+    expect(requests().map((request) => request.url)).toEqual(["/datasets/ds/entities/dog"]);
+  });
+});
