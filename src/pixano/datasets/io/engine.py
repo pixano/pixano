@@ -204,13 +204,44 @@ def find_target(catalogue: Catalogue, name: str, mode: str) -> CatalogueEntry | 
     return found
 
 
+def is_same_folder(one: Path, other: Path) -> bool:
+    """Whether two paths lead to one local folder, which may be missing yet."""
+    if one.resolve() == other.resolve():
+        return True
+    try:
+        return one.samefile(other)  # by names that differ in their case only, on a disk that ignores it
+    except OSError:
+        return False
+
+
+def _require_library_of(data_dir: Path, catalogue: Catalogue) -> None:
+    """Refuse the catalogue of another library than that of the data directory, before anything is written.
+
+    An import would put the folder in one library and its row in the other, and an overwrite would delete what it
+    replaces.
+
+    Raises:
+        ValueError: The two are not of the same library.
+    """
+    library = catalogue.library_dir
+    if isinstance(library, S3Path) or not is_same_folder(data_dir / "library", library):
+        # Without their paths: the failure of a job is read through the API, which names none (API-100).
+        raise ValueError(
+            "The catalogue is that of another library than `library/` in the data directory of the import."
+        )
+
+
 def replay_journals(data_dir: Path, catalogue: Catalogue) -> None:
     """Finish what a crash cut off as a dataset was put in the library (idempotent; run at engine and server start).
 
     Args:
         data_dir: The Pixano data directory.
         catalogue: The catalogue of its library.
+
+    Raises:
+        ValueError: The catalogue is that of another library.
     """
+    _require_library_of(data_dir, catalogue)
     journal_dir = state_dir(data_dir) / "journal"
     if not journal_dir.is_dir():
         return
@@ -352,9 +383,14 @@ class ImportEngine:
                 commands say no: they set the library up once, with a record in the production
                 database, and one that is missing after that was lost (ARCH-63). The import is then
                 refused.
+
+        Raises:
+            UnsupportedStorageError: The data directory is not a local folder.
+            ValueError: The catalogue is that of another library.
         """
         if not isinstance(data_dir, Path) or isinstance(data_dir, S3Path):
             raise UnsupportedStorageError("Import jobs require a local filesystem data directory.")
+        _require_library_of(data_dir, catalogue)
         self.data_dir = data_dir
         self.library_dir = data_dir / "library"
         self.flush_rows = flush_rows

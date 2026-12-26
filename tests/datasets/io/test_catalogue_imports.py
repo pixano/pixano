@@ -250,6 +250,43 @@ class TestCrash:
         assert len(catalogue.list_datasets()) == 1
 
 
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+def test_an_engine_takes_the_catalogue_of_its_own_library_only(
+    catalogue: Catalogue, tmp_path: Path, mode: str
+) -> None:
+    """It would put the folder in one library, its row in another, and delete what an overwrite replaces."""
+    before = _import(catalogue, "pets", records=3)
+    elsewhere = tmp_path / "elsewhere"
+    journal = state_dir(elsewhere) / "journal" / "job.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("{}")
+
+    with pytest.raises(ValueError, match="another library"):
+        ImportEngine(elsewhere, catalogue)
+    with pytest.raises(ValueError, match="another library"):
+        replay_journals(elsewhere, catalogue)
+    with pytest.raises(ValueError, match="another data directory"):
+        import_dataset(
+            "unused-source",
+            elsewhere,
+            ImportSpec.model_validate({"dataset": {"name": "pets"}, "format": "toy", "mode": mode}),
+            importer=ToyImporter(num_records=1),
+            engine=ImportEngine(tmp_path, catalogue),
+        )
+
+    assert catalogue.open(before.dataset_id).open_table("records").count_rows() == 3
+    assert [path.name for path in elsewhere.rglob("*") if path.is_file()] == ["job.json"]
+
+
+def test_an_engine_reaches_its_library_by_any_path(catalogue: Catalogue, tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "library").symlink_to(catalogue.library_dir)
+    monkeypatch.chdir(tmp_path)
+
+    ImportEngine(tmp_path / "data", catalogue)
+    ImportEngine(Path(), catalogue)
+
+
 def test_a_journal_is_written_whole_or_not_at_all(catalogue: Catalogue, monkeypatch: pytest.MonkeyPatch) -> None:
     """One that is cut could name any folder: none would ever be deleted again."""
     write = Path.write_text

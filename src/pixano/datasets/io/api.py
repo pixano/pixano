@@ -25,7 +25,7 @@ from pixano.datasets.utils.errors import unless_library_lost
 if TYPE_CHECKING:
     from pixano.datasets.dataset import Dataset
 
-from .engine import ImportEngine, ImportResult
+from .engine import ImportEngine, ImportResult, is_same_folder
 from .errors import SpecValidationError
 from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan
@@ -124,7 +124,7 @@ def import_dataset(
 
     Args:
         source: Source directory/file, or ``hub://org/repo``.
-        data_dir: The Pixano data directory (holds ``library/``).
+        data_dir: The Pixano data directory (holds ``library/``), which is that of the engine.
         spec: Declarative import spec; defaults apply when omitted.
         engine: The engine, which has the catalogue of the library: nothing opens a dataset that it does
             not name (DATA-36). Jobs wire checkpoints/cancellation through it.
@@ -137,7 +137,12 @@ def import_dataset(
 
     Returns:
         The import result (dataset id/path, per-table row counts).
+
+    Raises:
+        ValueError: The engine imports into another data directory.
     """
+    if not is_same_folder(Path(data_dir), engine.data_dir):
+        raise ValueError("The engine imports into the library of another data directory than the one given.")
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
