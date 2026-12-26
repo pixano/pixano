@@ -24,6 +24,7 @@ from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
 from pixano.datasets.utils.errors import DatasetBusyError, LibraryMissingError, make_folder
+from pixano.db import Catalogue, Database
 
 
 # Media blobs are already compressed (JPEG/PNG/MP4); running them through gzip
@@ -82,6 +83,7 @@ def _lifespan(settings: Settings, startup: DatabaseStartup):
             await asyncio.gather(waiting, return_exceptions=True)
             startup.close()
             await broker.stop()
+            app.state.database.close()
 
     return lifespan
 
@@ -153,6 +155,9 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
         lifespan=_lifespan(settings, startup),
     )
     app.state.database_startup = startup
+    # One for all the requests: its connections are pooled (ARCH-10). No route uses them yet.
+    app.state.database = Database(settings.database_url)
+    app.state.catalogue = Catalogue(app.state.database, settings.library_dir)
 
     # The routes serve the deployment that was checked, not the one that the environment names.
     async def settings_of_the_app() -> Settings:

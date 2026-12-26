@@ -49,6 +49,26 @@ class DatasetReplacedError(DatasetBusyError):
     code = "dataset_replaced"
 
 
+class DatasetNotFoundError(Exception):
+    """The library holds no dataset of this ID, or of this name."""
+
+    def __init__(self, dataset: str) -> None:
+        """Name the dataset as the person who asked for it did."""
+        self.dataset = dataset
+        super().__init__(f"Dataset '{dataset}' not found.")
+
+
+class NameTakenError(Exception):
+    """A dataset of the library has this name, letter for letter."""
+
+    code = "name_taken"
+
+    def __init__(self, name: str) -> None:
+        """Name the dataset that is there."""
+        self.name = name
+        super().__init__(f"The library already holds a dataset named '{name}'.")
+
+
 class LibraryMissingError(Exception):
     """The folder of the library is missing, so nothing may be written into it."""
 

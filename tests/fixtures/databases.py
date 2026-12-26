@@ -20,7 +20,14 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from pixano.db import default_database_url
 from tests.fixtures import deployment
-from tests.fixtures.deployment import create_database, drop_database, has_postgresql
+from tests.fixtures.deployment import close_databases, create_database, drop_database, has_postgresql
+
+
+@pytest.fixture(autouse=True)
+def _connections_are_given_back() -> Iterator[None]:
+    """A PostgreSQL server takes a hundred connections, and each app that a test leaves behind holds one or more."""
+    yield
+    close_databases()
 
 
 @pytest.fixture

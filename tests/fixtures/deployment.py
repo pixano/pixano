@@ -17,6 +17,7 @@ import tempfile
 import uuid
 from functools import cache
 from pathlib import Path
+from weakref import WeakSet
 
 import psycopg
 from fastapi import FastAPI
@@ -26,12 +27,30 @@ from s3path import S3Path
 
 from pixano.api.main import create_app
 from pixano.api.settings import Settings
-from pixano.db import Database, DatabaseUnreachableError, default_database_url, is_sqlite, set_up_database
+from pixano.datasets import Dataset
+from pixano.db import (
+    Catalogue,
+    Database,
+    DatabaseUnreachableError,
+    default_database_url,
+    is_sqlite,
+    set_up_database,
+)
 
 
 # Never PIXANO_DATABASE_URL: a developer running the stack has that one exported.
 TEST_DATABASE_URL_VARIABLE = "PIXANO_TEST_DATABASE_URL"
 ON_POSTGRESQL = os.environ.get("PIXANO_TEST_ENGINE") == "postgresql"
+
+
+# The databases that the tests opened: no app of a test is stopped, which would close its own.
+_opened: WeakSet[Database] = WeakSet()
+
+
+def close_databases() -> None:
+    """Give back the connections of every database that is open here. One that is still used connects again."""
+    for database in list(_opened):
+        database.close()
 
 
 def has_postgresql() -> bool:
@@ -78,8 +97,29 @@ def _is_temporary(folder: Path | S3Path) -> bool:
     return not isinstance(folder, S3Path) and folder.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
 
 
+def put_in_library(catalogue: Catalogue, *folders: str) -> None:
+    """Give a row to datasets that a test made in the folder of the library. No folder names all of them."""
+    known = {catalogue.folder_of(entry) for entry in catalogue.list_datasets()}
+    made = sorted(info.parent.name for info in catalogue.library_dir.glob("[!.]*/info.json"))
+    for folder in folders or made:
+        path = catalogue.library_dir / folder
+        if path not in known:
+            with catalogue.adding(Dataset(path), folder):
+                pass
+
+
+def catalogue_of(data_dir: Path) -> Catalogue:
+    """The catalogue of a data directory, in its SQLite file, once it names what a test made in its library."""
+    database = Database(default_database_url(data_dir), create=True)
+    set_up_database(database, wait_s=0)
+    _opened.add(database)
+    catalogue = Catalogue(database, data_dir / "library")
+    put_in_library(catalogue)
+    return catalogue
+
+
 def deploy(settings: Settings) -> FastAPI:
-    """The app of a deployment, once `pixano init` was run on it.
+    """The app of a deployment, once `pixano init` was run on it, whose library holds what a test made in its folder.
 
     A deployment whose PostgreSQL does not answer is deployed as it is: its server starts, and waits.
     """
@@ -92,8 +132,12 @@ def deploy(settings: Settings) -> FastAPI:
     database = Database(settings.database_url, create=True)
     try:
         set_up_database(database, wait_s=0)
+        if not isinstance(settings.library_dir, S3Path):
+            put_in_library(Catalogue(database, settings.library_dir))
     except DatabaseUnreachableError:
         pass
     finally:
         database.close()
-    return create_app(settings)
+    app = create_app(settings)
+    _opened.add(app.state.database)
+    return app
