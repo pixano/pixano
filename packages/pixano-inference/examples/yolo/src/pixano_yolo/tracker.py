@@ -38,12 +38,14 @@ from pixano_inference.models.tracking import (
     TrackingModel,
     TrackingOutput,
 )
+from pixano_inference.utils.media import VideoReader
 
 from .model import class_names_of
 
 
 logger = logging.getLogger(__name__)
 
+# The ordinary images that a folder given as a video holds as frames.
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
@@ -55,6 +57,11 @@ class YOLOByteTrackModel(TrackingModel):
 
     - ``path`` (str, required): YOLO weights, e.g. ``"yolo26n.pt"``.
     - ``tracker`` (str, optional): ultralytics tracker config. Default ``"bytetrack.yaml"``.
+
+    YOLO is trained on photos: it reads frames of value images in gray, on the range of the call,
+    else from the first frame of two different values on that frame's automatic range, as a
+    ``VideoReader`` paints them. A folder given as a video has its ordinary images as frames, or its
+    ``.npy``, ``.tif`` and ``.tiff`` files when it holds none.
     """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
@@ -123,7 +130,8 @@ class YOLOByteTrackModel(TrackingModel):
                 keep) and ``box_threshold`` (detector confidence floor).
 
         Returns:
-            Tracking output: for each frame, the box, score and class of each track alive in it.
+            Tracking output: for each frame, the box, score and class of each track alive in it; and,
+            for a video given as frames, the range of the video and what the server read of each frame.
 
         Raises:
             ValueError: If the request names objects or carries prompts (this model creates its own
@@ -142,11 +150,14 @@ class YOLOByteTrackModel(TrackingModel):
         if input.box_threshold is not None:
             options["conf"] = input.box_threshold
 
-        return TrackingOutput(
-            frames=[
-                self._tracked_frame(index, result) for index, result in enumerate(self._track(input.video, options))
-            ]
-        )
+        reader = VideoReader(pixel_values=input.pixel_values, range=input.range)
+        frames = [
+            self._tracked_frame(index, result)
+            for index, result in enumerate(self._track(input.video, options, reader))
+        ]
+        if not reader.media:  # a video file, which ultralytics decodes itself
+            return TrackingOutput(frames=frames)
+        return TrackingOutput(frames=frames, range=reader.range, media=list(reader.media))
 
     def _class_ids(self, classes: list[str] | str | None) -> list[int] | None:
         """Translate class names into the detector's class indices."""
@@ -159,26 +170,29 @@ class YOLOByteTrackModel(TrackingModel):
             raise ValueError(f"Unknown class name(s) {unknown}. This detector knows: {sorted(index_of)}.")
         return [index_of[name] for name in requested]
 
-    def _track(self, video: Any, options: dict[str, Any]) -> Iterator[Any]:
+    def _track(self, video: Any, options: dict[str, Any], reader: VideoReader | None = None) -> Iterator[Any]:
         """Yield the ultralytics result of each frame, in order, with one tracker for the request.
 
         ``persist=False`` on the first frame starts fresh trackers (track IDs restart at 1);
-        ``persist=True`` on the following frames continues the sequence.
+        ``persist=True`` on the following frames continues the sequence. ``reader`` reads each frame
+        in turn, a value image in gray; a new one by default.
         """
-        from pixano_inference.utils.media import convert_string_to_image, convert_string_video_to_bytes_or_path
+        from pixano_inference.utils.media import convert_string_video_to_bytes_or_path, list_frames
 
         if isinstance(video, list):
             frames = video
         else:
             source = convert_string_video_to_bytes_or_path(video)
             if isinstance(source, Path) and source.is_dir():
-                frames = sorted(path for path in source.iterdir() if path.suffix.lower() in _IMAGE_SUFFIXES)
+                frames = list_frames(source, image_suffixes=_IMAGE_SUFFIXES)
             else:
                 yield from self._track_video_file(source, options)
                 return
 
+        if reader is None:
+            reader = VideoReader()
         for index, frame in enumerate(frames):
-            image = convert_string_to_image(frame)
+            image = reader.read(frame).image
             yield self._model.track(image, persist=index > 0, **options)[0]
 
     def _track_video_file(self, source: Any, options: dict[str, Any]) -> Iterator[Any]:

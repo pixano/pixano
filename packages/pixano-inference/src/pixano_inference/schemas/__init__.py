@@ -7,9 +7,10 @@
 """The wire contract of the /v1 API.
 
 Everything a server, a model implementation and a client exchange is defined here: the wire value
-types (``NDArray``, ``CompressedRLE``), the capability ``Input``/``Output`` types that a model's
-``predict`` consumes and returns, the HTTP request/response envelopes, the admin and job types, and
-the per-capability ``interface`` descriptor a model may publish.
+types (``NDArray``, ``CompressedRLE``, and for value images ``PixelValues``, ``ValueRange`` and
+``ImageRead``), the capability ``Input``/``Output`` types that a model's ``predict`` consumes and
+returns, the HTTP request/response envelopes, the admin and job types, and the per-capability
+``interface`` descriptor a model may publish.
 
 This package depends on pydantic and numpy only, and imports nothing else from
 ``pixano_inference``: the model API, the client and the server all build on it.
@@ -67,4 +68,5 @@ from .v1 import (
     TrackingPrompts,
     TrackingRequestV1,
 )
+from .value_images import MAX_EXACT_JSON_INTEGER, PIXEL_DTYPES, ImageRead, Number, PixelValues, ValueRange
 from .vlm import UsageInfo, VLMInput, VLMOutput

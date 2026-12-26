@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import io
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -21,6 +22,7 @@ from pixano_inference.configs import ModelDeploymentConfig, ModelParamsRegistry
 from pixano_inference.models.detection import DetectionInput
 from pixano_inference.models.registry import ModelClassRegistry
 from pixano_inference.plugins import load_plugin_models
+from pixano_inference.schemas import ImageRead
 
 
 def _data_uri(size=(32, 16)) -> str:
@@ -126,3 +128,64 @@ def test_discovery_does_not_import_the_framework():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "", f"discovery imported: {result.stdout.strip()}"
+
+
+# --- The image that Grounding DINO reads: a value image in gray, an ordinary one as with 0.7.1 -----
+
+
+def _npy(array: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    np.save(buffer, array, allow_pickle=False)
+    return buffer.getvalue()
+
+
+def _photo(image_format: str) -> bytes:
+    rows, columns = np.mgrid[0:12, 0:16]
+    pixels = np.stack([rows * 9 % 256, columns * 13 % 256, (rows + columns) * 5 % 256], axis=-1)
+    buffer = io.BytesIO()
+    Image.fromarray(pixels.astype(np.uint8)).save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+def _gray(levels: list[list[int]]) -> np.ndarray:
+    """The pixels of the RGB image of gray levels that a model made for photos reads."""
+    return np.repeat(np.array(levels, dtype=np.uint8)[..., None], 3, axis=-1)
+
+
+DEPTH = np.array([[0, 1000], [2000, 3000]], dtype=np.uint16)
+DEPTH_VALUES = {"modality": "depth", "dtype": "uint16", "unit": "mm"}
+
+
+@pytest.mark.parametrize(
+    ("call", "levels", "taken"),
+    [
+        ({}, [[0, 85], [170, 255]], [0, 3000]),
+        ({"range": [1000, 3000]}, [[0, 0], [128, 255]], [1000, 3000]),
+    ],
+    ids=["on its automatic range", "on the range of the call"],
+)
+def test_a_value_image_reaches_grounding_dino_in_gray(call, levels, taken):
+    model = _model()
+    image = "data:application/x-npy;base64," + base64.b64encode(_npy(DEPTH)).decode()
+
+    out = model.predict(DetectionInput(image=image, classes=["person"], pixel_values=DEPTH_VALUES, **call))
+
+    received = model._processor.calls["call"]["images"]
+    assert received.mode == "RGB"
+    np.testing.assert_array_equal(np.asarray(received), _gray(levels))
+    assert model._processor.calls["post"]["target_sizes"] == [(2, 2)]
+    assert out.model_dump(mode="json")["media"] == [{"range": taken, "width": 2, "height": 2}]
+
+
+@pytest.mark.parametrize("payload", [_photo("JPEG"), _photo("PNG")], ids=["jpeg", "8-bit color png"])
+@pytest.mark.parametrize(
+    "call", [{}, {"pixel_values": DEPTH_VALUES, "range": [0, 10]}], ids=["alone", "with pixel values and a range"]
+)
+def test_an_ordinary_image_reaches_grounding_dino_as_with_0_7_1(payload, call):
+    model = _model()
+
+    out = model.predict(DetectionInput(image=payload, classes=["person"], **call))
+
+    received = model._processor.calls["call"]["images"]
+    assert received.tobytes() == Image.open(io.BytesIO(payload)).convert("RGB").tobytes()
+    assert out.media == [ImageRead()]

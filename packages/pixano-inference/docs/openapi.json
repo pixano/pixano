@@ -168,7 +168,7 @@
         "type": "object"
       },
       "DetectionOutput": {
-        "description": "Output for detection.\n\n``masks`` is populated when the model performs instance segmentation\n(boxes + masks).  For detection-only models it is ``None``.\n\nAttributes:\n    boxes: List of detected boxes.\n    scores: List of confidence scores.\n    classes: List of class names associated with each box.\n    masks: Optional instance masks in compressed-RLE format.",
+        "description": "Output for detection.\n\n``masks`` is populated when the model performs instance segmentation\n(boxes + masks).  For detection-only models it is ``None``.\n\nAttributes:\n    boxes: List of detected boxes.\n    scores: List of confidence scores.\n    classes: List of class names associated with each box.\n    masks: Optional instance masks in compressed-RLE format.\n    media: What the server read of the image: the range taken and the size read of a value image.\n        ``None`` from a model that does not say it.",
         "properties": {
           "boxes": {
             "items": {
@@ -200,6 +200,20 @@
               }
             ],
             "title": "Masks"
+          },
+          "media": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ImageRead"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media"
           },
           "scores": {
             "items": {
@@ -261,6 +275,61 @@
           "model": {
             "title": "Model",
             "type": "string"
+          },
+          "pixelValues": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PixelValues"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "range": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
           },
           "textThreshold": {
             "default": 0.5,
@@ -355,7 +424,7 @@
         "type": "object"
       },
       "EmbeddingOutput": {
-        "description": "Output for embedding computation.\n\nAttributes:\n    embeddings: Embedding vectors as a ``[num_inputs, dim]`` array.\n    dim: Dimensionality of each embedding vector.",
+        "description": "Output for embedding computation.\n\nAttributes:\n    embeddings: Embedding vectors as a ``[num_inputs, dim]`` array.\n    dim: Dimensionality of each embedding vector.\n    media: What the server read of each image, in order: the range taken and the size read of a\n        value image. ``None`` for a text call, and from a model that does not say it.",
         "properties": {
           "dim": {
             "title": "Dim",
@@ -363,6 +432,20 @@
           },
           "embeddings": {
             "$ref": "#/components/schemas/NDArrayFloat"
+          },
+          "media": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ImageRead"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media"
           }
         },
         "required": [
@@ -420,6 +503,122 @@
             "default": true,
             "title": "Normalize",
             "type": "boolean"
+          },
+          "pixelValues": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/PixelValues"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "$ref": "#/components/schemas/PixelValues"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pixelvalues"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "prefixItems": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "pattern": "^-?[0-9]+$",
+                              "type": "string"
+                            }
+                          ],
+                          "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                        },
+                        {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "pattern": "^-?[0-9]+$",
+                              "type": "string"
+                            }
+                          ],
+                          "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                        }
+                      ],
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
           },
           "text": {
             "anyOf": [
@@ -521,6 +720,80 @@
           }
         },
         "title": "ImageRange",
+        "type": "object"
+      },
+      "ImageRead": {
+        "description": "What the server read of one image of a call, for its answer.\n\nEvery field stays empty for an ordinary image.\n\nAttributes:\n    range: The range on which the model read the image: the range of the call, else the automatic\n        range of the image, or for a frame of a video the range of the video. Empty for a value\n        image that the model read as numbers.\n    width: The width that the server read, the number of columns of a ``.npy``.\n    height: The height that the server read, the number of rows of a ``.npy``.",
+        "properties": {
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
+          },
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width"
+          }
+        },
+        "title": "ImageRead",
         "type": "object"
       },
       "JobStatus": {
@@ -843,6 +1116,181 @@
         "title": "NERResponse",
         "type": "object"
       },
+      "PixelValues": {
+        "additionalProperties": false,
+        "description": "The pixel values that the view of an image declares: what the numbers of its files are.\n\n``valid_range``, ``invalid_values`` and ``default_display_range`` are numbers as the files hold\nthem, before the conversion ``number \u00d7 scale + offset``.\n\nAttributes:\n    modality: What the numbers measure, such as ``depth``, ``thermal`` or ``intensity``. One word.\n    dtype: The type of the numbers in the files, one of :data:`PIXEL_DTYPES`, whatever the order of\n        their bytes.\n    unit: The unit of the converted values, such as ``m`` or ``\u00b0C``.\n    scale: The factor of the conversion, not 0.\n    offset: The term of the conversion.\n    valid_range: The smallest and the largest valid numbers, both included.\n    invalid_values: The numbers that stand for a missing or a bad measure, which the type can hold.\n    default_display_range: The range to read the view on when nobody chose one. The server reads\n        an image on the range of the call: a caller that wants this one sends it as the range.",
+        "properties": {
+          "defaultDisplayRange": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Defaultdisplayrange"
+          },
+          "dtype": {
+            "title": "Dtype",
+            "type": "string"
+          },
+          "invalidValues": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "pattern": "^-?[0-9]+$",
+                  "type": "string"
+                }
+              ],
+              "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+            },
+            "title": "Invalidvalues",
+            "type": "array"
+          },
+          "modality": {
+            "title": "Modality",
+            "type": "string"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "pattern": "^-?[0-9]+$",
+                "type": "string"
+              }
+            ],
+            "default": 0.0,
+            "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits.",
+            "title": "Offset"
+          },
+          "scale": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "pattern": "^-?[0-9]+$",
+                "type": "string"
+              }
+            ],
+            "default": 1.0,
+            "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits.",
+            "title": "Scale"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          },
+          "validRange": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validrange"
+          }
+        },
+        "required": [
+          "modality",
+          "dtype"
+        ],
+        "title": "PixelValues",
+        "type": "object"
+      },
       "SegmentationInterface": {
         "description": "How an image segmentation model is called.\n\nAttributes:\n    capability: Always ``\"segmentation\"``; tells the descriptors apart on the wire.\n    prompts: What a request may carry to name what to segment. Empty for a model that segments\n        without a prompt.\n    multimask: Whether the model can return several candidate masks per prompt.\n    embeddings: Whether the model returns the image embedding on request and accepts it back,\n        so a client can re-prompt the same image without re-encoding it.\n    outputs: What a prediction carries.",
         "properties": {
@@ -896,7 +1344,7 @@
         "type": "object"
       },
       "SegmentationOutput": {
-        "description": "Output for image segmentation.\n\nAttributes:\n    masks: Generated masks [num_predictions, num_masks_per_prediction].\n    scores: Scores of the masks.\n    image_embedding: Image embeddings (optional).\n    high_resolution_features: High resolution features (optional).\n    mask_logits: Low-resolution logits for iterative refinement (optional).",
+        "description": "Output for image segmentation.\n\nAttributes:\n    masks: Generated masks [num_predictions, num_masks_per_prediction].\n    scores: Scores of the masks.\n    image_embedding: Image embeddings (optional).\n    high_resolution_features: High resolution features (optional).\n    mask_logits: Low-resolution logits for iterative refinement (optional).\n    media: What the server read of the image: the range taken and the size read of a value image.\n        ``None`` from a model that does not say it.",
         "properties": {
           "highResolutionFeatures": {
             "anyOf": [
@@ -941,6 +1389,20 @@
             },
             "title": "Masks",
             "type": "array"
+          },
+          "media": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ImageRead"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media"
           },
           "scores": {
             "$ref": "#/components/schemas/NDArrayFloat"
@@ -1054,6 +1516,16 @@
             "title": "Nummultimaskoutputs",
             "type": "integer"
           },
+          "pixelValues": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PixelValues"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "points": {
             "anyOf": [
               {
@@ -1073,6 +1545,51 @@
               }
             ],
             "title": "Points"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
           },
           "resetPredictor": {
             "default": true,
@@ -1386,7 +1903,7 @@
         "type": "object"
       },
       "TrackingOutput": {
-        "description": "Output for video tracking: for each frame, the objects tracked in it.\n\nThis is the shape a tracker produces, one frame at a time: append one :class:`TrackedFrame` per\nframe, holding one :class:`TrackedObject` per object alive in that frame. Use :meth:`tracks` to\nread the same result as trajectories.\n\nAttributes:\n    frames: Tracked frames, in the order the model processed them. A frame appears at most once;\n        a frame where nothing is tracked may be omitted or have no objects.",
+        "description": "Output for video tracking: for each frame, the objects tracked in it.\n\nThis is the shape a tracker produces, one frame at a time: append one :class:`TrackedFrame` per\nframe, holding one :class:`TrackedObject` per object alive in that frame. Use :meth:`tracks` to\nread the same result as trajectories.\n\nAttributes:\n    frames: Tracked frames, in the order the model processed them. A frame appears at most once;\n        a frame where nothing is tracked may be omitted or have no objects.\n    range: The range of the video: the range of the call, else the automatic range of its first\n        frame that holds two different valid, finite values. ``None`` when no frame holds two such\n        values, and from a model that does not say it. A later call on the same video sends it back\n        as its range, so that every frame is read alike.\n    media: What the server read of each frame, in order: the range taken and the size read of a\n        value image. ``None`` from a model that does not say it.",
         "properties": {
           "frames": {
             "items": {
@@ -1394,6 +1911,65 @@
             },
             "title": "Frames",
             "type": "array"
+          },
+          "media": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ImageRead"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
           }
         },
         "required": [
@@ -1472,7 +2048,7 @@
         "type": "object"
       },
       "TrackingRequestV1": {
-        "description": "Video-tracking request with nested keyframe prompts.\n\nA prompted request gives ``objects_ids`` and one keyframe per object. A prompt-free request\n(tracking by detection) gives only the video, and optionally ``classes`` and ``box_threshold``.\n\nMedia is passed by value (URL/base64/frame list/path within an allowed media root);\ndataset-reference resolution belongs in the caller (the Pixano backend).",
+        "description": "Video-tracking request with nested keyframe prompts.\n\nA prompted request gives ``objects_ids`` and one keyframe per object. A prompt-free request\n(tracking by detection) gives only the video, and optionally ``classes`` and ``box_threshold``.\nA video of value images may come with the ``pixel_values`` of its view and a ``range``, as\n:class:`TrackingInput` says.\n\nMedia is passed by value (URL/base64/frame list/path within an allowed media root);\ndataset-reference resolution belongs in the caller (the Pixano backend).",
         "properties": {
           "boxThreshold": {
             "anyOf": [
@@ -1546,6 +2122,16 @@
             "title": "Objectsids",
             "type": "array"
           },
+          "pixelValues": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PixelValues"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "propagate": {
             "anyOf": [
               {
@@ -1556,6 +2142,51 @@
               }
             ],
             "title": "Propagate"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "pattern": "^-?[0-9]+$",
+                        "type": "string"
+                      }
+                    ],
+                    "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
           },
           "video": {
             "anyOf": [
@@ -1697,7 +2328,7 @@
         "type": "object"
       },
       "VLMOutput": {
-        "description": "Output for vision-language model generation.\n\nAttributes:\n    generated_text: Generated text.\n    usage: Usage metadata.\n    generation_config: Configuration used for the generation.",
+        "description": "Output for vision-language model generation.\n\nAttributes:\n    generated_text: Generated text.\n    usage: Usage metadata.\n    generation_config: Configuration used for the generation.\n    media: What the server read of each image, those of ``images`` and then those of the messages,\n        in order: the range taken and the size read of a value image. ``None`` from a model that\n        does not say it.",
         "properties": {
           "generatedText": {
             "title": "Generatedtext",
@@ -1708,6 +2339,20 @@
             "default": {},
             "title": "Generationconfig",
             "type": "object"
+          },
+          "media": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ImageRead"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media"
           },
           "usage": {
             "$ref": "#/components/schemas/UsageInfo"
@@ -1757,6 +2402,27 @@
             "title": "Model",
             "type": "string"
           },
+          "pixelValues": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/PixelValues"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pixelvalues"
+          },
           "prompt": {
             "anyOf": [
               {
@@ -1771,6 +2437,61 @@
               }
             ],
             "title": "Prompt"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "prefixItems": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "pattern": "^-?[0-9]+$",
+                              "type": "string"
+                            }
+                          ],
+                          "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                        },
+                        {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "pattern": "^-?[0-9]+$",
+                              "type": "string"
+                            }
+                          ],
+                          "description": "A finite number. A whole number beyond \u00b19007199254740991 is the string of its decimal digits."
+                        }
+                      ],
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Range"
           },
           "temperature": {
             "default": 1.0,
@@ -1871,7 +2592,7 @@
   "info": {
     "description": "Pixano Inference API powered by Ray Serve",
     "title": "Pixano Inference (Ray)",
-    "version": "0.7.1"
+    "version": "0.8.0"
   },
   "openapi": "3.1.0",
   "paths": {

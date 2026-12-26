@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import gc
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pixano_inference_torch import resolve_device, should_compile
 
@@ -19,7 +19,16 @@ from pixano_inference.models.registry import register_model
 from pixano_inference.models.vlm import UsageInfo, VLMInput, VLMInterface, VLMModel, VLMOutput
 
 
+if TYPE_CHECKING:
+    from pixano_inference.utils.media import ReadImage
+
+
 logger = logging.getLogger(__name__)
+
+
+def _per_image(values: list[Any] | None, count: int) -> list[Any]:
+    """The value of a per-image field for each image of ``images``: the list, or ``None`` for each."""
+    return [None] * count if values is None else values
 
 
 @register_model("TransformersVLMModel")
@@ -34,6 +43,11 @@ class TransformersVLMModel(VLMModel):
     - ``model_type`` (str, optional): Model type hint (e.g. "llava", "llava-next").
       If not provided, falls back to ``AutoModelForImageTextToText``.
     - ``compile`` (bool, optional): ``torch.compile`` the model. Default auto (GPU only).
+
+    A VLM is trained on photos: it reads a value image in gray, on the range of the call, else on the
+    image's automatic range, as ``read_image`` paints it. An image of ``images`` takes the pixel values
+    and the range of the same place in ``pixel_values`` and ``range``; an image of a message takes
+    those of its content part.
     """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
@@ -124,18 +138,20 @@ class TransformersVLMModel(VLMModel):
             input: VLM input with prompt, images, and generation parameters.
 
         Returns:
-            VLM output with generated text, usage info, and generation config.
+            VLM output with generated text, usage info, generation config, and what the server read
+            of each image.
         """
         import torch
         from transformers import GenerationConfig
 
-        from pixano_inference.utils.media import convert_string_to_image
+        from pixano_inference.utils.media import read_image
 
         prompt = input.prompt
         images = input.images
 
         # Parse images from prompt if not provided separately
         pil_images: list[Any] | None
+        reads: list[ReadImage] = []
         if images is None:
             if isinstance(prompt, str):
                 raise ValueError("Images must be provided if the prompt is a string.")
@@ -144,13 +160,28 @@ class TransformersVLMModel(VLMModel):
                 new_content = []
                 for content in message["content"]:
                     if content["type"] == "image_url":
-                        pil_images.append(convert_string_to_image(content["image_url"]["url"]))
+                        read = read_image(
+                            content["image_url"]["url"],
+                            pixel_values=content.get("pixel_values"),
+                            range=content.get("range"),
+                        )
+                        reads.append(read)
+                        pil_images.append(read.image)
                         new_content.append({"type": "image"})
                     else:
                         new_content.append(content)
                 message["content"] = new_content
         else:
-            pil_images = [convert_string_to_image(img) for img in images] if len(images) > 0 else None
+            reads = [
+                read_image(image, pixel_values=values, range=bounds)
+                for image, values, bounds in zip(
+                    images,
+                    _per_image(input.pixel_values, len(images)),
+                    _per_image(input.range, len(images)),
+                    strict=True,
+                )
+            ]
+            pil_images = [read.image for read in reads] if len(images) > 0 else None
 
         with torch.inference_mode():
             generation_config = GenerationConfig(max_new_tokens=input.max_new_tokens, temperature=input.temperature)
@@ -177,6 +208,7 @@ class TransformersVLMModel(VLMModel):
                     total_tokens=total_tokens,
                 ),
                 generation_config=generation_config.to_diff_dict(),
+                media=[read.read for read in reads],
             )
 
     def unload(self) -> None:

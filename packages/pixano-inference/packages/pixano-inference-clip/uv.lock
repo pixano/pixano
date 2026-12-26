@@ -1660,7 +1660,7 @@ dev = [
 
 [[package]]
 name = "pixano-inference-clip"
-version = "0.2.1"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "open-clip-torch" },
@@ -1689,7 +1689,7 @@ dev = [{ name = "pytest" }]
 
 [[package]]
 name = "pixano-inference-torch"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "../pixano-inference-torch" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },

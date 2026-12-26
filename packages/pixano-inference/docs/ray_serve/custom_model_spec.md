@@ -59,7 +59,7 @@ In the example (`pyproject.toml`):
 [project]
 name = "pixano-numpy-detector"
 requires-python = ">=3.10,<3.14"
-dependencies = ["pixano-inference[server] >= 0.7.1, < 0.8.0", "numpy >= 1.26.0, < 3.0.0", "Pillow >= 9.0.0", "pydantic >= 2.0.0, < 3.0.0"]
+dependencies = ["pixano-inference[server] >= 0.8.0, < 0.9.0", "numpy >= 1.26.0, < 3.0.0", "Pillow >= 9.0.0", "pydantic >= 2.0.0, < 3.0.0"]
 
 [project.entry-points."pixano_inference.models"]
 numpy_detector = "pixano_numpy_detector.model"
@@ -127,12 +127,77 @@ Import it inside `load_model()` / `predict()` / `unload()`. Discovery imports ev
 model package, so an eager import slows every start; and a broken framework install would then
 hide the whole package instead of failing one deployment with a clear error.
 
-**2.9 Media.** Image fields (`image` in the detection, segmentation and embedding inputs) are a
-URL, a `data:` URI or a server-local path. The model MUST resolve them with
-`pixano_inference.utils.media.convert_string_to_image` (videos:
-`convert_string_video_to_bytes_or_path`), which enforces the server's media policy: private
-addresses are refused for URLs, local paths are allowed only under
-`PIXANO_INFERENCE_MEDIA_ROOTS`, and sizes are capped.
+**2.9 Media.** Image fields (`image` in the detection, segmentation and embedding inputs,
+`images` and the `image_url` parts of the messages in the VLM input, the frames of a tracking
+`video`) are a URL, a `data:` URI, a server-local path, or the bytes of a `/binary` upload. The
+model MUST read them with the helpers of `pixano_inference.utils.media`, which enforce the
+server's media policy: private addresses are refused for URLs, local paths are allowed only
+under `PIXANO_INFERENCE_MEDIA_ROOTS`, and sizes are capped, in bytes and, before decoding, in
+pixels.
+
+- `read_image(image, *, pixel_values=None, range=None, numbers=False)` reads one image and returns
+  a `ReadImage`: `image`, the RGB image; `numbers`, the numbers of a value image; `read`, what the
+  answer says of it.
+- `VideoReader(pixel_values=None, range=None, numbers=False)` reads the frames of one video:
+  `read(frame)` for each frame, in order, from the first frame of the call; then `range` and
+  `media` for the answer.
+- `list_frames(folder, *, image_suffixes=..., recursive=False)` lists the frames of a folder
+  given as a video, and `convert_string_video_to_bytes_or_path` resolves a video file.
+- `convert_string_to_image` still reads an ordinary image, but not a value image as numbers: a
+  model that may get one MUST use `read_image`.
+
+A model that hands the messages of a prompt to a framework that reads their images itself, as
+`VLLMVLMModel` hands them to vLLM, reads each image first, once, and hands the framework a `data:`
+URI of what it read: the PNG of the gray image of a value image, the bytes of an ordinary one. The
+framework then fetches nothing outside the policy, and decodes the bytes that the server checked.
+A `file:` URL of this machine in a message is read as the path that it names when that path is
+under `PIXANO_INFERENCE_MEDIA_ROOTS`; `VLLMVLMModel` leaves any other one, a `file:` URL of another
+host included, to vLLM, which reads it under its own `allowed_local_media_path`.
+
+A **value image** holds numbers to read, not colors to show: a `.npy` array of one number per
+pixel, or a PNG or a TIFF of one channel whose numbers are whole numbers of more than 8 bits or
+floating-point numbers. A gray 8-bit PNG or TIFF is one when the call declares that type. Any
+other image is ordinary. The server takes the kind of a medium from its bytes, whatever its
+`data:` type says (`image/*`, `application/x-npy` or `application/octet-stream`), and the type and
+the size of a value image from its file. It reads a `.npy` without pickles (the format allowlist
+names it `NPY`). It reads a TIFF with Pillow where Pillow decodes its numbers right: one channel,
+black is zero, of 8-bit or 16-bit unsigned numbers, or of 16-bit or 32-bit signed or 32-bit
+floating-point numbers, these three uncompressed or in the byte order of the machine. It reads any
+other TIFF only uncompressed, with the bits of each byte in their usual order (fill order 1).
+
+Beside its images, an input carries what the view of each declares: `pixel_values`
+(`PixelValues`: `modality`, `dtype`, `unit`, `scale`, `offset`, `valid_range`, `invalid_values`,
+`default_display_range`) and `range`, the minimum and the maximum to read it on. Detection and
+segmentation take one of each, embedding one per image, VLM lists as long as `images`, and
+tracking one for the whole video. A message of a VLM prompt carries them on the content part of
+its image, as the keys `pixel_values` and `range` beside `image_url`.
+
+What the model gets is what it asks for. With `numbers=True`, a model made for numbers gets them
+as the file holds them (rows by columns, of the type of the file), with the pixel values of the
+call. Otherwise a model made for photos gets a gray RGB image, painted on the `range` of the call,
+else on the image's automatic range: from the 1st to the 99th percentile of its valid, finite
+values, each taken by the nearest rank. The minimum and a pixel that holds no value (NaN, an
+invalid value, a number outside the valid range) are black, the maximum white. A video without a
+range reads every frame from its first one that holds two different valid, finite values on that
+frame's automatic range, and each frame before it on its own. A value image of another type than
+`pixel_values.dtype` is refused, as a medium that cannot be read. An ordinary image is read as
+before, whatever the call carries.
+
+The model SHOULD say what it read: every output takes `media`, one `ImageRead` per image (the
+`range` it was read on, and the `width` and `height` read; all `None` for an ordinary image), in
+the order of the images, for a VLM those of `images` and then those of the messages, and for a
+tracker one per frame. A tracker also gives `range`, its `VideoReader`'s range, that a later call
+on the same video sends back. A model that leaves them `None` answers as with 0.7.1. The numbers
+of `pixel_values` and of the ranges keep their exact value: in JSON, a whole number beyond
+±9007199254740991 (2⁵³ − 1) is written as the string of its digits, and reads back as that
+whole number.
+
+```python
+def predict(self, input: DetectionInput) -> DetectionOutput:
+    read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+    boxes, scores = self._detect(np.asarray(read.image))
+    return DetectionOutput(boxes=boxes, scores=scores, classes=["object"] * len(boxes), media=[read.read])
+```
 
 **2.10 Device.** `self.config.resources.num_gpus > 0` means the deployment was given a GPU;
 the model chooses the device from it. `pixano_inference_torch.resolve_device(self.config)`
@@ -174,9 +239,10 @@ class NumpyDetector(DetectionModel):
         return DetectionInterface(classes="closed", class_names=["object"], outputs=["box", "score", "class"])
 
     def predict(self, input: DetectionInput) -> DetectionOutput:
-        image = np.asarray(convert_string_to_image(input.image), dtype=np.int16)
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+        image = np.asarray(read.image, dtype=np.int16)  # a value image in gray
         ...
-        return DetectionOutput(boxes=[box], scores=[score], classes=["object"], masks=None)
+        return DetectionOutput(boxes=[box], scores=[score], classes=["object"], masks=None, media=[read.read])
 ```
 
 In the yolo example, 2.8 and 2.10: `from ultralytics import YOLO` sits inside `load_model()`,
@@ -246,8 +312,10 @@ from a git URL (`#subdirectory=` for a monorepo), from a local directory, or fro
 of wheels; `uv pip install` also follows the package's `[tool.uv.sources]`.
 
 **5.3 Core version.** The package SHOULD constrain `pixano-inference` to the versions whose
-contract it was written against (`>= 0.7.1, < 0.8.0` for one that declares its `interface`, `>= 0.7.0`
-otherwise), as the first-party packages do.
+contract it was written against, below the next minor version, as the first-party packages do:
+`>= 0.8.0, < 0.9.0` for one that reads its images with `read_image`, `VideoReader` or
+`list_frames` (§2.9), `>= 0.7.1, < 0.9.0` for one that declares its `interface` and no more,
+`>= 0.7.0, < 0.9.0` otherwise.
 It SHOULD depend on the `server` extra (`pixano-inference[server]`), so that installing the
 package yields an environment that can serve it; the base install holds the model API and the
 schemas but no server.

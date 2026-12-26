@@ -65,6 +65,21 @@ class E2EStubTracker(TrackingModel):
         return TrackingOutput(frames=frames)
 
 
+@register_model("E2EValueImageDetector")
+class E2EValueImageDetector(DetectionModel):
+    """Reads its image as a plug-in does, in its replica, and answers what the server read of it."""
+
+    def load_model(self) -> None:
+        """Mark loaded."""
+        self._loaded = True
+
+    def predict(self, input):  # noqa: ANN001, D102
+        from pixano_inference.utils.media import read_image
+
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+        return DetectionOutput(boxes=[], scores=[], classes=[], masks=None, media=[read.read])
+
+
 _cloudpickle.register_pickle_by_value(sys.modules[__name__])
 
 
@@ -133,3 +148,44 @@ def test_v1_prompt_free_tracking_end_to_end():
             "class": "thing",
             "mask": None,
         }
+
+
+def test_v1_value_image_end_to_end():
+    """The pixel values and the range cross the replica's boundary, and the answer keeps its numbers exact."""
+    import base64
+    import io
+
+    import numpy as np
+
+    from pixano_inference.ray.config import ModelDeploymentConfig, RayServeConfig, ResourceConfig
+
+    big = 2**64 - 1  # beyond 2⁵³ - 1: JSON writes it as the string of its digits
+    buffer = io.BytesIO()
+    np.save(buffer, np.array([[big - 1, big]], dtype=np.uint64), allow_pickle=False)
+    image = "data:application/x-npy;base64," + base64.b64encode(buffer.getvalue()).decode()
+    config = RayServeConfig(
+        num_gpus=0,
+        strict_startup=True,
+        models=[
+            ModelDeploymentConfig(
+                name="e2e-values",
+                capability="detection",
+                model_class="E2EValueImageDetector",
+                resources=ResourceConfig(num_gpus=0.0, num_cpus=1.0),
+            )
+        ],
+    )
+    app, _ = create_ray_serve_app(config)
+    with TestClient(app) as client:
+        assert client.get("/v1/ready").status_code == 200
+        resp = client.post(
+            "/v1/inference/detection",
+            json={
+                "model": "e2e-values",
+                "image": image,
+                "pixelValues": {"modality": "count", "dtype": "uint64"},
+                "range": [str(big - 1), str(big)],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["media"] == [{"range": [str(big - 1), str(big)], "width": 2, "height": 1}]

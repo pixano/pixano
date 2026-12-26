@@ -55,7 +55,7 @@ class MediaPolicy:
     max_image_bytes: int = 50 * 1024 * 1024
     max_video_bytes: int = 512 * 1024 * 1024
     max_image_pixels: int = 100_000_000
-    allowed_image_formats: frozenset[str] = frozenset({"JPEG", "JPEG2000", "PNG", "BMP", "GIF", "TIFF", "WEBP"})
+    allowed_image_formats: frozenset[str] = frozenset({"JPEG", "JPEG2000", "PNG", "BMP", "GIF", "TIFF", "WEBP", "NPY"})
 
     @classmethod
     def from_settings(cls, settings: ServerSettings) -> MediaPolicy:

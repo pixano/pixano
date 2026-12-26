@@ -65,6 +65,10 @@ print(text_vec.data.dim, text_vec.data.embeddings.to_numpy().shape)  # (dim, [1,
 Both `text` and `image` accept a list for batch embedding (output is `[N, dim]`). Vectors are
 L2-normalized by default (`normalize=False` to disable).
 
+CLIP is trained on photos: a value image (a depth map as a `.npy` file or a 16-bit PNG, say) is
+embedded from its gray image, on the `range` of the request, else on the image's automatic range.
+For a list of images, `pixelValues` and `range` are lists as long, one per image.
+
 ## Other checkpoints
 
 Any open_clip spec works — e.g. another size like `path="MobileCLIP2-S0"` (`pretrained="dfndr2b"`),

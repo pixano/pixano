@@ -272,3 +272,70 @@ def test_media_settings_reach_the_policy(monkeypatch):
     policy = MediaPolicy.from_settings(ServerSettings())
     assert policy.max_image_pixels == 4242
     assert policy.allowed_image_formats == frozenset({"PNG", "JPEG"})
+
+
+# --- Value images under the same policy ---------------------------------------------
+
+
+def test_npy_is_an_allowed_format_by_default(monkeypatch):
+    monkeypatch.delenv("PIXANO_INFERENCE_MEDIA_ALLOWED_IMAGE_FORMATS", raising=False)
+
+    assert "NPY" in MediaPolicy().allowed_image_formats
+    assert "NPY" in MediaPolicy.from_settings(ServerSettings()).allowed_image_formats
+
+
+def test_a_format_left_out_of_the_allowlist_is_refused_for_a_value_image_too(monkeypatch):
+    import numpy as np
+
+    from pixano_inference.utils.media import read_image
+    from tests.value_image_files import npy_bytes, tiff_bytes
+
+    numbers = np.zeros((2, 2), dtype=np.float32)
+    _set_policy(monkeypatch, allowed_image_formats=frozenset({"JPEG", "PNG"}))
+
+    with pytest.raises(ValueError, match="format NPY is not allowed"):
+        read_image(npy_bytes(numbers))
+    with pytest.raises(ValueError, match="format TIFF is not allowed"):
+        read_image(tiff_bytes(numbers))
+
+
+def test_pixel_cap_reads_the_size_of_a_npy_from_its_header(monkeypatch):
+    """Its header alone gives its size: a .npy over the cap is refused before its data is read."""
+    import numpy as np
+
+    from pixano_inference.utils.media import read_image
+    from tests.value_image_files import npy_bytes
+
+    numbers = np.zeros((1000, 1000), dtype=np.uint8)
+    header_only = npy_bytes(numbers)[: -numbers.nbytes]  # the data is cut off
+    _set_policy(monkeypatch, max_image_pixels=1000)
+
+    with pytest.raises(ValueError, match="too large to decode: 1000x1000"):
+        read_image(header_only)
+
+
+def test_pixel_cap_reads_the_size_of_a_tiff_from_its_tags(monkeypatch):
+    import numpy as np
+
+    from pixano_inference.utils.media import read_image
+    from tests.value_image_files import tiff_bytes
+
+    _set_policy(monkeypatch, max_image_pixels=1000)
+
+    with pytest.raises(ValueError, match="too large to decode: 50x40"):
+        read_image(tiff_bytes(np.zeros((40, 50), dtype=np.float64)))
+
+
+def test_a_value_image_outside_the_media_roots_is_refused(monkeypatch, tmp_path: Path):
+    import numpy as np
+
+    from pixano_inference.utils.media import read_image
+    from tests.value_image_files import npy_bytes
+
+    root = tmp_path / "media"
+    root.mkdir()
+    (tmp_path / "secret.npy").write_bytes(npy_bytes(np.zeros((2, 2))))
+    _set_policy(monkeypatch, media_roots=(root.resolve(),))
+
+    with pytest.raises(MediaSecurityError):
+        read_image(str(root / ".." / "secret.npy"))

@@ -82,7 +82,7 @@ group. The value is the module to import (importing it runs `@register_model`):
 ```toml
 [project]
 name = "my-pkg"
-dependencies = ["pixano-inference[server] >= 0.7.0, < 0.8.0", "torch"]  # the core with its server, plus whatever the model imports
+dependencies = ["pixano-inference[server] >= 0.7.0, < 0.9.0", "torch"]  # the core with its server, plus whatever the model imports
 
 [project.entry-points."pixano_inference.models"]
 my_detector = "my_pkg.model"        # or "my_pkg.model:MyDetector" to point at the class
@@ -108,7 +108,7 @@ package's locked dependencies. The first-party packages under `packages/` work t
 
 ### Depending on the core
 
-`dependencies = ["pixano-inference[server] >= 0.7.0, < 0.8.0"]` resolves the core from PyPI,
+`dependencies = ["pixano-inference[server] >= 0.7.0, < 0.9.0"]` resolves the core from PyPI,
 pinned to the contract the package was written against. The `server` extra is what lets the
 package's environment run the server; a library that only needs the model API and the schemas
 (no server) can depend on plain `pixano-inference`. To build against a
