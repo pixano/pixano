@@ -51,6 +51,7 @@ from s3path import S3Path
 from pixano.datasets.contents import Incarnation
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import LAYOUT_VERSION, DatasetInfo
+from pixano.datasets.description import Description
 from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import (
@@ -67,7 +68,7 @@ from pixano.utils import to_snake_case
 from .errors import JobStateError, PlanMismatchError, ResumeError, SpecValidationError, UnsupportedStorageError
 from .ids import IdLedger
 from .importer import Cursor, DatasetImporter, SourceRef
-from .plan import ImportPlan
+from .plan import ImportPlan, fingerprint
 from .progress import ProgressEvent, ProgressSink
 from .source_fingerprint import verify_import_source
 from .spec import ImportSpec
@@ -456,12 +457,6 @@ class ImportEngine:
             )
         # Before the staging is looked for: a crash may have left it in the library.
         replay_journals(self.data_dir, self.catalogue)
-        if resume_cursor is not None and spec.mode != "add":
-            staging_dir = _staging_of(self.data_dir, name, job_id)
-            if not staging_dir.exists():
-                raise ResumeError(
-                    f"No staging directory for job '{job_id}' — the build cannot resume; restart the import."
-                )
         source_fingerprint = importer.source_fingerprint(source, spec)
         if plan.source_fingerprint and plan.source_fingerprint != source_fingerprint:
             raise PlanMismatchError("The source changed after analysis; analyze it again before importing.")
@@ -474,6 +469,9 @@ class ImportEngine:
             spec_fingerprint=spec.fingerprint(),
             importer=importer.format_name,
             importer_version=importer.importer_version,
+            dataset_name=name,
+            # What an import adds to is described already, whatever the caller says of it.
+            dataset_fingerprint="" if spec.mode == "add" else _fingerprint_of(info),
             resume=resume_cursor is not None,
         )
 
@@ -541,19 +539,19 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
+        staging_dir = _staging_of(self.data_dir, name, job_id)
+        if resume_cursor is not None and not staging_dir.exists():
+            raise ResumeError(
+                f"No staging directory for job '{job_id}' — the build cannot resume; restart the import."
+            )
         find_target(self.catalogue, name, spec.mode)
 
-        staging_dir = _staging_of(self.data_dir, name, job_id)
         staging_dir.parent.mkdir(parents=True, exist_ok=True)
         if self.create_library:
             self.library_dir.mkdir(parents=True, exist_ok=True)
         self._assert_same_filesystem(staging_dir.parent, self.library_dir)
 
-        resuming = resume_cursor is not None and staging_dir.exists()
-        if resume_cursor is not None and not staging_dir.exists():
-            raise ResumeError(
-                f"No staging directory for job '{job_id}' — the build cannot resume; restart the import."
-            )
+        resuming = resume_cursor is not None
         # Pixano chooses the ID, whatever the source or the caller gives, and says when it was created: the two
         # name this incarnation for good (DATA-67).
         info.id = shortuuid.uuid()
@@ -562,8 +560,8 @@ class ImportEngine:
         if resuming:
             # Continue inside the never-promoted staging dataset; boundary
             # flushes upsert, so the last (possibly replayed) bundle converges.
-            # What it is comes from the source and the spec, which are those of its first run
-            # (`verify_import_source`): nothing on disk says it, and no catalogue knew it.
+            # What it is comes from the caller, who says of it what the first run said
+            # (`verify_import_source`): no catalogue knew it.
             dataset = Dataset.open_draft(staging_dir, info)
             dataset.create_scalar_indexes()
         else:
@@ -1044,6 +1042,16 @@ class ImportEngine:
                 "The staging area (<data_dir>/.pixano) and library/ must be on the same filesystem "
                 "for atomic dataset promotion."
             )
+
+
+def _fingerprint_of(info: DatasetInfo) -> str:
+    """The fingerprint of what the catalogue would say of a new dataset, but for its name.
+
+    Of its rows, and not of some fields of the info: none can be forgotten here.
+    """
+    from pixano.db.descriptions import as_document
+
+    return fingerprint(as_document(Description(info)))
 
 
 def _table_versions(dataset: Dataset) -> dict[str, int]:

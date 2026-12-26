@@ -219,6 +219,15 @@ def columns_of(description: Description) -> dict[str, Any]:
     return {**info, "default_space_id": description.spaces.default}
 
 
+def as_document(description: Description) -> dict[str, Any]:
+    """All that the rows of a description say, as one JSON value: two that are equal describe one dataset.
+
+    The name of the dataset is not in it, nor what tells its incarnations apart.
+    """
+    rows = {table.__tablename__: list(of.values()) for table, of in _rows_of(description).items()}
+    return {**columns_of(description), **rows}
+
+
 def write_rows(
     connection: Connection, incarnation: Incarnation, before: Description | None, after: Description
 ) -> None:
