@@ -26,7 +26,10 @@ sed -i.bak 's/^ACTIVATE_UI_V1_0=.*/ACTIVATE_UI_V1_0=true/' .env && rm .env.bak
 # Build the four services.
 docker compose -f docker-compose.yml -f docker-compose.inference.yml build
 
-# Generate and import the two demo datasets into ./data.
+# Generate and import the two demo datasets into ./data, and into the database of the stack: the
+# URL is the one of `.env`, seen from this machine.
+docker compose up -d --wait postgres
+export PIXANO_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano
 uv run --directory packages/pixano-worker python scripts/prepare_demo.py
 
 # Start everything, then wait until the four services report healthy.
@@ -50,7 +53,8 @@ docker compose exec -T postgres psql -U pixano -d pixano -c "TRUNCATE pixano_job
 docker compose restart pixano-worker
 ```
 
-Each preparation gives the datasets new identifiers: reload the browser page after it.
+Each preparation gives the datasets new identifiers: reload the browser page after it. Without
+`PIXANO_DATABASE_URL`, the datasets go to a SQLite file that the stack does not read.
 
 Open <http://localhost:7492> and, in a second window, a terminal at the repository root. The app
 opens on the legacy UI: click the **Switch to new UI** button (two arrows) in its header to reach
@@ -129,12 +133,13 @@ The job of step 3 _is_ the real one: CLIP through `pixano-inference`. Its line r
 `400 produced`.
 
 To show what landed in the dataset — from the repository root, `$PWD` matters because
-`uv run --directory` moves the working directory:
+`uv run --directory` moves the working directory. The folder of a dataset is named after its
+identifier, which the preparation printed and the address of its page shows:
 
 ```sh
 uv run --directory packages/pixano-worker python -c "
 import lancedb, numpy as np
-t = lancedb.connect('$PWD/data/library/demo_shapes/db').open_table('embeddings').to_arrow().to_pylist()
+t = lancedb.connect('$PWD/data/library/<id of Demo shapes>/db').open_table('embeddings').to_arrow().to_pylist()
 v = np.array([r['vector'] for r in t])
 distinct = len({r['record_id'] for r in t})
 print(len(t), 'vectors,', distinct, 'distinct records, dimension', str(v.shape[1]) + ',',
