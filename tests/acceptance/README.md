@@ -2,7 +2,7 @@
 
 The acceptance tests of the user stories in [`specs/stories/`](../../specs/stories/README.md). A story is written in Gherkin, and its scenarios are its acceptance tests: pytest-bdd runs them. The story rules say what a test may do (STORY-11 to STORY-19, STORY-23 to STORY-25). This file says how to make the scenarios of a story run, and how they run.
 
-No story exists yet, and neither does any step definition: each one comes with the tests of the first story that needs it.
+Each step definition comes with the tests of the first story that needs it.
 
 ## Make the scenarios of a story run
 
@@ -39,7 +39,7 @@ No story exists yet, and neither does any step definition: each one comes with t
 
    - It does one action or one check. Only a `Then` step asserts (STORY-25).
    - `target_fixture` names what it returns, so that a later step can ask for it, like a fixture.
-   - A value without a type reads any text, quotes included. `"{record}"` would also read `"cat-1", with the name "Cat"`, and two step definitions could then read one sentence. The run refuses that.
+   - A value without a type reads any text, quotes included. `"{record}"` would also read `"cat-1", with the name "Cat"`, and two step definitions could then read one sentence. The run refuses that. For a value between quotes, use `sentence` from [`helpers.py`](./helpers.py), whose type `Text` reads no quote: `@given(sentence('my folder "{folder:Text}" holds {count:d} images'))`.
    - [`conftest.py`](./conftest.py) imports each module of `steps/`. A new module needs its line there.
 
 ## How a step reaches Pixano
@@ -52,6 +52,8 @@ A step definition imports nothing from Pixano (STORY-14). It asks for these fixt
 | `api`           | An HTTP client of the app that `pixano server run` serves on `data_dir`, with no inference and no job queue. An error in the app is answered 500, as a client sees it.              |
 | `pixano`        | Runs the `pixano` command line in a temporary directory: `pixano("data", "formats")` returns its `returncode`, `stdout` and `stderr`.                                               |
 | `image_dataset` | Imports an image dataset into `data_dir` with `pixano data import`, and returns its id. A record is a line of the Pixano JSONL format without its `views`: an `id`, and `entities`. |
+| `folders`       | Where the user keeps their folders of images. `write_images` of `helpers.py` writes one.                                                                                            |
+| `earlier_jobs`  | The ids of the import jobs that the `Given` steps ran to their end. The step that runs one adds its id.                                                                             |
 
 A fixture that cannot build what a scenario starts from raises `SetupError`, which is no `AssertionError`: a locked scenario then fails the run, instead of counting as an expected failure.
 

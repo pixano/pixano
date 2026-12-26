@@ -17,11 +17,8 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
-from pixano.api.settings import Settings, get_settings
-from tests.acceptance.helpers import checked, import_dataset, run_pixano, write_image_source
+from tests.acceptance.helpers import checked, import_dataset, run_pixano, serving, write_image_source
 from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory)
     pytest_bdd_apply_tag,
     pytest_bdd_before_scenario,
@@ -40,6 +37,9 @@ from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory
 # `from tests.acceptance.steps.<subject> import *  # noqa: E402, F403`. This line comes before them: a
 # check that fails in a step then says what it compared, as in a test module.
 pytest.register_assert_rewrite("tests.acceptance.steps")
+
+from tests.acceptance.steps.imports import *  # noqa: E402, F403
+from tests.acceptance.steps.library import *  # noqa: E402, F403
 
 
 @pytest.fixture
@@ -71,10 +71,7 @@ def api(data_dir: Path) -> Iterator[httpx.Client]:
     The app is the one that `pixano server run` serves, started and stopped around the test. An error
     in the app is answered 500, as a client sees it: it does not raise in the test.
     """
-    settings = Settings(data_dir=data_dir)
-    app = create_app(settings)
-    app.dependency_overrides[get_settings] = lambda: settings
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with serving(data_dir) as client:
         yield client
 
 
@@ -94,3 +91,15 @@ def image_dataset(tmp_path: Path, data_dir: Path) -> Callable[..., str]:
         return import_dataset(data_dir, source, cwd=tmp_path)
 
     return make
+
+
+@pytest.fixture
+def folders(tmp_path: Path) -> Path:
+    """Where the user keeps their folders of images, each under its name. It does not exist yet."""
+    return tmp_path / "folders"
+
+
+@pytest.fixture
+def earlier_jobs() -> list[str]:
+    """The ids of the import jobs that the `Given` steps ran to their end, before what the user does."""
+    return []
