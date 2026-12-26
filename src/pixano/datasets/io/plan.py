@@ -145,6 +145,8 @@ class ImportPlan(BaseModel):
     importer_version: str = ""
     spec_fingerprint: str = ""
     source_fingerprint: str = ""
+    source_revision: str = ""
+    """The commit of a Hub source that the analysis read, which its import reads too; empty otherwise."""
     splits: dict[str, int | None] = Field(default_factory=dict)
     totals: PlanTotals = Field(default_factory=PlanTotals)
     inferred_schema: dict[str, Any] | None = None
