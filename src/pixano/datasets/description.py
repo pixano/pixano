@@ -87,7 +87,7 @@ class Registration(Protocol):
         """
 
     def update(self, contents: Callable[[], Contents]) -> int:
-        """Say that a write ended, for those who hold the dataset open to read its tables again.
+        """Say that a write changed the tables, for those who hold the dataset open to read them again.
 
         Args:
             contents: Counts the records and makes the preview, for whom they matter: what the write changed of

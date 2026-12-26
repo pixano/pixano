@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 from pixano.api.settings import Settings
 from pixano.datasets import Dataset
 from pixano.datasets.io import ImportEngine, ImportSpec, import_dataset
-from pixano.db import Catalogue
+from pixano.db import Catalogue, DatabaseUnreachableError
+from pixano.db.catalogue import _RowsOfDataset
 from pixano.schemas import Record
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.deployment import catalogue_of, deploy
@@ -106,3 +107,43 @@ def test_a_row_that_is_added_or_changed(
         write(catalogue.open(dataset_id))
 
     assert client.get(of_val).json()["total"] == found
+
+
+@pytest.fixture
+def untold(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """From now on, the production database is lost each time that a write ends."""
+
+    def lose(*_: object) -> int:
+        raise DatabaseUnreachableError("the database does not answer")
+
+    return lambda: monkeypatch.setattr(_RowsOfDataset, "update", lose)
+
+
+def test_a_change_of_the_description_is_one_transaction(
+    client: TestClient, catalogue: Catalogue, untold: Callable[[], None]
+) -> None:
+    """Nothing comes after the commit, whose failure would say of a change that was made that it was not (DATA-33)."""
+    dataset_id = _import(catalogue, 3, "create")
+    dataset = catalogue.open(dataset_id)
+    for model in ("clip", "siglip"):
+        dataset.ensure_record_embedding_space(model, "", dim=2)
+    other = dataset.record_embedding_space("siglip")["id"]
+    untold()
+
+    answer = client.put(f"/datasets/{dataset_id}/embedding-spaces/default", json={"space_id": other})
+
+    assert answer.status_code == 200, answer.text
+    assert catalogue.open(dataset_id).record_embedding_space()["id"] == other
+
+
+def test_a_write_that_the_catalogue_was_not_told_of_is_no_success(
+    client: TestClient, catalogue: Catalogue, untold: Callable[[], None]
+) -> None:
+    """The others would go on without the rows: whoever wrote them is to try again."""
+    dataset_id = _import(catalogue, 3, "create")
+    record = client.get(f"/datasets/{dataset_id}/records").json()["items"][0]["id"]
+    untold()
+
+    answer = client.put(f"/datasets/{dataset_id}/records/{record}", json={"split": "val"})
+
+    assert answer.status_code == 503, answer.text

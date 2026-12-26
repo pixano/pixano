@@ -27,13 +27,16 @@ from pixano.datasets.locking import dataset_mutation_lock
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
     DatasetFilesMissingError,
+    DatasetIntegrityError,
     DatasetNotFoundError,
     DatasetReplacedError,
     LibraryMissingError,
     NameTakenError,
 )
 from pixano.db import Catalogue, CatalogueEntry, Database, set_up_database
+from pixano.db.catalogue import _RowsOfDataset
 from pixano.schemas import Entity, Image, Record
+from pixano.statistics.definitions import StatisticLevel
 from tests.fixtures.storage import count_stored
 
 
@@ -508,6 +511,113 @@ def test_who_wrote_last_keeps_the_tables_that_it_opened_since(catalogue: Catalog
     table = kept.open_table("records")
 
     assert catalogue.current("one", kept).open_table("records") is table
+
+
+def _refused(dataset: Dataset) -> None:
+    with pytest.raises(DatasetIntegrityError):
+        dataset.add_data("entities", [Entity(id="e", record_id="nobody")])
+
+
+def _read_under_the_lock(dataset: Dataset) -> None:
+    with dataset.write_lock():
+        dataset.open_table("records").count_rows()
+
+
+def _back_from_an_older_version(dataset: Dataset) -> None:
+    """As a rollback that is refused: it looks at the versions before the import, and restores none."""
+    with dataset.write_lock():
+        dataset.open_table("records").checkout(1)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda dataset: dataset.set_default_record_embedding_space(dataset.record_embedding_space("siglip")["id"]),
+        lambda dataset: dataset.set_default_record_embedding_space(dataset.record_embedding_space("clip")["id"]),
+        lambda dataset: dataset.set_storage_mode("mixed"),
+        lambda dataset: dataset.add_constraint("entities", "id", ["a"]),
+        lambda dataset: dataset.ensure_record_embedding_space("clip", "", dim=2),
+        lambda dataset: dataset.ensure_record_embedding_space("dinov2", "", dim=2),
+        lambda dataset: dataset.drop_record_embeddings("nobody"),
+        lambda dataset: dataset.ensure_entity_text_field("category"),
+        _refused,
+        _read_under_the_lock,
+        _back_from_an_older_version,
+    ],
+    ids=[
+        "another default", "the same default", "where the media are", "a constraint", "a space that is there",
+        "a new space", "a space that is not there", "a new column, which the description declares", "a refused row",
+        "a read", "an older version",
+    ],
+)  # fmt: skip
+def test_what_leaves_the_rows_as_they_were_says_nothing_of_them(catalogue: Catalogue, write, mocker) -> None:
+    """A second transaction could fail when the first one is made. What the description says is in it (DATA-33)."""
+    dataset = catalogue.open(_with_spaces(catalogue))
+    before = catalogue.find("one")
+
+    told = mocker.spy(_RowsOfDataset, "update")
+
+    write(dataset)
+
+    after = catalogue.find("one")
+    assert before is not None and after is not None
+    assert (told.call_count, after.content_revision) == (0, before.content_revision)
+
+
+def _by_an_open_table(dataset: Dataset) -> None:
+    with dataset.write_lock():
+        dataset.open_table("entities").add([Entity(id="e9", record_id="r0")])
+
+
+def _in_the_middle(dataset: Dataset) -> None:
+    """Rows that come after a change of the description, in one write."""
+    with dataset.write_lock():
+        dataset.set_storage_mode("mixed")
+        dataset.add_data("entities", [Entity(id="e9", record_id="r0")])
+
+
+def _then_fails(dataset: Dataset) -> None:
+    with pytest.raises(RuntimeError, match="halfway"), dataset.write_lock():
+        dataset.add_data("entities", [Entity(id="e9", record_id="r0")])
+        raise RuntimeError("halfway")
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda dataset: dataset.add_data("records", [Record(id="r9")]),
+        lambda dataset: dataset.update_data("entities", [Entity(id="e0", record_id="r0", parent_id="")]),
+        lambda dataset: dataset.delete_data("entities", ["e0"]),
+        lambda dataset: dataset.empty_model_record_embeddings("clip"),
+        lambda dataset: dataset.ensure_statistic_columns(StatisticLevel.RECORD, {"stat_boxes_00000000": "int"}),
+        lambda dataset: dataset.create_scalar_indexes(["record_id"], ["entities"]),
+        _by_an_open_table,
+        _in_the_middle,
+        _then_fails,
+    ],
+    ids=[
+        "a record", "a row that changes", "a row that goes", "a space that is emptied", "an undeclared column",
+        "an index", "a table that the caller opened", "after the description", "before it failed",
+    ],
+)  # fmt: skip
+def test_what_changes_a_table_is_told_to_who_keeps_the_dataset(catalogue: Catalogue, write) -> None:
+    dataset = catalogue.open(_with_spaces(catalogue))
+    before = catalogue.find("one")
+
+    write(dataset)
+
+    after = catalogue.find("one")
+    assert before is not None and after is not None
+    assert after.content_revision > before.content_revision
+
+
+def _with_spaces(catalogue: Catalogue) -> str:
+    """A dataset with a record, an object and the embeddings of two models; its ID."""
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    dataset.add_records({"records": [Record(id="r0")], "entities": [Entity(id="e0", record_id="r0")]})
+    for model in ("clip", "siglip"):
+        dataset.ensure_record_embedding_space(model, "", dim=2)
+    return "one"
 
 
 # ----------------------------------------------------------------------

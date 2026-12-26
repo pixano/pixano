@@ -127,6 +127,46 @@ class _Held(NamedTuple):
     info: DatasetInfo
 
 
+class _Changes:
+    """Whether a write changed a table, by the version of each one that it opened.
+
+    So nobody has to say it: a method that forgot to, or a caller who writes through an open table, would leave
+    the others with the rows from before the write.
+    """
+
+    def __init__(self) -> None:
+        """Begin a write."""
+        self._opened: list[tuple[LanceTable, int]] = []
+        self._made_a_table = False
+
+    def open(self, table: LanceTable) -> None:
+        """The write opened a table."""
+        self._opened.append((table, table.version))
+
+    def make(self) -> None:
+        """The write made a table, empty, maybe in place of another."""
+        self._made_a_table = True
+
+    def tell(self) -> None:
+        """Whoever holds the dataset is told of the changes so far."""
+        self._opened = [(table, table.version) for table, _ in self._opened]
+        self._made_a_table = False
+
+    def __bool__(self) -> bool:
+        """Whether a table changed that nobody was told of."""
+        return self._made_a_table or any(self._is_changed(table, version) for table, version in self._opened)
+
+    @staticmethod
+    def _is_changed(table: LanceTable, version: int) -> bool:
+        if table.version == version:
+            return False
+        try:
+            table.checkout_latest()  # it may only have looked at an older version, as a rollback does first
+        except Exception:  # noqa: BLE001 - the table is gone, or cannot be read: others are to look again
+            return True
+        return table.version != version
+
+
 class _Writing(NamedTuple):
     """What the thread that writes a dataset uses for that time, and no other.
 
@@ -135,12 +175,14 @@ class _Writing(NamedTuple):
         connection: Its connection, to the folder of the database itself.
         tables: The tables that it opened.
         rows: The rows that it wrote or deleted, for what the library shows of them.
+        changes: Whether it changed a table, for whoever else holds the dataset.
     """
 
     thread: int
     connection: lancedb.DBConnection
     tables: dict[str, LanceTable]
     rows: WrittenRows
+    changes: _Changes
 
 
 def _is_nested(query: Sequence[float] | Sequence[Sequence[float]]) -> bool:
@@ -286,6 +328,8 @@ class Dataset:
         with self._forgotten_if_replaced():
             after = self._registration.change(before, before.changed(**changes))
         self._hold(after)
+        if (writing := self._own_write()) is not None:
+            writing.changes.tell()  # who holds the dataset opens it again, for its new description
 
     @contextmanager
     def _forgotten_if_replaced(self) -> Iterator[None]:
@@ -305,7 +349,9 @@ class Dataset:
 
         When the outermost one ends, the catalogue gets what the write changed of what the library
         shows beside the description: how many records there are, the preview. It then says to every
-        process that holds the dataset open that its rows may have changed (ARCH-20).
+        process that holds the dataset open that its rows changed (ARCH-20). A write that changed no
+        table, or only the description, ends there: a transaction more could fail, and say of a
+        change that was made that it was not (DATA-33).
 
         Raises:
             DatasetBusyError: Another writer holds the dataset.
@@ -339,7 +385,7 @@ class Dataset:
         shown = self._refresh()
         remote = isinstance(self.path, S3Path)
         connection = self._reading if remote else self._connect_to_database()
-        writing = _Writing(threading.get_ident(), connection, {}, WrittenRows(shown))
+        writing = _Writing(threading.get_ident(), connection, {}, WrittenRows(shown), _Changes())
         self._writing, self._write_depth = writing, 1
         try:
             yield
@@ -389,7 +435,9 @@ class Dataset:
         return DatasetReplacedError()
 
     def _tell_catalogue(self, writing: _Writing) -> None:
-        """Say in the row of the dataset that a write ended, and what it changed of what the library shows."""
+        """Say in the row of the dataset that a write changed its tables, and what the library shows of them."""
+        if not (writing.rows.change_the_records or writing.rows.change_the_preview or writing.changes):
+            return
         with self._forgotten_if_replaced():
             content_revision = self._registration.update(
                 lambda: Contents(
@@ -937,6 +985,8 @@ class Dataset:
         # (`read_from`). `write_lock` begins and ends with none, so this instance's own writes and the
         # reads made under the lock see the latest version.
         handles[name] = table
+        if (writing := self._own_write()) is not None:
+            writing.changes.open(table)
         return table
 
     def open_latest_table(self, name: str) -> LanceTable:
@@ -2386,6 +2436,8 @@ class Dataset:
             name=space.table, schema=build_record_embedding_schema(space.dim), mode=mode, embedding_functions=None
         )
         self._table_handles.pop(space.table, None)
+        if (writing := self._own_write()) is not None:
+            writing.changes.make()
 
     @dataset_write
     def set_default_record_embedding_space(self, space_id: str) -> dict[str, Any]:

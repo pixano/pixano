@@ -58,7 +58,7 @@ class CatalogueEntry:
         spec_version: The version of its layout.
         num_records: How many records it holds.
         revision: How many times its description changed.
-        content_revision: How many writes there were in its tables.
+        content_revision: How many writes changed its tables.
     """
 
     id: str

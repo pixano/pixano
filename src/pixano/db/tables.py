@@ -118,7 +118,7 @@ class IncarnationRow(Base):
             that changes one of them makes the mosaic again (DATA-72).
         revision: How many times the description changed. Each change adds one, in its transaction: who keeps
             a dataset open compares it to know that another process changed it (API-2, JOB-93).
-        content_revision: How many writes there were in the tables of the dataset, whatever they changed. Each one
+        content_revision: How many writes changed a table of the dataset, whatever they changed in it. Each one
             adds one as it ends: who keeps a dataset open compares it to know that another process wrote (ARCH-20).
             Apart from `revision`: a row that a person saves changes nothing of the description.
         description: The text that says what the dataset is.

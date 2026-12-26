@@ -160,7 +160,7 @@ def test_a_change_touches_the_rows_that_differ_and_no_other(
     _change(dataset, replace(dataset.description, spaces=spaces.with_space(_space("dino"))))
 
     after = _rows(database)
-    assert len(writes) == 3, writes  # the row of the dataset, that of the space, and the end of the write
+    assert len(writes) == 2, writes  # the row of the dataset, and that of the space
     changed = {name for name in after if after[name] != before[name]}
     assert changed == {"dataset_incarnations", EmbeddingSpaceRow.__tablename__}
     assert set(before[EmbeddingSpaceRow.__tablename__]) < set(after[EmbeddingSpaceRow.__tablename__])
@@ -188,7 +188,7 @@ def _is_write(statement: str) -> bool:
     return statement.startswith(("INSERT", "UPDATE", "DELETE"))
 
 
-def test_a_change_that_a_crash_cuts_off_anywhere_is_made_whole_or_not_at_all(
+def test_a_change_that_a_crash_cuts_off_anywhere_leaves_the_old_description(
     database: Database, catalogue: Catalogue, dataset: Dataset
 ) -> None:
     """Whatever the statement it stops at; and after the last one, before the commit."""
@@ -222,12 +222,12 @@ def test_a_change_that_a_crash_cuts_off_anywhere_is_made_whole_or_not_at_all(
         return False
 
     crashes = 0
-    while crashes_at(crashes) and _rows(database) == before:
+    while crashes_at(crashes):
+        assert _rows(database) == before, crashes
         assert _said(catalogue.open("ds").description) == old
         crashes += 1
 
     assert crashes > 4  # at the dataset, its spaces, its statistics, its constraints, and at the commit
-    # It was committed: the last crash came as the end of the write was told, in a transaction of its own.
     assert _said(catalogue.open("ds").description) == _said(full)
 
 
