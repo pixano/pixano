@@ -272,18 +272,19 @@ def list_datasets(api: httpx.Client) -> list[dict[str, Any]]:
     return answered(api.get("/datasets"), "The list of the datasets")
 
 
-def images_of_dataset(api: httpx.Client, dataset: str) -> list[str]:
-    """List the images that a client sees in the dataset of that name, each by the digest of its bytes.
+def images_of_datasets_named(api: httpx.Client, name: str) -> list[list[str]]:
+    """List the images that a client sees in each dataset of that name, by the digest of their bytes.
 
-    An image that the dataset holds twice is there twice. No dataset of that name gives no image.
+    One list per dataset, so that two datasets of one name are never read as one. An image that a
+    dataset holds twice is twice in its list.
     """
-    images = []
+    datasets = []
     for listed in list_datasets(api):
-        if listed["name"] == dataset:
+        if listed["name"] == name:
             route = f"/datasets/{listed['id']}/images"
-            page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {dataset!r}")
-            images += [digest(api.get(f"{route}/{image['id']}/blob").content) for image in page["items"]]
-    return sorted(images)
+            page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {name!r}")
+            datasets.append(sorted(digest(api.get(f"{route}/{image['id']}/blob").content) for image in page["items"]))
+    return datasets
 
 
 def images_of_folder(folder: Path) -> list[str]:

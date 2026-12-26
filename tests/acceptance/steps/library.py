@@ -8,7 +8,7 @@
 
 from pytest_bdd import given, then
 
-from tests.acceptance.helpers import images_of_dataset, images_of_folder, list_datasets, sentence
+from tests.acceptance.helpers import images_of_datasets_named, images_of_folder, list_datasets, sentence
 
 
 @given("my Pixano library is empty")
@@ -24,5 +24,5 @@ def my_library_holds_one_dataset(api, dataset):
 
 @then(sentence('"{dataset:Text}" holds each image of "{folder:Text}" exactly once, and no other image'))
 def the_dataset_holds_the_images_of_the_folder(api, folders, dataset, folder):
-    """Checks the images of the dataset, as the REST API serves them, against the files of the folder."""
-    assert images_of_dataset(api, dataset) == images_of_folder(folders / folder)
+    """Checks that one dataset has that name, and that the REST API serves the files of the folder as its images."""
+    assert images_of_datasets_named(api, dataset) == [images_of_folder(folders / folder)]
