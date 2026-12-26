@@ -35,13 +35,12 @@ class TestInit:
 
         assert result.exit_code == 0, result.output
         assert "Initialized" in result.output and expected_version() in result.output
-        files = [path.relative_to(tmp_path) for path in tmp_path.rglob("*") if path.is_file()]
-        assert files == [Path("data/.pixano/pixano.sqlite")]
-        assert [path.name for path in (tmp_path / "data").iterdir()] == [".pixano"]
+        made = [path.relative_to(tmp_path / "data") for path in (tmp_path / "data").rglob("*")]
+        assert made == [Path("pixano.sqlite")]
 
     def test_run_again_it_changes_nothing(self, tmp_path: Path) -> None:
         runner.invoke(app, ["init", str(tmp_path)])
-        file = tmp_path / ".pixano" / "pixano.sqlite"
+        file = tmp_path / "pixano.sqlite"
         before = file.read_bytes()
 
         result = runner.invoke(app, ["init", str(tmp_path)])
@@ -49,6 +48,18 @@ class TestInit:
         assert result.exit_code == 0
         assert "up to date" in result.output
         assert file.read_bytes() == before
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any folder")
+    def test_a_data_directory_that_it_may_not_write_is_named(self, tmp_path: Path) -> None:
+        """A mounted folder of another user, say."""
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(mode=0o555)
+
+        result = runner.invoke(app, ["init", str(data_dir)])
+
+        assert result.exit_code == 1
+        assert result.output.endswith(f"no right to write {data_dir}\n")
+        assert list(data_dir.iterdir()) == []
 
     def test_postgresql_leaves_the_data_directory_alone(self, tmp_path: Path, monkeypatch, postgresql_url) -> None:
         monkeypatch.setenv("PIXANO_DATABASE_URL", postgresql_url)
