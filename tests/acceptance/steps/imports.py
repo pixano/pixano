@@ -6,11 +6,17 @@
 
 """Imports: the folders of images, the requests that import them, and their jobs."""
 
-import re
-
 from pytest_bdd import given, then, when
 
-from tests.acceptance.helpers import ask_to_import, final_job, import_folder, refusal, sentence, write_images
+from tests.acceptance.helpers import (
+    ask_to_import,
+    final_job,
+    import_folder,
+    refusal,
+    says_name,
+    sentence,
+    write_images,
+)
 
 
 @given(sentence('my folder "{folder:Text}" holds {count:d} images'))
@@ -62,10 +68,8 @@ def my_request_is_refused_with_a_code(answer, status, code):
 def my_request_is_refused_with_a_message(answer, status, name):
     """Checks the HTTP status code of the last answer, and that the message of its error holds the whole name."""
     assert answer.status_code == status, answer.text
-    # `my_pets_archive`, `my_pets-2`, `my_pets.v2` and the folder `library/my_pets` do not name `my_pets`.
-    whole_name = rf"(?<![\w./\\-]){re.escape(name)}(?![\w/\\-]|\.\w)"
     message = refusal(answer)["message"]
-    assert re.search(whole_name, message), message
+    assert says_name(message, name), message
 
 
 @then("no import job was started for that request")

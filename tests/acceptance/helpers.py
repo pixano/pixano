@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sysconfig
@@ -41,6 +42,8 @@ COLUMNS = "200"
 TIMEOUT_S = 600
 # How long to wait before asking for a job again.
 POLL_S = 0.05
+# A value that a message gives between quotes. The apostrophe of "doesn't" opens no quote.
+QUOTED = re.compile(r"""(?<!\w)(?:(['"`])(.+?)\1|“(.+?)”|‘(.+?)’)(?!\w)""")
 # The import spec of an image dataset: one image per record, entities with a category, boxes.
 IMAGE_SCHEMA: dict[str, Any] = {
     "entity": {"attrs": {"category": "str"}},
@@ -265,6 +268,19 @@ def refusal(answer: httpx.Response) -> dict[str, str]:
     """Read why a request was refused: the `message`, and the `code` if the error has one (API-4)."""
     detail = answer.json()["detail"]
     return detail if isinstance(detail, dict) else {"message": str(detail)}
+
+
+def says_name(message: str, name: str) -> bool:
+    """Tell whether a message holds a name whole, and not as a part of another name.
+
+    A value between quotes is that name only if it is equal to it: `'my_pets archive'` is not `my_pets`.
+    Outside quotes, `my_pets_archive`, `my_pets-2`, `my_pets.v2` and the path `library/my_pets` are not
+    either. There, a longer name with a space cannot be told from the rest of the sentence.
+    """
+    if name in [value for match in QUOTED.finditer(message) for value in match.groups()[1:]]:
+        return True
+    unquoted = QUOTED.sub("''", message)
+    return re.search(rf"(?<![\w./\\-]){re.escape(name)}(?![\w/\\-]|\.\w)", unquoted) is not None
 
 
 def list_datasets(api: httpx.Client) -> list[dict[str, Any]]:
