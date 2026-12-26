@@ -486,8 +486,12 @@ class TestADatabaseThatIsReplaced:
     """An empty one takes the place of the one that is being checked (ARCH-7)."""
 
     @pytest.fixture
-    def settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+    def first_check_is_short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """For a test that holds the database. The others need the first check to end, however slow the machine is."""
         monkeypatch.setattr(startup, "FIRST_CHECK_S", 0.2)
+
+    @pytest.fixture
+    def settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         monkeypatch.setattr(startup, "RETRY_S", 0.01)
         settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
         database = Database(settings.database_url, create=True)
@@ -515,6 +519,7 @@ class TestADatabaseThatIsReplaced:
             assert "it has no version" in str(client.app.state.database_startup.refusal)
             assert client.get("/datasets").status_code == 503
 
+    @pytest.mark.usefixtures("first_check_is_short")
     def test_while_the_check_waits(self, settings: Settings) -> None:
         stopped: list[bool] = []
         with _locked(Database(settings.database_url).sqlite_path):
@@ -530,6 +535,7 @@ class TestADatabaseThatIsReplaced:
 
         self._is_refused(_client_of(settings, create_app, stop=lambda: stopped.append(True)), stopped)
 
+    @pytest.mark.usefixtures("first_check_is_short")
     def test_before_the_server_takes_the_check_over(self, settings: Settings) -> None:
         """The check ends well after the app is made, and the app is started later still."""
         stopped: list[bool] = []
@@ -541,6 +547,7 @@ class TestADatabaseThatIsReplaced:
 
         self._is_refused(client, stopped)
 
+    @pytest.mark.usefixtures("first_check_is_short")
     def test_in_place_before_the_server_takes_the_check_over(
         self, settings: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
