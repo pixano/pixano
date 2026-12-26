@@ -284,7 +284,7 @@ class Dataset:
         """
         before = self.description
         with self._forgotten_if_replaced():
-            after = self._registration.change(before, dataclasses.replace(before, **changes))
+            after = self._registration.change(before, before.changed(**changes))
         self._hold(after)
 
     @contextmanager

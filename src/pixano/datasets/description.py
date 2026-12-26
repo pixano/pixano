@@ -13,7 +13,7 @@ tables says what they are.
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from .contents import Contents, Incarnation, ShownImage
 from .dataset_features_values import DatasetFeaturesValues
@@ -37,6 +37,15 @@ class Description:
     spaces: EmbeddingSpaces = field(default_factory=EmbeddingSpaces)
     constraints: DatasetFeaturesValues = field(default_factory=DatasetFeaturesValues)
     revision: int = 0
+
+    def changed(self, **changes: Any) -> "Description":
+        """This description with other `info`, `spaces` or `constraints`.
+
+        The constraints of the table of a space leave with the space: another space may take the name of its table.
+        """
+        after = replace(self, **changes)
+        gone = {space.table for space in self.spaces.spaces} - {space.table for space in after.spaces.spaces}
+        return replace(after, constraints=after.constraints.without(gone)) if gone else after
 
 
 class Registration(Protocol):

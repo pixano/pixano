@@ -4,7 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from typing import Dict, List, NewType, Union
 
@@ -77,6 +77,15 @@ class DatasetFeaturesValues(BaseModel):
             for group in type(self).model_fields
             for table, constraints in getattr(self, group).items()
         }
+
+    def without(self, tables: Set[str]) -> Self:
+        """These constraints without those of some tables."""
+        return self.model_copy(
+            update={
+                group: {table: held for table, held in getattr(self, group).items() if table not in tables}
+                for group in type(self).model_fields
+            }
+        )
 
     def constraining(self, group: str, table: str, constraint: Constraint) -> Self:
         """These constraints with another one, in place of that of the same field if there is one.

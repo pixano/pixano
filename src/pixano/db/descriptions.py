@@ -26,7 +26,12 @@ from pixano.datasets.dataset_schema import _deserialize_table_schema, _serialize
 from pixano.datasets.description import Description
 from pixano.datasets.embedding_spaces import EmbeddingSpace, EmbeddingSpaces
 from pixano.datasets.utils.errors import DatasetSpecVersionError
-from pixano.schemas import canonical_table_name_for_schema, canonical_table_name_for_slot, supported_dataset_info_slots
+from pixano.schemas import (
+    SchemaGroup,
+    canonical_table_name_for_schema,
+    canonical_table_name_for_slot,
+    supported_dataset_info_slots,
+)
 from pixano.statistics.computed import ComputedStatistic
 
 from .tables import (
@@ -144,6 +149,8 @@ def read_description(connection: Connection, incarnation: Incarnation) -> Descri
     for row in _rows_by_incarnation(connection, ConstraintRow, only)[incarnation]:
         constraints[row["table_name"]].append(Constraint(row["field"], row["restricted"], row["allowed"]))
     groups = {table: group.value for group, tables in info.groups.items() for table in tables}
+    # The spaces declare their tables, and not the info.
+    groups |= {space.table: SchemaGroup.EMBEDDING.value for space in spaces.spaces}
     return Description(info, spaces, DatasetFeaturesValues.by_group(constraints, groups), revision)
 
 

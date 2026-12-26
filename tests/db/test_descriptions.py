@@ -231,6 +231,22 @@ def test_a_change_that_a_crash_cuts_off_anywhere_is_made_whole_or_not_at_all(
     assert _said(catalogue.open("ds").description) == _said(full)
 
 
+def test_the_values_that_a_field_of_an_embeddings_table_allows_are_kept(
+    catalogue: Catalogue, dataset: Dataset
+) -> None:
+    """Its space declares that table, which is not among those of the info."""
+    dataset.ensure_record_embedding_space("clip", "v1", dim=8)
+    (space,) = dataset.description.spaces.spaces
+    dataset.add_constraint(space.table, "view_id", ["a", "b"])
+
+    kept = catalogue.open("ds")
+    assert kept.features_values == dataset.features_values
+    assert kept.features_values.by_table()[space.table] == [Constraint("view_id", True, ["a", "b"])]
+
+    kept.drop_record_embeddings(space.id)
+    assert kept.features_values.by_table() == {} == catalogue.open("ds").features_values.by_table()
+
+
 def test_a_change_of_a_description_that_changed_meanwhile_is_refused_whole(
     database: Database, catalogue: Catalogue, dataset: Dataset
 ) -> None:
