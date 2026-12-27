@@ -203,6 +203,17 @@ class TestAFileThatThisUserMayNotWrite:
         with database.read() as connection:
             assert connection.execute(text("SELECT * FROM t")).all() == []
 
+    def test_a_write_is_served_once_the_right_is_back(self, database: Database, refused: Path) -> None:
+        """SQLite opens a file that it may not write to read it only, and that connection stays so for good."""
+        with database.read() as connection:
+            connection.execute(text("SELECT * FROM t"))
+        refused.chmod(refused.stat().st_mode | 0o200)
+
+        with database.write() as connection:
+            connection.execute(text("INSERT INTO t VALUES (1)"))
+        with database.read() as connection:
+            assert connection.scalar(text("SELECT count(*) FROM t")) == 1
+
 
 @pytest.mark.parametrize("create", [False, True], ids=["the server", "`pixano init`"])
 @pytest.mark.parametrize("kind", ["read", "write"])

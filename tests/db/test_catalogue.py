@@ -681,6 +681,25 @@ def test_a_write_that_cannot_be_told_changes_no_table(catalogue: Catalogue, data
     assert (catalogue.find("one").num_records, catalogue.open("one").num_rows) == (1, 1)  # type: ignore[union-attr]
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any file")
+@pytest.mark.parametrize("database_url", ["sqlite"], indirect=True)
+def test_a_write_is_told_by_no_connection_that_only_reads(catalogue: Catalogue, database: Database) -> None:
+    """One that was opened while the file was not to be written, and that the pool kept once it was again."""
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    file = database.sqlite_path
+    database.close()
+    mode = file.stat().st_mode
+    file.chmod(mode & 0o555)
+    try:
+        assert catalogue.open("one").num_rows == 0
+    finally:
+        file.chmod(mode)
+
+    dataset.add_records({"records": [Record(id="r")]})
+
+    assert (catalogue.find("one").num_records, catalogue.open("one").num_rows) == (1, 1)  # type: ignore[union-attr]
+
+
 def test_a_write_that_fails_halfway_is_told_too(catalogue: Catalogue) -> None:
     dataset = catalogue.open(_add(catalogue, "pets", "one"))
 

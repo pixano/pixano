@@ -285,7 +285,7 @@ class Database:
         )
         if self.is_sqlite:
             event.listen(engine, "begin", _begin_sqlite)
-            event.listen(engine, "checkout", self._refuse_another_file)
+            event.listen(engine, "checkout", self._refuse_a_stale_one)
         else:
             event.listen(engine, "close", lambda connection, _: self._connections.forget(connection))
         return engine
@@ -296,6 +296,8 @@ class Database:
         if self._create:
             path.parent.mkdir(parents=True, exist_ok=True)
         before = _identity(path)
+        # Asked before and after: the right may come or go meanwhile. A file that is made now is written.
+        may_write = before is None or os.access(path, os.W_OK)
         connection = sqlite3.connect(
             _sqlite_uri(path, create=self._create),
             uri=True,
@@ -307,6 +309,7 @@ class Database:
             factory=_SqliteConnection,
         )
         connection.file = _identity(path)
+        connection.only_reads = not (may_write and os.access(path, os.W_OK))
         if self._file is None or self._create:
             self._file = connection.file
         if self._was_replaced or connection.file != self._file or before not in (None, connection.file):
@@ -329,14 +332,19 @@ class Database:
             )
         return connection
 
-    def _refuse_another_file(self, connection: "_SqliteConnection", *_: object) -> None:
-        """Have the pool let go of a file that is no longer at the path, and connect again."""
+    def _refuse_a_stale_one(self, connection: "_SqliteConnection", *_: object) -> None:
+        """Have the pool let go of a connection that is not to be used any more, and connect again.
+
+        Its file is no longer at the path, or it only reads a file that can be written by now.
+        """
         path = self.sqlite_path
         assert path is not None
         if not _is_at(connection.file, path):
             # For good: the system may give the number of a file that nobody holds to another.
             self._was_replaced = not self._create
             raise DisconnectionError(_REPLACED)
+        if connection.only_reads and os.access(path, os.W_OK):
+            raise DisconnectionError("the production database was opened when there was no right to write it")
 
     def _require_same_file(self, connection: Connection) -> None:
         path = self.sqlite_path
@@ -492,9 +500,16 @@ class Database:
 
 
 class _SqliteConnection(sqlite3.Connection):
-    """A connection that remembers which file it opened: it keeps it, whatever is at the path since."""
+    """A connection that remembers which file it opened, and how: it keeps both, whatever changes at the path since.
+
+    Attributes:
+        file: The file.
+        only_reads: Whether SQLite opened it to read it only, as it does, without a word, when there is no
+            right to write it.
+    """
 
     file: tuple[int, int] | None = None
+    only_reads: bool = False
 
 
 def _identity(path: Path) -> tuple[int, int] | None:
