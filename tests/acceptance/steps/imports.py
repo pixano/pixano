@@ -11,6 +11,7 @@ from pytest_bdd import given, then, when
 from tests.acceptance.helpers import (
     ask_to_import,
     final_job,
+    id_of_dataset,
     import_folder,
     refusal,
     says_name,
@@ -33,9 +34,10 @@ def no_embeddings_and_no_statistics():
 
 
 @given(sentence('I have imported "{folder:Text}" into a new dataset "{dataset:Text}"'))
-def i_have_imported_into_a_new_dataset(api, folders, follow_ups, earlier_jobs, folder, dataset):
-    """Imports the folder through the REST API, and waits until its job is done."""
+def i_have_imported_into_a_new_dataset(api, folders, follow_ups, earlier_jobs, earlier_ids, folder, dataset):
+    """Imports the folder through the REST API, waits until its job is done, and keeps the ID of the dataset."""
     earlier_jobs.append(import_folder(api, folders / folder, dataset, follow_ups=follow_ups))
+    earlier_ids[dataset] = id_of_dataset(api, dataset)
 
 
 @when(sentence('I ask to import "{folder:Text}" into a new dataset "{dataset:Text}"'), target_fixture="answer")
@@ -46,6 +48,7 @@ def import_into_a_new_dataset(api, folders, follow_ups, folder, dataset):
 
 
 @when(sentence('I ask to add "{folder:Text}" to the dataset "{dataset:Text}"'), target_fixture="answer")
+@when(sentence('I add "{folder:Text}" to the dataset "{dataset:Text}"'), target_fixture="answer")
 def add_to_a_dataset(api, folders, follow_ups, folder, dataset):
     """Uploads the folder, asks for its plan, and confirms its addition to a dataset."""
     return ask_to_import(api, folders / folder, dataset, mode="add", follow_ups=follow_ups)

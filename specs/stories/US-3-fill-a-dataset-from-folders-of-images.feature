@@ -1,4 +1,4 @@
-# status: ready
+# status: verified
 # card: PM-225
 # specs: [IO-37, IO-53, IO-72, IO-74, IO-101, IO-102, IO-103, API-6, API-10]
 # allowed_paths: []

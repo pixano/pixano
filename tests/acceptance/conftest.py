@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.acceptance.helpers import checked, import_dataset, run_pixano, serving, write_image_source
+from tests.acceptance.helpers import Server, checked, import_dataset, run_pixano, serving, write_image_source
 from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory)
     pytest_bdd_apply_tag,
     pytest_bdd_before_scenario,
@@ -40,6 +40,7 @@ pytest.register_assert_rewrite("tests.acceptance.steps")
 
 from tests.acceptance.steps.imports import *  # noqa: E402, F403
 from tests.acceptance.steps.library import *  # noqa: E402, F403
+from tests.acceptance.steps.server import *  # noqa: E402, F403
 
 
 @pytest.fixture
@@ -65,14 +66,19 @@ def data_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def api(data_dir: Path) -> Iterator[httpx.Client]:
-    """An HTTP client of the Pixano app that serves `data_dir`, with no inference and no job queue.
+def server(data_dir: Path) -> Iterator[Server]:
+    """Pixano, started on `data_dir` with `pixano server run`, with no inference and no job queue.
 
-    The app is the one that `pixano server run` serves, started and stopped around the test. An error
-    in the app is answered 500, as a client sees it: it does not raise in the test.
+    It runs in a process of its own, which a step can stop and start again. None is left after the test.
     """
-    with serving(data_dir) as client:
-        yield client
+    with serving(data_dir) as server:
+        yield server
+
+
+@pytest.fixture
+def api(server: Server) -> httpx.Client:
+    """An HTTP client of the server, which reaches it after a restart too."""
+    return server.client
 
 
 @pytest.fixture
@@ -103,3 +109,9 @@ def folders(tmp_path: Path) -> Path:
 def earlier_jobs() -> list[str]:
     """The ids of the import jobs that the `Given` steps ran to their end, before what the user does."""
     return []
+
+
+@pytest.fixture
+def earlier_ids() -> dict[str, str]:
+    """The ID of each dataset that the `Given` steps filled, by its name, before what the user does."""
+    return {}

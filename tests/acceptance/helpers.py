@@ -18,6 +18,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sysconfig
 import time
@@ -27,20 +28,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi.testclient import TestClient
 from parse import with_pattern
 from PIL import Image
 from pytest_bdd import parsers
 
-from pixano.api.main import create_app
-from pixano.api.settings import Settings, get_settings
-
 
 # Wide enough that the command line wraps no line of what it prints.
 COLUMNS = "200"
-# A command or a job that runs longer than this is stuck.
+# A command, a job, or a server that starts or stops, is stuck when it takes longer than this.
 TIMEOUT_S = 600
-# How long to wait before asking for a job again.
+# How long to wait before asking again for a job, or for a server that starts.
 POLL_S = 0.05
 # A value that a message gives between quotes. The apostrophe of "doesn't" opens no quote.
 QUOTED = re.compile(r"""(?<!\w)(?:(['"`])(.+?)\1|“(.+?)”|‘(.+?)’)(?!\w)""")
@@ -119,18 +116,74 @@ def checked(result: subprocess.CompletedProcess[str], what: str) -> subprocess.C
     return result
 
 
-@contextmanager
-def serving(data_dir: Path) -> Iterator[httpx.Client]:
-    """Serve a data directory, and give an HTTP client of the app, with no inference and no job queue.
+class Server:
+    """Pixano as its user runs it: `pixano server run`, in a process of its own, with no inference and no job queue.
 
-    The app is the one that `pixano server run` serves. It starts with the block, and stops with it. An
-    error in the app is answered 500, as a client sees it: it does not raise in the test.
+    It can stop and start again on the same data directory and at the same address, so `client` reaches it
+    before and after. All that the first process held in memory is gone by then.
+
+    Attributes:
+        client: An HTTP client of the server.
+        log: The file that holds what the server printed, since its first start.
     """
-    settings = Settings(data_dir=data_dir)
-    app = create_app(settings)
-    app.dependency_overrides[get_settings] = lambda: settings
-    with TestClient(app, raise_server_exceptions=False) as client:
-        yield client
+
+    def __init__(self, data_dir: Path) -> None:
+        """Choose the address of the server, and start nothing yet."""
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = str(free.getsockname()[1])
+        self._command = [command(), "server", "run", str(data_dir), "--port", port]
+        self.log = data_dir.with_name("server.log")
+        # Not through the proxy that the environment may name: the server is on this machine.
+        self.client = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=TIMEOUT_S, trust_env=False)
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> None:
+        """Start the server, and wait until it is ready to serve (API-90)."""
+        with self.log.open("ab") as log:
+            self._process = subprocess.Popen(
+                self._command, cwd=self.log.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+            )
+        deadline = time.monotonic() + TIMEOUT_S
+        while not self._is_ready():
+            if self._process.poll() is not None:
+                raise SetupError(f"The server ended before it was ready:\n{self.log.read_text()}")
+            if time.monotonic() > deadline:
+                raise SetupError(f"The server is not ready after {TIMEOUT_S} seconds:\n{self.log.read_text()}")
+            time.sleep(POLL_S)
+
+    def stop(self) -> None:
+        """Ask the server to stop, as `docker stop` does, and wait until its process has ended."""
+        if self._process is None or self._process.poll() is not None:
+            raise SetupError(f"The server was to be stopped, and it does not run:\n{self.log.read_text()}")
+        self._process.terminate()
+        self._process.wait(TIMEOUT_S)
+
+    def kill(self) -> None:
+        """End the process of the server at once, if it runs: the server finishes nothing."""
+        if self._process is not None:
+            self._process.kill()
+            self._process.wait()
+
+    def _is_ready(self) -> bool:
+        try:
+            return self.client.get("/health/ready").is_success
+        except httpx.TransportError:
+            return False
+
+
+@contextmanager
+def serving(data_dir: Path) -> Iterator[Server]:
+    """Serve a data directory: the server starts with the block, and no process of it is left after the block."""
+    server = Server(data_dir)
+    try:
+        with server.client:
+            server.start()
+            yield server
+    finally:
+        server.kill()
+        # pytest shows it with a test that failed: an error in the app is answered 500, and explained there only.
+        print(server.log.read_text())
 
 
 def answered(answer: httpx.Response, what: str) -> Any:
@@ -197,13 +250,8 @@ def import_dataset(data_dir: Path, source: Path, *, cwd: Path) -> str:
         f"The import of {source.name}",
     )
     name = json.loads((source / "dataset.yaml").read_text())["dataset"]["name"]
-    with serving(data_dir) as api:
-        ids = [dataset["id"] for dataset in list_datasets(api) if dataset["name"] == name]
-    if len(ids) != 1:
-        raise SetupError(
-            f"The import of {source.name} succeeded, but the library holds {len(ids)} datasets named {name!r}."
-        )
-    return ids[0]
+    with serving(data_dir) as server:
+        return id_of_dataset(server.client, name)
 
 
 def write_images(folder: Path, count: int) -> None:
@@ -288,6 +336,19 @@ def list_datasets(api: httpx.Client) -> list[dict[str, Any]]:
     return answered(api.get("/datasets"), "The list of the datasets")
 
 
+def ids_of_datasets_named(api: httpx.Client, name: str) -> list[str]:
+    """List the ID of each dataset of that name, so that two datasets of one name are never read as one."""
+    return [listed["id"] for listed in list_datasets(api) if listed["name"] == name]
+
+
+def id_of_dataset(api: httpx.Client, name: str) -> str:
+    """Return the ID of a dataset that a test starts from, or raise SetupError when no dataset, or several, have it."""
+    ids = ids_of_datasets_named(api, name)
+    if len(ids) != 1:
+        raise SetupError(f"The library holds {len(ids)} datasets named {name!r}, and the test starts from one.")
+    return ids[0]
+
+
 def images_of_datasets_named(api: httpx.Client, name: str) -> list[list[str]]:
     """List the images that a client sees in each dataset of that name, by the digest of their bytes.
 
@@ -295,17 +356,16 @@ def images_of_datasets_named(api: httpx.Client, name: str) -> list[list[str]]:
     dataset holds twice is twice in its list.
     """
     datasets = []
-    for listed in list_datasets(api):
-        if listed["name"] == name:
-            route = f"/datasets/{listed['id']}/images"
-            page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {name!r}")
-            datasets.append(sorted(digest(api.get(f"{route}/{image['id']}/blob").content) for image in page["items"]))
+    for dataset_id in ids_of_datasets_named(api, name):
+        route = f"/datasets/{dataset_id}/images"
+        page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {name!r}")
+        datasets.append(sorted(digest(api.get(f"{route}/{image['id']}/blob").content) for image in page["items"]))
     return datasets
 
 
-def images_of_folder(folder: Path) -> list[str]:
-    """List the images of a folder, each by the digest of its bytes."""
-    return sorted(digest(file.read_bytes()) for file in folder.iterdir())
+def images_of_folders(*folders: Path) -> list[str]:
+    """List the images of some folders together, each by the digest of its bytes."""
+    return sorted(digest(file.read_bytes()) for folder in folders for file in folder.iterdir())
 
 
 def digest(content: bytes) -> str:
