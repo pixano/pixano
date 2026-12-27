@@ -163,7 +163,7 @@ _Today:_ the table `timeseries` holds one row per video frame, with `float32` ve
 
 **ING-13 (target).** Every timestamp of an episode's video windows and time series MUST be an `int64` in nanoseconds, in the clock domain `episode_relative`: 0 is the start of the episode. Every row that holds such a timestamp MUST name that clock domain in its column `clock_domain` ([DATA-11](./data-model.md#schemas-types-timestamps-and-serialization)). The time of an image of a camera MUST be the one that its MP4 gives it ([DATA-76](./data-model.md#schemas-types-timestamps-and-serialization), target), and the time 0 of the MP4 MUST be the start of the episode: a camera whose first image comes 20 ms after that start has it at 20 ms in its MP4. The recorder MUST also give that first time by its own clock, never read back from the MP4, in `first_timestamp_ns`. The start and the end of the episode MUST be given in UTC ([DATA-10](./data-model.md#schemas-types-timestamps-and-serialization)).
 
-_Why:_ the cameras and the signals of one episode share one clock, so a frame and a sample line up exactly. The MP4 already holds the time of each of its images, and says where the camera skipped some, so no table repeats them. Only the first one is given twice: a delay at the start lives in the edit list of the MP4, which an encoder can drop without a word, and the images would then be early against the signals. The clocks of a recorder's host are not Pixano's, and only UTC places an episode in time.
+_Why:_ the cameras and the signals of one episode share one clock, so a frame and a sample line up exactly. The MP4 already holds the time of each of its images, and says where the camera skipped some, so the recorder's tables do not repeat them. Only the first one is given twice: a delay at the start lives in the edit list of the MP4, which an encoder can drop without a word, and the images would then be early against the signals. The clocks of a recorder's host are not Pixano's, and only UTC places an episode in time.
 
 _Today:_ views and time series store seconds as `float`, with no clock domain ([DATA-11](./data-model.md#schemas-types-timestamps-and-serialization), its `_Today:_` line).
 
@@ -402,7 +402,7 @@ Pixano adds the record's `split` (`default`), `created_at` and `updated_at` in U
 | `to_timestamp_ns` | `int64` | when its last frame ends in the MP4: the window is `[from, to)` |
 | `clock_domain` | `utf8` | `episode_relative` |
 
-Pixano adds `raw_bytes`, the MP4 as it was sent, and `preview`, a poster frame ([DATA-24](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
+Pixano adds `raw_bytes`, the MP4 as it was sent, `duration`, `timestamps_ns` when number ÷ fps does not give the times, as for a camera that starts late ([DATA-76](./data-model.md#schemas-types-timestamps-and-serialization), target), and `preview`, a poster frame ([DATA-24](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
 
 ### `timeseries/<stream>.parquet`: the chunk rows of one stream
 
