@@ -9,6 +9,7 @@
 import errno
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -175,23 +176,28 @@ class TestAFileThatIsNotTheServersToUse:
         set_up_database(database)
         database.close()
         yield settings
-        (tmp_path / ".pixano").chmod(0o755)
+        tmp_path.chmod(0o755)
 
-    def test_one_that_it_may_not_write_stops_it(self, settings: Settings, tmp_path: Path) -> None:
-        (tmp_path / ".pixano").chmod(0o555)
+    @pytest.mark.parametrize("starts_again", [False, True], ids=["the first start", "a later one"])
+    def test_one_that_it_may_not_write_stops_it(self, settings: Settings, tmp_path: Path, starts_again: bool) -> None:
+        """Once the library is set up, a start has nothing to write: the first change of a dataset would fail."""
+        if starts_again:
+            with _client_of(settings, create_app) as client:
+                assert client.get("/health/ready").status_code == 200
+        tmp_path.chmod(0o555)
 
-        with pytest.raises(DatabaseNotReadyError, match="write"):
+        with pytest.raises(DatabaseNotReadyError, match=f"no right to write {re.escape(str(tmp_path))}$"):
             create_app(settings)
 
     def test_one_that_it_may_not_read_is_waited_for(self, settings: Settings, tmp_path: Path) -> None:
         """It does not answer (API-90)."""
-        (tmp_path / ".pixano").chmod(0)
+        tmp_path.chmod(0)
 
         with _client_of(settings, create_app) as client:
             assert client.get("/health/live").status_code == 200
             assert "database" in client.get("/health/ready").json()["missing"]
 
-            (tmp_path / ".pixano").chmod(0o755)
+            tmp_path.chmod(0o755)
             _until(lambda: client.get("/health/ready").status_code == 200)
 
 
@@ -244,7 +250,6 @@ class TestADatabaseThatTakesItsTime:
         """The attempt in progress is the one that refuses it, whether it ends before the server is up or after."""
         settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=default_database_url(tmp_path))
         file = Database(settings.database_url).sqlite_path
-        file.parent.mkdir()
         sqlite3.connect(file).close()
         file.touch()
         stopped: list[bool] = []

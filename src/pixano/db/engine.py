@@ -91,7 +91,7 @@ def default_database_url(data_dir: Path | S3Path) -> str:
             f"A data directory on S3 cannot hold the production database: set {DATABASE_URL_VARIABLE} "
             "to a PostgreSQL database."
         )
-    path = Path(data_dir).absolute() / ".pixano" / "pixano.sqlite"
+    path = Path(data_dir).absolute() / "pixano.sqlite"
     # The bytes of the name: the system takes some that are no text.
     return _SQLITE_PREFIX + quote(os.fsencode(path.as_posix()), safe="/:")
 
@@ -285,7 +285,7 @@ class Database:
         )
         if self.is_sqlite:
             event.listen(engine, "begin", _begin_sqlite)
-            event.listen(engine, "checkout", self._refuse_another_file)
+            event.listen(engine, "checkout", self._refuse_a_stale_one)
         else:
             event.listen(engine, "close", lambda connection, _: self._connections.forget(connection))
         return engine
@@ -296,6 +296,8 @@ class Database:
         if self._create:
             path.parent.mkdir(parents=True, exist_ok=True)
         before = _identity(path)
+        # Asked before and after: the right may come or go meanwhile. A file that is made now is written.
+        may_write = before is None or os.access(path, os.W_OK)
         connection = sqlite3.connect(
             _sqlite_uri(path, create=self._create),
             uri=True,
@@ -307,6 +309,7 @@ class Database:
             factory=_SqliteConnection,
         )
         connection.file = _identity(path)
+        connection.only_reads = not (may_write and os.access(path, os.W_OK))
         if self._file is None or self._create:
             self._file = connection.file
         if self._was_replaced or connection.file != self._file or before not in (None, connection.file):
@@ -329,14 +332,19 @@ class Database:
             )
         return connection
 
-    def _refuse_another_file(self, connection: "_SqliteConnection", *_: object) -> None:
-        """Have the pool let go of a file that is no longer at the path, and connect again."""
+    def _refuse_a_stale_one(self, connection: "_SqliteConnection", *_: object) -> None:
+        """Have the pool let go of a connection that is not to be used any more, and connect again.
+
+        Its file is no longer at the path, or it only reads a file that can be written by now.
+        """
         path = self.sqlite_path
         assert path is not None
         if not _is_at(connection.file, path):
             # For good: the system may give the number of a file that nobody holds to another.
             self._was_replaced = not self._create
             raise DisconnectionError(_REPLACED)
+        if connection.only_reads and os.access(path, os.W_OK):
+            raise DisconnectionError("the production database was opened when there was no right to write it")
 
     def _require_same_file(self, connection: Connection) -> None:
         path = self.sqlite_path
@@ -407,6 +415,14 @@ class Database:
             raise  # the caller's to answer: a row that another wrote first
         except DBAPIError as error:
             raise DatabaseNotReadyError(f"the production database cannot be used: {error.orig}") from error
+
+    def require_writable(self) -> None:
+        """Refuse a SQLite file that this user may not write, for whoever first writes elsewhere what it is to tell.
+
+        Raises:
+            DatabaseNotReadyError: There is no right to write the file, or its folder. Waiting changes nothing.
+        """
+        self._require_usable_file(writes=True)
 
     def _require_usable_file(self, *, writes: bool) -> None:
         """Refuse what waiting does not change: a folder in place of the SQLite file, or a file not to be written."""
@@ -484,9 +500,16 @@ class Database:
 
 
 class _SqliteConnection(sqlite3.Connection):
-    """A connection that remembers which file it opened: it keeps it, whatever is at the path since."""
+    """A connection that remembers which file it opened, and how: it keeps both, whatever changes at the path since.
+
+    Attributes:
+        file: The file.
+        only_reads: Whether SQLite opened it to read it only, as it does, without a word, when there is no
+            right to write it.
+    """
 
     file: tuple[int, int] | None = None
+    only_reads: bool = False
 
 
 def _identity(path: Path) -> tuple[int, int] | None:

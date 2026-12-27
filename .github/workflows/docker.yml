@@ -99,7 +99,7 @@ jobs:
           mkdir my_data
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/my_data:/library" pixano/pixano:test \
             sh -c 'pixano init "$DATA_DIR" && touch "$HOME/written"'
-          test "$(stat -c %u my_data/.pixano/pixano.sqlite)" -eq "$(id -u)"
+          test "$(stat -c %u my_data/pixano.sqlite)" -eq "$(id -u)"
 
   worker:
     name: Worker image

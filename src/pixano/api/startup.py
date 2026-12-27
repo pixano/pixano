@@ -143,6 +143,8 @@ class _Check:
     def _check(self) -> None:
         """Check the schema, then set up the default library where it never was (ARCH-63)."""
         check_schema(self.database, self._settings.data_dir, wait_s=LOCK_WAIT_S)
+        # Once the library is set up, nothing below writes: the first change of a dataset would find out.
+        self.database.require_writable()
         library_dir = self._settings.default_library_dir
         if library_dir is None:
             return

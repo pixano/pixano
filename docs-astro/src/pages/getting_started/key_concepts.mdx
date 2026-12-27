@@ -120,9 +120,10 @@ the other folders when it first needs them:
 
 ```
 my_data/
-  .pixano/   # Pixano's own database (pixano.sqlite) and the state of its imports
-  library/   # All datasets (each is a LanceDB database)
-  models/    # Model files for inference (e.g. SAM weights)
+  pixano.sqlite   # Pixano's own database: which datasets exist, and what each one is
+  library/        # All datasets (each is a LanceDB database)
+  models/         # Model files for inference (e.g. SAM weights)
+  .pixano/        # The state of the imports and exports
 ```
 
 If `library/` goes missing later, Pixano does not make an empty one in its place: it says that the
@@ -131,8 +132,9 @@ library was lost, or is not mounted.
 The database says which datasets the library holds, and describes each one: its name, its workspace
 type, the schema of its tables, its embedding models, its computed statistics, the values that a
 field allows, its bookmarks and its preview. A folder that you copy into `library/` yourself is not a
-dataset: import it. Keep the database and the library together when you back them up or move them:
-neither can be read without the other.
+dataset: import it. Back up `pixano.sqlite` and `library/` together, with the server stopped, and move
+them together: neither can be read without the other. A deployment that sets `PIXANO_DATABASE_URL` to
+a PostgreSQL database has no `pixano.sqlite`: back up that database with `library/`.
 
 The folder of a dataset is named after its ID, which the import prints. Two datasets cannot have the
 same name, and names are compared letter for letter: `my-pets` and `my_pets` are two datasets. Each

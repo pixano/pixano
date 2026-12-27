@@ -7,6 +7,8 @@
 """The datasets of a library, as the production database knows them, on each engine (DATA-32, DATA-33, DATA-67)."""
 
 import io
+import os
+import re
 import shutil
 import threading
 from collections.abc import Iterator
@@ -33,7 +35,7 @@ from pixano.datasets.utils.errors import (
     LibraryMissingError,
     NameTakenError,
 )
-from pixano.db import Catalogue, CatalogueEntry, Database, set_up_database
+from pixano.db import Catalogue, CatalogueEntry, Database, DatabaseNotReadyError, set_up_database
 from pixano.db.catalogue import _RowsOfDataset
 from pixano.schemas import Entity, Image, Record
 from pixano.statistics.definitions import StatisticLevel
@@ -656,6 +658,46 @@ def test_the_description_follows_the_dataset(catalogue: Catalogue) -> None:
     listed = catalogue.describe("one")
     assert listed is not None
     assert listed.info.entity is not None and "category" in listed.info.entity.model_fields
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any file")
+@pytest.mark.parametrize("database_url", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("refused", ["the file", "the data directory"])
+def test_a_write_that_cannot_be_told_changes_no_table(catalogue: Catalogue, database: Database, refused: str) -> None:
+    """The right to write the SQLite file was lost since the dataset was opened. The rows would stay uncounted."""
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    file = database.sqlite_path
+    path = file if refused == "the file" else file.parent
+    mode = path.stat().st_mode
+    path.chmod(mode & 0o555)
+    try:
+        with pytest.raises(DatabaseNotReadyError, match=f"no right to write {re.escape(str(path))}$"):
+            dataset.add_records({"records": [Record(id="r")]})
+    finally:
+        path.chmod(mode)
+
+    assert (catalogue.find("one").num_records, catalogue.open("one").num_rows) == (0, 0)  # type: ignore[union-attr]
+    dataset.add_records({"records": [Record(id="r")]})
+    assert (catalogue.find("one").num_records, catalogue.open("one").num_rows) == (1, 1)  # type: ignore[union-attr]
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any file")
+@pytest.mark.parametrize("database_url", ["sqlite"], indirect=True)
+def test_a_write_is_told_by_no_connection_that_only_reads(catalogue: Catalogue, database: Database) -> None:
+    """One that was opened while the file was not to be written, and that the pool kept once it was again."""
+    dataset = catalogue.open(_add(catalogue, "pets", "one"))
+    file = database.sqlite_path
+    database.close()
+    mode = file.stat().st_mode
+    file.chmod(mode & 0o555)
+    try:
+        assert catalogue.open("one").num_rows == 0
+    finally:
+        file.chmod(mode)
+
+    dataset.add_records({"records": [Record(id="r")]})
+
+    assert (catalogue.find("one").num_records, catalogue.open("one").num_rows) == (1, 1)  # type: ignore[union-attr]
 
 
 def test_a_write_that_fails_halfway_is_told_too(catalogue: Catalogue) -> None:

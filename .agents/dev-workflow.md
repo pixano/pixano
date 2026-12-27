@@ -54,7 +54,7 @@ DATA_DIR=./data uv run uvicorn pixano.api.main:create_app --factory --reload \
 
 Both entry points read these variables. Set them on the command line, as the worker's command below does, rather than with `export`: compose takes a shell variable before `.env`, so an exported one follows you into the full-stack check.
 
-- `PIXANO_DATABASE_URL`: the production database, with the job queue in it, the same value as the worker's. Give it to `pixano init` too, which must run on that database before the worker's first start. Against the compose PostgreSQL: `postgresql://pixano:changeme@127.0.0.1:5432/pixano` (the `POSTGRES_*` values of `.env`). Unset, the database is the SQLite file `<data_dir>/.pixano/pixano.sqlite`, and the job endpoints answer 503.
+- `PIXANO_DATABASE_URL`: the production database, with the job queue in it, the same value as the worker's. Give it to `pixano init` too, which must run on that database before the worker's first start. Against the compose PostgreSQL: `postgresql://pixano:changeme@127.0.0.1:5432/pixano` (the `POSTGRES_*` values of `.env`). Unset, the database is the SQLite file `<data_dir>/pixano.sqlite`, and the job endpoints answer 503.
 - `ACTIVATE_UI_V1_0`: `false` by default. With `true`, the legacy header shows a button that switches to the new UI. Only `pixano server run` serves the new UI, after both apps are built (see [The new UI](#the-new-ui)). Under the factory the button leads back to the legacy dev server.
 
 ## The production database

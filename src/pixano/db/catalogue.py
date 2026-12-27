@@ -398,6 +398,8 @@ class _RowsOfDataset:
             return self._read(connection), connection.execute(query).scalar_one()
 
     def begin_write(self, revision: int) -> tuple[Sequence[ShownImage], Description | None]:
+        # The tables are written first, and `update` tells of it after: too late to find that it cannot.
+        self._database.require_writable()
         query = select(IncarnationRow.revision, IncarnationRow.preview_images).where(is_row_of(self.incarnation))
         with self._database.read() as connection:
             row = connection.execute(query).first()
