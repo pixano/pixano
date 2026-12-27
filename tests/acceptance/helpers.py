@@ -21,6 +21,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import sysconfig
 import time
 from collections.abc import Iterable, Iterator, Mapping
@@ -40,12 +41,21 @@ COLUMNS = "200"
 TIMEOUT_S = 600
 # How long to wait before asking again for a job, or for a server that starts.
 POLL_S = 0.05
-# How long to wait for a server to say whether it is ready. It looks for that answer for 5 seconds at most.
+# How long to wait for a server to say whether it is ready. It takes about 2 seconds at most to find out.
 READY_TIMEOUT_S = 10
-# What ends the tests before their time: a timeout or `kill`, a closed terminal, which Windows does not signal, and
-# Ctrl-C. Ctrl-C comes last: once it is given back to Python, it can raise KeyboardInterrupt at any moment, and the
-# others are given back by then.
-ENDING_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name))
+# Runs a server, and kills it when the tests end, however they end, SIGKILL included: they hold the other end of its
+# standard input, and the system closes it then. A line there asks the server to stop, as `docker stop` does.
+KEEPER = """
+import os, subprocess, sys, threading
+server = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+def obey():
+    for _ in sys.stdin:
+        server.terminate()
+    server.kill()
+threading.Thread(target=obey, daemon=True).start()
+code = server.wait()
+os._exit(code if code >= 0 else 128 - code)
+"""
 # A value that a message gives between quotes. The apostrophe of "doesn't" opens no quote.
 QUOTED = re.compile(r"""(?<!\w)(?:(['"`])(.+?)\1|“(.+?)”|‘(.+?)’)(?!\w)""")
 # The import spec of an image dataset: one image per record, entities with a category, boxes.
@@ -123,58 +133,6 @@ def checked(result: subprocess.CompletedProcess[str], what: str) -> subprocess.C
     return result
 
 
-class Interruption:
-    """A signal that ends the tests before their time. It ends them as Ctrl-C does, so what they started ends too.
-
-    It raises KeyboardInterrupt once, however many signals come, and only where it is let in. Anywhere else it waits:
-    no signal, first or second, cuts short the end of what the tests started.
-    """
-
-    def __init__(self) -> None:
-        """Let no signal in yet."""
-        self._let_in = False
-        self._came = False
-        self._raised = False
-
-    @contextmanager
-    def handled(self) -> Iterator[None]:
-        """Handle the signals during a block. One that still waits at its end is raised there."""
-        # Not a signal that is ignored, as under `nohup`, or that something else handles.
-        usual = (signal.SIG_DFL, signal.default_int_handler)
-        handlers = {each: signal.getsignal(each) for each in ENDING_SIGNALS if signal.getsignal(each) in usual}
-        for each in handlers:
-            signal.signal(each, self._receive)
-        try:
-            yield
-        finally:
-            for each, handler in handlers.items():
-                signal.signal(each, handler)
-            self._raise_once()
-
-    @contextmanager
-    def let_in(self, let_in: bool = True) -> Iterator[None]:
-        """Let the signals in during a block, or keep them waiting until its end."""
-        before, self._let_in = self._let_in, let_in
-        try:
-            if let_in:
-                self._raise_once()
-            yield
-        finally:
-            self._let_in = before
-            if before:
-                self._raise_once()
-
-    def _receive(self, *_: object) -> None:
-        self._came = True
-        if self._let_in:
-            self._raise_once()
-
-    def _raise_once(self) -> None:
-        if self._came and not self._raised:
-            self._raised = True
-            raise KeyboardInterrupt
-
-
 class Server:
     """Pixano as its user runs it: `pixano server run`, in a process of its own, with no inference and no job queue.
 
@@ -186,65 +144,61 @@ class Server:
         log: The file that holds what the server printed, since its first start.
     """
 
-    def __init__(self, data_dir: Path, interruption: Interruption) -> None:
+    def __init__(self, data_dir: Path) -> None:
         """Choose the address of the server, and start nothing yet."""
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = str(free.getsockname()[1])
-        self._command = [command(), "server", "run", str(data_dir), "--port", port]
+        self._command = [sys.executable, "-c", KEEPER, command(), "server", "run", str(data_dir), "--port", port]
         self.log = data_dir.with_name("server.log")
         self.log.touch()  # read whatever happens, even before the first start
         self._address = f"http://127.0.0.1:{port}"
         # Not through the proxy that the environment may name: the server is on this machine.
         self.client = httpx.Client(base_url=self._address, timeout=TIMEOUT_S, trust_env=False)
-        self._interruption = interruption
         self._process: subprocess.Popen[bytes] | None = None
-
-    # A signal waits while these methods act on the process. One that came before the process is known would leave it
-    # running, and one in the middle of `poll()` can leave the lock of `Popen` taken: `wait()` would then never end.
 
     def start(self) -> None:
         """Start the server, and wait until it is ready to serve (API-90)."""
-        with self._interruption.let_in(False):
-            if self._process is not None and self._process.poll() is None:
-                raise SetupError("The server was to be started, and it runs already.")
-            printed = len(self.log.read_text())
-            with self.log.open("ab") as log:
-                self._process = subprocess.Popen(
-                    self._command, cwd=self.log.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
-                )
-            deadline = time.monotonic() + TIMEOUT_S
-            # The server prints its address once it holds it. Until then, another server may answer there.
-            while not (self._address in self.log.read_text()[printed:] and self._is_ready()):
-                if self._process.poll() is not None:
-                    raise SetupError(f"The server ended before it was ready:\n{self.log.read_text()}")
-                self._pause(deadline, "is not ready")
+        if self._process is not None and self._process.poll() is None:
+            raise SetupError("The server was to be started, and it runs already.")
+        printed = len(self.log.read_text())
+        with self.log.open("ab") as log:
+            self._process = subprocess.Popen(
+                self._command,
+                cwd=self.log.parent,
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,  # the Ctrl-C of a terminal is for the tests only
+            )
+        deadline = time.monotonic() + TIMEOUT_S
+        # The server prints its address once it holds it. Until then, another server may answer there.
+        while not (self._address in self.log.read_text()[printed:] and self._is_ready()):
+            if self._process.poll() is not None:
+                raise SetupError(f"The server ended before it was ready:\n{self.log.read_text()}")
+            if time.monotonic() > deadline:
+                raise SetupError(f"The server is not ready after {TIMEOUT_S} seconds:\n{self.log.read_text()}")
+            time.sleep(POLL_S)
 
     def stop(self) -> None:
         """Ask the server to stop, as `docker stop` does, and wait until its process has ended."""
-        with self._interruption.let_in(False):
-            if self._process is None or self._process.poll() is not None:
-                raise SetupError(f"The server was to be stopped, and it does not run:\n{self.log.read_text()}")
-            self._process.terminate()
-            deadline = time.monotonic() + TIMEOUT_S
-            while (code := self._process.poll()) is None:
-                self._pause(deadline, "still runs")
-            if code not in (0, -signal.SIGTERM):
-                raise SetupError(f"The server stopped with the exit code {code}:\n{self.log.read_text()}")
+        if self._process is None or self._process.poll() is not None:
+            raise SetupError(f"The server was to be stopped, and it does not run:\n{self.log.read_text()}")
+        self._process.stdin.write(b"stop\n")
+        self._process.stdin.flush()
+        try:
+            code = self._process.wait(TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise SetupError(f"The server still runs after {TIMEOUT_S} seconds:\n{self.log.read_text()}") from None
+        self._process.stdin.close()
+        if code not in (0, 128 + signal.SIGTERM):
+            raise SetupError(f"The server stopped with the exit code {code}:\n{self.log.read_text()}")
 
     def kill(self) -> None:
         """End the process of the server at once, if it runs: the server finishes nothing."""
-        with self._interruption.let_in(False):
-            if self._process is not None:
-                self._process.kill()
-                self._process.wait()
-
-    def _pause(self, deadline: float, what: str) -> None:
-        """Wait before looking at the server again, or raise SetupError when it is late. A signal can end the wait."""
-        if time.monotonic() > deadline:
-            raise SetupError(f"The server {what} after {TIMEOUT_S} seconds:\n{self.log.read_text()}")
-        with self._interruption.let_in():
-            time.sleep(POLL_S)
+        if self._process is not None:
+            self._process.stdin.close()
+            self._process.wait()
 
     def _is_ready(self) -> bool:
         try:
@@ -256,29 +210,22 @@ class Server:
 @contextmanager
 def serving(data_dir: Path) -> Iterator[Server]:
     """Serve a data directory: the server starts with the block, and no process of it is left after the block."""
-    interruption = Interruption()
-    server = Server(data_dir, interruption)
-    with interruption.handled():
-        try:
-            with interruption.let_in(), server.client:
-                server.start()
-                yield server
-        finally:
-            server.kill()
-            # pytest shows it with a test that failed: an error in the app is answered 500, and explained there only.
-            print(server.log.read_text())
-
-
-def succeeded(answer: httpx.Response, what: str) -> httpx.Response:
-    """Return an answer that a test needs to go on, or raise SetupError when it is an error."""
-    if not answer.is_success:
-        raise SetupError(f"{what} was answered {answer.status_code}: {answer.text}")
-    return answer
+    server = Server(data_dir)
+    try:
+        with server.client:
+            server.start()
+            yield server
+    finally:
+        server.kill()
+        # pytest shows it with a test that failed: an error in the app is answered 500, and explained there only.
+        print(server.log.read_text())
 
 
 def answered(answer: httpx.Response, what: str) -> Any:
-    """Return the JSON of an answer that a test needs to go on, or raise SetupError when it is an error."""
-    return succeeded(answer, what).json()
+    """Return the JSON of an answer that a test needs to go on, or raise SetupError."""
+    if not answer.is_success:
+        raise SetupError(f"{what} was answered {answer.status_code}: {answer.text}")
+    return answer.json()
 
 
 def write_image_source(
@@ -445,14 +392,17 @@ def images_of_datasets_named(api: httpx.Client, name: str) -> list[list[str]]:
     """List the images that a client sees in each dataset of that name, by the digest of their bytes.
 
     One list per dataset, so that two datasets of one name are never read as one. An image that a
-    dataset holds twice is twice in its list.
+    dataset holds twice is twice in its list. One that is listed and that a client cannot read is there as the
+    status of the error, so it is never equal to an image.
     """
     datasets = []
     for dataset_id in ids_of_datasets_named(api, name):
         route = f"/datasets/{dataset_id}/images"
         page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {name!r}")
         blobs = [api.get(f"{route}/{image['id']}/blob") for image in page["items"]]
-        datasets.append(sorted(digest(succeeded(blob, f"An image of {name!r}").content) for blob in blobs))
+        datasets.append(
+            sorted(digest(blob.content) if blob.is_success else f"error {blob.status_code}" for blob in blobs)
+        )
     return datasets
 
 
