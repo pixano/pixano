@@ -46,16 +46,16 @@ Each step definition comes with the tests of the first story that needs it.
 
 A step definition imports nothing from Pixano (STORY-14). It asks for these fixtures, from [`conftest.py`](./conftest.py):
 
-| Fixture         | What it gives                                                                                                                                                                                             |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `data_dir`      | A new data directory, made with `pixano init`, whose library holds no dataset.                                                                                                                            |
-| `server`        | Pixano, started with `pixano server run` on `data_dir`, in a process of its own, with no inference and no job queue. `server.stop()` then `server.start()` restart it. No process is left after the test. |
-| `api`           | An HTTP client of that server, which reaches it after a restart too. An error in the app is answered 500, and the log of the server is shown with the test that failed.                                   |
-| `pixano`        | Runs the `pixano` command line in a temporary directory: `pixano("data", "formats")` returns its `returncode`, `stdout` and `stderr`.                                                                     |
-| `image_dataset` | Imports an image dataset into `data_dir` with `pixano data import`, and returns its id. A record is a line of the Pixano JSONL format without its `views`: an `id`, and `entities`.                       |
-| `folders`       | Where the user keeps their folders of images. `write_images` of `helpers.py` writes one.                                                                                                                  |
-| `earlier_jobs`  | The ids of the import jobs that the `Given` steps ran to their end. The step that runs one adds its id.                                                                                                   |
-| `earlier_ids`   | The ID of each dataset that the `Given` steps filled, by its name. The step that fills one adds its ID.                                                                                                   |
+| Fixture         | What it gives                                                                                                                                                                                                                                          |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `data_dir`      | A new data directory, made with `pixano init`, whose library holds no dataset.                                                                                                                                                                         |
+| `server`        | Pixano, started with `pixano server run` on `data_dir`, in a process of its own, with no inference and no job queue. `server.stop()` then `server.start()` restart it. No process is left after the test, unless pytest itself is killed with SIGKILL. |
+| `api`           | An HTTP client of that server, which reaches it after a restart too. An error in the app is answered 500, and the log of the server is shown with the test that failed.                                                                                |
+| `pixano`        | Runs the `pixano` command line in a temporary directory: `pixano("data", "formats")` returns its `returncode`, `stdout` and `stderr`.                                                                                                                  |
+| `image_dataset` | Imports an image dataset into `data_dir` with `pixano data import`, and returns its id. A record is a line of the Pixano JSONL format without its `views`: an `id`, and `entities`.                                                                    |
+| `folders`       | Where the user keeps their folders of images. `write_images` of `helpers.py` writes one.                                                                                                                                                               |
+| `earlier_jobs`  | The ids of the import jobs that the `Given` steps ran to their end. The step that runs one adds its id.                                                                                                                                                |
+| `earlier_ids`   | The ID of each dataset that the `Given` steps filled, by its name. The step that fills one adds its ID.                                                                                                                                                |
 
 A fixture that cannot build what a scenario starts from raises `SetupError`, which is no `AssertionError`: a locked scenario then fails the run, instead of counting as an expected failure.
 

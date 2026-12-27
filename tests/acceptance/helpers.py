@@ -18,6 +18,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sysconfig
@@ -140,6 +141,8 @@ class Server:
 
     def start(self) -> None:
         """Start the server, and wait until it is ready to serve (API-90)."""
+        if self._is_ready():
+            raise SetupError(f"A server already answers at {self.client.base_url}: the test would reach that one.")
         with self.log.open("ab") as log:
             self._process = subprocess.Popen(
                 self._command, cwd=self.log.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
@@ -157,7 +160,9 @@ class Server:
         if self._process is None or self._process.poll() is not None:
             raise SetupError(f"The server was to be stopped, and it does not run:\n{self.log.read_text()}")
         self._process.terminate()
-        self._process.wait(TIMEOUT_S)
+        code = self._process.wait(TIMEOUT_S)
+        if code not in (0, -signal.SIGTERM):
+            raise SetupError(f"The server stopped with the exit code {code}:\n{self.log.read_text()}")
 
     def kill(self) -> None:
         """End the process of the server at once, if it runs: the server finishes nothing."""
@@ -173,11 +178,25 @@ class Server:
 
 
 @contextmanager
+def ended_as_by_ctrl_c() -> Iterator[None]:
+    """End the tests as Ctrl-C does when a closed terminal or a timeout ends them: what they started ends too."""
+    # Not a signal that is ignored, as under `nohup`, or that something else handles.
+    signals = [each for each in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(each) is signal.SIG_DFL]
+    for each in signals:
+        signal.signal(each, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        for each in signals:
+            signal.signal(each, signal.SIG_DFL)
+
+
+@contextmanager
 def serving(data_dir: Path) -> Iterator[Server]:
     """Serve a data directory: the server starts with the block, and no process of it is left after the block."""
     server = Server(data_dir)
     try:
-        with server.client:
+        with ended_as_by_ctrl_c(), server.client:
             server.start()
             yield server
     finally:
@@ -255,11 +274,15 @@ def import_dataset(data_dir: Path, source: Path, *, cwd: Path) -> str:
 
 
 def write_images(folder: Path, count: int) -> None:
-    """Write a new folder of images. Each image is noise drawn from its file name, so no two are the same."""
+    """Write a new folder of images: `image-1.png`, `image-2.png`, and so on.
+
+    Each image is noise of its own, so no two are the same. But two folders have files of the same names, as those
+    of a camera do: an image that took the place of another one of its name would be missed.
+    """
     folder.mkdir(parents=True)
     for number in range(1, count + 1):
-        name = f"{folder.name}-{number}.png"
-        Image.frombytes("RGB", (64, 48), random.Random(name).randbytes(64 * 48 * 3)).save(folder / name)
+        noise = random.Random(f"{folder.name}-{number}").randbytes(64 * 48 * 3)
+        Image.frombytes("RGB", (64, 48), noise).save(folder / f"image-{number}.png")
 
 
 def ask_to_import(
