@@ -135,6 +135,7 @@ class Server:
             port = str(free.getsockname()[1])
         self._command = [command(), "server", "run", str(data_dir), "--port", port]
         self.log = data_dir.with_name("server.log")
+        self.log.touch()  # read whatever happens, even before the first start
         # Not through the proxy that the environment may name: the server is on this machine.
         self.client = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=TIMEOUT_S, trust_env=False)
         self._process: subprocess.Popen[bytes] | None = None
@@ -195,14 +196,15 @@ def ended_as_by_ctrl_c() -> Iterator[None]:
 def serving(data_dir: Path) -> Iterator[Server]:
     """Serve a data directory: the server starts with the block, and no process of it is left after the block."""
     server = Server(data_dir)
-    try:
-        with ended_as_by_ctrl_c(), server.client:
-            server.start()
-            yield server
-    finally:
-        server.kill()
-        # pytest shows it with a test that failed: an error in the app is answered 500, and explained there only.
-        print(server.log.read_text())
+    with ended_as_by_ctrl_c():
+        try:
+            with server.client:
+                server.start()
+                yield server
+        finally:
+            server.kill()
+            # pytest shows it with a test that failed: an error in the app is answered 500, and explained there only.
+            print(server.log.read_text())
 
 
 def answered(answer: httpx.Response, what: str) -> Any:
