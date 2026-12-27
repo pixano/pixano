@@ -8,12 +8,13 @@ Feature: Create an empty dataset, then fill it with my images
   As a person who annotates images, I want to create a dataset first, by its name and what it holds, and to fill it next,
   so that I start from my project and not from a folder.
 
-  To create a dataset, I give its name and say that it holds images. Pixano asks for nothing else.
+  To create a dataset, I give its name and say that it holds images. Pixano requires nothing else.
+  I may also declare attributes of an object, such as its category.
   I never choose an annotation type: every dataset takes every kind of annotation.
   I then fill the dataset with existing images: I upload a folder, review the plan, then confirm the import.
 
   Out of scope: filling a dataset by ingestion, from a recorder; datasets of videos;
-  the attributes of an object, such as its category; and the Library interface.
+  adding an attribute to a dataset that exists; and the Library interface.
 
   Background:
     Given my Pixano library is empty
@@ -53,6 +54,15 @@ Feature: Create an empty dataset, then fill it with my images
       | keypoints  |
 
   @AC-4
+  Scenario: I fill in an attribute that I declared when I created the dataset
+    Given I have created a new dataset "pets" of images, whose objects have a "category"
+    And I have added "monday" to the dataset "pets"
+    When I draw a box on an image of "pets", around an object of the category "cat"
+    Then my library holds exactly one dataset, named "pets"
+    And what I drew is on that image, as I drew it
+    And its object has the category "cat"
+
+  @AC-5
   Scenario: A new dataset cannot take a name that is already taken
     Given I have created a new dataset "pets" of images
     When I ask to create a new dataset "pets" of images
