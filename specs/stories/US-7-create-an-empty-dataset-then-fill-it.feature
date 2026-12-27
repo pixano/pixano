@@ -1,0 +1,60 @@
+# status: ready
+# card: PM-245
+# specs: [DATA-54, DATA-67, IO-37, IO-53, IO-54, IO-72, IO-74, IO-101, IO-102, IO-103, API-4, API-6, API-10, API-96]
+# allowed_paths: [src/pixano/api/**, src/pixano/datasets/**, src/pixano/db/**]
+# replaces: []
+@US-7
+Feature: Create an empty dataset, then fill it with my images
+  As a person who annotates images, I want to create a dataset first, by its name and what it holds, and to fill it next,
+  so that I start from my project and not from a folder.
+
+  To create a dataset, I give its name and say that it holds images. Pixano asks for nothing else.
+  I never choose an annotation type: every dataset takes every kind of annotation.
+  I then fill the dataset with existing images: I upload a folder, review the plan, then confirm the import.
+
+  Out of scope: filling a dataset by ingestion, from a recorder; datasets of videos;
+  the attributes of an object, such as its category; and the Library interface.
+
+  Background:
+    Given my Pixano library is empty
+    And my folder "monday" holds 3 images
+    And I have chosen not to compute embeddings or statistics after an import
+
+  @AC-1
+  Scenario: My new dataset is in my library before it holds any image
+    When I create a new dataset "pets" of images
+    Then my library holds exactly one dataset, named "pets"
+    And "pets" holds no image
+
+  @AC-2
+  Scenario: I fill my empty dataset with existing images
+    Given I have created a new dataset "pets" of images
+    When I add "monday" to the dataset "pets"
+    And I follow the import job to its final status
+    Then the final status of that job is "done"
+    And my library holds exactly one dataset, named "pets"
+    And "pets" has the same ID as before
+    And "pets" holds each image of "monday" exactly once, and no other image
+
+  @AC-3
+  Scenario Outline: I annotate as I want, without having chosen an annotation type
+    Given I have created a new dataset "pets" of images
+    And I have added "monday" to the dataset "pets"
+    When I draw <drawing> on an image of "pets"
+    Then my library holds exactly one dataset, named "pets"
+    And what I drew is on that image, as I drew it
+
+    Examples:
+      | drawing    |
+      | a box      |
+      | a mask     |
+      | a polygon  |
+      | a polyline |
+      | keypoints  |
+
+  @AC-4
+  Scenario: A new dataset cannot take a name that is already taken
+    Given I have created a new dataset "pets" of images
+    When I ask to create a new dataset "pets" of images
+    Then my request is refused with the status 409 and the code "name_taken"
+    And my library holds exactly one dataset, named "pets"
