@@ -40,6 +40,12 @@ COLUMNS = "200"
 TIMEOUT_S = 600
 # How long to wait before asking again for a job, or for a server that starts.
 POLL_S = 0.05
+# How long to wait for a server to say whether it is ready. It looks for that answer for 5 seconds at most.
+READY_TIMEOUT_S = 10
+# What ends the tests before their time: a timeout or `kill`, a closed terminal, which Windows does not signal, and
+# Ctrl-C. Ctrl-C comes last: once it is given back to Python, it can raise KeyboardInterrupt at any moment, and the
+# others are given back by then.
+ENDING_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name))
 # A value that a message gives between quotes. The apostrophe of "doesn't" opens no quote.
 QUOTED = re.compile(r"""(?<!\w)(?:(['"`])(.+?)\1|“(.+?)”|‘(.+?)’)(?!\w)""")
 # The import spec of an image dataset: one image per record, entities with a category, boxes.
@@ -117,6 +123,58 @@ def checked(result: subprocess.CompletedProcess[str], what: str) -> subprocess.C
     return result
 
 
+class Interruption:
+    """A signal that ends the tests before their time. It ends them as Ctrl-C does, so what they started ends too.
+
+    It raises KeyboardInterrupt once, however many signals come, and only where it is let in. Anywhere else it waits:
+    no signal, first or second, cuts short the end of what the tests started.
+    """
+
+    def __init__(self) -> None:
+        """Let no signal in yet."""
+        self._let_in = False
+        self._came = False
+        self._raised = False
+
+    @contextmanager
+    def handled(self) -> Iterator[None]:
+        """Handle the signals during a block. One that still waits at its end is raised there."""
+        # Not a signal that is ignored, as under `nohup`, or that something else handles.
+        usual = (signal.SIG_DFL, signal.default_int_handler)
+        handlers = {each: signal.getsignal(each) for each in ENDING_SIGNALS if signal.getsignal(each) in usual}
+        for each in handlers:
+            signal.signal(each, self._receive)
+        try:
+            yield
+        finally:
+            for each, handler in handlers.items():
+                signal.signal(each, handler)
+            self._raise_once()
+
+    @contextmanager
+    def let_in(self, let_in: bool = True) -> Iterator[None]:
+        """Let the signals in during a block, or keep them waiting until its end."""
+        before, self._let_in = self._let_in, let_in
+        try:
+            if let_in:
+                self._raise_once()
+            yield
+        finally:
+            self._let_in = before
+            if before:
+                self._raise_once()
+
+    def _receive(self, *_: object) -> None:
+        self._came = True
+        if self._let_in:
+            self._raise_once()
+
+    def _raise_once(self) -> None:
+        if self._came and not self._raised:
+            self._raised = True
+            raise KeyboardInterrupt
+
+
 class Server:
     """Pixano as its user runs it: `pixano server run`, in a process of its own, with no inference and no job queue.
 
@@ -128,7 +186,7 @@ class Server:
         log: The file that holds what the server printed, since its first start.
     """
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, interruption: Interruption) -> None:
         """Choose the address of the server, and start nothing yet."""
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
@@ -136,69 +194,73 @@ class Server:
         self._command = [command(), "server", "run", str(data_dir), "--port", port]
         self.log = data_dir.with_name("server.log")
         self.log.touch()  # read whatever happens, even before the first start
+        self._address = f"http://127.0.0.1:{port}"
         # Not through the proxy that the environment may name: the server is on this machine.
-        self.client = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=TIMEOUT_S, trust_env=False)
+        self.client = httpx.Client(base_url=self._address, timeout=TIMEOUT_S, trust_env=False)
+        self._interruption = interruption
         self._process: subprocess.Popen[bytes] | None = None
+
+    # A signal waits while these methods act on the process. One that came before the process is known would leave it
+    # running, and one in the middle of `poll()` can leave the lock of `Popen` taken: `wait()` would then never end.
 
     def start(self) -> None:
         """Start the server, and wait until it is ready to serve (API-90)."""
-        if self._is_ready():
-            raise SetupError(f"A server already answers at {self.client.base_url}: the test would reach that one.")
-        with self.log.open("ab") as log:
-            self._process = subprocess.Popen(
-                self._command, cwd=self.log.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
-            )
-        deadline = time.monotonic() + TIMEOUT_S
-        while not self._is_ready():
-            if self._process.poll() is not None:
-                raise SetupError(f"The server ended before it was ready:\n{self.log.read_text()}")
-            if time.monotonic() > deadline:
-                raise SetupError(f"The server is not ready after {TIMEOUT_S} seconds:\n{self.log.read_text()}")
-            time.sleep(POLL_S)
+        with self._interruption.let_in(False):
+            if self._process is not None and self._process.poll() is None:
+                raise SetupError("The server was to be started, and it runs already.")
+            printed = len(self.log.read_text())
+            with self.log.open("ab") as log:
+                self._process = subprocess.Popen(
+                    self._command, cwd=self.log.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+                )
+            deadline = time.monotonic() + TIMEOUT_S
+            # The server prints its address once it holds it. Until then, another server may answer there.
+            while not (self._address in self.log.read_text()[printed:] and self._is_ready()):
+                if self._process.poll() is not None:
+                    raise SetupError(f"The server ended before it was ready:\n{self.log.read_text()}")
+                self._pause(deadline, "is not ready")
 
     def stop(self) -> None:
         """Ask the server to stop, as `docker stop` does, and wait until its process has ended."""
-        if self._process is None or self._process.poll() is not None:
-            raise SetupError(f"The server was to be stopped, and it does not run:\n{self.log.read_text()}")
-        self._process.terminate()
-        code = self._process.wait(TIMEOUT_S)
-        if code not in (0, -signal.SIGTERM):
-            raise SetupError(f"The server stopped with the exit code {code}:\n{self.log.read_text()}")
+        with self._interruption.let_in(False):
+            if self._process is None or self._process.poll() is not None:
+                raise SetupError(f"The server was to be stopped, and it does not run:\n{self.log.read_text()}")
+            self._process.terminate()
+            deadline = time.monotonic() + TIMEOUT_S
+            while (code := self._process.poll()) is None:
+                self._pause(deadline, "still runs")
+            if code not in (0, -signal.SIGTERM):
+                raise SetupError(f"The server stopped with the exit code {code}:\n{self.log.read_text()}")
 
     def kill(self) -> None:
         """End the process of the server at once, if it runs: the server finishes nothing."""
-        if self._process is not None:
-            self._process.kill()
-            self._process.wait()
+        with self._interruption.let_in(False):
+            if self._process is not None:
+                self._process.kill()
+                self._process.wait()
+
+    def _pause(self, deadline: float, what: str) -> None:
+        """Wait before looking at the server again, or raise SetupError when it is late. A signal can end the wait."""
+        if time.monotonic() > deadline:
+            raise SetupError(f"The server {what} after {TIMEOUT_S} seconds:\n{self.log.read_text()}")
+        with self._interruption.let_in():
+            time.sleep(POLL_S)
 
     def _is_ready(self) -> bool:
         try:
-            return self.client.get("/health/ready").is_success
+            return self.client.get("/health/ready", timeout=READY_TIMEOUT_S).status_code == httpx.codes.OK
         except httpx.TransportError:
             return False
 
 
 @contextmanager
-def ended_as_by_ctrl_c() -> Iterator[None]:
-    """End the tests as Ctrl-C does when a closed terminal or a timeout ends them: what they started ends too."""
-    # Not a signal that is ignored, as under `nohup`, or that something else handles.
-    signals = [each for each in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(each) is signal.SIG_DFL]
-    for each in signals:
-        signal.signal(each, signal.default_int_handler)
-    try:
-        yield
-    finally:
-        for each in signals:
-            signal.signal(each, signal.SIG_DFL)
-
-
-@contextmanager
 def serving(data_dir: Path) -> Iterator[Server]:
     """Serve a data directory: the server starts with the block, and no process of it is left after the block."""
-    server = Server(data_dir)
-    with ended_as_by_ctrl_c():
+    interruption = Interruption()
+    server = Server(data_dir, interruption)
+    with interruption.handled():
         try:
-            with server.client:
+            with interruption.let_in(), server.client:
                 server.start()
                 yield server
         finally:
@@ -207,11 +269,16 @@ def serving(data_dir: Path) -> Iterator[Server]:
             print(server.log.read_text())
 
 
-def answered(answer: httpx.Response, what: str) -> Any:
-    """Return the JSON of an answer that a test needs to go on, or raise SetupError."""
+def succeeded(answer: httpx.Response, what: str) -> httpx.Response:
+    """Return an answer that a test needs to go on, or raise SetupError when it is an error."""
     if not answer.is_success:
         raise SetupError(f"{what} was answered {answer.status_code}: {answer.text}")
-    return answer.json()
+    return answer
+
+
+def answered(answer: httpx.Response, what: str) -> Any:
+    """Return the JSON of an answer that a test needs to go on, or raise SetupError when it is an error."""
+    return succeeded(answer, what).json()
 
 
 def write_image_source(
@@ -384,7 +451,8 @@ def images_of_datasets_named(api: httpx.Client, name: str) -> list[list[str]]:
     for dataset_id in ids_of_datasets_named(api, name):
         route = f"/datasets/{dataset_id}/images"
         page = answered(api.get(route, params={"limit": 1000}), f"The list of the images of {name!r}")
-        datasets.append(sorted(digest(api.get(f"{route}/{image['id']}/blob").content) for image in page["items"]))
+        blobs = [api.get(f"{route}/{image['id']}/blob") for image in page["items"]]
+        datasets.append(sorted(digest(succeeded(blob, f"An image of {name!r}").content) for blob in blobs))
     return datasets
 
 
