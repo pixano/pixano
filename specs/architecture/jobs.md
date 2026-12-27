@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-25
+**Last agreed change:** 2026-12-27
 **Covers:** `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`, and the table of the composed statistics in `src/pixano/db/`
 
 ## Purpose and concepts
@@ -774,6 +774,12 @@ _Why:_ the range that a person chose to look at the images stays in their browse
 
 _Today:_ no kind takes a range, and no view declares one. The inference makes an 8-bit image of the values without one, and refuses a `.npy` ([INF-38](./inference.md#value-images), target).
 
+**JOB-192 (target).** A job MUST name an image of a video by its view and its time ([DATA-73](./data-model.md#schemas-types-timestamps-and-serialization), target). A parameter that names one, such as the `objects` of a tracking job (JOB-115), MUST take its time, its number or both, and planning MUST refuse a time and a number that name two images, or one that names none ([DATA-74](./data-model.md#schemas-types-timestamps-and-serialization), target). An image in an MP4 has no row: where a job needs its identifier, for the key of a task or the identifier of an embedding (JOB-103), it MUST make it from the ID of the `Video` row and the time. The rows that a job writes on an image MUST carry its time ([DATA-75](./data-model.md#annotations-provenance-and-review), target).
+
+_Why:_ a tracking job starts an entity in each video of its record where it is annotated. One time is the same moment in all of them, where one number is not when their rates differ.
+
+_Today:_ a tracking job names an image by its number alone (`TrackingTarget`, `packages/pixano-worker/src/pixano_worker/kinds/tracking.py`), and reads the videos stored as frames only (JOB-116). The embeddings kind takes still images only (`packages/pixano-worker/src/pixano_worker/kinds/embeddings.py`).
+
 **JOB-154.** A parameter that names a model the inference serves MUST carry `x-pixano-model-task`, with a Pixano task, and no default.
 
 _Why:_ the form offers the models the inference serves for that task. A name written into a kind would be a guess about a deployment.
@@ -982,3 +988,4 @@ How to add a kind, in the order of the work. The rules of [The job-kind contract
 - 2026-12-22: at ARCH-7 (target), the queue's schema and the history's go to the SQL layer of the package `pixano` and to the migrations that only `pixano init` applies, where they went to `pixano-api` at ARCH-6. The worker gives them up before it stops sending SQL: it then checks the schema and installs nothing, and stays alone to write the history until ARCH-6 (JOB-4, JOB-28 and JOB-164 amended, with the introduction). A worker that refuses a database that `pixano init` has not brought up to date restarts in a loop, as for a stale schema (JOB-27 amended). The queue and the history stay on PostgreSQL until the queue runs on SQLite (ARCH-2, target), and the rules that name PostgreSQL say so (JOB-2, JOB-3, JOB-13, JOB-70, JOB-163 and JOB-164 amended, with the words). Until then, a deployment on SQLite has no queue, and its jobs routes answer the 503 of JOB-74 (amended). No rule changes what the code does today. Decided by @jrabary ([#925](https://github.com/pixano/pixano/pull/925)).
 - 2026-12-23: decided by @jrabary: the catalogue alone describes a live dataset, every table of a dataset is created with it, and a dataset of another layout is refused ([DATA-33](./data-model.md#storage-roots-platform-and-catalogue), [DATA-54](./data-model.md#core-data-model-canonical-tables-and-pure-schemas), [DATA-65](./data-model.md#layout-version), targets). JOB-93, JOB-104, JOB-139, JOB-162 and JOB-163 follow, and no longer count on the startup of `pixano-api` to complete a dataset, nor on a dataset with no creation date. An open question is closed, on the statistics after an `add` import into a dataset without its tables ([#931](https://github.com/pixano/pixano/pull/931)).
 - 2026-12-25: decided by @jrabary: the statistics that people compose are rows of the production database, where a Lance table of the library held them (JOB-131 amended, now a target). Proposed here, for @jrabary to approve: a unique constraint replaces the lock of one process, and nothing reads the statistics of the Lance table, which are composed again. Asked by the review: a request whose name is refused looks again for the same statistic (JOB-131), and a worker examines the files of a dataset only while they describe it (JOB-93 amended) ([#931](https://github.com/pixano/pixano/pull/931)).
+- 2026-12-27: a job names an image of a video by its view and its time, and writes that time on its rows (JOB-192, target), as decided by @jrabary for every annotation ([DATA-75](./data-model.md#annotations-provenance-and-review), target). Proposed here, for @jrabary to approve: a parameter takes the time, the number or both, and planning refuses two that disagree ([#939](https://github.com/pixano/pixano/pull/939)).
