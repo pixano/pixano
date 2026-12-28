@@ -154,7 +154,10 @@ class Server:
         self.log.touch()  # read whatever happens, even before the first start
         self._address = f"http://127.0.0.1:{port}"
         # Not through the proxy that the environment may name: the server is on this machine.
-        self.client = httpx.Client(base_url=self._address, timeout=TIMEOUT_S, trust_env=False)
+        # Each request on a connection of its own: the server closes the one on which it answered 500, and says so to
+        # nobody. The next request would fail there, and not the check that the scenario makes.
+        alone = httpx.Limits(max_keepalive_connections=0)
+        self.client = httpx.Client(base_url=self._address, timeout=TIMEOUT_S, trust_env=False, limits=alone)
         self._process: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
