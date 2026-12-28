@@ -5,6 +5,7 @@
 # =====================================
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -12,8 +13,10 @@ from pathlib import Path
 
 import anyio.to_thread
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from s3path import S3Path
 from starlette.middleware.gzip import GZipMiddleware
@@ -176,6 +179,13 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
         return settings
 
     app.dependency_overrides[get_settings] = settings_of_the_app
+
+    @app.exception_handler(RequestValidationError)
+    async def wrong_request_handler(_request, error: RequestValidationError):
+        # The answer repeats what was sent. A request can spell half of a character, which has no UTF-8 form: the
+        # answer spells it too, where the one of FastAPI would be a 500.
+        content = json.dumps({"detail": jsonable_encoder(error.errors())}, allow_nan=False)
+        return Response(content, status_code=422, media_type="application/json")
 
     @app.exception_handler(DatasetBusyError)
     async def dataset_busy_handler(_request, error: DatasetBusyError):

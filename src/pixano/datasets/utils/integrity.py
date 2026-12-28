@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 import pyarrow as pa
 
 from pixano.datasets.utils.errors import DatasetIntegrityError
-from pixano.schemas import SchemaGroup, canonical_table_name_for_slot
+from pixano.schemas import Entity, SchemaGroup, canonical_table_name_for_slot
 
 
 if TYPE_CHECKING:
@@ -37,6 +37,8 @@ def _table_group(dataset: "Dataset", table_name: str) -> SchemaGroup | None:
 
 def _resolve_fk_target_tables(dataset: "Dataset", table_name: str, field_name: str) -> list[str]:
     """Resolve candidate target tables for a `*_id` foreign key field."""
+    if table_name == canonical_table_name_for_slot("entity") and field_name not in Entity.model_fields:
+        return []  # an attribute that a person named so: it says what they want (DATA-80)
     if field_name == "record_id":
         return [SchemaGroup.RECORD.value]
     if field_name == "entity_id":

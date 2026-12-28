@@ -20,7 +20,7 @@ from httpx import Response
 
 from pixano.api.settings import Settings
 from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec
+from pixano.datasets.io import ImportSpec, export_dataset
 from pixano.datasets.io.testing import import_dataset
 from pixano.datasets.utils.errors import NameTakenError
 from pixano.db import Catalogue
@@ -120,6 +120,11 @@ def test_a_dataset_that_holds_nothing_answers_every_list(client: TestClient) -> 
         {"name": "cut \ud83d", "holds": "images"},
         {"name": "pets", "holds": "images", "description": "a\u0000b"},
         {"name": "pets", "holds": "images", "description": "cut \ud83d"},
+        {"name": "cut \ud83d"},
+        {"name": "pets", "holds": "cut \ud83d"},
+        {"name": "pets", "holds": "images", "cut \ud83d": 1},
+        {"name": "pets", "holds": "images", "attributes": [{"name": "cut \ud83d", "type": "str"}]},
+        {"name": "pets", "holds": "images", "attributes": [{"name": "fine", "type": "cut \ud83d"}]},
     ],
     ids=lambda body: json.dumps(body)[:60],
 )
@@ -180,6 +185,8 @@ def test_an_attribute_that_is_wrong_is_answered_422(
         (["model_config"], "Pixano keeps the name 'model_config'"),
         (["run_id"], "Pixano keeps the name 'run_id'"),
         (["created_by"], "Pixano keeps the name 'created_by'"),
+        (["created_at"], "'created_at'"),
+        (["updated_at"], "'updated_at'"),
         (["category", "breed", "category"], "Two attributes are named 'category'"),
     ],
 )
@@ -369,6 +376,33 @@ def test_an_object_that_had_no_value_takes_one(client: TestClient, filled: tuple
     assert changed.status_code == 200, changed.text
     entity = client.get(f"/datasets/{id}/entities/e").json()
     assert (entity["category"], entity["tame"], entity["legs"]) == ("cat", False, None)
+
+
+@pytest.mark.parametrize(
+    ("type", "many", "value"),
+    [("str", False, "seen"), ("int", False, 7), ("float", False, 1.5), ("bool", False, True), ("str", True, ["a"])],
+)
+def test_a_name_that_pixano_uses_elsewhere_holds_what_a_person_enters(
+    client: TestClient, library: Path, source: Path, tmp_path: Path, type: str, many: bool, value: Any
+) -> None:
+    """The entities have no such field, so a person can have it (DATA-80), whatever it is for in another table: a
+    reference, the bytes of an image, a column that every table has indexed."""
+    names = ["object_id", "tracklet_id", "frame_id", "blob", "raw_bytes", "preview", "status", "split", "logical_name"]
+    created = _create(client, attributes=[{"name": name, "type": type, "collection": many} for name in names])
+    id = created.json()["id"]
+    _add(client, source)
+    record_id = client.get(f"/datasets/{id}/records").json()["items"][0]["id"]
+    entered = dict.fromkeys(names, value)
+
+    for entity_id, given in (("all", entered), ("none", {})):
+        answer = client.post(f"/datasets/{id}/entities", json={"id": entity_id, "record_id": record_id, **given})
+        assert answer.status_code == 201, answer.text
+
+    entities = {entity["id"]: entity for entity in client.get(f"/datasets/{id}/entities").json()["items"]}
+    assert {name: entities["all"][name] for name in names} == entered
+    assert {name: entities["none"][name] for name in names} == dict.fromkeys(names)
+    export_dataset(catalogue_of(library.parent).open(id), tmp_path / "out")
+    assert '"raw_bytes"' in (tmp_path / "out" / "default" / "metadata.jsonl").read_text()
 
 
 # ----------------------------------------------------------------------

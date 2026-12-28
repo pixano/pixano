@@ -191,6 +191,11 @@ def _is_nested(query: Sequence[float] | Sequence[Sequence[float]]) -> bool:
     return len(query) > 0 and isinstance(query[0], (list, tuple, np.ndarray))
 
 
+def _is_text_or_whole_number(type: pa.DataType | None) -> bool:
+    """Whether a column holds what the standard filter columns do. A column that is missing holds nothing."""
+    return type is not None and (pa.types.is_string(type) or pa.types.is_integer(type))
+
+
 class Dataset:
     """The Pixano Dataset.
 
@@ -795,7 +800,7 @@ class Dataset:
             arrow_schema = schema.to_arrow_schema()
             modified = False
             for i, field in enumerate(arrow_schema):
-                if field.name in ("blob", "raw_bytes") and field.type != pa.large_binary():
+                if field.name in ("blob", "raw_bytes") and pa.types.is_binary(field.type):
                     arrow_schema = arrow_schema.set(i, pa.field(field.name, pa.large_binary()))
                     modified = True
             if modified:
@@ -926,7 +931,12 @@ class Dataset:
             schema = self.info.tables.get(table_name)
         if schema is None:
             return set()
-        return {column for column in ("blob", "raw_bytes") if column in schema.model_fields}
+        return {
+            column
+            for column in ("blob", "raw_bytes")
+            # An attribute of the entities can have this name, and hold a text (DATA-80).
+            if column in schema.model_fields and schema.model_fields[column].annotation in (bytes, bytes | None)
+        }
 
     def open_tables(self, names: list[str] | None = None, exclude_embeddings: bool = True) -> dict[str, LanceTable]:
         """Open the dataset tables with LanceDB.
@@ -1904,7 +1914,8 @@ class Dataset:
         """Create scalar indexes on the given columns of the given tables.
 
         Idempotent: columns that are already indexed or absent from a table's
-        schema are skipped. Indexes make ``merge_insert``, foreign-key lookups,
+        schema are skipped, and so is an attribute that has the name of a standard
+        filter column and another type (DATA-80). Indexes make ``merge_insert``, foreign-key lookups,
         export paging, and filtered pagination scale past full-table scans.
 
         Args:
@@ -1920,9 +1931,11 @@ class Dataset:
                 indexed_columns: set[str] = set()
                 for index in table.list_indices():
                     indexed_columns.update(getattr(index, "columns", None) or [])
-                schema_names = set(table.schema.names)
+                types = {field.name: field.type for field in table.schema}
                 for column in wanted:
-                    if column in schema_names and column not in indexed_columns:
+                    if column in self.FILTER_INDEX_COLUMNS and not _is_text_or_whole_number(types.get(column)):
+                        continue
+                    if column in types and column not in indexed_columns:
                         table.create_scalar_index(column, index_type=self.FILTER_INDEX_COLUMNS.get(column, "BTREE"))
 
     # ------------------------------------------------------------------
