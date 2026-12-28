@@ -205,6 +205,36 @@ builds on; add a `dataset.yaml` when you need custom attributes.
 | `--embeddings-model` | The model the embeddings job runs, beside the models the dataset already holds; naming one asks for the job. Default: `PIXANO_EMBEDDINGS_MODEL`, used only for a dataset without embeddings. The command asks no inference: without either, it queues no embeddings. |
 | `--statistics`, `--no-statistics` | Queue, or not, the statistics job of the dataset's default statistics — how many objects, boxes and masks each record holds, the share of its image each object's boxes cover — once the import is done. By default it is queued where `pixano-worker` runs it, unless `PIXANO_STATISTICS_AFTER_IMPORT` is false; a dataset with nothing to count needs none. With `--mode add`, every default statistic is computed again over the whole dataset, and the import's rollback is refused once the job has run, as once the embeddings job has: pass `--no-statistics` and `--no-embeddings` to keep the rollback. |
 
+### Add to a dataset
+
+With `--mode add`, the records go into the dataset that has the name you give, even one that is still
+empty:
+
+```sh
+pixano data import /path/to/data_dir ./more_pets --name pets --mode add
+```
+
+Unless a `dataset.yaml` declares a schema, the import takes the one of the dataset: its views, its
+attributes and every annotation type. The folders of your source do not add a view. In a dataset whose
+one view is `image`, a source that holds `cats/` and `dogs/` gives two splits, `cats` and `dogs`, of images
+in that view. The plan shows the schema, and counts the media files that give no record. A COCO or LeRobot
+source keeps its own schema.
+
+To start from an empty dataset of images, make one with the REST API. Only `name` and `holds` are
+required:
+
+```sh
+curl -X POST http://localhost:7492/datasets -H 'content-type: application/json' -d '{
+  "name": "pets",
+  "holds": "images",
+  "description": "The pets of the street",
+  "attributes": [{"name": "category", "type": "str"}, {"name": "colours", "type": "str", "collection": true}]
+}'
+```
+
+The `attributes` are those of the objects you annotate. The `type` of each is `str`, `int`, `float` or
+`bool`, and `collection` makes it a list. An object that nobody gave a value holds `null`.
+
 ### The line format (JSONL v2)
 
 Every line is one sample: its views (media), its entities (annotated objects), and optionally conversations (VQA). The format is **strict**: unknown keys are errors with did-you-mean suggestions, and nothing is guessed from value shapes. What you write is what you get.
