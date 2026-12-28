@@ -1,6 +1,6 @@
 # status: ready
 # card: PM-245
-# specs: [DATA-54, DATA-67, IO-37, IO-53, IO-54, IO-72, IO-74, IO-101, IO-102, IO-103, API-4, API-6, API-10, API-96]
+# specs: [DATA-54, DATA-67, IO-37, IO-53, IO-54, IO-72, IO-74, IO-101, IO-102, IO-103, API-4, API-6, API-10, API-18, API-22, API-96]
 # allowed_paths: [src/pixano/api/**, src/pixano/datasets/**, src/pixano/db/**]
 # replaces: []
 @US-7
@@ -29,7 +29,8 @@ Feature: Create an empty dataset, then fill it with my images
 
   @AC-2
   Scenario: I fill my empty dataset with existing images
-    Given I have created a new dataset "pets" of images
+    When I create a new dataset "pets" of images
+    Then my library holds exactly one dataset, named "pets"
     When I add "monday" to the dataset "pets"
     And I follow the import job to its final status
     Then the final status of that job is "done"
@@ -39,11 +40,13 @@ Feature: Create an empty dataset, then fill it with my images
 
   @AC-3
   Scenario Outline: I annotate as I want, without having chosen an annotation type
-    Given I have created a new dataset "pets" of images
-    And I have added "monday" to the dataset "pets"
-    When I draw <drawing> on an image of "pets"
+    When I create a new dataset "pets" of images
     Then my library holds exactly one dataset, named "pets"
-    And what I drew is on that image, as I drew it
+    When I add "monday" to the dataset "pets"
+    And I follow the import job to its final status
+    Then the final status of that job is "done"
+    When I draw <drawing> on an image of "pets"
+    Then what I drew is on that image, as I drew it
 
     Examples:
       | drawing    |
@@ -55,16 +58,20 @@ Feature: Create an empty dataset, then fill it with my images
 
   @AC-4
   Scenario: I fill in an attribute that I declared when I created the dataset
-    Given I have created a new dataset "pets" of images, whose objects have a "category"
-    And I have added "monday" to the dataset "pets"
-    When I draw a box on an image of "pets", around an object of the category "cat"
+    When I create a new dataset "pets" of images, whose objects have a "category"
     Then my library holds exactly one dataset, named "pets"
-    And what I drew is on that image, as I drew it
+    When I add "monday" to the dataset "pets"
+    And I follow the import job to its final status
+    Then the final status of that job is "done"
+    When I draw a box on an image of "pets", around an object of the category "cat"
+    Then what I drew is on that image, as I drew it
     And its object has the category "cat"
 
   @AC-5
   Scenario: A new dataset cannot take a name that is already taken
-    Given I have created a new dataset "pets" of images
+    When I create a new dataset "pets" of images
+    Then my library holds exactly one dataset, named "pets"
     When I ask to create a new dataset "pets" of images
     Then my request is refused with the status 409 and the code "name_taken"
     And my library holds exactly one dataset, named "pets"
+    And "pets" has the same ID as before
