@@ -8,12 +8,15 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
+from s3path import S3Path
 
-from pixano.api.models import DatasetInfoResponse, DatasetResponse
-from pixano.api.routers._deps import catalogue_dep, get_dataset_dep
+from pixano.api.models import DatasetCreate, DatasetInfoResponse, DatasetResponse
+from pixano.api.routers._deps import catalogue_dep, get_dataset_dep, library_dep
+from pixano.datasets.creation import create_dataset_of_images
 from pixano.datasets.dataset_info import BOOKMARK_TYPES
 from pixano.datasets.dataset_stat import SplitStatusCount
 from pixano.datasets.utils.errors import DatasetNotFoundError
+from pixano.datasets.utils.names import checked_name, checked_text
 from pixano.db import Catalogue, ListedDataset
 from pixano.schemas.schema_group import SchemaGroup
 
@@ -21,6 +24,9 @@ from pixano.schemas.schema_group import SchemaGroup
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/datasets", tags=["Datasets"])
+
+# Of the name that a person gives a dataset (API-96). An import has no such limit.
+MAX_NAME_LENGTH = 128
 
 
 def _described(catalogue: Catalogue, id: str) -> ListedDataset:
@@ -43,6 +49,43 @@ def get_datasets_info(
         What the library shows of each dataset. One that this release cannot describe is left out.
     """
     return [DatasetInfoResponse.from_catalogue(listed) for listed in catalogue.list_datasets()]
+
+
+@router.post(
+    "",
+    status_code=201,
+    response_model=DatasetInfoResponse,
+    operation_id="create_dataset",
+    dependencies=[Depends(library_dep)],
+)
+def create_dataset(
+    request: DatasetCreate,
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> DatasetInfoResponse:
+    """Make an empty dataset of images. An `add` import then fills it.
+
+    Args:
+        request: Its name, what it holds, and what a person says of it from the start.
+        catalogue: The catalogue of the library.
+
+    Returns:
+        What `GET /datasets/{id}/info` answers of it. A name that is taken is answered 409 (`name_taken`), and
+        so is an attribute whose name is (`attribute_name_taken`).
+    """
+    if isinstance(catalogue.library_dir, S3Path):
+        raise HTTPException(
+            status_code=400, detail="A new dataset needs a local library (S3 libraries are read-only)."
+        )
+    # Refused with a sentence, without the text itself: one that has no UTF-8 form can be in no answer.
+    for field, check in (("name", checked_name), ("description", checked_text)):
+        try:
+            check(getattr(request, field))
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=f"The {field} {error}.") from None
+    if len(request.name) > MAX_NAME_LENGTH:
+        raise HTTPException(status_code=422, detail=f"The name must be {MAX_NAME_LENGTH} characters at most.")
+    id = create_dataset_of_images(catalogue, request.name, request.description, request.attributes)
+    return DatasetInfoResponse.from_catalogue(_described(catalogue, id))
 
 
 @router.get("/{id}/info", response_model=DatasetInfoResponse, operation_id="get_dataset_info")

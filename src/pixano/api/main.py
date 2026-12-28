@@ -24,6 +24,7 @@ from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
 from pixano.datasets.utils.errors import (
+    AttributeNameTakenError,
     DatasetBusyError,
     DatasetNotFoundError,
     DatasetSpecVersionError,
@@ -180,8 +181,9 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
     async def dataset_busy_handler(_request, error: DatasetBusyError):
         return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
 
+    @app.exception_handler(AttributeNameTakenError)
     @app.exception_handler(NameTakenError)
-    async def name_taken_handler(_request, error: NameTakenError):
+    async def name_taken_handler(_request, error: AttributeNameTakenError | NameTakenError):
         return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
 
     @app.exception_handler(DatasetNotFoundError)
