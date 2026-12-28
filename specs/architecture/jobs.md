@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-27
+**Last agreed change:** 2026-12-28
 **Covers:** `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`, and the table of the composed statistics in `src/pixano/db/`
 
 ## Purpose and concepts
@@ -210,9 +210,9 @@ _Why:_ saying it at once is better than leaving the job waiting with no explanat
 
 _Why:_ everything that can refuse a job refuses it before `prepare` changes the dataset. A dataset recreated under the worker is seen as it is now. A refused plan used to kill the worker and leave the job in planning.
 
-**JOB-35.** A planning that meets a busy dataset (`DatasetBusyError`, or its subclass `DatasetReplacedError`) MUST leave the job in `planning`, with no error and no event, and cut its lease to a short delay (`PLANNING_RETRY_DELAY`), so that any worker plans it again. Nothing MUST bound these postponements.
+**JOB-35.** A planning that meets a busy dataset (`DatasetBusyError`, or its subclass `DatasetReplacedError`) MUST leave the job in `planning`, with no error and no event, and cut its lease to a short delay (`PLANNING_RETRY_DELAY`), so that any worker plans it again. Nothing MUST bound these postponements. Once [IO-55](./import-export.md#add-and-replace) (target) is reached, a job submitted while an import adds to its dataset MUST be planned between two commits of that import, and MUST NOT wait for its end. It covers what the dataset holds when it is planned.
 
-_Why:_ someone else writing the dataset, a person's save, an import, another worker, says nothing about the job. Failed instead, the job made the person submit it again. `prepare` is idempotent, so planning again is safe. A job submitted during a long import waits in `planning` until the import ends.
+_Why:_ someone else writing the dataset, a person's save, an import, another worker, says nothing about the job. Failed instead, the job made the person submit it again. `prepare` is idempotent, so planning again is safe. Until IO-55 is reached, an `add` import holds its dataset to its end, and a job submitted meanwhile waits in `planning`. From then on, a person runs a model on the first images of a long import while the others arrive. They run it again for the rest, and it skips what it already processed (JOB-161, target).
 
 **JOB-36.** A planning MUST wait for this worker's write lock of its dataset at most `PLANNING_WRITE_LOCK_WAIT_S`, then be postponed as JOB-35 says.
 
@@ -472,7 +472,7 @@ _Why:_ the lock lives at module level, so renewing the pool cannot release it, a
 
 **JOB-91.** On a local dataset, a chunk's write that another process's write refuses (`DatasetBusyError`) MUST be tried again at short intervals (`CHUNK_DATASET_BUSY_RETRY_S`) for a bounded time (`CHUNK_DATASET_BUSY_WAIT_S`), then the chunk handed back as transient. A write through a dataset recreated underneath (`DatasetReplacedError`) MUST fail the chunk.
 
-_Why:_ the result is in memory, and its inference is the costly part, while a person's save lasts a fraction of a second. Past that wait, something longer holds the dataset, an import, and the chunk waits its turn in the queue rather than in a slot. On S3 nothing refuses a write ([Known limits](#known-limits)); [ARCH-14](./overview.md#data-plane) and [DATA-39](./data-model.md) (targets) give every writer a lease.
+_Why:_ the result is in memory, and its inference is the costly part, while a person's save lasts a fraction of a second. Past that wait, something longer holds the dataset, such as an `add` import until [IO-55](./import-export.md#add-and-replace) (target) is reached, and the chunk waits its turn in the queue rather than in a slot. On S3 nothing refuses a write ([Known limits](#known-limits)); [ARCH-14](./overview.md#data-plane) and [DATA-39](./data-model.md) (targets) give every writer a lease.
 
 **JOB-92.** Until compaction is a maintenance job ([DATA-49](./data-model.md), target), the writer MUST compact a Lance table after every `COMPACT_EVERY_WRITES` writes to it in a dataset, counted within a worker since it started, in the chunk that triggers it and under the write lock, and clean the versions older than `KEEP_OLD_VERSIONS_FOR`. A compaction that fails MUST be logged, and MUST NOT fail the chunk.
 
@@ -990,3 +990,4 @@ How to add a kind, in the order of the work. The rules of [The job-kind contract
 - 2026-12-25: decided by @jrabary: the statistics that people compose are rows of the production database, where a Lance table of the library held them (JOB-131 amended, now a target). Proposed here, for @jrabary to approve: a unique constraint replaces the lock of one process, and nothing reads the statistics of the Lance table, which are composed again. Asked by the review: a request whose name is refused looks again for the same statistic (JOB-131), and a worker examines the files of a dataset only while they describe it (JOB-93 amended) ([#931](https://github.com/pixano/pixano/pull/931)).
 - 2026-12-27: a job names an image of a video by its view and its time, and writes that time on its rows (JOB-192, target), as decided by @jrabary for every annotation ([DATA-75](./data-model.md#annotations-provenance-and-review), target). Proposed here, for @jrabary to approve: a parameter takes the time, the number or both, with the view when both are given, and planning refuses two that disagree. What a track writes on a `Video` row follows DATA-75 (JOB-123 amended) ([#939](https://github.com/pixano/pixano/pull/939)).
 - 2026-12-27: the history of the runs names a dataset by its identifier alone, where it added the creation date: Pixano never gives an identifier twice, and no import replaces a dataset any more (JOB-163 and JOB-165 amended; [DATA-67](./data-model.md#storage-roots-platform-and-catalogue), target). Proposed here, for @jrabary to approve ([#941](https://github.com/pixano/pixano/pull/941)).
+- 2026-12-28: decided by @jrabary: a job that a person submits during an import does not wait for the end of that import, which holds the dataset for each of its commits only (JOB-35 amended; [IO-55](./import-export.md#add-and-replace), target; the `_Why:_` of JOB-91 follows) ([#944](https://github.com/pixano/pixano/pull/944)).
