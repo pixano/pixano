@@ -1,6 +1,6 @@
 # status: ready
 # card: PM-245
-# specs: [DATA-54, DATA-67, IO-37, IO-53, IO-54, IO-72, IO-74, IO-101, IO-102, IO-103, API-4, API-6, API-10, API-18, API-22, API-96]
+# specs: [DATA-54, DATA-67, DATA-80, IO-37, IO-53, IO-54, IO-72, IO-74, IO-101, IO-102, IO-103, IO-151, API-4, API-6, API-10, API-18, API-22, API-96, API-103]
 # allowed_paths: [src/pixano/api/**, src/pixano/datasets/**, src/pixano/db/**]
 # replaces: []
 @US-7
