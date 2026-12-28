@@ -673,6 +673,34 @@ def _report_duplicate_stems(files: list[Path], where: Path, report: PreflightRep
         seen.add(f.stem)
 
 
+def warn_files_left_out(source_dir: Path, layout: MediaLayout, report: PreflightReport) -> None:
+    """Count each media file that gives no record, and that no other finding counts (IO-152)."""
+    taken = {path for split in layout.splits for group in split.records for path in group.files.values()}
+    kinds = {"image" if kind == "frames" else kind for kind in layout.view_kinds.values()}
+    for file in _split_media_files(source_dir):
+        if file in taken or file.parent in taken:  # a folder of frames is taken whole
+            continue
+        if file.parent == source_dir and "files_outside_splits" in report.findings:
+            continue
+        if classify_media(file) not in kinds:
+            report.add(
+                "files_of_no_view",
+                Provenance(file=str(file)),
+                severity="warning",
+                suggestion="These files give no record: no view of the schema takes their kind. Its views take "
+                f"files of kind {', '.join(sorted(kinds))}.",
+            )
+        else:
+            report.add(
+                "files_outside_views",
+                Provenance(file=str(file)),
+                severity="warning",
+                suggestion="These files give no record: they are beside the folders that have the name of a view "
+                f"({', '.join(sorted(layout.view_kinds))}), and only those are read. Move them into one, or import "
+                "their folder apart.",
+            )
+
+
 def _warn_root_files(source_dir: Path, report: PreflightReport) -> None:
     for f in sorted(source_dir.iterdir()):
         if f.is_file() and classify_media(f) is not None:

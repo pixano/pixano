@@ -116,6 +116,15 @@ class DatasetImporter(ABC):
     supports_resume: ClassVar[bool] = False
     deterministic_ids: ClassVar[bool] = False
 
+    @property
+    def supplies_schema(self) -> bool:
+        """Whether this format has a schema of its own, which it supplies when the spec declares none (IO-8).
+
+        One that overrides `resolve_info` has. An `add` import of any other reads its source with the schema
+        of its dataset (IO-151).
+        """
+        return type(self).resolve_info is not DatasetImporter.resolve_info
+
     def probe(self, source: SourceRef) -> DetectResult | None:
         """Cheaply sniff whether this importer can read the source.
 

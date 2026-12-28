@@ -32,7 +32,6 @@ import logging
 import os
 import shutil
 import time
-import unicodedata
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -62,6 +61,7 @@ from pixano.datasets.utils.errors import (
     unless_library_lost,
 )
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
+from pixano.datasets.utils.names import checked_name
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
 from pixano.utils import to_snake_case
@@ -172,14 +172,6 @@ def _write_journal(journal_file: Path, journal: dict[str, str | None]) -> None:
     written.replace(journal_file)
 
 
-def _require_a_name(name: str) -> None:
-    """Refuse a name that nobody could read, or that a database could not hold. Any script is one (IO-147)."""
-    if not name.strip():
-        raise SpecValidationError("dataset.name must not be empty.")
-    if any(unicodedata.category(character) == "Cc" for character in name):
-        raise SpecValidationError("dataset.name must not contain a control character.")
-
-
 def find_target(catalogue: Catalogue, name: str, mode: str) -> CatalogueEntry | None:
     """The dataset that an import means by its name, letter for letter (IO-53, IO-147).
 
@@ -195,7 +187,10 @@ def find_target(catalogue: Catalogue, name: str, mode: str) -> CatalogueEntry | 
         DatasetSpecVersionError: An `add`, and the layout of the dataset is of another version than the one that
             this release opens. An `overwrite` replaces it all the same (DATA-65).
     """
-    _require_a_name(name)
+    try:
+        checked_name(name)
+    except ValueError as error:
+        raise SpecValidationError(f"dataset.name {error}.") from None
     found = catalogue.find_by_name(name)
     if mode == "create" and found is not None:
         raise NameTakenError(name)
@@ -204,6 +199,37 @@ def find_target(catalogue: Catalogue, name: str, mode: str) -> CatalogueEntry | 
     if mode == "add" and found is not None and found.spec_version != LAYOUT_VERSION:
         raise DatasetSpecVersionError(name, found.spec_version, LAYOUT_VERSION)
     return found
+
+
+def spec_to_read_with(importer: DatasetImporter, spec: ImportSpec, dataset: DatasetInfo | None) -> ImportSpec:
+    """The spec that an importer reads its source with.
+
+    That of the import, but for an `add` import that declares no schema, of a format that has none of its own:
+    it takes the schema of its dataset, as if it had declared it (IO-151). The import stays the one of its own
+    spec, whose fingerprint tells whether its settings changed (IO-19).
+
+    Args:
+        importer: The importer.
+        spec: The spec of the import.
+        dataset: The dataset that an `add` import fills, as the catalogue describes it. None without one.
+    """
+    if dataset is None or spec.mode != "add" or spec.declares_schema or importer.supplies_schema:
+        return spec
+    return spec.with_schema_of(dataset)
+
+
+def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> DatasetInfo | None:
+    """What the catalogue says of the dataset that an `add` import fills, by the name that the import gives.
+
+    Returns:
+        None for another import, and for a dataset that is not there or that this release does not open: the
+        import is refused when it starts (`find_target`), and its source can be analyzed all the same.
+    """
+    if spec.mode != "add":
+        return None
+    found = catalogue.find_by_name(name)
+    listed = catalogue.describe(found.id) if found is not None and found.spec_version == LAYOUT_VERSION else None
+    return None if listed is None else listed.info
 
 
 def is_same_folder(one: Path, other: Path) -> bool:
@@ -459,7 +485,9 @@ class ImportEngine:
             )
         # Before the staging is looked for: a crash may have left it in the library.
         replay_journals(self.data_dir, self.catalogue)
-        source_fingerprint = importer.source_fingerprint(source, spec)
+        # Read as analyze read it, or the two would not find the same files.
+        read_with = spec_to_read_with(importer, spec, dataset_to_fill(self.catalogue, name, spec))
+        source_fingerprint = importer.source_fingerprint(source, read_with)
         if plan.source_fingerprint and plan.source_fingerprint != source_fingerprint:
             raise PlanMismatchError("The source changed after analysis; analyze it again before importing.")
         if plan.spec_fingerprint and plan.spec_fingerprint != spec.fingerprint():
@@ -714,6 +742,8 @@ class ImportEngine:
                 )
             self.catalogue.save_import(dataset.incarnation, imported)
 
+        read_with = spec_to_read_with(importer, spec, dataset.info)
+
         # Indexes make the upserting merge path scale past full-table scans.
         dataset.create_scalar_indexes()
 
@@ -724,7 +754,7 @@ class ImportEngine:
             for cursor in self._stream(
                 importer,
                 source,
-                spec,
+                read_with,
                 plan,
                 dataset,
                 ledger,

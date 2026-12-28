@@ -85,6 +85,58 @@ class TestDiscovery:
         assert "view_folder_missing" in report.findings
         assert layout.total_records == 1  # the present view still imports
 
+    @pytest.mark.parametrize(
+        ("spec", "files", "left_out"),
+        [
+            ({"views": {"image": "image"}}, ["a.jpg", "b.jpg"], {}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "dogs/deep/b.jpg"], {}),
+            ({"views": {"image": "image"}}, ["a.jpg", "notes.txt", "clip.mp4"], {"files_of_no_view": 2}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "dogs/b.jpg"], {"files_outside_views": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "train/b.jpg", "c.jpg"], {"files_outside_views": 2}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "b.jpg"], {"files_outside_splits": 1}),
+            (
+                {"views": {"left": "image", "right": "image"}},
+                ["train/left/a.jpg", "train/right/a.jpg", "train/top/a.jpg", "train/b.jpg"],
+                {"files_outside_views": 2},
+            ),
+            (None, ["left/a.jpg", "right/a.jpg"], {}),
+        ],
+        ids=lambda value: "+".join(value) if isinstance(value, list) else None,
+    )
+    def test_each_file_gives_a_record_or_is_counted(
+        self, tmp_path: Path, spec: dict | None, files: list[str], left_out: dict[str, int]
+    ) -> None:
+        """IO-152."""
+        for file in files:
+            (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / file)
+
+        plan = analyze(tmp_path, _spec({"schema": spec} if spec else {}))
+
+        assert plan.report.is_valid, plan.report.findings
+        findings = {finding.code: finding.count for finding in plan.report.warnings}
+        assert {code: count for code, count in findings.items() if code.startswith("files_")} == left_out
+
+    def test_the_frames_of_a_folder_are_not_said_to_be_left_out(self, tmp_path: Path) -> None:
+        _seed_frames(tmp_path / "clip1", ("0.jpg", "1.jpg"))
+
+        plan = analyze(tmp_path, _spec({"options": {"frames": "folders"}}))
+
+        assert (plan.totals.records, plan.report.findings) == (1, {})
+
+    def test_a_folder_of_frames_beside_the_view_is_counted(self, tmp_path: Path) -> None:
+        """IO-152."""
+        _seed_frames(tmp_path / "video" / "clip1", ("0.jpg", "1.jpg"))
+        _seed_frames(tmp_path / "dogs" / "clip2", ("0.jpg", "1.jpg", "2.jpg"))
+
+        plan = analyze(
+            tmp_path, _spec({"options": {"frames": "folders"}, "schema": {"views": {"video": "sequence_frames"}}})
+        )
+
+        assert plan.report.is_valid, plan.report.findings
+        assert plan.totals.records == 1
+        assert plan.report.findings["files_outside_views"].count == 3
+
     def test_empty_folder_reports_no_media(self, tmp_path: Path):
         (tmp_path / "empty").mkdir()
         report = PreflightReport()

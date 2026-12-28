@@ -14,6 +14,7 @@ Python objects with data.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -326,6 +327,20 @@ class ImportSpec(BaseModel):
         except ValidationError as exc:
             raise SpecValidationError(f"Invalid import spec: {exc}", provenance) from None
 
+    @property
+    def declares_schema(self) -> bool:
+        """Whether it declares anything of the schema. A workspace alone, or an empty `schema`, does not."""
+        return self.schema_manifest is not None or self.schema_ not in (None, SchemaSpec())
+
+    def with_schema_of(self, dataset: DatasetInfo) -> "ImportSpec":
+        """This spec, as if it declared the schema of a dataset, its workspace included (IO-151)."""
+        from pixano.datasets.dataset_schema import serialize_dataset_info_schema
+
+        manifest = serialize_dataset_info_schema(dataset)
+        del manifest["workspace"]
+        described = self.dataset.model_copy(update={"workspace": dataset.workspace})
+        return self.model_copy(update={"dataset": described, "schema_": None, "schema_manifest": manifest})
+
     def fingerprint(self) -> str:
         """Stable fingerprint of the spec (identity of the import configuration)."""
         return fingerprint(self.model_dump(mode="json", by_alias=True))
@@ -444,11 +459,15 @@ def resolve_dataset_info(spec: ImportSpec) -> DatasetInfo:
             # Computed from a dataset, and computed again on another (backend-processing §22.3).
             raise SpecValidationError(f"Invalid schema_manifest: an import takes no statistics table ({statistics}).")
         payload: dict[str, Any] = {"workspace": spec.dataset.workspace}
+        view_classes: dict[str, type] = {}
         try:
             for slot_name, manifest in spec.schema_manifest.items():
                 if slot_name == "views":
+                    # Views that share a Lance table share one class, which each of them spells out.
                     payload["views"] = {
-                        logical_name: _deserialize_table_schema(view_manifest)
+                        logical_name: view_classes.setdefault(
+                            json.dumps(view_manifest, sort_keys=True), _deserialize_table_schema(view_manifest)
+                        )
                         for logical_name, view_manifest in manifest.items()
                     }
                 else:

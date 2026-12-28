@@ -24,8 +24,9 @@ from pixano.datasets.utils.errors import unless_library_lost
 
 if TYPE_CHECKING:
     from pixano.datasets.dataset import Dataset
+    from pixano.db import Catalogue
 
-from .engine import ImportEngine, ImportResult, is_same_folder
+from .engine import ImportEngine, ImportResult, dataset_to_fill, is_same_folder, spec_to_read_with
 from .errors import SpecValidationError
 from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan
@@ -51,8 +52,25 @@ def analyze(
     spec: ImportSpec | None = None,
     limits: AnalyzeLimits | None = None,
     importer: DatasetImporter | None = None,
+    *,
+    catalogue: Catalogue | None = None,
+    info: DatasetInfo | None = None,
 ) -> ImportPlan:
-    """Analyze a source without side effects and return its import plan."""
+    """Analyze a source without side effects and return its import plan.
+
+    Args:
+        source: Source directory/file, or ``hub://org/repo``.
+        spec: The import spec; defaults apply when omitted.
+        limits: How much of the source is read.
+        importer: Explicit importer instance (advanced; bypasses the registry).
+        catalogue: The catalogue of the library that the import goes to. An ``add`` import that declares no
+            schema takes the one of its dataset (IO-151): without a catalogue, the plan has the schema that
+            the source gives, which is not the one that the import will take.
+        info: The schema of the dataset, when the caller gives one: its name can be the one of the import.
+
+    Returns:
+        The plan.
+    """
     from pixano.datasets.dataset_schema import serialize_dataset_info_schema
 
     from .errors import PixanoDataError
@@ -60,15 +78,16 @@ def analyze(
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
-    plan = resolved.analyze(source_ref, spec, limits or AnalyzeLimits())
+    read_with = _spec_to_read_with(source, spec, resolved, catalogue, info)
+    plan = resolved.analyze(source_ref, read_with, limits or AnalyzeLimits())
     plan.spec_fingerprint = spec.fingerprint()
     if plan.report.is_valid:
-        plan.source_fingerprint = resolved.source_fingerprint(source_ref, spec)
+        plan.source_fingerprint = resolved.source_fingerprint(source_ref, read_with)
     if plan.inferred_schema is None:
         # The schema the import would create, shown for confirmation (spec §4);
         # when it cannot resolve, the plan's findings already explain why.
         try:
-            plan.inferred_schema = serialize_dataset_info_schema(resolved.resolve_info(spec, source_ref))
+            plan.inferred_schema = serialize_dataset_info_schema(resolved.resolve_info(read_with, source_ref))
         except PixanoDataError:
             pass
     if plan.totals.records == 0 and plan.report.is_valid:
@@ -105,6 +124,19 @@ def name_of_import(source: str | Path, spec: ImportSpec, info: DatasetInfo | Non
     if source_ref.path is not None:
         return source_ref.path.name
     return source_ref.url.rsplit("/", 1)[-1] if source_ref.url else ""
+
+
+def _spec_to_read_with(
+    source: str | Path,
+    spec: ImportSpec,
+    importer: DatasetImporter,
+    catalogue: Catalogue | None,
+    info: DatasetInfo | None,
+) -> ImportSpec:
+    """The spec that the importer reads the source with: that of the import, or with the schema of its dataset."""
+    if catalogue is None:
+        return spec
+    return spec_to_read_with(importer, spec, dataset_to_fill(catalogue, name_of_import(source, spec, info), spec))
 
 
 def import_dataset(
@@ -148,7 +180,7 @@ def import_dataset(
     resolved = _resolve_importer(source_ref, spec, importer)
 
     if plan is None:
-        plan = analyze(source, spec, importer=resolved)
+        plan = analyze(source, spec, importer=resolved, catalogue=engine.catalogue, info=info)
     if not plan.report.is_valid:
         first = plan.report.errors[0]
         raise SpecValidationError(
@@ -158,7 +190,8 @@ def import_dataset(
         )
 
     if info is None:
-        info = resolved.resolve_info(spec, source_ref)
+        read_with = _spec_to_read_with(source, spec, resolved, engine.catalogue, info)
+        info = resolved.resolve_info(read_with, source_ref)
     info.name = name_of_import(source, spec, info)
     if spec.dataset.description:
         info.description = spec.dataset.description

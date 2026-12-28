@@ -24,9 +24,11 @@ from typer.testing import CliRunner
 from pixano.cli import app, data
 from pixano.cli.data import _echo_follow_ups
 from pixano.datasets import Dataset
+from pixano.datasets.creation import create_dataset_of_images
 from pixano.datasets.io.jobs import FollowUp, JobStore
 from pixano.datasets.io.testing import catalogue_of, open_dataset
 from pixano.db import Catalogue, Database, default_database_url
+from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
     KEPT_ENTITIES,
@@ -119,6 +121,55 @@ class TestImportCommand:
         again = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes"])
         assert again.exit_code == 1
         assert "already holds a dataset named 'voc_like'" in again.output
+
+
+class TestFillingADatasetMadeEmpty:
+    """An `add` import that declares no schema takes the one of its dataset (IO-151)."""
+
+    @staticmethod
+    def _folders_of_images(tmp_path: Path) -> Path:
+        for folder in ("cats", "dogs"):
+            (tmp_path / "source" / folder).mkdir(parents=True)
+            shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "source" / folder / "a.jpg")
+        return tmp_path / "source"
+
+    @pytest.fixture
+    def data_dir(self, tmp_path: Path) -> Path:
+        data_dir = _init(tmp_path / "data")
+        create_dataset_of_images(_catalogue(data_dir), "pets")
+        return data_dir
+
+    def _add(self, data_dir: Path, source: Path, *flags: str) -> Result:
+        return runner.invoke(app, ["data", "import", str(data_dir), str(source), "--mode", "add", *flags])
+
+    def test_folders_of_images_bring_no_view_of_their_own(self, data_dir: Path, tmp_path: Path) -> None:
+        added = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "pets", "--yes")
+
+        assert added.exit_code == 0, added.output
+        assert "- View 'image': Image" in added.output
+        assert "View 'cats'" not in added.output
+        dataset = _dataset(data_dir, "pets")
+        assert set(dataset.info.views) == {"image"}
+        assert [image.logical_name for image in dataset.get_data("images", limit=None)] == ["image", "image"]
+
+    def test_the_plan_of_a_dry_run_is_that_of_the_import(self, data_dir: Path, tmp_path: Path) -> None:
+        shown = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "pets", "--dry-run")
+
+        assert shown.exit_code == 0, shown.output
+        assert "- View 'image': Image" in shown.output
+        assert _dataset(data_dir, "pets").num_rows == 0
+
+    def test_the_dataset_is_found_by_the_name_of_the_folder_too(self, data_dir: Path, tmp_path: Path) -> None:
+        source = self._folders_of_images(tmp_path).rename(tmp_path / "pets")
+
+        assert self._add(data_dir, source, "--yes").exit_code == 0
+        assert _dataset(data_dir, "pets").num_rows == 2
+
+    def test_a_dataset_that_is_not_there_is_still_the_reason_given(self, data_dir: Path, tmp_path: Path) -> None:
+        refused = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "cars", "--yes")
+
+        assert refused.exit_code == 1
+        assert "Dataset 'cars' not found. Nothing was imported." in refused.output
 
 
 class TestTheNameOfADataset:

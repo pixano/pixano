@@ -41,6 +41,7 @@ from .media_only import (
     frames_mode,
     is_media_only_source,
     thumbnail_data_url,
+    warn_files_left_out,
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
 from .sidecars import decode_index_png, decode_track_json
@@ -102,6 +103,11 @@ class PixanoJsonlImporter(DatasetImporter):
     # ------------------------------------------------------------------
     # Schema resolution
     # ------------------------------------------------------------------
+
+    @property
+    def supplies_schema(self) -> bool:
+        """No: the views that it infers from the folders are a guess, for a dataset that is not there yet."""
+        return False
 
     def resolve_info(self, spec: ImportSpec, source: SourceRef | None = None) -> DatasetInfo:
         """Media-only sources infer their views from the folder layout; a user schema still wins."""
@@ -252,6 +258,8 @@ class PixanoJsonlImporter(DatasetImporter):
                 'options {"frames": "reference"}.',
             )
 
+        if plan.report.is_valid:
+            warn_files_left_out(source.path, layout, plan.report)
         self._check_media_only_record_attrs(spec, source, plan.report)
         self._probe_media_only_files(layout, limits, plan.report)
         max_frames = self._max_frames_per_video(spec)
