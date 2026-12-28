@@ -449,7 +449,8 @@ def import_command(
         raise typer.Exit(code=0)
 
     with _open_library(data_dir) as catalogue:
-        if info is None and importer is not None:
+        # An importer without a schema of its own is given that of the dataset, by the import itself (IO-151).
+        if info is None and importer is not None and importer.supplies_schema:
             info = importer.resolve_info(spec, SourceRef.from_string(resolved_source))
         name = name_of_import(resolved_source, spec, info)
         _require_target(catalogue, name, spec.mode)

@@ -75,7 +75,7 @@ class PixanoJsonlImporter(DatasetImporter):
     """Importer for the canonical JSONL v2 folder layout (spec §5/§7.1)."""
 
     format_name = "pixano_jsonl"
-    importer_version = "1.0.0"
+    importer_version = "1.1.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
     supports_resume = True
     deterministic_ids = True
 
@@ -106,8 +106,11 @@ class PixanoJsonlImporter(DatasetImporter):
 
     @property
     def supplies_schema(self) -> bool:
-        """No: the views that it infers from the folders are a guess, for a dataset that is not there yet."""
-        return False
+        """No: the views that it infers from the folders are a guess, for a dataset that is not there yet.
+
+        An importer that extends this one and overrides `resolve_info` has a schema of its own.
+        """
+        return type(self).resolve_info is not PixanoJsonlImporter.resolve_info
 
     def resolve_info(self, spec: ImportSpec, source: SourceRef | None = None) -> DatasetInfo:
         """Media-only sources infer their views from the folder layout; a user schema still wins."""

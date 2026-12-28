@@ -227,9 +227,39 @@ def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> Datase
     """
     if spec.mode != "add":
         return None
+    try:
+        checked_name(name)
+    except ValueError:  # no dataset has it, and a database cannot even be asked for some
+        return None
     found = catalogue.find_by_name(name)
     listed = catalogue.describe(found.id) if found is not None and found.spec_version == LAYOUT_VERSION else None
     return None if listed is None else listed.info
+
+
+def _require_schema_of_plan(
+    importer: DatasetImporter, source: SourceRef, plan: ImportPlan, read_with: ImportSpec
+) -> None:
+    """Refuse an `add` import that takes the schema of its dataset, when its plan shows another one (IO-19).
+
+    The dataset was made, or replaced, since the source was analyzed: the import would write other records than
+    those of the plan.
+
+    Args:
+        importer: The importer.
+        source: The source.
+        plan: The plan that the import runs.
+        read_with: The spec that the importer reads the source with, which has the schema of the dataset.
+
+    Raises:
+        PlanMismatchError: The two schemas differ. Nothing was written.
+    """
+    from pixano.datasets.dataset_schema import serialize_dataset_info_schema
+
+    if serialize_dataset_info_schema(importer.resolve_info(read_with, source)) != plan.inferred_schema:
+        raise PlanMismatchError(
+            "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
+            "made without it. Analyze again before importing."
+        )
 
 
 def is_same_folder(one: Path, other: Path) -> bool:
@@ -487,6 +517,8 @@ class ImportEngine:
         replay_journals(self.data_dir, self.catalogue)
         # Read as analyze read it, or the two would not find the same files.
         read_with = spec_to_read_with(importer, spec, dataset_to_fill(self.catalogue, name, spec))
+        if resume_cursor is None and read_with is not spec:
+            _require_schema_of_plan(importer, source, plan, read_with)
         source_fingerprint = importer.source_fingerprint(source, read_with)
         if plan.source_fingerprint and plan.source_fingerprint != source_fingerprint:
             raise PlanMismatchError("The source changed after analysis; analyze it again before importing.")
@@ -722,9 +754,13 @@ class ImportEngine:
         started_at: float,
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
+        read_with = spec_to_read_with(importer, spec, dataset.info)
         # What undoes the import is written before its first row, and refused when the dataset was replaced since it
         # was found (IO-54).
         with dataset.write_lock():
+            if resume_cursor is None and read_with is not spec:
+                # Again, now that nobody else writes. A resume goes on with the dataset that it began on.
+                _require_schema_of_plan(importer, source, plan, read_with)
             before = self.catalogue.find_import(dataset.incarnation, job_id)
             if before is not None:
                 # Resume: the versions before the FIRST run are still what a rollback restores. But the lock was
@@ -741,8 +777,6 @@ class ImportEngine:
                     self._record_of(importer, source, spec, plan, job_id), versions_before=_table_versions(dataset)
                 )
             self.catalogue.save_import(dataset.incarnation, imported)
-
-        read_with = spec_to_read_with(importer, spec, dataset.info)
 
         # Indexes make the upserting merge path scale past full-table scans.
         dataset.create_scalar_indexes()

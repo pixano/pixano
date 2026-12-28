@@ -695,9 +695,9 @@ def warn_files_left_out(source_dir: Path, layout: MediaLayout, report: Preflight
                 "files_outside_views",
                 Provenance(file=str(file)),
                 severity="warning",
-                suggestion="These files give no record: they are beside the folders that have the name of a view "
-                f"({', '.join(sorted(layout.view_kinds))}), and only those are read. Move them into one, or import "
-                "their folder apart.",
+                suggestion="These files give no record: each view of the schema takes the files of its own kind in "
+                f"the folder that has its name ({', '.join(sorted(layout.view_kinds))}), and nothing else is read. "
+                "Move them into the right one, or import their folder apart.",
             )
 
 

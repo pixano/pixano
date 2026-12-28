@@ -35,6 +35,7 @@ from tests.datasets.io._review_fixture import (
     REVIEW_DATASET_NAME,
     build_review_dataset,
 )
+from tests.datasets.io._toy_importer import ToyImporter
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
 from tests.fixtures.job_queue import queued_jobs
 from tests.fixtures.storage import count_stored
@@ -164,6 +165,30 @@ class TestFillingADatasetMadeEmpty:
 
         assert self._add(data_dir, source, "--yes").exit_code == 0
         assert _dataset(data_dir, "pets").num_rows == 2
+
+    def test_an_importer_without_a_schema_is_given_that_of_the_dataset(
+        self, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """And no workspace is asked of a person who has a dataset."""
+        monkeypatch.setattr("pixano.cli._schema_loader.load_importer", lambda _: ToyImporter(num_records=2))
+
+        added = self._add(
+            data_dir, self._folders_of_images(tmp_path), "--name", "pets", "--importer", "custom.py:Toy", "--yes"
+        )
+
+        assert added.exit_code == 0, added.output
+        assert _dataset(data_dir, "pets").num_rows == 2
+
+    def test_a_dry_run_does_not_make_the_library(self, tmp_path: Path) -> None:
+        data_dir = tmp_path / "new"
+        assert runner.invoke(app, ["init", str(data_dir)]).exit_code == 0
+        shutil.rmtree(data_dir / "library", ignore_errors=True)
+
+        shown = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "pets", "--dry-run")
+
+        assert shown.exit_code == 0, shown.output
+        assert not (data_dir / "library").exists()
+        assert not _catalogue(data_dir).is_library_set_up()
 
     def test_a_dataset_that_is_not_there_is_still_the_reason_given(self, data_dir: Path, tmp_path: Path) -> None:
         refused = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "cars", "--yes")
@@ -866,7 +891,6 @@ class TestJobsCliRecovery:
         from pixano.datasets.io.engine import ImportEngine
         from pixano.datasets.io.jobs import JobStore
         from pixano.datasets.io.spec import ImportSpec, resolve_dataset_info
-        from tests.datasets.io._toy_importer import ToyImporter
 
         data_dir, source = _prepare_source(tmp_path)
         monkeypatch.setattr("pixano.cli._schema_loader.load_importer", lambda _: ToyImporter(num_records=2))

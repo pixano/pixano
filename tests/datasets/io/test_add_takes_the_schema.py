@@ -13,14 +13,19 @@ from typing import Any
 
 import pytest
 
-from pixano.datasets import Dataset
+from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.creation import create_dataset_of_images
+from pixano.datasets.dataset_info import LAYOUT_VERSION
 from pixano.datasets.entity_attributes import EntityAttribute
-from pixano.datasets.io import ImportPlan, ImportSpec, analyze
+from pixano.datasets.io import ImportPlan, ImportSpec, PlanMismatchError, analyze, engine
+from pixano.datasets.io.formats.pixano_jsonl.importer import PixanoJsonlImporter
 from pixano.datasets.io.testing import import_dataset
+from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.db import Catalogue
 from pixano.schemas import CompressedRLE, Entity, Image, Record
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, VIDEO_MP4_ASSET_URL
+from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.datasets.older import give_layout_version
 from tests.fixtures.deployment import catalogue_of
 
 
@@ -258,6 +263,130 @@ def test_a_format_that_has_a_schema_keeps_it(catalogue: Catalogue, tmp_path: Pat
 
     assert plan.inferred_schema is not None
     assert "category" in plan.inferred_schema["entity"]["fields"]
+
+
+class TestThePlanIsWhatIsImported:
+    """IO-19: a person reviewed the plan, and the schema of the dataset is a part of what it says."""
+
+    def test_a_dataset_made_since_the_analysis_is_another_plan(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Read without a dataset, two folders are two views of the same records. In this one they are splits."""
+        source = _folder(tmp_path / "source", "cats/a.jpg", "cats/b.jpg", "dogs/a.jpg", "dogs/b.jpg")
+        plan = _analyze(catalogue, source)
+        assert plan.totals.records == 2
+        create_dataset_of_images(catalogue, "pets")
+
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            _import(catalogue, source, plan=plan, job_id="reviewed")
+
+        dataset = catalogue.open(catalogue.resolve("pets"))
+        assert dataset.num_rows == 0
+        assert catalogue.find_import(dataset.incarnation, "reviewed") is None
+        assert len(_images(_import(catalogue, source, plan=_analyze(catalogue, source)))) == 4
+
+    def test_a_dataset_replaced_since_the_analysis_is_another_plan(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "source", "left/a.jpg", "right/a.jpg")
+        plan = _analyze(catalogue, source)
+        assert plan.totals.records == 2
+        _import(catalogue, source, _spec("overwrite", schema={"views": {"left": "image", "right": "image"}}))
+
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            _import(catalogue, source, plan=plan)
+
+    def test_it_is_checked_again_once_nobody_else_writes(
+        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The dataset takes another attribute after the first check, and before the import holds its lock."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "source", "a.jpg")
+        plan = _analyze(catalogue, source)
+        find_target = engine.find_target
+
+        def change_then_find(*args: Any) -> Any:
+            catalogue.open(catalogue.resolve("pets")).ensure_entity_text_field("category")
+            return find_target(*args)
+
+        monkeypatch.setattr(engine, "find_target", change_then_find)
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            _import(catalogue, source, plan=plan)
+
+        assert catalogue.open(catalogue.resolve("pets")).num_rows == 0
+
+    def test_a_plan_made_without_the_library_is_refused_when_it_differs(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "source", "cats/a.jpg", "dogs/a.jpg")
+
+        with pytest.raises(PlanMismatchError, match="made without it"):
+            _import(catalogue, source, plan=analyze(source, _spec()))
+
+
+class TestAnImporterOfAPlugIn:
+    def test_one_without_a_schema_is_given_that_of_the_dataset(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets", attributes=[EntityAttribute(name="category", type="str")])
+        given = []
+
+        class Importer(ToyImporter):
+            def iter_batches(self, source: Any, spec: ImportSpec, plan: ImportPlan, cursor: Any = None) -> Any:
+                given.append(self.resolve_info(spec, source))
+                return super().iter_batches(source, spec, plan, cursor)
+
+        dataset = _import(catalogue, _folder(tmp_path / "source", "a.jpg"), importer=Importer(num_records=2))
+
+        assert dataset.num_rows == 2
+        assert set(given[0].views) == {"image"}
+        assert "category" in given[0].entity.model_fields
+
+    def test_one_that_extends_a_format_of_pixano_keeps_the_schema_it_supplies(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+
+        class Importer(PixanoJsonlImporter):
+            def resolve_info(self, spec: ImportSpec, source: Any = None) -> DatasetInfo:
+                if spec.declares_schema:
+                    return super().resolve_info(spec, source)
+                return DatasetInfo(record=Record, entity=Entity, views={"mine": Image})
+
+        source = _folder(tmp_path / "source", "a.jpg")
+        plan = analyze(source, _spec(), importer=Importer(), catalogue=catalogue)
+
+        assert plan.inferred_schema is not None
+        assert set(plan.inferred_schema["views"]) == {"mine"}
+
+
+def test_the_name_that_the_caller_describes_is_the_one_looked_for(catalogue: Catalogue, tmp_path: Path) -> None:
+    create_dataset_of_images(catalogue, "pets")
+    source = _folder(tmp_path / "source", "cats/a.jpg", "dogs/a.jpg")
+    info = DatasetInfo(name="pets", record=Record, entity=Entity, views={"image": Image})
+
+    assert len(_images(_import(catalogue, source, ImportSpec(mode="add"), info=info))) == 2
+
+
+def test_the_schema_of_another_layout_is_not_read(catalogue: Catalogue, tmp_path: Path) -> None:
+    """The plan is that of the source, and the import says why it is refused."""
+    id = create_dataset_of_images(catalogue, "pets")
+    give_layout_version(catalogue.library_dir / id, LAYOUT_VERSION - 1)
+    source = _folder(tmp_path / "source", "left/a.jpg", "right/a.jpg")
+
+    plan = _analyze(catalogue, source)
+
+    assert plan.inferred_schema is not None
+    assert set(plan.inferred_schema["views"]) == {"left", "right"}
+    with pytest.raises(DatasetSpecVersionError):
+        _import(catalogue, source, plan=plan)
+
+
+@pytest.mark.parametrize("name", ["a\x00b", "cut \ud83d", "two\nlines", " "])
+def test_a_name_that_no_dataset_has_leaves_the_plan_to_the_source(
+    catalogue: Catalogue, tmp_path: Path, name: str
+) -> None:
+    source = _folder(tmp_path / "source", "a.jpg")
+    spec = ImportSpec.model_validate({"mode": "add"})
+    spec.dataset.name = name
+
+    assert analyze(source, spec, catalogue=catalogue).totals.records == 1
 
 
 def test_an_empty_dataset_is_whole_from_the_start(catalogue: Catalogue) -> None:
