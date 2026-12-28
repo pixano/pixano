@@ -26,8 +26,10 @@ import sysconfig
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from parse import with_pattern
@@ -71,6 +73,30 @@ IMAGE_HEADER: dict[str, Any] = {
         "source": {"type": "ground_truth", "name": "acceptance"},
     },
 }
+# What a person draws on an image, by the words of a sentence: the resource that takes it (API-17), and the fields of
+# its schema that hold its shape (API-22, API-23, DATA-8, IO-31). Each number is a sum of powers of 2, so that it is
+# the same in any precision.
+SHAPES: dict[str, tuple[str, dict[str, Any]]] = {
+    "a box": ("bboxes", {"coords": [0.25, 0.125, 0.5, 0.75], "format": "xywh", "is_normalized": True}),
+    # An L, on an image 64 wide and 48 high, as `write_images` makes them. The text is the compressed RLE of COCO.
+    "a mask": ("masks", {"size": [48, 64], "counts": "X<P1`" + 30 * "0" + "h0XO" + 62 * "0" + "P;"}),
+    "a polygon": (
+        "multi-paths",
+        {"coords": [0.25, 0.25, 0.75, 0.375, 0.5, 0.875], "num_points": [3], "is_closed": True},
+    ),
+    "a polyline": (
+        "multi-paths",
+        {"coords": [0.125, 0.5, 0.375, 0.25, 0.625, 0.75, 0.875, 0.5], "num_points": [4], "is_closed": False},
+    ),
+    "keypoints": (
+        "keypoints",
+        {
+            "template_id": "coco-17",
+            "coords": [number / 64 for number in range(1, 35)],
+            "states": ["visible", "hidden", "invisible", *(14 * ["visible"])],
+        },
+    ),
+}
 
 
 class SetupError(RuntimeError):
@@ -83,13 +109,20 @@ def text_between_quotes(text: str) -> str:
     return text
 
 
+@with_pattern("|".join(SHAPES))
+def shape_in_words(text: str) -> str:
+    """Read what a sentence says that a person draws: one of SHAPES, and nothing else."""
+    return text
+
+
 def sentence(text: str) -> parsers.parse:
     """Read a sentence whose values between quotes are of the type `Text`, as in `my folder "{folder:Text}"`.
 
     A value without a type reads any text, quotes included: `the images of "{folder}"` also reads
-    `the images of "monday" and "tuesday"`, which is another sentence.
+    `the images of "monday" and "tuesday"`, which is another sentence. The type `Shape` reads what a person draws,
+    as in `I draw {shape:Shape}`.
     """
-    return parsers.parse(text, extra_types={"Text": text_between_quotes})
+    return parsers.parse(text, extra_types={"Text": text_between_quotes, "Shape": shape_in_words})
 
 
 def command() -> str:
@@ -154,7 +187,10 @@ class Server:
         self.log.touch()  # read whatever happens, even before the first start
         self._address = f"http://127.0.0.1:{port}"
         # Not through the proxy that the environment may name: the server is on this machine.
-        self.client = httpx.Client(base_url=self._address, timeout=TIMEOUT_S, trust_env=False)
+        # Each request on a connection of its own: the server closes the one on which it answered 500, and says so to
+        # nobody. The next request would fail there, and not the check that the scenario makes.
+        alone = httpx.Limits(max_keepalive_connections=0)
+        self.client = httpx.Client(base_url=self._address, timeout=TIMEOUT_S, trust_env=False, limits=alone)
         self._process: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
@@ -370,6 +406,27 @@ def says_name(message: str, name: str) -> bool:
     return re.search(rf"(?<![\w./\\-]){re.escape(name)}(?![\w/\\-]|\.\w)", unquoted) is not None
 
 
+def create_dataset(
+    api: httpx.Client, body: Mapping[str, Any], *, earlier_ids: dict[str, str | None]
+) -> httpx.Response:
+    """Ask the REST API for an empty dataset (API-96), and return the answer, refused or not.
+
+    Args:
+        api: The HTTP client.
+        body: The body of `POST /datasets`.
+        earlier_ids: Where the ID of the dataset is kept, by its name: the one that an answer 201 gives, else None. The
+            first ID of a name stays.
+
+    Returns:
+        The answer of `POST /datasets`.
+    """
+    answer = api.post("/datasets", json=body)
+    if earlier_ids.get(body["name"]) is None:
+        is_made = answer.status_code == httpx.codes.CREATED
+        earlier_ids[body["name"]] = answer.json().get("id") if is_made else None
+    return answer
+
+
 def list_datasets(api: httpx.Client) -> list[dict[str, Any]]:
     """List the datasets of the library, as the REST API describes them (API-10)."""
     return answered(api.get("/datasets"), "The list of the datasets")
@@ -409,6 +466,68 @@ def images_of_datasets_named(api: httpx.Client, name: str) -> list[list[str]]:
 def images_of_folders(*folders: Path) -> list[str]:
     """List the images of some folders together, each by the digest of its bytes."""
     return sorted(digest(file.read_bytes()) for folder in folders for file in folder.iterdir())
+
+
+@dataclass(frozen=True)
+class Drawing:
+    """What a person drew on an image, as it was sent to the REST API.
+
+    Attributes:
+        dataset: The route of the dataset.
+        resource: The resource that takes this kind of drawing, under the route of the dataset.
+        row: The body that creates it: its ID, its record, its image, its object and its shape.
+        answer: The answer to that request or, when its object was refused, to the one that creates the object.
+    """
+
+    dataset: str
+    resource: str
+    row: dict[str, Any]
+    answer: httpx.Response
+
+
+def draw(api: httpx.Client, shape: str, dataset: str, **attributes: Any) -> Drawing:
+    """Draw a shape on an image of a dataset through the REST API, and return what was sent, refused or not.
+
+    As the workspace does: it creates the object that the drawing is around, then the drawing, which names it (API-18,
+    API-24, API-27). What the drawing says of who made it is not decided yet, so it says nothing of it. Raises
+    SetupError when there is no image to draw on.
+
+    Args:
+        api: The HTTP client.
+        shape: What to draw, one of SHAPES.
+        dataset: The name of the dataset.
+        attributes: The values of the attributes of the object (API-22).
+
+    Returns:
+        The drawing.
+    """
+    route = f"/datasets/{id_of_dataset(api, dataset)}"
+    images = answered(api.get(f"{route}/images"), f"The list of the images of {dataset!r}")["items"]
+    if not images:
+        raise SetupError(f"{dataset!r} holds no image to draw on.")
+    image = images[-1]  # not the first one, where a drawing that lost its image could land
+    around = {"id": uuid4().hex, "record_id": image["record_id"], **attributes}
+    resource, fields = SHAPES[shape]
+    row = {
+        "id": uuid4().hex,
+        "record_id": image["record_id"],
+        "view_id": image["id"],
+        "entity_id": around["id"],
+        **fields,
+    }
+    answer = api.post(f"{route}/entities", json=around)
+    if answer.status_code == httpx.codes.CREATED:
+        answer = api.post(f"{route}/{resource}", json=row)
+    return Drawing(dataset=route, resource=resource, row=row, answer=answer)
+
+
+def rows_like(api: httpx.Client, drawing: Drawing, resource: str, sent: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """List the rows of a resource in the whole dataset of a drawing, each by the fields of a row that was sent.
+
+    They can then be compared with it: a copy on another image is one row more.
+    """
+    page = answered(api.get(f"{drawing.dataset}/{resource}"), f"The list of the {resource}")
+    return [{field: listed.get(field) for field in sent} for listed in page["items"]]
 
 
 def digest(content: bytes) -> str:
