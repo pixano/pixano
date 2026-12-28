@@ -113,6 +113,6 @@ def earlier_jobs() -> list[str]:
 
 
 @pytest.fixture
-def earlier_ids() -> dict[str, str]:
-    """The ID that each dataset had when the scenario made it, empty or by an import, by its name."""
+def earlier_ids() -> dict[str, str | None]:
+    """The ID that each dataset had when the scenario made it, empty or by an import, by its name. None without one."""
     return {}

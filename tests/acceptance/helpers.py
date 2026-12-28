@@ -73,8 +73,9 @@ IMAGE_HEADER: dict[str, Any] = {
         "source": {"type": "ground_truth", "name": "acceptance"},
     },
 }
-# What a person draws on an image, by the words of a sentence: the resource that takes it (API-17), and the fields that
-# hold its shape (IO-31). Each number is a sum of powers of 2, so it is the same in any precision.
+# What a person draws on an image, by the words of a sentence: the resource that takes it (API-17), and the fields of
+# its schema that hold its shape (API-22, API-23, DATA-8, IO-31). Each number is a sum of powers of 2, so that it is
+# the same in any precision.
 SHAPES: dict[str, tuple[str, dict[str, Any]]] = {
     "a box": ("bboxes", {"coords": [0.25, 0.125, 0.5, 0.75], "format": "xywh", "is_normalized": True}),
     # An L, on an image 64 wide and 48 high, as `write_images` makes them. The text is the compressed RLE of COCO.
@@ -405,21 +406,24 @@ def says_name(message: str, name: str) -> bool:
     return re.search(rf"(?<![\w./\\-]){re.escape(name)}(?![\w/\\-]|\.\w)", unquoted) is not None
 
 
-def create_dataset(api: httpx.Client, body: Mapping[str, Any], *, earlier_ids: dict[str, str]) -> httpx.Response:
+def create_dataset(
+    api: httpx.Client, body: Mapping[str, Any], *, earlier_ids: dict[str, str | None]
+) -> httpx.Response:
     """Ask the REST API for an empty dataset (API-96), and return the answer, refused or not.
 
     Args:
         api: The HTTP client.
         body: The body of `POST /datasets`.
-        earlier_ids: Where the ID of the dataset is kept, by its name, if it is made: the answer is 201, and gives it.
-            The first one of a name stays.
+        earlier_ids: Where the ID of the dataset is kept, by its name: the one that an answer 201 gives, else None. The
+            first ID of a name stays.
 
     Returns:
         The answer of `POST /datasets`.
     """
     answer = api.post("/datasets", json=body)
-    if answer.status_code == httpx.codes.CREATED:
-        earlier_ids.setdefault(body["name"], answer.json().get("id"))
+    if earlier_ids.get(body["name"]) is None:
+        is_made = answer.status_code == httpx.codes.CREATED
+        earlier_ids[body["name"]] = answer.json().get("id") if is_made else None
     return answer
 
 
@@ -517,16 +521,13 @@ def draw(api: httpx.Client, shape: str, dataset: str, **attributes: Any) -> Draw
     return Drawing(dataset=route, resource=resource, row=row, answer=answer)
 
 
-def drawings_beside(api: httpx.Client, drawing: Drawing) -> list[dict[str, Any]]:
-    """List the drawings of that kind on the record of a drawing, itself included, as a client that opens it does.
+def rows_like(api: httpx.Client, drawing: Drawing, resource: str, sent: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """List the rows of a resource in the whole dataset of a drawing, each by the fields of a row that was sent.
 
-    Each one is given by the fields that were sent for the drawing, so that it can be compared with them.
+    They can then be compared with it: a copy on another image is one row more.
     """
-    page = answered(
-        api.get(f"{drawing.dataset}/{drawing.resource}", params={"record_id": drawing.row["record_id"]}),
-        f"The list of the {drawing.resource} of the record",
-    )
-    return [{field: listed.get(field) for field in drawing.row} for listed in page["items"]]
+    page = answered(api.get(f"{drawing.dataset}/{resource}"), f"The list of the {resource}")
+    return [{field: listed.get(field) for field in sent} for listed in page["items"]]
 
 
 def digest(content: bytes) -> str:

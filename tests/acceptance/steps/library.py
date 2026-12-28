@@ -50,7 +50,7 @@ def my_library_holds_one_dataset(api, dataset):
 @then(sentence('"{dataset:Text}" has the same ID as before'))
 def the_dataset_has_the_same_id(api, earlier_ids, dataset):
     """Checks that one dataset has that name, and the ID that it had when the scenario made it."""
-    assert ids_of_datasets_named(api, dataset) == [earlier_ids.get(dataset)]
+    assert ids_of_datasets_named(api, dataset) == [earlier_ids[dataset]]
 
 
 @then(sentence('"{dataset:Text}" holds no image'))

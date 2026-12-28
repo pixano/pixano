@@ -8,7 +8,7 @@
 
 from pytest_bdd import then, when
 
-from tests.acceptance.helpers import draw, drawings_beside, sentence
+from tests.acceptance.helpers import draw, rows_like, sentence
 
 
 @when(sentence('I draw {shape:Shape} on an image of "{dataset:Text}"'), target_fixture="drawing")
@@ -30,14 +30,13 @@ def draw_around_an_object_of_a_category(api, shape, dataset, category):
 
 @then("what I drew is on that image, as I drew it")
 def what_i_drew_is_on_that_image(api, drawing):
-    """Checks that the REST API lists the drawing on its image, once, with each value that was sent."""
+    """Checks that the drawing is the only one of its kind that the REST API lists, with each value that was sent."""
     assert drawing.answer.status_code == 201, drawing.answer.text
-    assert drawings_beside(api, drawing) == [drawing.row]
+    assert rows_like(api, drawing, drawing.resource, drawing.row) == [drawing.row]
 
 
 @then(sentence('its object has the category "{category:Text}"'))
 def its_object_has_the_category(api, drawing, category):
-    """Checks the category of the object that the drawing is around, as the REST API gives it back."""
-    answer = api.get(f"{drawing.dataset}/entities/{drawing.row['entity_id']}")
-    assert answer.status_code == 200, answer.text
-    assert answer.json().get("category") == category
+    """Checks that the only object that the REST API lists is the one of the drawing, with that category."""
+    expected = {"id": drawing.row["entity_id"], "record_id": drawing.row["record_id"], "category": category}
+    assert rows_like(api, drawing, "entities", expected) == [expected]
