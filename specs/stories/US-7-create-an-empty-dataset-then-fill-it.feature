@@ -1,7 +1,7 @@
-# status: ready
+# status: tests_locked
 # card: PM-245
 # specs: [DATA-54, DATA-67, DATA-80, IO-37, IO-53, IO-54, IO-72, IO-74, IO-101, IO-102, IO-103, IO-151, API-4, API-6, API-10, API-18, API-22, API-96, API-103]
-# allowed_paths: [src/pixano/api/**, src/pixano/datasets/**, src/pixano/db/**]
+# allowed_paths: [src/pixano/api/**, src/pixano/cli/**, src/pixano/datasets/**, src/pixano/db/**, src/pixano/schemas/**]
 # replaces: []
 @US-7
 Feature: Create an empty dataset, then fill it with my images

@@ -38,6 +38,7 @@ from tests.acceptance.plugin import (  # noqa: F401 (the hooks of this directory
 # check that fails in a step then says what it compared, as in a test module.
 pytest.register_assert_rewrite("tests.acceptance.steps")
 
+from tests.acceptance.steps.annotations import *  # noqa: E402, F403
 from tests.acceptance.steps.imports import *  # noqa: E402, F403
 from tests.acceptance.steps.library import *  # noqa: E402, F403
 from tests.acceptance.steps.server import *  # noqa: E402, F403
@@ -113,5 +114,5 @@ def earlier_jobs() -> list[str]:
 
 @pytest.fixture
 def earlier_ids() -> dict[str, str]:
-    """The ID of each dataset that the `Given` steps filled, by its name, before what the user does."""
+    """The ID that each dataset had when the scenario made it, empty or by an import, by its name."""
     return {}

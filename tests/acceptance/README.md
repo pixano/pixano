@@ -55,7 +55,7 @@ A step definition imports nothing from Pixano (STORY-14). It asks for these fixt
 | `image_dataset` | Imports an image dataset into `data_dir` with `pixano data import`, and returns its id. A record is a line of the Pixano JSONL format without its `views`: an `id`, and `entities`.                                          |
 | `folders`       | Where the user keeps their folders of images. `write_images` of `helpers.py` writes one.                                                                                                                                     |
 | `earlier_jobs`  | The ids of the import jobs that the `Given` steps ran to their end. The step that runs one adds its id.                                                                                                                      |
-| `earlier_ids`   | The ID of each dataset that the `Given` steps filled, by its name. The step that fills one adds its ID.                                                                                                                      |
+| `earlier_ids`   | The ID that each dataset had when the scenario made it, by its name. The step that makes one, empty or by an import, adds its ID.                                                                                            |
 
 A fixture that cannot build what a scenario starts from raises `SetupError`, which is no `AssertionError`: a locked scenario then fails the run, instead of counting as an expected failure.
 
