@@ -136,7 +136,7 @@ def test_saved_plan_rejects_another_version_of_its_importer(tmp_path: Path, monk
     plan = analyze(source, _spec())
     monkeypatch.setattr(PixanoJsonlImporter, "importer_version", "99.0.0")
 
-    with pytest.raises(PlanMismatchError, match=f"version {plan.importer_version} .* version 99.0.0. Analyze again"):
+    with pytest.raises(PlanMismatchError, match=f"version {plan.importer_version} .* version 99.0.0 .* Analyze again"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
     assert not (tmp_path / "data" / "library").exists()
 
@@ -144,26 +144,31 @@ def test_saved_plan_rejects_another_version_of_its_importer(tmp_path: Path, monk
     assert result.table_counts["records"] == 1
 
 
-def test_a_plan_names_the_version_of_an_importer_that_leaves_it_out(tmp_path: Path):
-    """Those of a plug-in too are refused by another version."""
+def test_a_plan_names_its_importer_even_when_that_one_does_not(tmp_path: Path):
+    """The plan of a plug-in too is refused by another version, and by another importer of the same version."""
 
     class Silent(ToyImporter):
         importer_version = "2.0.0"
 
         def analyze(self, source, spec, limits):
-            return super().analyze(source, spec, limits).model_copy(update={"importer_version": ""})
+            return super().analyze(source, spec, limits).model_copy(update={"format": "?", "importer_version": ""})
 
     class Upgraded(Silent):
         importer_version = "3.0.0"
+
+    class Other(Silent):
+        format_name = "other"
 
     spec = ImportSpec.model_validate(
         {"format": "toy", "dataset": {"name": "toys"}, "schema": {"views": {"image": "image"}}}
     )
     plan = analyze("anything", spec, importer=Silent(num_records=1))
 
-    assert plan.importer_version == "2.0.0"
-    with pytest.raises(PlanMismatchError, match="Analyze again"):
-        import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=Upgraded(num_records=1))
+    assert (plan.format, plan.importer_version) == ("toy", "2.0.0")
+    for importer in (Upgraded(num_records=1), Other(num_records=1)):
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=importer)
+    assert import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=Silent(num_records=1))
 
 
 @pytest.mark.parametrize("external", [False, True])

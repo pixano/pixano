@@ -516,12 +516,13 @@ class ImportEngine:
             )
         # Before the staging is looked for: a crash may have left it in the library.
         replay_journals(self.data_dir, self.catalogue)
-        # Another version may read the source in another way, or refuse it: the plan does not say what it would write.
-        # A resume is held to the version that it began with (`verify_import_source`).
-        if resume_cursor is None and plan.importer_version and plan.importer_version != importer.importer_version:
+        # Another importer, or version of it, may read the source in another way, or refuse it: the plan does not say
+        # what it would write. A resume is held to the one that it began with (`verify_import_source`).
+        reads_with = (importer.format_name, importer.importer_version)
+        if resume_cursor is None and plan.importer_version and (plan.format, plan.importer_version) != reads_with:
             raise PlanMismatchError(
-                f"This plan was made with version {plan.importer_version} of the importer '{importer.format_name}', "
-                f"and this release of Pixano has version {importer.importer_version}. Analyze again before importing."
+                f"This plan was made with version {plan.importer_version} of the importer '{plan.format}', and the "
+                f"import would use version {reads_with[1]} of '{reads_with[0]}'. Analyze again before importing."
             )
         # Read as analyze read it, or the two would not find the same files.
         read_with = spec_to_read_with(importer, spec, dataset_to_fill(self.catalogue, name, spec))
