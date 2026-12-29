@@ -1873,32 +1873,61 @@ class Dataset:
 
     @staticmethod
     def _in_table_order(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
-        """Give an upsert its columns in the order the table stores them.
+        """Give an upsert every column of the table, in the order the table stores them.
 
         A column added to a table lands at the end of the Lance schema, while the pydantic schema
-        may declare it elsewhere. Lance's ``merge_insert`` does not match columns by name once the ``id``
-        index covers fragments written in the other order: the upsert then fails, or corrupts
-        the match ("fragment id does not exist", "ambiguous merge insert"). Rows whose schema
-        already matches the table are passed through untouched.
+        may declare it elsewhere, and the rows of an import may lack a column of the table. Lance's
+        ``merge_insert`` does not match columns by name once the ``id`` index covers fragments
+        written in the other order. It rewrites in place the columns that it gets when some are
+        missing, which leaves the ``id`` index wrong once the table is optimized. The upsert then
+        fails, or a later one does, or corrupts the match ("fragment id does not exist", "ambiguous
+        merge insert"). Rows whose schema already matches the table are passed through untouched.
 
-        Only data holding exactly the table's columns is reordered. Rebuilding rows against
-        the table's schema would drop every field the table lacks and null every column the
-        rows lack: the write would be answered as stored, and lose them. Any other set of columns
-        reaches Lance as it came, which refuses a column the table does not store and leaves
-        alone a column the rows do not carry.
+        A column that the rows lack keeps the value that is stored for a known id, and is null for
+        a new one. Rows that name a column the table does not store reach Lance as they came, which
+        refuses them: rebuilding them against the table's schema would drop it, and the write would
+        be answered as stored. So does a new row that lacks a column which cannot be null.
         """
-        data = Dataset.as_plain_lists(table, data)
+        if not isinstance(data, pa.Table) and not data:
+            return data
         names = table.schema.names
-        if isinstance(data, pa.Table):
-            if data.schema.names == names or set(data.schema.names) != set(names):
-                return data
-            return data.select(names)
-        if not data:
+        fields = data.schema.names if isinstance(data, pa.Table) else list(type(data[0]).model_fields)
+        if fields != names and set(fields) <= set(names) and "id" in fields:
+            if not isinstance(data, pa.Table):
+                given = pa.schema([table.schema.field(name) for name in names if name in fields])
+                data = pa.Table.from_pylist([row.model_dump() for row in data], schema=given)
+            data = Dataset._with_stored_columns(table, data, [name for name in names if name not in fields])
+            if len(data.schema.names) == len(names):
+                data = data.select(names)
+        return Dataset.as_plain_lists(table, data)
+
+    @staticmethod
+    def _with_stored_columns(table: LanceTable, data: pa.Table, columns: list[str]) -> pa.Table:
+        """Add columns to rows: the values that the table stores for their ids, and null for the ids it lacks.
+
+        The rows come back as they were when one of them is new and one of these columns cannot be null.
+        """
+        if not columns:
             return data
-        fields = list(type(data[0]).model_fields)
-        if fields == names or set(fields) != set(names):
+        ids = data.column("id").to_pylist()
+        known = unique_list([id for id in ids if id is not None])
+        found = [
+            table.search(None)
+            .select(["id", *columns])
+            .where(f"id IN {to_sql_list(known[start : start + IDS_PER_QUERY])}")
+            .limit(None)
+            .to_arrow()
+            for start in range(0, len(known), IDS_PER_QUERY)
+        ]
+        stored = pa.concat_tables(found) if found else table.schema.empty_table()
+        position = {id: index for index, id in enumerate(stored.column("id").to_pylist())}
+        rows = pa.array([position.get(id) for id in ids], pa.int64())
+        fields = [table.schema.field(name) for name in columns]
+        if rows.null_count and not all(field.nullable for field in fields):
             return data
-        return pa.Table.from_pylist([row.model_dump() for row in data], schema=table.schema)
+        for field in fields:
+            data = data.append_column(field, stored.column(field.name).take(rows).cast(field.type))
+        return data
 
     def _in_time_order(self, table_name: str, rows: list[LanceModel]) -> list[LanceModel]:
         """Sort the rows of a table that has a time by it, so that it stores together what is read together."""

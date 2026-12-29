@@ -6,7 +6,9 @@
 
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
+from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
@@ -90,3 +92,63 @@ class TestWritesNamingAColumnTheTableLacks:
             ("ent0", "", "car"),
             ("ent1", "ent0", "car"),
         }
+
+
+class TestUpsertsOfRowsThatLackAColumn:
+    """An import whose source gives some of the attributes, repeated: each upsert, then what the end of it does.
+
+    Lance merged the columns that it got into the rows in place. Once the table was optimized, its index of `id` named
+    rows that were gone: editing an object failed, and so did the next import.
+    """
+
+    @pytest.fixture
+    def dataset(self, tmp_path: Path) -> Dataset:
+        texts, numbers = (list[str] | None, None), (list[float] | None, None)
+        pet = create_model("Pet", __base__=Entity, category=(str | None, None), tags=texts, vector=numbers)
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
+        entities = [pet(id=id, record_id="r") for id in ("e0", "e1")]
+        dataset.add_records({"records": Record(id="r"), "entities": entities})
+        return dataset
+
+    @staticmethod
+    def _pet(dataset: Dataset, id: str, **attributes: object) -> Entity:
+        assert dataset.info.entity is not None
+        return dataset.info.entity(id=id, record_id="r", **attributes)
+
+    @staticmethod
+    def _values(dataset: Dataset) -> dict[str, tuple]:
+        rows = dataset.open_table("entities").to_arrow().to_pylist()
+        assert len({row["id"] for row in rows}) == len(rows)
+        return {row["id"]: (row["parent_id"], row["category"], row["tags"], row["vector"]) for row in rows}
+
+    @pytest.mark.parametrize("arrow", [False, True], ids=["rows", "Arrow"])
+    def test_the_table_still_takes_edits_and_imports(self, dataset: Dataset, arrow: bool) -> None:
+        def upsert(*rows: Entity) -> None:
+            dataset.create_scalar_indexes()
+            data = pa.Table.from_pylist([row.model_dump() for row in rows]) if arrow else list(rows)
+            dataset.merge_records({"entities": data}, check_integrity="none")
+            dataset.open_table("entities").optimize()
+
+        dataset.update_data("entities", [self._pet(dataset, "e1", category="cat", tags=["a", "b"], vector=[0.5, 1.5])])
+        for turn in range(4):
+            upsert(*(Entity(id=f"e{n}", record_id="r", parent_id=f"p{turn}") for n in (2, 1, 0)))
+            dataset.update_data("entities", [self._pet(dataset, "e0", parent_id="e1", category=f"dog {turn}")])
+
+            assert self._values(dataset) == {
+                "e0": ("e1", f"dog {turn}", None, None),
+                "e1": (f"p{turn}", "cat", ["a", "b"], [0.5, 1.5]),
+                "e2": (f"p{turn}", None, None, None),
+            }
+            assert [row.id for row in dataset.get_data("entities", ids=["e1"])] == ["e1"]
+
+    def test_a_new_row_without_a_required_column_is_refused(self, tmp_path: Path) -> None:
+        pet = create_model("Pet", __base__=Entity, category=(str, ...))
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
+        dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", category="cat")})
+
+        dataset.merge_records({"entities": [Entity(id="e0", record_id="r", parent_id="p")]}, check_integrity="none")
+        with pytest.raises(Exception, match="missing=.category"):
+            dataset.merge_records({"entities": [Entity(id="e1", record_id="r")]}, check_integrity="none")
+
+        stored = dataset.open_table("entities").to_arrow().to_pylist()
+        assert [(row["id"], row["parent_id"], row["category"]) for row in stored] == [("e0", "p", "cat")]
