@@ -391,8 +391,13 @@ class TestARepeatedImport:
         assert '{"views": {"cats": "image", "dogs": "image"}}' in findings[0].suggestion
 
     def test_the_refusal_names_every_view_to_declare(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """One of them is a view of the dataset, and decides the ids of the records as the other does."""
+        """One of them is a view of the dataset, and decides the ids of the records as the other does.
+
+        The view of another source is none of them.
+        """
         create_dataset_of_images(catalogue, "pets")
+        other = _folder(tmp_path / "other", "birds/a.jpg")
+        _import(catalogue, other, _spec(schema={"views": {"birds": "image"}}))
         source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
         views = {"cats": "image", "image": "image"}
         before = _images(_import(catalogue, source, _spec(schema={"views": views})))

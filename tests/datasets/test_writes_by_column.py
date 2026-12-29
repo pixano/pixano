@@ -13,6 +13,7 @@ from pydantic import create_model
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.queries import TableQueryBuilder
+from pixano.datasets.queries.table import as_read
 from pixano.features import NDArrayFloat
 from pixano.schemas import BBox, Entity, Image, Record
 
@@ -204,6 +205,13 @@ class TestAnArrayWithoutAValue:
         assert [row["embedding"] for row in query().select(["embedding"]).to_list()] == [None, array]
         assert [row["embedding"] for row in query().order_by("id", descending=True).to_list()] == [array, None]
         assert query().select(["embedding"]).to_arrow().column("embedding").null_count == 1
+
+    def test_values_without_a_shape_are_not_null(self) -> None:
+        """No array is like this either, but it says something: its reader fails, and nothing hides it."""
+        broken = {"values": [1.0], "shape": []}
+        rows = pa.table({"embedding": [broken, {"values": [], "shape": []}, None]})
+
+        assert as_read(rows).column("embedding").to_pylist() == [broken, None, None]
 
     def test_an_edit_takes_and_gives_a_value(self, dataset: Dataset) -> None:
         first, second = dataset.get_data("entities")
