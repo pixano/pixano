@@ -166,6 +166,7 @@ class TestDiscovery:
         [
             (["image/.cache/x.jpg", "train/a.jpg"], ["train/a.jpg"]),
             (["image/a.jpg", "train/.cache/x.jpg"], ["image/a.jpg"]),
+            (["image/._a.jpg", "dogs/a.jpg"], ["dogs/a.jpg"]),
             (["image/a.jpg", "image/._a.jpg", "image/.cache/a.jpg"], ["image/a.jpg"]),
             (["train/a.jpg", "train/.thumbs/a.jpg", ".hidden.jpg"], ["train/a.jpg"]),
             (["a.jpg", "._a.jpg", ".cache/x.mp4"], ["a.jpg"]),
@@ -176,17 +177,31 @@ class TestDiscovery:
         self, tmp_path: Path, views: dict[str, str] | None, files: list[str], read: list[str]
     ) -> None:
         for file in files:
-            _seed_frames((tmp_path / file).parent, (Path(file).name,))
+            _seed_frames((tmp_path / "source" / file).parent, (Path(file).name,))
         spec = _spec({} if views is None else {"schema": {"views": views}})
 
-        plan = analyze(tmp_path, spec)
-        layout = discover_layout(tmp_path, views, PreflightReport())
+        plan = analyze(tmp_path / "source", spec)
+        layout = discover_layout(tmp_path / "source", views, PreflightReport())
 
         assert plan.report.is_valid
         assert plan.report.findings["hidden_files"].count == len(files) - len(read)
         found = [path for split in layout.splits for group in split.records for path in group.files.values()]
-        assert [path.relative_to(tmp_path).as_posix() for path in found] == read
+        assert [path.relative_to(tmp_path / "source").as_posix() for path in found] == read
         assert plan.totals.records == len(read)
+        (tmp_path / "data" / "library").mkdir(parents=True)
+        result = import_dataset(tmp_path / "source", tmp_path / "data", spec, plan=plan)
+        assert result.table_counts["images"] == len(read)
+
+    def test_two_folders_of_one_name_are_one_view_when_one_holds_hidden_files_alone(self, tmp_path: Path) -> None:
+        """The import reads the views that the plan inferred as if they were declared: both must agree."""
+        for file in ("Left Cam/._a.jpg", "left_cam/a.jpg", "right/a.jpg"):
+            _seed_frames((tmp_path / "source" / file).parent, (Path(file).name,))
+        (tmp_path / "data" / "library").mkdir(parents=True)
+
+        plan = analyze(tmp_path / "source", _spec({}))
+        result = import_dataset(tmp_path / "source", tmp_path / "data", _spec({}), plan=plan)
+
+        assert (plan.report.is_valid, result.table_counts) == (True, {"records": 1, "images": 2})
 
     def test_a_split_without_metadata_leaves_its_hidden_files_out(self, tmp_path: Path) -> None:
         """Beside a split that has some, in a source that is not media-only."""

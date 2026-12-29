@@ -310,7 +310,8 @@ def _mixes_splits_and_views(source_dir: Path, view_kinds: dict[str, str], report
 def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightReport) -> dict[str, Path] | None:
     """Resolve declared view names to subfolders (exact or snake_cased folder names).
 
-    A declared name claimed by more than one folder (e.g. ``Left Cam/`` and
+    A folder with nothing to read claims a name only when no other does: it makes no view when they are inferred. A
+    declared name claimed by more than one folder (e.g. ``Left Cam/`` and
     ``left_cam/`` both snake-casing to ``left_cam``) is reported as an error
     and returns ``None`` — never a silent first-match pick.
     """
@@ -322,6 +323,8 @@ def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightRe
     collided = False
     for name in view_kinds:
         candidates = claims.get(name, [])
+        if len(candidates) > 1:
+            candidates = [d for d in candidates if _has_media(d)] or candidates
         if len(candidates) > 1:
             folders = ", ".join(f"'{d.name}'" for d in sorted(candidates))
             report.add(
