@@ -400,7 +400,7 @@ Pixano adds the record's `split` (`default`), `created_at` and `updated_at` in U
 | `to_timestamp_ns` | `int64` | when its last frame ends in the MP4: the window is `[from, to)` |
 | `clock_domain` | `utf8` | `episode_relative` |
 
-Pixano adds `raw_bytes`, the MP4 as it was sent, `duration`, `timestamps_ns`, which is `null` when number ÷ `fps` gives the times ([DATA-76](./data-model.md#schemas-types-timestamps-and-serialization), target), and `preview`, a poster frame ([DATA-24](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
+Pixano adds `raw_bytes`, the MP4 as it was sent, `duration`, `timestamps_ns`, which is `null` when number ÷ `fps` gives the times ([DATA-76](./data-model.md#schemas-types-timestamps-and-serialization), target), `keyframe_distance` ([DATA-81](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), and `preview`, a poster frame ([DATA-24](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media)).
 
 ### `timeseries/<stream>.parquet`: the chunk rows of one stream
 

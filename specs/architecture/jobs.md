@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-28
+**Last agreed change:** 2026-12-29
 **Covers:** `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`, and the table of the composed statistics in `src/pixano/db/`
 
 ## Purpose and concepts
@@ -33,7 +33,7 @@ The words this spec uses:
 - The **quarantine** is the list of the items a job could not process, each with its reason.
 - A chunk's **outcome** says what each of its tasks became: **produced**, **skipped** (the computation does not apply to it, which is not a failure) or **quarantined**.
 - A chunk's **weight** says how many times the worker's time limit it may run.
-- A **follow-up** is a job an import queues once its data is in: the embeddings job, the statistics job.
+- A **follow-up** is a job an import queues once its data is in: the embeddings job, the statistics job, the playback job ([IO-154](./import-export.md#follow-ups-after-an-import), target).
 - A **medium** is one view of a record: an image, a video, a point cloud, a text. Its **designation** is how a medium is named to the inference: a path, a URL, or its bytes.
 - A kind's **key** is the item its output is about: an image for detection and segmentation, a video and an entity for tracking. The identifiers of its rows derive from it (JOB-83), and a rerun is decided key by key, box by box for segmentation (JOB-161).
 - A kind's **prompt** is what it sends the inference about a key, beside the medium and the parameters: nothing for detection, the boxes of the image for segmentation, the entity's annotation on its keyframe for tracking.
@@ -703,6 +703,20 @@ _Why:_ the other statistics of a row keep their values, and a replay writes the 
 
 _Why:_ they are what a dataset's overview counts and cannot read from a Lance table as it is. A person composing the same choices gets the same column.
 
+### The playback kind
+
+**JOB-193 (target).** The kind `playback` MUST give a playback copy to each video that is slow to seek, may have one, and has none ([DATA-81](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), [DATA-82](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), targets), and MUST leave every other video alone. A video MUST be one task and one chunk, whose weight grows with its images (JOB-65). The kind runs no model: it encodes with ffmpeg, and planning MUST refuse the job when the worker has none.
+
+_Why:_ encoding is heavy work, which neither an import nor the server does ([ARCH-23](./overview.md#execution-plane), target). A job that runs again finds only what is left to do.
+
+_Today:_ no kind encodes a video.
+
+**JOB-194 (target).** Before it writes a copy, the kind MUST check that it shows the images of the original, in the same number and at the same times ([DATA-82](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). A video whose copy does not, or that ffmpeg cannot read, MUST go to the quarantine, with nothing written. The kind MUST write each copy whole, in a commit of its own, and only if the video is still the one that it read (JOB-85). A job that stops, fails or is cancelled MUST leave each video as it was, or with its whole copy.
+
+_Why:_ an image lost or moved by the encoding would put every annotation after it on the wrong image. People work in the dataset meanwhile, and wait for no copy.
+
+_Today:_ no kind encodes a video.
+
 ### Follow-ups after an import
 
 **JOB-138.** An embeddings follow-up asked for explicitly with no model to name MUST queue nothing, the dataset's own models included, and MUST say so at once.
@@ -996,3 +1010,4 @@ How to add a kind, in the order of the work. The rules of [The job-kind contract
 - 2026-12-27: a job names an image of a video by its view and its time, and writes that time on its rows (JOB-192, target), as decided by @jrabary for every annotation ([DATA-75](./data-model.md#annotations-provenance-and-review), target). Proposed here, for @jrabary to approve: a parameter takes the time, the number or both, with the view when both are given, and planning refuses two that disagree. What a track writes on a `Video` row follows DATA-75 (JOB-123 amended) ([#939](https://github.com/pixano/pixano/pull/939)).
 - 2026-12-27: the history of the runs names a dataset by its identifier alone, where it added the creation date: Pixano never gives an identifier twice, and no import replaces a dataset any more (JOB-163 and JOB-165 amended; [DATA-67](./data-model.md#storage-roots-platform-and-catalogue), target). Proposed here, for @jrabary to approve ([#941](https://github.com/pixano/pixano/pull/941)).
 - 2026-12-28: decided by @jrabary: a job that a person submits during an import does not wait for the end of that import, which holds the dataset for each of its commits only (JOB-35 amended; JOB-145 amended to say which planning counts when the dataset changed between two; JOB-85 amended: a job writes nothing for a record, an entity or an image deleted or replaced since it read it, and JOB-148 follows; [IO-55](./import-export.md#add-and-replace), target; the `_Why:_` of JOB-91 follows) ([#944](https://github.com/pixano/pixano/pull/944)).
+- 2026-12-29: decided by @jrabary: a job of the worker encodes again the videos that are slow to seek, and only those. Nobody waits for it, and the images keep their number and their times (JOB-193 and JOB-194, new). Proposed here, for @jrabary to approve: a copy is checked against its original before it is written, and a video whose copy differs stays as it was (JOB-194) ([#951](https://github.com/pixano/pixano/pull/951)).
