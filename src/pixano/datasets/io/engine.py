@@ -37,7 +37,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterator, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
 
 import PIL.Image
 import pyarrow as pa
@@ -236,26 +236,27 @@ def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> Datase
     return None if listed is None else listed.info
 
 
-def _require_schema_of_plan(
-    importer: DatasetImporter, source: SourceRef, plan: ImportPlan, read_with: ImportSpec
-) -> None:
+def _schema_of(importer: DatasetImporter, source: SourceRef, read_with: ImportSpec) -> dict[str, Any]:
+    """The schema that an importer gives the rows of a source, as a plan shows it."""
+    from pixano.datasets.dataset_schema import serialize_dataset_info_schema
+
+    return serialize_dataset_info_schema(importer.resolve_info(read_with, source))
+
+
+def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
     """Refuse an `add` import that takes the schema of its dataset, when its plan shows another one (IO-19).
 
     The dataset was made, or replaced, since the source was analyzed: the import would write other records than
     those of the plan.
 
     Args:
-        importer: The importer.
-        source: The source.
+        schema: The schema of the dataset, as the importer reads the source with it.
         plan: The plan that the import runs.
-        read_with: The spec that the importer reads the source with, which has the schema of the dataset.
 
     Raises:
         PlanMismatchError: The two schemas differ. Nothing was written.
     """
-    from pixano.datasets.dataset_schema import serialize_dataset_info_schema
-
-    if serialize_dataset_info_schema(importer.resolve_info(read_with, source)) != plan.inferred_schema:
+    if schema != plan.inferred_schema:
         raise PlanMismatchError(
             "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
             "made without it. Analyze again before importing."
@@ -517,8 +518,14 @@ class ImportEngine:
         replay_journals(self.data_dir, self.catalogue)
         # Read as analyze read it, or the two would not find the same files.
         read_with = spec_to_read_with(importer, spec, dataset_to_fill(self.catalogue, name, spec))
-        if resume_cursor is None and read_with is not spec:
-            _require_schema_of_plan(importer, source, plan, read_with)
+        # What describes the rows of the import, and may change while it is interrupted: the dataset that it makes, as
+        # the caller describes it, or the schema that it takes from the one that it adds to (IO-62).
+        described_by = "" if spec.mode == "add" else _fingerprint_of(info)
+        if read_with is not spec:
+            schema = _schema_of(importer, source, read_with)
+            described_by = fingerprint(schema)
+            if resume_cursor is None:
+                _require_schema_of_plan(schema, plan)
         source_fingerprint = importer.source_fingerprint(source, read_with)
         if plan.source_fingerprint and plan.source_fingerprint != source_fingerprint:
             raise PlanMismatchError("The source changed after analysis; analyze it again before importing.")
@@ -532,8 +539,7 @@ class ImportEngine:
             importer=importer.format_name,
             importer_version=importer.importer_version,
             dataset_name=name,
-            # What an import adds to is described already, whatever the caller says of it.
-            dataset_fingerprint="" if spec.mode == "add" else _fingerprint_of(info),
+            dataset_fingerprint=described_by,
             resume=resume_cursor is not None,
         )
 
@@ -758,9 +764,8 @@ class ImportEngine:
         # What undoes the import is written before its first row, and refused when the dataset was replaced since it
         # was found (IO-54).
         with dataset.write_lock():
-            if resume_cursor is None and read_with is not spec:
-                # Again, now that nobody else writes. A resume goes on with the dataset that it began on.
-                _require_schema_of_plan(importer, source, plan, read_with)
+            if read_with is not spec:  # again, now that nobody else writes
+                _require_schema_of_plan(_schema_of(importer, source, read_with), plan)
             before = self.catalogue.find_import(dataset.incarnation, job_id)
             if before is not None:
                 # Resume: the versions before the FIRST run are still what a rollback restores. But the lock was
@@ -783,7 +788,7 @@ class ImportEngine:
 
         ledger = IdLedger()
         table_counts: dict[str, int] = {}
-        census = _MediaCensus() if resume_cursor is None else _MediaCensus.of(dataset)
+        census = _MediaCensus()
         try:
             for cursor in self._stream(
                 importer,
@@ -1004,7 +1009,9 @@ class ImportEngine:
                 except Exception as exc:
                     logger.warning("optimize() failed on table '%s': %s", table_name, exc)
 
-            storage_mode = census.storage_mode(existing=dataset.info.storage_mode if add_mode else None)
+            # Of all the views that the dataset holds, for an import that adds: those that were there, those that it
+            # replaced, and none for a dataset that was empty.
+            storage_mode = (_MediaCensus.of(dataset) if add_mode else census).storage_mode()
             if storage_mode is not None:
                 dataset.set_storage_mode(storage_mode)
 
@@ -1176,7 +1183,7 @@ class _MediaCensus:
 
     @classmethod
     def of(cls, dataset: Dataset) -> "_MediaCensus":
-        """The census of the views that a dataset holds: a resumed import is given none of those already written."""
+        """The census of the views that a dataset holds, those that an import did not write included."""
         census = cls()
         for name in dataset.info.tables:
             if not cls._is_view_table(dataset, name):
@@ -1218,17 +1225,10 @@ class _MediaCensus:
             if pc.any(pc.greater(lengths, 0)).as_py():
                 self.saw_uri = True
 
-    def storage_mode(
-        self, existing: 'Literal["filesystem", "embedded", "mixed"] | None' = None
-    ) -> 'Literal["filesystem", "embedded", "mixed"] | None':
+    def storage_mode(self) -> 'Literal["filesystem", "embedded", "mixed"] | None':
         if not self.saw_embedded and not self.saw_uri:
             return None  # no view media observed: leave the stored mode untouched
-        observed: Literal["filesystem", "embedded", "mixed"] = (
-            "mixed" if (self.saw_embedded and self.saw_uri) else ("embedded" if self.saw_embedded else "filesystem")
-        )
-        if existing is None:
-            return observed
-        return observed if existing == observed else "mixed"
+        return "mixed" if (self.saw_embedded and self.saw_uri) else ("embedded" if self.saw_embedded else "filesystem")
 
     @staticmethod
     def _is_view_table(dataset: Dataset, table_name: str) -> bool:

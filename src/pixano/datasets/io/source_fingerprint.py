@@ -86,7 +86,8 @@ def verify_import_source(
         importer: The format that the importer reads.
         importer_version: The version of the importer.
         dataset_name: The name of the dataset, by which the import finds what it replaces or adds to.
-        dataset_fingerprint: That of the description that a new dataset gets. Empty for one that is there already.
+        dataset_fingerprint: That of the description that a new dataset gets, or of the schema that the import takes
+            from the dataset that it adds to. Empty for an import that adds with a schema of its own.
         resume: Whether the import goes on from a cursor.
 
     Raises:

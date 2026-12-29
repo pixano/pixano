@@ -19,7 +19,7 @@ from pixano.datasets.dataset_info import LAYOUT_VERSION
 from pixano.datasets.entity_attributes import EntityAttribute
 from pixano.datasets.io import ImportPlan, ImportSpec, PlanMismatchError, analyze, engine
 from pixano.datasets.io.formats.pixano_jsonl.importer import PixanoJsonlImporter
-from pixano.datasets.io.testing import import_dataset
+from pixano.datasets.io.testing import import_dataset, import_engine
 from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.db import Catalogue
 from pixano.schemas import CompressedRLE, Entity, Image, Record
@@ -320,6 +320,93 @@ class TestThePlanIsWhatIsImported:
 
         with pytest.raises(PlanMismatchError, match="made without it"):
             _import(catalogue, source, plan=analyze(source, _spec()))
+
+
+class TestAResume:
+    """An import goes on with the schema that it began with, or not at all (IO-19, IO-62)."""
+
+    @pytest.fixture
+    def source(self, tmp_path: Path) -> Path:
+        return _folder(tmp_path / "source", "a.jpg", "b.jpg", "c.jpg")
+
+    @pytest.fixture
+    def cursor(self, catalogue: Catalogue, source: Path) -> dict[str, Any]:
+        """That of an import into an empty dataset, which stopped once its first image was written."""
+        create_dataset_of_images(catalogue, "pets")
+        cursors: list[dict[str, Any]] = []
+
+        def stop(cursor: Any, counts: Any) -> None:
+            cursors.append(dict(cursor))
+            raise RuntimeError("interrupted")
+
+        data_dir = catalogue.library_dir.parent
+        stopped = import_engine(data_dir, checkpoint=stop, flush_rows=1)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _import(catalogue, source, engine=stopped, job_id="stopped")
+        return cursors[0]
+
+    def test_it_ends_the_import_of_a_dataset_that_did_not_change(
+        self, catalogue: Catalogue, source: Path, cursor: dict[str, Any]
+    ) -> None:
+        dataset = _import(catalogue, source, job_id="stopped", resume_cursor=cursor)
+
+        assert len(_images(dataset)) == 3
+        assert dataset.info.storage_mode == "embedded"
+
+    @pytest.mark.parametrize("reviewed", [True, False], ids=["with its plan", "analyzed again"])
+    def test_it_is_refused_when_the_dataset_got_another_attribute(
+        self, catalogue: Catalogue, source: Path, cursor: dict[str, Any], reviewed: bool
+    ) -> None:
+        """A detection job adds one. The objects written before it, and after it, would not say the same."""
+        plan = _analyze(catalogue, source) if reviewed else None
+        catalogue.open(catalogue.resolve("pets")).ensure_entity_text_field("category")
+
+        with pytest.raises(PlanMismatchError, match="restart the import"):
+            _import(catalogue, source, plan=plan, job_id="stopped", resume_cursor=cursor)
+
+        assert catalogue.open(catalogue.resolve("pets")).num_rows == 1
+        restarted = _import(catalogue, source)  # the image that was written is not added twice
+        assert (restarted.num_rows, len(_images(restarted))) == (3, 3)
+
+    def test_it_is_checked_again_once_nobody_else_writes(
+        self, catalogue: Catalogue, source: Path, cursor: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        find_target = engine.find_target
+
+        def change_then_find(*args: Any) -> Any:
+            catalogue.open(catalogue.resolve("pets")).ensure_entity_text_field("category")
+            return find_target(*args)
+
+        monkeypatch.setattr(engine, "find_target", change_then_find)
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            _import(catalogue, source, job_id="stopped", resume_cursor=cursor)
+
+        assert catalogue.open(catalogue.resolve("pets")).num_rows == 1
+
+
+class TestTheStorageOfTheMedia:
+    """That of the media which the dataset holds, and not of those which it could have held."""
+
+    URI = {"mode": "uri", "uri_prefix": "https://media.example.com"}
+
+    def test_an_empty_dataset_has_that_of_its_first_import(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        source = _folder(tmp_path / "source", "a.jpg")
+        for name, media, storage in (("inside", {"mode": "embed"}, "embedded"), ("outside", self.URI, "filesystem")):
+            create_dataset_of_images(catalogue, name)
+            spec = ImportSpec.model_validate({"dataset": {"name": name}, "mode": "add", "media": media})
+
+            result = import_dataset(source, catalogue.library_dir.parent, spec)
+
+            assert result.storage_mode == storage
+            assert catalogue.open(catalogue.resolve(name)).info.storage_mode == storage
+
+    def test_media_of_both_kinds_are_mixed(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        _import(catalogue, _folder(tmp_path / "one", "a.jpg"))
+
+        dataset = _import(catalogue, _folder(tmp_path / "two", "b.jpg"), _spec(media=self.URI))
+
+        assert dataset.info.storage_mode == "mixed"
 
 
 def test_lists_of_numbers_named_vector_are_imported(catalogue: Catalogue, tmp_path: Path) -> None:
