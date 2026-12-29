@@ -19,6 +19,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.utils.errors import make_folder
@@ -143,4 +144,8 @@ class CocoExporter:
             make_folder(target.parent, never=destination)
             target.write_bytes(raw_bytes)
             return file_name
-        return Path(str(image_row.uri)).name or f"{image_row.id}.bin"
+        uri = str(image_row.uri)
+        if uri.startswith(("http://", "https://")):
+            # The name of the file: an import encodes it in the address (`MediaResolver.resolve`).
+            uri = unquote(urlsplit(uri).path)
+        return Path(uri).name or f"{image_row.id}.bin"

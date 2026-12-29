@@ -5,15 +5,17 @@
 # =====================================
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
 from pixano.datasets import DatasetInfo
-from pixano.datasets.io import export_dataset
-from pixano.datasets.io.testing import create_dataset, open_dataset
+from pixano.datasets.io import ImportSpec, export_dataset
+from pixano.datasets.io.testing import create_dataset, import_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, Image, Record
+from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
 from tests.datasets.io._review_fixture import build_review_dataset
 
 
@@ -108,3 +110,19 @@ class TestExportByReviewStatus:
 
         assert {"e_pending", "e_pending_only", "e_reimported", "e_parent", "e_related"} <= set(annotations)
         assert {"bbox", "segmentation"} <= set(annotations["e_mixed"])
+
+
+def test_a_file_name_is_that_of_the_file_and_the_address_is_kept(tmp_path: Path):
+    """An import encodes the name of the file in the address: the export gives it back as it was."""
+    (tmp_path / "source" / "cats#1").mkdir(parents=True)
+    shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "source" / "cats#1" / "a b.jpg")
+    spec = {
+        "schema": {"views": {"image": "image"}},
+        "media": {"mode": "uri", "uri_prefix": "https://media.example.com"},
+    }
+    result = import_dataset(tmp_path / "source", tmp_path / "data", ImportSpec.model_validate(spec))
+
+    exported = export_dataset(open_dataset(result.dataset_path), tmp_path / "out", format="coco", media="uris")
+
+    (image,) = json.loads((exported / "instances_cats#1.json").read_text())["images"]
+    assert (image["file_name"], image["coco_url"]) == ("a b.jpg", "https://media.example.com/cats%231/a%20b.jpg")
