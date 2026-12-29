@@ -132,7 +132,9 @@ def verify_import_source(
                 f"This import began as the dataset '{original['dataset_name']}', not '{dataset_name}'. Resume it with "
                 "that name (`info`, in Python), or restart the import."
             )
-        if original.get("dataset_fingerprint", dataset_fingerprint) != dataset_fingerprint:
+        same_settings = original.get("spec_fingerprint") == spec_fingerprint  # which say whose schema an `add` takes
+        same_dataset = original.get("dataset_fingerprint", dataset_fingerprint) == dataset_fingerprint
+        if not same_dataset and (same_settings or not adds):
             if adds and not original["dataset_fingerprint"]:
                 raise PlanMismatchError(
                     f"An earlier release began this import, without the schema of the dataset '{dataset_name}': "

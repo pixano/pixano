@@ -506,18 +506,20 @@ class TestThePlanIsWhatIsImported:
 
         assert catalogue.open(catalogue.resolve("pets")).num_rows == 0
 
-    @pytest.mark.parametrize("default", [float("nan"), float("inf")])
-    def test_a_saved_plan_holds_a_default_that_json_cannot(
-        self, catalogue: Catalogue, tmp_path: Path, default: float
+    @pytest.mark.parametrize("default", [float("nan"), float("inf"), "half a character \ud83d"])
+    def test_a_default_that_json_cannot_hold_changes_no_plan(
+        self, catalogue: Catalogue, tmp_path: Path, default: float | str
     ) -> None:
         source = _folder(tmp_path / "source", "a.jpg")
-        score = {"type": "float", "default": default}
+        score = {"type": type(default).__name__, "default": default}
         schema = {"views": {"image": "image"}, "entity": {"attrs": {"score": score}}}
         _import(catalogue, source, _spec("create", schema=schema))
 
-        saved = ImportPlan.model_validate_json(_analyze(catalogue, source).model_dump_json())
+        plan = _analyze(catalogue, source)
+        if isinstance(default, float):  # as it is saved
+            plan = ImportPlan.model_validate_json(plan.model_dump_json())
 
-        assert _import(catalogue, source, plan=saved).num_rows == 1
+        assert _import(catalogue, source, plan=plan).num_rows == 1
 
     def test_a_dataset_that_cannot_be_opened_leaves_the_plan_to_its_import(
         self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -573,6 +575,15 @@ class TestAResume:
             _import(catalogue, source, job_id="stopped", resume_cursor=cursor)
 
         assert catalogue.open(catalogue.resolve("pets")).num_rows == 1
+
+    def test_one_whose_settings_changed_says_so(
+        self, catalogue: Catalogue, source: Path, cursor: dict[str, Any]
+    ) -> None:
+        """It declares a schema now, and takes that of its dataset no more. The dataset is as it was."""
+        declared = _spec(schema={"views": {"image": "image"}})
+
+        with pytest.raises(PlanMismatchError, match="import settings changed"):
+            _import(catalogue, source, declared, job_id="stopped", resume_cursor=cursor)
 
     @pytest.mark.parametrize("reviewed", [True, False], ids=["with its plan", "analyzed again"])
     def test_it_is_refused_when_the_dataset_got_another_attribute(

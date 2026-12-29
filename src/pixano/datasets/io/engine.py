@@ -29,6 +29,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -45,7 +46,6 @@ import pyarrow.compute as pc
 import shortuuid
 from lancedb.pydantic import LanceModel
 from lancedb.table import LanceTable
-from pydantic_core import to_json
 from s3path import S3Path
 
 from pixano.datasets.contents import Incarnation
@@ -254,9 +254,13 @@ def _schema_of(importer: DatasetImporter, source: SourceRef, read_with: ImportSp
     return serialize_dataset_info_schema(importer.resolve_info(read_with, source))
 
 
-def _as_saved(schema: dict[str, Any] | None) -> Any:
+def _as_saved(schema: Any) -> Any:
     """A schema as a saved plan holds it: its JSON has no word for a default that is no number, or infinite."""
-    return json.loads(to_json(schema, inf_nan_mode="null"))
+    if isinstance(schema, dict):
+        return {key: _as_saved(value) for key, value in schema.items()}
+    if isinstance(schema, list):
+        return [_as_saved(value) for value in schema]
+    return None if isinstance(schema, float) and not math.isfinite(schema) else schema
 
 
 def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
@@ -326,9 +330,10 @@ def why_added_already(
     if not any(dataset.open_table(table).count_rows(where) for table in tables):
         return ""
     return (
-        f"This source was added already, with the views {', '.join(names)}, which the dataset '{dataset.info.name}' "
-        "does not have. Read as the dataset is, its records would be added a second time. To import it as before, "
-        "declare these views in `schema.views`."
+        f"A source with the id namespace '{importer.effective_namespace(spec, source)}' was added already, with the "
+        f"views {', '.join(names)}, which the dataset '{dataset.info.name}' does not have. Read as the dataset is, "
+        "its records would be added a second time. To import it as before, declare these views in `schema.views`. If "
+        "this is another source of the same name, give it another `ids.namespace`."
     )
 
 

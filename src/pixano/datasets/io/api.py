@@ -13,18 +13,14 @@ tqdm sink; the REST layer does the same with a job-store sink.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
 from pydantic import ValidationError
 
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.utils.errors import (
-    DatasetNotFoundError,
-    DatasetReplacedError,
-    LibraryMissingError,
-    unless_library_lost,
-)
+from pixano.datasets.utils.errors import unless_library_lost
 
 
 if TYPE_CHECKING:
@@ -47,6 +43,9 @@ from .plan import AnalyzeLimits, ImportPlan
 from .progress import ProgressSink
 from .registry import FORMATS
 from .spec import ExportSpec, ImportSpec
+
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_importer(source: SourceRef, spec: ImportSpec, importer: DatasetImporter | None) -> DatasetImporter:
@@ -134,11 +133,11 @@ def _report_former_views(
     if not names:
         return
     try:
-        dataset = catalogue.open(catalogue.resolve(name))
-    except (DatasetNotFoundError, DatasetReplacedError, LibraryMissingError, OSError):
-        # The import says so when it starts, and looks again.
+        added = why_added_already(catalogue.open(catalogue.resolve(name)), importer, source, spec, names)
+    except Exception as error:  # noqa: BLE001 - the import looks again, and says it when it starts
+        logger.warning("Could not look for an earlier import of %s in '%s': %s", source.location(), name, error)
         return
-    if added := why_added_already(dataset, importer, source, spec, names):
+    if added:
         plan.report.add("source_added_with_other_views", Provenance(file=source.location()), suggestion=added)
 
 
