@@ -364,11 +364,9 @@ def _flat_split(
     split_name: str, split_root: Path, view_name: str, file_kind: str, report: PreflightReport
 ) -> SplitLayout:
     """A recursively scanned single-view split, keyed by stem (the legacy grouping)."""
-    files = _scan_files(split_root, file_kind)
-    _report_duplicate_stems(files, split_root, report)
-    records = [
-        RecordGroup(key=f.stem, ordinal=ordinal, files={view_name: f}) for ordinal, f in enumerate(files, start=1)
-    ]
+    ranked = ranked_media_files(split_root, file_kind)
+    _report_duplicate_stems([f for _, f in ranked], split_root, report)
+    records = [RecordGroup(key=f.stem, ordinal=ordinal, files={view_name: f}) for ordinal, f in ranked]
     return SplitLayout(name=split_name, root=split_root, records=records)
 
 
@@ -606,13 +604,27 @@ def _iter_media_files(root: Path, *, hidden: bool = False) -> Iterator[Path]:
     for path in root.rglob("*"):
         if classify_media(path) is None or not path.is_file():
             continue
-        if any(part.startswith(".") for part in path.relative_to(root).parts) == hidden:
+        if _is_hidden(path.relative_to(root)) == hidden:
             yield path
+
+
+def _is_hidden(relative: Path) -> bool:
+    return any(part.startswith(".") for part in relative.parts)
 
 
 def media_files_of(root: Path) -> list[Path]:
     """Every media file under a folder, sorted, without the hidden ones."""
     return sorted(_iter_media_files(root))
+
+
+def ranked_media_files(root: Path, file_kind: str) -> list[tuple[int, Path]]:
+    """The files of a kind under a folder, sorted, each with the rank that its record id is derived from (IO-35).
+
+    A hidden file gives no record and keeps its rank. An import made it a record before, and a dataset may hold it:
+    without its rank, the files after it would take the ids, and so the annotations, of other files of that dataset.
+    """
+    ranked = enumerate(_scan_files(root, file_kind), start=1)
+    return [(rank, path) for rank, path in ranked if not _is_hidden(path.relative_to(root))]
 
 
 def report_hidden_files(root: Path, report: PreflightReport) -> None:
@@ -645,16 +657,19 @@ def _direct_media_files(directory: Path) -> list[Path]:
 
 
 def _scan_files(root: Path, file_kind: str) -> list[Path]:
+    """The files of a kind under a folder, sorted, with the hidden ones: they count in the ranks."""
     suffixes = _KIND_SUFFIXES[file_kind]
-    return [p for p in media_files_of(root) if p.suffix.lower() in suffixes]
+    return sorted(p for p in root.rglob("*") if p.suffix.lower() in suffixes and p.is_file())
 
 
 def _keyed_files(view_dir: Path, file_kind: str, report: PreflightReport) -> dict[str, Path]:
-    """View files keyed by their relative path without suffix (the stem-match key)."""
+    """View files keyed by their relative path without suffix (the stem-match key), with the hidden ones."""
     keyed: dict[str, Path] = {}
     for f in _scan_files(view_dir, file_kind):
         key = f.relative_to(view_dir).with_suffix("").as_posix()
         if key in keyed:
+            if _is_hidden(Path(key)):
+                continue
             report.add(
                 "duplicate_view_stem",
                 Provenance(file=str(f)),
@@ -667,16 +682,22 @@ def _keyed_files(view_dir: Path, file_kind: str, report: PreflightReport) -> dic
 
 
 def _group_by_key(per_view: dict[str, dict[str, Path]], report: PreflightReport) -> list[RecordGroup]:
-    """Stem-match files across views: one record per key, missing views warned."""
+    """Stem-match files across views: one record per key, missing views warned.
+
+    A key of hidden files gives no record and keeps its rank, as in `ranked_media_files`.
+    """
     if len(per_view) == 1:
         (view_name, keyed) = next(iter(per_view.items()))
         return [
             RecordGroup(key=key, ordinal=ordinal, files={view_name: keyed[key]})
             for ordinal, key in enumerate(sorted(keyed), start=1)
+            if not _is_hidden(Path(key))
         ]
     all_keys = sorted({key for keyed in per_view.values() for key in keyed})
     records = []
     for ordinal, key in enumerate(all_keys, start=1):
+        if _is_hidden(Path(key)):
+            continue
         files = {view_name: keyed[key] for view_name, keyed in per_view.items() if key in keyed}
         for view_name in per_view:
             if view_name not in files:

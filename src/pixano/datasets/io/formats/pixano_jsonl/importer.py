@@ -33,14 +33,13 @@ from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, Samp
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 from .media_only import (
-    classify_media,
     decode_video_frames,
     discover_layout,
     frame_folder_files,
     frames_fps,
     frames_mode,
     is_media_only_source,
-    media_files_of,
+    ranked_media_files,
     report_files_left_out,
     report_hidden_files,
     thumbnail_data_url,
@@ -408,8 +407,10 @@ class PixanoJsonlImporter(DatasetImporter):
             estimate += len(videos) * frames * probe.width * probe.height * 0.12
         return int(estimate)
 
-    def _media_only_files(self, context: _LineContext, report: PreflightReport, split_dir: Path) -> list[Path] | None:
-        """Metadata-less splits inside a mixed JSONL source (single image view only)."""
+    def _media_only_files(
+        self, context: _LineContext, report: PreflightReport, split_dir: Path
+    ) -> list[tuple[int, Path]] | None:
+        """Metadata-less splits inside a mixed JSONL source (single image view only): each image and its rank."""
         if context.single_view is None or context.view_kinds.get(context.single_view) != "image":
             report.add(
                 "media_only_needs_single_image_view",
@@ -419,7 +420,7 @@ class PixanoJsonlImporter(DatasetImporter):
             )
             return None
         report_hidden_files(split_dir, report)
-        return [p for p in media_files_of(split_dir) if classify_media(p) == "image"]
+        return ranked_media_files(split_dir, "image")
 
     _ANNOTATION_SLOT_OF_KIND = {
         "bbox": "bbox",
@@ -607,7 +608,7 @@ class PixanoJsonlImporter(DatasetImporter):
             )
         view_name = context.single_view
         assert view_name is not None
-        for ordinal, media_file in enumerate(media_files, start=1):
+        for ordinal, media_file in media_files:
             if resume_split == split_dir.name and ordinal <= resume_line:
                 continue
             record_id = stable_id(context.namespace, split_dir.name, media_file.stem, ordinal)

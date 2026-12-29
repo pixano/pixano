@@ -4,18 +4,21 @@
 # License: CECILL-C
 # =====================================
 
+import json
 import shutil
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import PIL.Image
 import pytest
 
 from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, analyze, ffmpeg_available, ffprobe_available
 from pixano.datasets.io.errors import MetadataError
-from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
+from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter, media_only
 from pixano.datasets.io.formats.pixano_jsonl.media_only import discover_layout, is_media_only_source
 from pixano.datasets.io.plan import PreflightReport
 from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset, open_dataset
+from pixano.schemas import BBox, Entity
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, IMAGE_PNG_ASSET_URL, VIDEO_MP4_ASSET_URL
 
 
@@ -202,6 +205,88 @@ class TestDiscovery:
         result = import_dataset(tmp_path / "source", tmp_path / "data", _spec({}), plan=plan)
 
         assert (plan.report.is_valid, result.table_counts) == (True, {"records": 1, "images": 2})
+
+    @pytest.mark.parametrize(
+        ("files", "views"),
+        [
+            pytest.param(
+                {
+                    "train/.cache/thumbnail.jpg": "tii5qtpC-vIoqKTRfPF9Tjsmscex7j",
+                    "train/cats/a.jpg": "tii5qtpC-6mMYnuaknogcSbMEiGORf1",
+                    "train/dogs/a.jpg": "tii5qtpC-3c8pZgBJSZTsA4FNUnkAxy",
+                    "val/b.jpg": "tii5qtpC-3ATNHRW6rkdJKwcSwNkqKM",
+                },
+                {"image": "image"},
+                id="beside a split with metadata",
+            ),
+            pytest.param(
+                {
+                    "train/.cache/thumbnail.jpg": "tii5qtpC-vIoqKTRfPF9Tjsmscex7j",
+                    "train/a.jpg": "tii5qtpC-6mMYnuaknogcSbMEiGORf1",
+                    "train/b.jpg": "tii5qtpC-4gkF27ujRIfh4F9nLQDr6H",
+                },
+                {"image": "image"},
+                id="splits",
+            ),
+            pytest.param(
+                {
+                    "image/.t.jpg": "tii5qtpC-1fdp79WCoOJz7Z6Fa1lp1W",
+                    "image/a.jpg": "tii5qtpC-5qzUNEVQevsITdtTqPilqN",
+                    "image/b.jpg": "tii5qtpC-2S0k6ZmZPJiYVIihvsJRcH",
+                },
+                None,
+                id="one view",
+            ),
+            pytest.param(
+                {
+                    "cats/.cache/thumbnail.jpg": "tii5qtpC-1AiTLusKBmPqAxJXINljUL",
+                    "cats/a.jpg": "tii5qtpC-5qzUNEVQevsITdtTqPilqN",
+                    "dogs/a.jpg": "tii5qtpC-5qzUNEVQevsITdtTqPilqN",
+                    "dogs/b.jpg": "tii5qtpC-2S0k6ZmZPJiYVIihvsJRcH",
+                },
+                None,
+                id="several views",
+            ),
+        ],
+    )
+    def test_the_ids_are_those_of_an_import_that_read_hidden_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], views: dict[str, str] | None
+    ) -> None:
+        """Repeated after an upgrade, an import adds no record and gives no annotation another image (IO-35, IO-54).
+
+        The ids are those that commit 59bd5fd9, which read the hidden files, gives to these sources.
+        """
+        source = tmp_path / "source"
+        for width, file in enumerate(files, start=100):  # the width of an image tells its file
+            (source / file).parent.mkdir(parents=True, exist_ok=True)
+            PIL.Image.new("RGB", (width, 50)).save(source / file)
+        if "val/b.jpg" in files:
+            (source / "val" / "metadata.jsonl").write_text(json.dumps({"views": {"image": "b.jpg"}}))
+        payload: dict = {"dataset": {"name": "pets", "workspace": "image"}, "ids": {"namespace": "pets"}}
+        payload["schema"] = {"annotations": ["bbox"], **({"views": views} if views else {})}
+        (tmp_path / "data" / "library").mkdir(parents=True)
+
+        with monkeypatch.context() as before:
+            before.setattr(media_only, "_is_hidden", lambda relative: False)
+            result = import_dataset(source, tmp_path / "data", _spec(payload))
+        dataset = open_dataset(result.dataset_path)
+        images = {image.width: image for image in dataset.get_data("images")}
+        assert {file: images[width].record_id for width, file in enumerate(files, start=100)} == files
+        annotated = images[101]
+        at = {"record_id": annotated.record_id, "view_id": annotated.id}
+        dataset.add_data("entities", [Entity(id="cat", record_id=annotated.record_id)])
+        box = BBox(id="box", entity_id="cat", coords=[0.1, 0.1, 0.2, 0.2], format="xywh", is_normalized=True, **at)
+        dataset.add_data("bboxes", [box])
+
+        import_dataset(source, tmp_path / "data", _spec({**payload, "mode": "add"}))
+
+        dataset = open_dataset(result.dataset_path)
+        assert {record.id for record in dataset.get_data("records")} == set(files.values())
+        assert {image.id: image.width for image in dataset.get_data("images")} == {
+            image.id: width for width, image in images.items()
+        }
+        (kept,) = dataset.get_data("bboxes")
+        assert (kept.record_id, kept.view_id) == (annotated.record_id, annotated.id)
 
     def test_a_split_without_metadata_leaves_its_hidden_files_out(self, tmp_path: Path) -> None:
         """Beside a split that has some, in a source that is not media-only."""
