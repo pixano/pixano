@@ -133,6 +133,11 @@ def verify_import_source(
                 "that name (`info`, in Python), or restart the import."
             )
         if original.get("dataset_fingerprint", dataset_fingerprint) != dataset_fingerprint:
+            if adds and not original["dataset_fingerprint"]:
+                raise PlanMismatchError(
+                    f"An earlier release began this import, without the schema of the dataset '{dataset_name}': "
+                    "nothing more was written. Restart the import."
+                )
             if adds:
                 raise PlanMismatchError(
                     f"The dataset '{dataset_name}' was replaced, or got another schema, since this import began: "

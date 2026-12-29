@@ -37,6 +37,9 @@ from tests.fixtures.datasets.older import give_layout_version
 from tests.fixtures.deployment import catalogue_of
 
 
+COCO_DATASET = Path(__file__).parents[2] / "assets" / "coco_dataset"
+
+
 @pytest.fixture
 def catalogue(tmp_path: Path) -> Catalogue:
     (tmp_path / "data" / "library").mkdir(parents=True)
@@ -405,6 +408,21 @@ def test_a_dataset_that_is_not_there_leaves_the_plan_to_the_source(catalogue: Ca
     assert set(plan.inferred_schema["views"]) == {"left", "right"}
 
 
+def test_a_format_that_gives_some_of_the_attributes_can_be_added_again(catalogue: Catalogue, tmp_path: Path) -> None:
+    """The others keep what people gave, and the objects can still be edited."""
+    given = [("category", "str"), ("supercategory", "str"), ("iscrowd", "bool"), ("colour", "str")]
+    attributes = [EntityAttribute.model_validate({"name": name, "type": type_name}) for name, type_name in given]
+    create_dataset_of_images(catalogue, "pets", attributes=attributes)
+    colours: dict[str, str] = {}
+    for turn in range(3):
+        dataset = _import(catalogue, COCO_DATASET, _spec(format="coco"))
+        entities = dataset.get_data("entities", limit=None)
+        assert {entity.id: entity.colour for entity in entities if entity.colour} == colours
+        edited = entities[turn]
+        edited.colour = colours[edited.id] = f"red {turn}"
+        dataset.update_data("entities", [edited])
+
+
 def test_a_format_that_has_a_schema_keeps_it(catalogue: Catalogue, tmp_path: Path) -> None:
     create_dataset_of_images(catalogue, "pets")
     source = _folder(tmp_path / "source", "train/a.jpg")
@@ -488,6 +506,31 @@ class TestThePlanIsWhatIsImported:
 
         assert catalogue.open(catalogue.resolve("pets")).num_rows == 0
 
+    @pytest.mark.parametrize("default", [float("nan"), float("inf")])
+    def test_a_saved_plan_holds_a_default_that_json_cannot(
+        self, catalogue: Catalogue, tmp_path: Path, default: float
+    ) -> None:
+        source = _folder(tmp_path / "source", "a.jpg")
+        score = {"type": "float", "default": default}
+        schema = {"views": {"image": "image"}, "entity": {"attrs": {"score": score}}}
+        _import(catalogue, source, _spec("create", schema=schema))
+
+        saved = ImportPlan.model_validate_json(_analyze(catalogue, source).model_dump_json())
+
+        assert _import(catalogue, source, plan=saved).num_rows == 1
+
+    def test_a_dataset_that_cannot_be_opened_leaves_the_plan_to_its_import(
+        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "source", "cats/a.jpg")
+
+        def refuse(*args: Any) -> Any:
+            raise PermissionError("the folder cannot be read")
+
+        monkeypatch.setattr(type(catalogue), "open", refuse)
+        assert _analyze(catalogue, source).report.is_valid
+
     def test_a_plan_made_without_the_library_is_refused_when_it_differs(
         self, catalogue: Catalogue, tmp_path: Path
     ) -> None:
@@ -518,6 +561,18 @@ class TestAResume:
 
         assert len(_images(dataset)) == 3
         assert dataset.info.storage_mode == "embedded"
+
+    def test_one_that_an_earlier_release_began_is_refused_with_its_reason(
+        self, catalogue: Catalogue, source: Path, cursor: dict[str, Any]
+    ) -> None:
+        """That release recorded nothing of the dataset. It neither was replaced nor changed."""
+        began = catalogue.library_dir.parent / ".pixano" / "sources" / "stopped.json"
+        began.write_text(json.dumps({**json.loads(began.read_text()), "dataset_fingerprint": ""}))
+
+        with pytest.raises(PlanMismatchError, match="earlier release began this import.*Restart the import"):
+            _import(catalogue, source, job_id="stopped", resume_cursor=cursor)
+
+        assert catalogue.open(catalogue.resolve("pets")).num_rows == 1
 
     @pytest.mark.parametrize("reviewed", [True, False], ids=["with its plan", "analyzed again"])
     def test_it_is_refused_when_the_dataset_got_another_attribute(

@@ -45,6 +45,7 @@ import pyarrow.compute as pc
 import shortuuid
 from lancedb.pydantic import LanceModel
 from lancedb.table import LanceTable
+from pydantic_core import to_json
 from s3path import S3Path
 
 from pixano.datasets.contents import Incarnation
@@ -253,6 +254,11 @@ def _schema_of(importer: DatasetImporter, source: SourceRef, read_with: ImportSp
     return serialize_dataset_info_schema(importer.resolve_info(read_with, source))
 
 
+def _as_saved(schema: dict[str, Any] | None) -> Any:
+    """A schema as a saved plan holds it: its JSON has no word for a default that is no number, or infinite."""
+    return json.loads(to_json(schema, inf_nan_mode="null"))
+
+
 def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
     """Refuse an `add` import that takes the schema of its dataset, when its plan shows another one (IO-19).
 
@@ -266,7 +272,7 @@ def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
     Raises:
         PlanMismatchError: The two schemas differ. Nothing was written.
     """
-    if schema != plan.inferred_schema:
+    if _as_saved(schema) != _as_saved(plan.inferred_schema):
         raise PlanMismatchError(
             "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
             "made without it. Analyze again before importing, in Python with the `catalogue` of the library."
@@ -320,9 +326,9 @@ def why_added_already(
     if not any(dataset.open_table(table).count_rows(where) for table in tables):
         return ""
     return (
-        f"An earlier import of this source read its folders as the views {', '.join(names)}, which the dataset "
-        f"'{dataset.info.name}' does not have. Read as the dataset is, its records would be added a second time. To "
-        "import it as before, declare these views in `schema.views`."
+        f"This source was added already, with the views {', '.join(names)}, which the dataset '{dataset.info.name}' "
+        "does not have. Read as the dataset is, its records would be added a second time. To import it as before, "
+        "declare these views in `schema.views`."
     )
 
 

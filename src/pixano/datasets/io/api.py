@@ -135,7 +135,8 @@ def _report_former_views(
         return
     try:
         dataset = catalogue.open(catalogue.resolve(name))
-    except (DatasetNotFoundError, DatasetReplacedError, LibraryMissingError):  # the import says so when it starts
+    except (DatasetNotFoundError, DatasetReplacedError, LibraryMissingError, OSError):
+        # The import says so when it starts, and looks again.
         return
     if added := why_added_already(dataset, importer, source, spec, names):
         plan.report.add("source_added_with_other_views", Provenance(file=source.location()), suggestion=added)
