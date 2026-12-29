@@ -40,8 +40,8 @@ from .media_only import (
     frames_fps,
     frames_mode,
     is_media_only_source,
+    report_files_left_out,
     thumbnail_data_url,
-    warn_files_left_out,
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
 from .sidecars import decode_index_png, decode_track_json
@@ -262,7 +262,7 @@ class PixanoJsonlImporter(DatasetImporter):
             )
 
         if plan.report.is_valid:
-            warn_files_left_out(source.path, layout, plan.report)
+            report_files_left_out(source.path, layout, plan.report)
         self._check_media_only_record_attrs(spec, source, plan.report)
         self._probe_media_only_files(layout, limits, plan.report)
         max_frames = self._max_frames_per_video(spec)
@@ -639,7 +639,8 @@ class PixanoJsonlImporter(DatasetImporter):
         for split in layout.splits:
             if resume_split is not None and split.name < resume_split:
                 continue
-            context = _LineContext(info, spec, split.root, namespace)
+            # Paths are those of the source, not of the split: two splits can hold files of one name (IO-23).
+            context = _LineContext(info, spec, source.path, namespace)
             record_cls = info.record
             assert record_cls is not None  # resolve_dataset_info always sets a record schema
             for group in split.records:
@@ -648,7 +649,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 record_id = stable_id(namespace, split.name, group.key, group.ordinal)
                 tables: dict[str, list[LanceModel]] = {"records": [record_cls(id=record_id, split=split.name)]}
                 for view_name, media_file in sorted(group.files.items()):
-                    relative = str(media_file.relative_to(split.root))
+                    relative = media_file.relative_to(source.path).as_posix()
                     kind = context.view_kinds[view_name]
                     if kind == "image":
                         rows = [self._image_row(context, record_id, view_name, relative, None, None)]

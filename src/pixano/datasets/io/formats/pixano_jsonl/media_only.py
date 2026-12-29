@@ -235,6 +235,8 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
 
     subdirs = _subdirs(source_dir)
     split_named = bool(subdirs) and all(d.name.lower() in _SPLIT_DIR_NAMES for d in subdirs)
+    if _mixes_splits_and_views(source_dir, view_kinds, report):
+        return []
 
     if len(view_kinds) >= 2:
         matched = _match_view_dirs(source_dir, view_kinds, report)
@@ -286,6 +288,22 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
                 )
         return [_flat_split(d.name, d, view_name, file_kind, report) for d in subdirs]
     return [_flat_split("default", source_dir, view_name, file_kind, report)]
+
+
+def _mixes_splits_and_views(source_dir: Path, view_kinds: dict[str, str], report: PreflightReport) -> bool:
+    """Whether split folders sit beside the folder of a view: an error, since either could be the layout (IO-37)."""
+    media_dirs = [d for d in _subdirs(source_dir) if _has_media(d)]
+    of_a_split = [d.name for d in media_dirs if d.name.lower() in _SPLIT_DIR_NAMES]
+    of_a_view = [d.name for d in media_dirs if {d.name, to_snake_case(d.name)} & set(view_kinds)]
+    if not of_a_split or not of_a_view:
+        return False
+    report.add(
+        "ambiguous_media_layout",
+        Provenance(file=str(source_dir)),
+        suggestion=f"Split folders ({', '.join(of_a_split)}) sit beside view folders ({', '.join(of_a_view)}). Put "
+        f"the view folders inside the splits, as in '{of_a_split[0]}/{of_a_view[0]}/', or import them apart.",
+    )
+    return True
 
 
 def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightReport) -> dict[str, Path] | None:
@@ -673,16 +691,28 @@ def _report_duplicate_stems(files: list[Path], where: Path, report: PreflightRep
         seen.add(f.stem)
 
 
-def warn_files_left_out(source_dir: Path, layout: MediaLayout, report: PreflightReport) -> None:
-    """Count each media file that gives no record, and that no other finding counts (IO-152)."""
+def report_files_left_out(source_dir: Path, layout: MediaLayout, report: PreflightReport) -> None:
+    """Count each media file that gives no record, and that no other finding counts (IO-152).
+
+    One beside files of another kind that do give records is an error: its folder mixes kinds (IO-37). The schema says
+    what the views take, and not that the person knows what is left out.
+    """
     taken = {path for split in layout.splits for group in split.records for path in group.files.values()}
     kinds = {"image" if kind == "frames" else kind for kind in layout.view_kinds.values()}
+    kind_read_in = {path.parent: classify_media(path) for path in taken}
     for file in _split_media_files(source_dir):
         if file in taken or file.parent in taken:  # a folder of frames is taken whole
             continue
         if file.parent == source_dir and "files_outside_splits" in report.findings:
             continue
-        if classify_media(file) not in kinds:
+        if kind_read_in.get(file.parent) not in (None, classify_media(file)):
+            report.add(
+                "mixed_media_kinds",
+                Provenance(file=str(file)),
+                suggestion=f"These files are beside files of another kind ({kind_read_in[file.parent]}), which are "
+                "the ones that give records. Keep one kind per folder.",
+            )
+        elif classify_media(file) not in kinds:
             report.add(
                 "files_of_no_view",
                 Provenance(file=str(file)),

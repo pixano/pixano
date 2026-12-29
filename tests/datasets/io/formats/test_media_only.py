@@ -14,7 +14,7 @@ from pixano.datasets.io.errors import MetadataError
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.formats.pixano_jsonl.media_only import discover_layout, is_media_only_source
 from pixano.datasets.io.plan import PreflightReport
-from pixano.datasets.io.testing import DatasetImporterTestCase
+from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset, open_dataset
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, IMAGE_PNG_ASSET_URL, VIDEO_MP4_ASSET_URL
 
 
@@ -90,9 +90,9 @@ class TestDiscovery:
         [
             ({"views": {"image": "image"}}, ["a.jpg", "b.jpg"], {}),
             ({"views": {"image": "image"}}, ["cats/a.jpg", "dogs/deep/b.jpg"], {}),
-            ({"views": {"image": "image"}}, ["a.jpg", "notes.txt", "clip.mp4"], {"files_of_no_view": 2}),
-            ({"views": {"image": "image"}}, ["image/a.jpg", "dogs/b.jpg"], {"files_outside_views": 1}),
-            ({"views": {"image": "image"}}, ["image/a.jpg", "train/b.jpg", "c.jpg"], {"files_outside_views": 2}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "cats/clips/b.mp4"], {"files_of_no_view": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "README.md", "clip.mp4"], {"files_of_no_view": 2}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "dogs/b.jpg", "c.jpg"], {"files_outside_views": 2}),
             ({"views": {"image": "image"}}, ["cats/a.jpg", "b.jpg"], {"files_outside_splits": 1}),
             (
                 {"views": {"left": "image", "right": "image"}},
@@ -123,6 +123,64 @@ class TestDiscovery:
         plan = analyze(tmp_path, _spec({"options": {"frames": "folders"}}))
 
         assert (plan.totals.records, plan.report.findings) == (1, {})
+
+    @pytest.mark.parametrize(
+        ("views", "files", "code", "count"),
+        [
+            ({"image": "image"}, ["a.jpg", "clip.mp4", "notes.txt"], "mixed_media_kinds", 2),
+            ({"image": "image"}, ["cats/a.jpg", "cats/clip.mp4", "dogs/b.jpg"], "mixed_media_kinds", 1),
+            ({"image": "image", "text": "text"}, ["image/a.jpg", "image/b.txt", "text/a.txt"], "mixed_media_kinds", 1),
+            ({"image": "image"}, ["image/a.jpg", "train/b.jpg"], "ambiguous_media_layout", 1),
+            ({"image": "image"}, ["image/a.jpg", "train/image/b.jpg"], "ambiguous_media_layout", 1),
+            (
+                {"left": "image", "right": "image"},
+                ["left/a.jpg", "right/a.jpg", "val/left/b.jpg"],
+                "ambiguous_media_layout",
+                1,
+            ),
+        ],
+        ids=lambda value: "+".join(value) if isinstance(value, (list, dict)) else None,
+    )
+    def test_a_declared_view_makes_no_guess_of_an_ambiguous_folder(
+        self, tmp_path: Path, views: dict[str, str], files: list[str], code: str, count: int
+    ) -> None:
+        """IO-37: an error, as when the views are inferred."""
+        for file in files:
+            (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+            if file.endswith(".txt"):
+                (tmp_path / file).write_text("text")
+            else:
+                shutil.copy(VIDEO_MP4_ASSET_URL if file.endswith(".mp4") else IMAGE_JPG_ASSET_URL, tmp_path / file)
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": views}}))
+
+        assert not plan.report.is_valid
+        assert {error.code: error.count for error in plan.report.errors} == {code: count}
+
+    def test_an_empty_split_folder_beside_the_view_is_no_split(self, tmp_path: Path) -> None:
+        (tmp_path / "image").mkdir()
+        (tmp_path / "train").mkdir()
+        shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "image" / "a.jpg")
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
+
+        assert (plan.report.is_valid, plan.totals.records) == (True, 1)
+
+    @pytest.mark.parametrize("files", [["cats/a.jpg", "dogs/a.jpg"], ["train/image/a.jpg", "val/image/a.jpg"]])
+    def test_a_uri_holds_the_path_of_the_file_in_its_source(self, tmp_path: Path, files: list[str]) -> None:
+        """Two splits can hold files of one name (IO-23)."""
+        for file in files:
+            (tmp_path / "source" / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "source" / file)
+        (tmp_path / "data" / "library").mkdir(parents=True)
+        media = {"mode": "uri", "uri_prefix": "https://media.example.com/pets/"}
+
+        result = import_dataset(
+            tmp_path / "source", tmp_path / "data", _spec({"schema": {"views": {"image": "image"}}, "media": media})
+        )
+
+        images = open_dataset(result.dataset_path).get_data("images")
+        assert sorted(image.uri for image in images) == [f"https://media.example.com/pets/{file}" for file in files]
 
     def test_a_folder_of_frames_beside_the_view_is_counted(self, tmp_path: Path) -> None:
         """IO-152."""

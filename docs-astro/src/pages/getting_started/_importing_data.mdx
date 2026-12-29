@@ -219,7 +219,12 @@ attributes and every annotation type. The folders of your source do not add a vi
 one view is `image`, a source that holds `cats/` and `dogs/` gives two splits, `cats` and `dogs`, of images
 in that view. In a dataset with several views, the files of each view are read from the folder that has its
 name. The plan shows the schema, and for a source without metadata it counts the images, videos and texts
-that give no record. A COCO or LeRobot source keeps its own schema.
+that give no record. It is refused when one folder mixes kinds of files, such as a video or a `README.md`
+among images, and when `train/` or another split folder is beside the folder of a view. A COCO or LeRobot
+source keeps its own schema.
+
+An import that was interrupted resumes only if the dataset still has the schema that the import began with.
+Otherwise, start it again: records that it wrote already are not added twice.
 
 To start from an empty dataset of images, make one with the REST API. Only `name` and `holds` are
 required:
