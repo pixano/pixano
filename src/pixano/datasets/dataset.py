@@ -31,6 +31,7 @@ from s3path import S3Path
 from pixano.datasets.contents import Contents, Incarnation, ShownImage, WrittenRows, make_preview
 from pixano.datasets.description import Description, Draft, Registration
 from pixano.datasets.queries import TableQueryBuilder
+from pixano.datasets.queries.table import as_stored
 from pixano.datasets.utils.errors import (
     DatasetAccessError,
     DatasetPaginationError,
@@ -1914,7 +1915,7 @@ class Dataset:
         """Add columns to rows: the values that the table stores for their ids, and null for the ids it lacks.
 
         The rows come back as they were when Lance would refuse the null of one of these columns: one that cannot be
-        null, or an array with its shape, whose parts cannot.
+        null, or a structure that is no array.
         """
         if not columns:
             return data
@@ -1933,7 +1934,7 @@ class Dataset:
         rows = pa.array([position.get(id) for id in ids], pa.int64())
         whole = data
         for field in (table.schema.field(name) for name in columns):
-            values = stored.column(field.name).take(rows)
+            values = as_stored(stored.column(field.name).take(rows))
             if values.null_count and (not field.nullable or pa.types.is_struct(field.type)):
                 return data
             whole = whole.append_column(field, values)

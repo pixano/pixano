@@ -12,6 +12,7 @@ import lancedb
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 from lancedb.db import LanceTable
 from lancedb.pydantic import LanceModel as _LanceModel
 from lancedb.query import LanceEmptyQueryBuilder
@@ -19,6 +20,38 @@ from typing_extensions import Self
 
 
 T = TypeVar("T", bound=_LanceModel)
+
+
+# What LanceDB stores for an array (`NDArray`) that has no value: the format of its files has no null for a structure.
+# No array is like this, since the shape of one has a dimension.
+_NO_ARRAY: dict[str, list] = {"values": [], "shape": []}
+
+
+def _is_array(type_: pa.DataType) -> bool:
+    if not pa.types.is_struct(type_) or {part.name for part in type_} != set(_NO_ARRAY):
+        return False
+    return all(pa.types.is_list(part.type) or pa.types.is_large_list(part.type) for part in type_)
+
+
+def as_read(rows: pa.Table) -> pa.Table:
+    """Rows of a table, with null for each array that has no value."""
+    for index, field in enumerate(rows.schema):
+        if _is_array(field.type):
+            column = rows.column(index)
+            parts = [pc.list_value_length(pc.struct_field(column, name)) for name in _NO_ARRAY]
+            empty = pc.and_(*(pc.equal(part, 0) for part in parts))
+            if pc.any(empty).as_py():
+                kept = pc.if_else(empty, pa.scalar(None, pa.int64()), pa.array(range(len(column)), pa.int64()))
+                rows = rows.set_column(index, field.with_nullable(True), column.take(kept))
+    return rows
+
+
+def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
+    """A column to write whole: each null of an array is what LanceDB stores for it, since it takes no such null."""
+    if not column.null_count or not _is_array(column.type):
+        return column
+    with_empty = pa.chunked_array([*column.chunks, pa.array([_NO_ARRAY], column.type)])
+    return with_empty.take(pc.if_else(column.is_null(), len(column), pa.array(range(len(column)), pa.int64())))
 
 
 class _PixanoEmptyQueryBuilder(LanceEmptyQueryBuilder):
@@ -244,6 +277,10 @@ class TableQueryBuilder:
             return False
 
     def _execute(self) -> pa.Table:
+        """Run the query. An array that has no value is null (`as_read`)."""
+        return as_read(self._run())
+
+    def _run(self) -> pa.Table:
         """Builds the LanceQueryBuilder.
 
         If order_by or offset are set, the rows are fetched and sorted before building the query.

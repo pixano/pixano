@@ -12,6 +12,7 @@ from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
+from pixano.datasets.queries import TableQueryBuilder
 from pixano.features import NDArrayFloat
 from pixano.schemas import BBox, Entity, Image, Record
 
@@ -160,11 +161,57 @@ class TestUpsertsOfRowsThatLackAColumn:
         array = NDArrayFloat(values=[1.0, 2.0], shape=[2])
         dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", embedding=array)})
 
-        for _ in range(2):
-            rows = [Entity(id=id, record_id="r") for id in ("e0", "e1")]
+        for turn in range(4):
+            dataset.create_scalar_indexes()
+            rows = [Entity(id=id, record_id="r", parent_id=f"p{turn}") for id in ("e1", "e0")]
             dataset.merge_records({"entities": rows}, check_integrity="none")
+            dataset.open_table("entities").optimize()
 
-        assert {row.id: row.embedding for row in dataset.get_data("entities")} == {"e0": array, "e1": None}
+            entities = dataset.get_data("entities", ids=["e0", "e1"])
+            assert {row.id: (row.parent_id, row.embedding) for row in entities} == {
+                "e0": (f"p{turn}", array),
+                "e1": (f"p{turn}", None),
+            }
+            dataset.update_data("entities", entities, raise_or_warn="none")
+
+
+class TestAnArrayWithoutAValue:
+    """The files of LanceDB have no null for a structure: they keep an array without values nor shape."""
+
+    ARRAY = NDArrayFloat(values=[1.0, 2.0], shape=[2])
+
+    @pytest.fixture
+    def dataset(self, tmp_path: Path) -> Dataset:
+        optional = (NDArrayFloat | None, None)
+        site = create_model("Site", __base__=Record, embedding=optional)
+        pet = create_model("Pet", __base__=Entity, embedding=optional)
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=site, entity=pet))
+        dataset.add_records(
+            {
+                "records": [site(id="r0"), site(id="r1", embedding=self.ARRAY)],
+                "entities": [pet(id="e0", record_id="r0"), pet(id="e1", record_id="r1", embedding=self.ARRAY)],
+            }
+        )
+        return dataset
+
+    @pytest.mark.parametrize("table", ["records", "entities"])
+    def test_it_is_read_as_null(self, dataset: Dataset, table: str) -> None:
+        def query() -> TableQueryBuilder:
+            return TableQueryBuilder(dataset.open_table(table))
+
+        array = self.ARRAY.model_dump()
+        assert [row.embedding for row in dataset.get_data(table)] == [None, self.ARRAY]
+        assert [row["embedding"] for row in query().select(["embedding"]).to_list()] == [None, array]
+        assert [row["embedding"] for row in query().order_by("id", descending=True).to_list()] == [array, None]
+        assert query().select(["embedding"]).to_arrow().column("embedding").null_count == 1
+
+    def test_an_edit_takes_and_gives_a_value(self, dataset: Dataset) -> None:
+        first, second = dataset.get_data("entities")
+        first.embedding, second.embedding = self.ARRAY, None
+
+        dataset.update_data("entities", [first, second])
+
+        assert {row.id: row.embedding for row in dataset.get_data("entities")} == {"e0": self.ARRAY, "e1": None}
 
 
 class TestValuesOfAnotherType:
