@@ -12,6 +12,7 @@ import pytest
 
 from pixano.datasets import DatasetInfo
 from pixano.datasets.io import ImportSpec, export_dataset
+from pixano.datasets.io.formats.coco.exporter import CocoExporter
 from pixano.datasets.io.testing import create_dataset, import_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, Image, Record
@@ -126,3 +127,20 @@ def test_a_file_name_is_that_of_the_file_and_the_address_is_kept(tmp_path: Path)
 
     (image,) = json.loads((exported / "instances_cats#1.json").read_text())["images"]
     assert (image["file_name"], image["coco_url"]) == ("a b.jpg", "https://media.example.com/cats%231/a%20b.jpg")
+
+
+@pytest.mark.parametrize(
+    ("uri", "name"),
+    [
+        ("https://example.com/a%20b.jpg", "a b.jpg"),
+        ("HTTPS://example.com/a%231.jpg", "a#1.jpg"),
+        ("https://example.com/get?file=a.jpg", "get?file=a.jpg"),
+        ("https://example.com/cats#1/a.jpg", "a.jpg"),
+        ("https://example.com/o/cats%2Fa.jpg", "cats%2Fa.jpg"),
+        ("s3://bucket/a%20b.jpg", "a%20b.jpg"),
+    ],
+)
+def test_a_name_that_no_import_encoded_is_kept(tmp_path: Path, uri: str, name: str):
+    """Decoded, the names of two images could become one."""
+    image = Image(id="image", record_id="record", logical_name="image", uri=uri, width=1, height=1, format="JPEG")
+    assert CocoExporter(media="uris")._media_ref(image, tmp_path, "train") == name

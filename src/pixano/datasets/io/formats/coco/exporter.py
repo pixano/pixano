@@ -19,7 +19,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote
 
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.utils.errors import make_folder
@@ -144,8 +144,9 @@ class CocoExporter:
             make_folder(target.parent, never=destination)
             target.write_bytes(raw_bytes)
             return file_name
-        uri = str(image_row.uri)
-        if uri.startswith(("http://", "https://")):
-            # The name of the file: an import encodes it in the address (`MediaResolver.resolve`).
-            uri = unquote(urlsplit(uri).path)
-        return Path(uri).name or f"{image_row.id}.bin"
+        name = Path(str(image_row.uri)).name
+        if str(image_row.uri).lower().startswith(("http://", "https://")) and quote(unquote(name)) == name:
+            # The name of the file, which an import encodes in the address (`MediaResolver.resolve`). Any other name is
+            # kept as the source wrote it, such as `get?file=a.jpg`: decoded, two of them could become one.
+            name = unquote(name)
+        return name or f"{image_row.id}.bin"
