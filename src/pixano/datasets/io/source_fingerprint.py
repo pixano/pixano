@@ -72,6 +72,7 @@ def verify_import_source(
     importer_version: str,
     dataset_name: str,
     dataset_fingerprint: str,
+    adds: bool,
     resume: bool,
 ) -> None:
     """Bind a cursor to its original inputs, and to the layout of its rows, before the engine opens any dataset.
@@ -88,6 +89,7 @@ def verify_import_source(
         dataset_name: The name of the dataset, by which the import finds what it replaces or adds to.
         dataset_fingerprint: That of the description that a new dataset gets, or of the schema that the import takes
             from the dataset that it adds to. Empty for an import that adds with a schema of its own.
+        adds: Whether the import adds to a dataset that is there already.
         resume: Whether the import goes on from a cursor.
 
     Raises:
@@ -125,6 +127,11 @@ def verify_import_source(
                 "that name (`info`, in Python), or restart the import."
             )
         if original.get("dataset_fingerprint", dataset_fingerprint) != dataset_fingerprint:
+            if adds:
+                raise PlanMismatchError(
+                    f"The dataset '{dataset_name}' was replaced, or got another schema, since this import began: "
+                    "nothing more was written. Restart the import."
+                )
             raise PlanMismatchError(
                 f"The dataset '{dataset_name}' is not described as when this import began: its texts, its views or "
                 "the schema of one of its tables differ. Resume it with the same description (`info`, in Python), "

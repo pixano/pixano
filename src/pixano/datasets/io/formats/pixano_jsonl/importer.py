@@ -58,13 +58,13 @@ def _splits_of(source_dir: Path) -> list[Path]:
 class _LineContext:
     """Everything needed to turn parsed lines of one split into rows."""
 
-    def __init__(self, info: DatasetInfo, spec: ImportSpec, split_dir: Path, namespace: str):
+    def __init__(self, info: DatasetInfo, spec: ImportSpec, base_dir: Path, namespace: str):
         self.info = info
         self.spec = spec
-        self.split_dir = split_dir
+        self.base_dir = base_dir  # what the paths of the media are relative to
         self.namespace = namespace
         self.view_kinds = view_kinds_of(info)
-        self.resolver = MediaResolver(spec.media, base_dir=split_dir)
+        self.resolver = MediaResolver(spec.media, base_dir=base_dir)
         self.single_view = next(iter(self.view_kinds)) if len(self.view_kinds) == 1 else None
 
     def slot_schema(self, slot: str) -> type[LanceModel] | None:
@@ -520,7 +520,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 and uri
                 and not uri.startswith(("http://", "https://", "s3://"))
             ):
-                candidate = context.split_dir / uri
+                candidate = context.base_dir / uri
                 if not candidate.is_file():
                     report.add(
                         "missing_media",
@@ -537,7 +537,7 @@ class PixanoJsonlImporter(DatasetImporter):
                         line.provenance,
                         suggestion="frame_pattern sequences need an explicit fps (nothing is inferred).",
                     )
-                if not sorted(context.split_dir.glob(payload.frame_pattern)):
+                if not sorted(context.base_dir.glob(payload.frame_pattern)):
                     report.add(
                         "missing_media",
                         line.provenance,
@@ -571,13 +571,14 @@ class PixanoJsonlImporter(DatasetImporter):
             if resume_split is not None:
                 if split_dir.name < resume_split:
                     continue
-            context = _LineContext(info, spec, split_dir, namespace)
             metadata_file = split_dir / METADATA_FILENAME
-
             if not metadata_file.is_file():
+                # Paths of the source, as in `_iter_media_only_source`. Those of a metadata.jsonl are of its split.
+                context = _LineContext(info, spec, source.path, namespace)
                 yield from self._iter_media_only(context, split_dir, resume_split, resume_line)
                 continue
 
+            context = _LineContext(info, spec, split_dir, namespace)
             report = PreflightReport()  # ingest runs the same parser; errors raise below
             for line in parse_file(metadata_file, split_dir.name, context.view_kinds, report):
                 if not report.is_valid:
@@ -610,9 +611,8 @@ class PixanoJsonlImporter(DatasetImporter):
             record_cls = context.info.record
             assert record_cls is not None  # resolve_dataset_info always sets a record schema
             record = record_cls(id=record_id, split=split_dir.name)
-            image_row = self._image_row(
-                context, record_id, view_name, str(media_file.relative_to(split_dir)), None, None
-            )
+            path = media_file.relative_to(context.base_dir).as_posix()
+            image_row = self._image_row(context, record_id, view_name, path, None, None)
             yield BatchBundle(
                 tables={"records": [record], "images": [image_row]},
                 cursor={"split": split_dir.name, "line": ordinal},
@@ -742,7 +742,7 @@ class PixanoJsonlImporter(DatasetImporter):
         rows: list[LanceModel] = []
         for index in indices:
             frame = frame_files[index]
-            relative = frame.relative_to(context.split_dir).as_posix()
+            relative = frame.relative_to(context.base_dir).as_posix()
             resolved = context.resolver.resolve(relative, None)
             width = height = 0
             image_format = frame.suffix.removeprefix(".").upper()
@@ -907,9 +907,9 @@ class PixanoJsonlImporter(DatasetImporter):
         if payload.frame_pattern is not None:
             if payload.fps is None:
                 raise MetadataError("frame_pattern sequences need an explicit fps.")
-            frame_files = sorted(context.split_dir.glob(payload.frame_pattern))
+            frame_files = sorted(context.base_dir.glob(payload.frame_pattern))
             frames = [
-                (index, str(f.relative_to(context.split_dir)), index / payload.fps)
+                (index, str(f.relative_to(context.base_dir)), index / payload.fps)
                 for index, f in enumerate(frame_files)
             ]
         else:
@@ -1291,7 +1291,7 @@ class PixanoJsonlImporter(DatasetImporter):
             raise MetadataError(
                 f"annotation_files sidecars need a sequence_frames view ('{sidecar.view}').", line.provenance
             )
-        sidecar_files = sorted(context.split_dir.glob(sidecar.pattern))
+        sidecar_files = sorted(context.base_dir.glob(sidecar.pattern))
         if sidecar.encoding == "index_png":
             self._build_mask_sidecar(context, line, record_id, sidecar, sidecar_files, frames_by_stem, add)
         else:

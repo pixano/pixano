@@ -159,16 +159,23 @@ class TestDiscovery:
 
     def test_an_empty_split_folder_beside_the_view_is_no_split(self, tmp_path: Path) -> None:
         (tmp_path / "image").mkdir()
-        (tmp_path / "train").mkdir()
+        (tmp_path / "train" / ".cache").mkdir(parents=True)
+        shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "train" / ".cache" / "x.jpg")
         shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "image" / "a.jpg")
 
         plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
 
         assert (plan.report.is_valid, plan.totals.records) == (True, 1)
 
+    @pytest.mark.parametrize("described", [False, True], ids=["no metadata", "metadata in another split"])
     @pytest.mark.parametrize("files", [["cats/a.jpg", "dogs/a.jpg"], ["train/image/a.jpg", "val/image/a.jpg"]])
-    def test_a_uri_holds_the_path_of_the_file_in_its_source(self, tmp_path: Path, files: list[str]) -> None:
+    def test_a_uri_holds_the_path_of_the_file_in_its_source(
+        self, tmp_path: Path, files: list[str], described: bool
+    ) -> None:
         """Two splits can hold files of one name (IO-23)."""
+        if described:
+            (tmp_path / "source" / "birds").mkdir(parents=True)
+            (tmp_path / "source" / "birds" / "metadata.jsonl").write_text("")
         for file in files:
             (tmp_path / "source" / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "source" / file)

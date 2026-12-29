@@ -540,6 +540,7 @@ class ImportEngine:
             importer_version=importer.importer_version,
             dataset_name=name,
             dataset_fingerprint=described_by,
+            adds=spec.mode == "add",
             resume=resume_cursor is not None,
         )
 

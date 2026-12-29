@@ -361,7 +361,7 @@ class TestAResume:
         plan = _analyze(catalogue, source) if reviewed else None
         catalogue.open(catalogue.resolve("pets")).ensure_entity_text_field("category")
 
-        with pytest.raises(PlanMismatchError, match="restart the import"):
+        with pytest.raises(PlanMismatchError, match="replaced, or got another schema.*Restart the import"):
             _import(catalogue, source, plan=plan, job_id="stopped", resume_cursor=cursor)
 
         assert catalogue.open(catalogue.resolve("pets")).num_rows == 1

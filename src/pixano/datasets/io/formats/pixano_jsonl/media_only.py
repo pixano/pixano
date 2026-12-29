@@ -292,7 +292,7 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
 
 def _mixes_splits_and_views(source_dir: Path, view_kinds: dict[str, str], report: PreflightReport) -> bool:
     """Whether split folders sit beside the folder of a view: an error, since either could be the layout (IO-37)."""
-    media_dirs = [d for d in _subdirs(source_dir) if _has_media(d)]
+    media_dirs = [d for d in _subdirs(source_dir) if _split_media_files(d)]  # none in a hidden folder
     of_a_split = [d.name for d in media_dirs if d.name.lower() in _SPLIT_DIR_NAMES]
     of_a_view = [d.name for d in media_dirs if {d.name, to_snake_case(d.name)} & set(view_kinds)]
     if not of_a_split or not of_a_view:
