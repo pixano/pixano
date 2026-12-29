@@ -14,6 +14,7 @@ two storage modes (§6): local paths embed, remote URIs pass through.
 from __future__ import annotations
 
 import tempfile
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -22,6 +23,8 @@ from lancedb.pydantic import LanceModel
 from pydantic import ValidationError
 
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.pixel_values import PixelValueSpec
+from pixano.datasets.value_images import VALUE_IMAGE_SUFFIXES, ImageFileError
 from pixano.schemas import SchemaGroup, canonical_table_name_for_schema, canonical_table_name_for_slot
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 
@@ -34,18 +37,30 @@ from ...errors import (
 )
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_image, probe_video
+from ...media import (
+    _REMOTE_SCHEMES,
+    MediaProbes,
+    MediaResolver,
+    ffmpeg_available,
+    ffprobe_available,
+    names_npy_files,
+    probe_embedded_image,
+    probe_video,
+    read_embedded_image,
+    reads_and_checks,
+    warn_of_a_remote_array,
+)
 from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 from .media_only import (
-    classify_media,
     decode_video_frames,
     discover_layout,
     frame_folder_files,
     frames_fps,
     frames_mode,
     is_media_only_source,
+    split_folder_images,
     thumbnail_data_url,
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
@@ -60,6 +75,110 @@ def _splits_of(source_dir: Path) -> list[Path]:
     return sorted(p for p in source_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
+def _declares_views(spec: ImportSpec) -> bool:
+    """Whether the import spec declares the views: else a media-only source infers them from its folders."""
+    return spec.schema_manifest is not None or (spec.schema_ is not None and bool(spec.schema_.views))
+
+
+def _probe_exists(path: Path, probes: MediaProbes, report: PreflightReport, provenance: Provenance) -> None:
+    """Probe that a local media file exists."""
+    probes.spend()
+    if not path.is_file():
+        report.add("missing_media", provenance, suggestion=f"File not found: {path}")
+
+
+def _probe_text(media_file: Path, probes: MediaProbes, report: PreflightReport) -> None:
+    """Probe that a text file is UTF-8, as far as the probe window reads it."""
+    window = 64 * 1024
+    probes.spend()
+    data = media_file.read_bytes()[:window]
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        if len(data) == window and error.start >= window - 4:
+            return  # a multi-byte char cut by the probe window, not a bad file
+        report.add(
+            "unreadable_text",
+            Provenance(file=str(media_file)),
+            suggestion=f"'{media_file.name}' is not valid UTF-8; re-encode it or remove it.",
+        )
+
+
+def _queue_media_only_image(
+    root: Path,
+    view: str,
+    kind: str,
+    media_file: Path,
+    embeds: bool,
+    declared: PixelValueSpec | None,
+    probes: MediaProbes,
+    report: PreflightReport,
+) -> None:
+    """Queue the probe of an image, or of the first frame of a folder, of a media-only source (IO-145)."""
+    if kind == "frames":
+        # The first frame of each folder is read, to see that it opens.
+        frames = frame_folder_files(media_file)
+        if not frames:
+            return
+        image, name = frames[0], f"{media_file.name}/{frames[0].name}"
+    else:
+        image, name = media_file, str(media_file.relative_to(root))
+    provenance = Provenance(file=str(image))
+    if not embeds:
+        # It stays at its URI: the import does not read it (IO-146).
+        warn_of_a_remote_array(str(image), view, declared, report, provenance)
+        if kind == "frames":
+            probes.other(partial(_probe_readable, image, name, probes, report, provenance))
+        return
+    if kind == "image" and declared is None and image.suffix.lower() not in VALUE_IMAGE_SUFFIXES:
+        return  # nothing to learn of an ordinary image that a view of no pixel values holds
+    probes.image(
+        view,
+        partial(
+            probe_embedded_image,
+            probes,
+            image,
+            name,
+            view=view,
+            declared=declared,
+            report=report,
+            provenance=provenance,
+            read_ordinary=kind == "frames",
+        ),
+        path=image,  # the discovery may have read its header (IO-143)
+    )
+
+
+def _probe_readable(
+    image: Path, name: str, probes: MediaProbes, report: PreflightReport, provenance: Provenance
+) -> None:
+    """Probe that an image opens."""
+    try:
+        probes.header(image, name)
+    except ImageFileError as error:
+        report.add("unreadable_image", provenance, suggestion=f"{error}; re-encode it or remove it.")
+
+
+def _probe_video(media_file: Path, probes: MediaProbes, report: PreflightReport) -> None:
+    """Probe that a video file has frames that ffprobe reads."""
+    probes.spend()
+    try:
+        probe = probe_video(media_file)
+    except PixanoDataError as error:
+        report.add(
+            "unreadable_video",
+            Provenance(file=str(media_file)),
+            suggestion=f"'{media_file.name}' cannot be read as a video ({error}); re-encode it or remove it.",
+        )
+        return
+    if probe.num_frames <= 0:
+        report.add(
+            "unreadable_video",
+            Provenance(file=str(media_file)),
+            suggestion=f"'{media_file.name}' has no decodable frames; re-encode it or remove it.",
+        )
+
+
 class _LineContext:
     """Everything needed to turn parsed lines of one split into rows."""
 
@@ -71,6 +190,10 @@ class _LineContext:
         self.view_kinds = view_kinds_of(info)
         self.resolver = MediaResolver(spec.media, base_dir=split_dir)
         self.single_view = next(iter(self.view_kinds)) if len(self.view_kinds) == 1 else None
+        # What the value images of each view are checked against (IO-145). An import that adds to a dataset
+        # cannot change them (IO-126): its advice on another type is only to save the file as declared.
+        self.pixel_values = spec.pixel_values_of(info.pixel_values)
+        self.adding = spec.mode == "add"
 
     def slot_schema(self, slot: str) -> type[LanceModel] | None:
         return getattr(self.info, slot, None)
@@ -80,7 +203,7 @@ class PixanoJsonlImporter(DatasetImporter):
     """Importer for the canonical JSONL v2 folder layout (spec §5/§7.1)."""
 
     format_name = "pixano_jsonl"
-    importer_version = "1.0.0"
+    importer_version = "1.1.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
     supports_resume = True
     deterministic_ids = True
 
@@ -111,13 +234,14 @@ class PixanoJsonlImporter(DatasetImporter):
 
     def resolve_info(self, spec: ImportSpec, source: SourceRef | None = None) -> DatasetInfo:
         """Media-only sources infer their views from the folder layout; a user schema still wins."""
-        declared_views = spec.schema_ is not None and bool(spec.schema_.views)
-        if spec.schema_manifest is not None or declared_views:
+        if _declares_views(spec):
             return resolve_dataset_info(spec)
         if source is None or source.path is None or not is_media_only_source(source.path):
             return resolve_dataset_info(spec)
 
         mode = frames_mode(spec)
+        # The discovery of analyze and of ingest: of the default bound, and in the order of the paths, since
+        # no view is declared (IO-143).
         layout = discover_layout(source.path, None, PreflightReport(), folder_frames=mode == "folders")
         if not layout.view_kinds:
             return resolve_dataset_info(spec)
@@ -192,8 +316,12 @@ class PixanoJsonlImporter(DatasetImporter):
         info = self.resolve_info(spec, source)
         namespace = self.effective_namespace(spec, source)
         total_records = 0
-        media_probes = 0
         truncated = False
+        # Queued as the lines are read, and made once they all are: the first ones go to one image of
+        # each view (IO-145).
+        probes = MediaProbes(limits.max_media_probes)
+        # The arrays of a split without metadata are judged as ingest judges them (IO-143).
+        discovery = probes.for_discovery()
         undeclared: set[str] = set()  # the slots the lines fill and the schema lacks
 
         for split_dir in _splits_of(source.path):
@@ -202,8 +330,11 @@ class PixanoJsonlImporter(DatasetImporter):
             split_count = 0
 
             if not metadata_file.is_file():
-                media_files = self._media_only_files(context, plan.report, split_dir)
+                media_files = self._media_only_files(context, plan.report, split_dir, discovery)
                 split_count = len(media_files) if media_files is not None else 0
+                for media_file in media_files or []:
+                    relative = str(media_file.relative_to(split_dir))
+                    self._queue_image(context, context.single_view, relative, None, None, plan.report, probes)
             else:
                 for line in parse_file(
                     metadata_file, split_dir.name, context.view_kinds, plan.report, max_lines=limits.max_lines
@@ -211,8 +342,7 @@ class PixanoJsonlImporter(DatasetImporter):
                     split_count += 1
                     self._check_attrs(context, line, plan.report)
                     undeclared |= self._check_declared(context, line, plan.report)
-                    if media_probes < limits.max_media_probes:
-                        media_probes += self._check_media(context, line, plan.report)
+                    self._check_media(context, line, plan.report, probes)
                     if len(plan.previews) < limits.max_previews:
                         plan.previews.append(
                             SamplePreview(record={"split": line.split, **line.model.model_dump(exclude_none=True)})
@@ -223,6 +353,7 @@ class PixanoJsonlImporter(DatasetImporter):
             plan.splits[split_dir.name] = split_count
             total_records += split_count
 
+        probes.run(spec.pixel_values_of(info.pixel_values), plan.report, Provenance(file=source.location()))
         if undeclared:
             plan.report.findings["undeclared_kind"].suggestion = self._what_to_declare(spec, info, undeclared)
         plan.totals.records = total_records
@@ -237,18 +368,34 @@ class PixanoJsonlImporter(DatasetImporter):
         mode = frames_mode(spec)
         folder_frames = mode == "folders"
         sampling_fps = frames_fps(spec)  # invalid options.fps fails analyze, not mid-ingest
-        if spec.schema_manifest is not None or (spec.schema_ is not None and spec.schema_.views):
+        probes = MediaProbes(limits.max_media_probes)
+        # The discovery judges the arrays of a folder on probes of the default bound, as resolve_info and
+        # ingest do, whatever the limits: the plan, its schema and the import see one layout (IO-143).
+        discovery = probes.for_discovery()
+        if _declares_views(spec):
             try:
-                declared = view_kinds_of(resolve_dataset_info(spec))
+                declared_info = resolve_dataset_info(spec)
             except SpecValidationError as error:
                 code = "invalid_pixel_values" if isinstance(error, InvalidPixelValuesError) else "invalid_spec"
                 plan.report.add(code, Provenance(file=source.location()), suggestion=str(error))
                 return plan
-            layout = discover_layout(source.path, declared, plan.report, folder_frames=folder_frames)
+            declared = view_kinds_of(declared_info)
+            pixel_values = spec.pixel_values_of(declared_info.pixel_values)
+            layout = discover_layout(
+                source.path,
+                declared,
+                plan.report,
+                folder_frames=folder_frames,
+                probes=discovery,
+                pixel_value_views=pixel_values,
+            )
             extracts_frames = "sequence_frames" in declared.values() and not folder_frames
         else:
-            # Inference: layout findings (mixed kinds, ambiguity) land in the plan.
-            layout = discover_layout(source.path, None, plan.report, folder_frames=folder_frames)
+            # Inference: layout findings (mixed kinds, ambiguity) land in the plan. A view found by the layout
+            # declares no pixel values, and takes those of the dataset of an add import, which resolve_info,
+            # whose discovery gives the plan's schema, does not see: the discovery ranks no folder by them.
+            pixel_values = spec.pixel_values_of({})
+            layout = discover_layout(source.path, None, plan.report, folder_frames=folder_frames, probes=discovery)
             extracts_frames = "video" in layout.view_kinds.values() and mode == "extract"
 
         if extracts_frames and not (ffmpeg_available() and ffprobe_available()):
@@ -260,7 +407,8 @@ class PixanoJsonlImporter(DatasetImporter):
             )
 
         self._check_media_only_record_attrs(spec, source, plan.report)
-        self._probe_media_only_files(layout, limits, plan.report)
+        self._probe_media_only_files(layout, spec, pixel_values, probes, plan.report)
+        probes.run(pixel_values, plan.report, Provenance(file=source.location()))
         max_frames = self._max_frames_per_video(spec)
         estimate = 0
         for split in layout.splits:
@@ -273,11 +421,14 @@ class PixanoJsonlImporter(DatasetImporter):
                 thumbnails = {}
                 for view, file in sorted(group.files.items()):
                     kind = layout.view_kinds.get(view)
+                    # A value image is painted on the range of its view (DATA-61): of the dataset's
+                    # declaration when an add import declares none (IO-126).
+                    view_pixel_values = pixel_values.get(view)
                     if kind == "image":
-                        url = thumbnail_data_url(file)
+                        url = thumbnail_data_url(file, pixel_values=view_pixel_values)
                     elif kind == "frames":
                         frames = frame_folder_files(file)
-                        url = thumbnail_data_url(frames[0]) if frames else None
+                        url = thumbnail_data_url(frames[0], pixel_values=view_pixel_values) if frames else None
                     else:
                         url = None
                     if url is not None:
@@ -321,62 +472,24 @@ class PixanoJsonlImporter(DatasetImporter):
             )
 
     @staticmethod
-    def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> None:
-        """Bounded readability probes so bad media fails analyze, not mid-ingest."""
-        window = 64 * 1024
-        probes = 0
+    def _probe_media_only_files(
+        layout: Any, spec: ImportSpec, pixel_values: dict, probes: MediaProbes, report: PreflightReport
+    ) -> None:
+        """Queue bounded readability probes so bad media fails analyze, not mid-ingest (IO-18, IO-145)."""
         can_probe_video = ffprobe_available()
+        embeds = spec.media.mode == "embed"
         for split in layout.splits:
             for group in split.records:
                 for view, media_file in sorted(group.files.items()):
-                    if probes >= limits.max_media_probes:
-                        return
                     kind = layout.view_kinds.get(view)
                     if kind == "text":
-                        probes += 1
-                        data = media_file.read_bytes()[:window]
-                        try:
-                            data.decode("utf-8")
-                        except UnicodeDecodeError as error:
-                            if len(data) == window and error.start >= window - 4:
-                                continue  # a multi-byte char cut by the probe window, not a bad file
-                            report.add(
-                                "unreadable_text",
-                                Provenance(file=str(media_file)),
-                                suggestion=f"'{media_file.name}' is not valid UTF-8; re-encode it or remove it.",
-                            )
+                        probes.other(partial(_probe_text, media_file, probes, report))
                     elif kind == "video" and can_probe_video:
-                        probes += 1
-                        try:
-                            probe = probe_video(media_file)
-                        except PixanoDataError as error:
-                            report.add(
-                                "unreadable_video",
-                                Provenance(file=str(media_file)),
-                                suggestion=f"'{media_file.name}' cannot be read as a video ({error}); "
-                                "re-encode it or remove it.",
-                            )
-                            continue
-                        if probe.num_frames <= 0:
-                            report.add(
-                                "unreadable_video",
-                                Provenance(file=str(media_file)),
-                                suggestion=f"'{media_file.name}' has no decodable frames; re-encode it or remove it.",
-                            )
-                    elif kind == "frames":
-                        frames = frame_folder_files(media_file)
-                        if not frames:
-                            continue
-                        probes += 1
-                        try:
-                            probe_image(frames[0])
-                        except PixanoDataError as error:
-                            report.add(
-                                "unreadable_image",
-                                Provenance(file=str(frames[0])),
-                                suggestion=f"'{media_file.name}/{frames[0].name}' cannot be read as an image "
-                                f"({error}); re-encode it or remove it.",
-                            )
+                        probes.other(partial(_probe_video, media_file, probes, report))
+                    elif kind in ("image", "frames") and (not embeds or probes.wants(view)):
+                        _queue_media_only_image(
+                            split.root, view, kind, media_file, embeds, pixel_values.get(view), probes, report
+                        )
 
     @staticmethod
     def _max_frames_per_video(spec: ImportSpec) -> int:
@@ -402,7 +515,9 @@ class PixanoJsonlImporter(DatasetImporter):
             estimate += len(videos) * frames * probe.width * probe.height * 0.12
         return int(estimate)
 
-    def _media_only_files(self, context: _LineContext, report: PreflightReport, split_dir: Path) -> list[Path] | None:
+    def _media_only_files(
+        self, context: _LineContext, report: PreflightReport, split_dir: Path, probes: MediaProbes
+    ) -> list[Path] | None:
         """Metadata-less splits inside a mixed JSONL source (single image view only)."""
         if context.single_view is None or context.view_kinds.get(context.single_view) != "image":
             report.add(
@@ -412,7 +527,8 @@ class PixanoJsonlImporter(DatasetImporter):
                 "schema declares exactly one image view.",
             )
             return None
-        return sorted(p for p in split_dir.rglob("*") if p.is_file() and classify_media(p) == "image")
+        # The .npy and TIFF files of such a split are left out as in a folder of media (IO-143).
+        return split_folder_images(split_dir, report, probes)
 
     _ANNOTATION_SLOT_OF_KIND = {
         "bbox": "bbox",
@@ -506,26 +622,20 @@ class PixanoJsonlImporter(DatasetImporter):
         complete = ", ".join(sorted(declared | undeclared))
         return f"The schema does not declare {missing}: list {complete} in its annotations."
 
-    def _check_media(self, context: _LineContext, line: ParsedLine, report: PreflightReport) -> int:
-        probed = 0
+    def _check_media(
+        self, context: _LineContext, line: ParsedLine, report: PreflightReport, probes: MediaProbes
+    ) -> None:
+        """Queue the probes of a line's media; probes are made once every line is read (IO-145)."""
         for view_name, payload in line.views.items():
             kind = context.view_kinds[view_name]
             uri = getattr(payload, "uri", None)
-            if (
-                kind in ("image", "video", "point_cloud")
-                and uri
-                and not uri.startswith(("http://", "https://", "s3://"))
-            ):
-                candidate = context.split_dir / uri
-                if not candidate.is_file():
-                    report.add(
-                        "missing_media",
-                        Provenance(
-                            file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
-                        ),
-                        suggestion=f"File not found: {candidate}",
-                    )
-                probed += 1
+            provenance = Provenance(
+                file=str(line.provenance.file), line=line.line_number, json_pointer=f"/views/{view_name}"
+            )
+            if kind == "image" and uri:
+                self._queue_image(context, view_name, uri, payload.width, payload.height, report, probes, provenance)
+            elif kind in ("video", "point_cloud") and uri and not uri.startswith(_REMOTE_SCHEMES):
+                probes.other(partial(_probe_exists, context.split_dir / uri, probes, report, provenance))
             if kind == "sequence_frames" and payload.frame_pattern is not None:
                 if payload.fps is None:
                     report.add(
@@ -533,14 +643,109 @@ class PixanoJsonlImporter(DatasetImporter):
                         line.provenance,
                         suggestion="frame_pattern sequences need an explicit fps (nothing is inferred).",
                     )
-                if not sorted(context.split_dir.glob(payload.frame_pattern)):
-                    report.add(
-                        "missing_media",
-                        line.provenance,
-                        suggestion=f"frame_pattern '{payload.frame_pattern}' matches no files.",
+                probe = partial(
+                    self._probe_frame_pattern,
+                    context,
+                    view_name,
+                    payload.frame_pattern,
+                    report,
+                    probes,
+                    line.provenance,
+                )
+                if context.spec.media.mode == "embed":
+                    probes.image(view_name, probe)
+                else:
+                    # Its frames stay at their URIs, as listed frames do in this mode (IO-145, IO-146), and are
+                    # warned of as the line is read, whatever the bound: by the pattern, which analyze matches only
+                    # in its probe.
+                    declared = context.pixel_values.get(view_name)
+                    warn_of_a_remote_array(
+                        payload.frame_pattern, view_name, declared, report, provenance, pattern=True
                     )
-                probed += 1
-        return probed
+                    probes.other(probe)
+            elif kind == "sequence_frames":
+                for frame in payload.frames:  # the messages name each frame's file
+                    self._queue_image(context, view_name, frame.uri, None, None, report, probes, provenance)
+
+    def _queue_image(
+        self,
+        context: _LineContext,
+        view_name: str | None,
+        uri: str,
+        width: int | None,
+        height: int | None,
+        report: PreflightReport,
+        probes: MediaProbes,
+        provenance: Provenance | None = None,
+    ) -> None:
+        """Queue the probe of an image or a frame; warn of a `.npy` left at its URI in a view that declares none."""
+        assert view_name is not None
+        provenance = provenance or Provenance(file=str(context.split_dir / uri))
+        declared = context.pixel_values.get(view_name)
+        remote = uri.startswith(_REMOTE_SCHEMES)
+        embeds = context.spec.media.mode == "embed"
+        if remote or not embeds:
+            warn_of_a_remote_array(uri, view_name, declared, report, provenance)
+        if remote or not probes.wants(view_name if embeds else None):
+            return
+        candidate = context.split_dir / uri
+        if not embeds:
+            probes.other(partial(_probe_exists, candidate, probes, report, provenance))
+            return
+
+        def probe() -> None:
+            if not candidate.is_file():
+                _probe_exists(candidate, probes, report, provenance)
+                return
+            probe_embedded_image(
+                probes,
+                candidate,
+                uri,
+                view=view_name,
+                declared=declared,
+                report=report,
+                provenance=provenance,
+                width=width,
+                height=height,
+                adding=context.adding,
+            )
+
+        # The discovery of a split without metadata may have read its header (IO-143).
+        probes.image(view_name, probe, path=candidate)
+
+    def _probe_frame_pattern(
+        self,
+        context: _LineContext,
+        view_name: str,
+        pattern: str,
+        report: PreflightReport,
+        probes: MediaProbes,
+        provenance: Provenance,
+    ) -> None:
+        """Probe the first frame that a frame pattern matches, or say that it matches none."""
+        frames = sorted(context.split_dir.glob(pattern))
+        if not frames:
+            probes.spend()
+            report.add("missing_media", provenance, suggestion=f"frame_pattern '{pattern}' matches no files.")
+            return
+        if context.spec.media.mode != "embed":
+            # Its frames stay at their URIs (IO-146). The pattern was warned of as its line was read when its suffix
+            # names .npy files; another one is warned of here, by its first frame (IO-145).
+            if not names_npy_files(pattern, pattern=True):
+                first = str(frames[0].relative_to(context.split_dir))
+                warn_of_a_remote_array(first, view_name, context.pixel_values.get(view_name), report, provenance)
+            probes.spend()
+            return
+        probe_embedded_image(
+            probes,
+            frames[0],
+            str(frames[0].relative_to(context.split_dir)),
+            view=view_name,
+            declared=context.pixel_values.get(view_name),
+            report=report,
+            provenance=provenance,
+            adding=context.adding,
+        )
 
     # ------------------------------------------------------------------
     # Ingest
@@ -562,16 +767,20 @@ class PixanoJsonlImporter(DatasetImporter):
         namespace = self.effective_namespace(spec, source)
         resume_split = cursor.get("split") if cursor else None
         resume_line = int(cursor.get("line", 0)) if cursor else 0
+        # The arrays of a split without metadata are judged on the probes that analyze made (IO-143).
+        probes = MediaProbes()
 
         for split_dir in _splits_of(source.path):
-            if resume_split is not None:
-                if split_dir.name < resume_split:
-                    continue
             context = _LineContext(info, spec, split_dir, namespace)
             metadata_file = split_dir / METADATA_FILENAME
 
             if not metadata_file.is_file():
-                yield from self._iter_media_only(context, split_dir, resume_split, resume_line)
+                # Listed in a split that a resume skips too, so that the probes are spent as analyze spent them.
+                media_files = self._media_only_files(context, PreflightReport(), split_dir, probes)
+                if resume_split is None or split_dir.name >= resume_split:
+                    yield from self._iter_media_only(context, split_dir, media_files, resume_split, resume_line)
+                continue
+            if resume_split is not None and split_dir.name < resume_split:
                 continue
 
             report = PreflightReport()  # ingest runs the same parser; errors raise below
@@ -589,9 +798,13 @@ class PixanoJsonlImporter(DatasetImporter):
                 )
 
     def _iter_media_only(
-        self, context: _LineContext, split_dir: Path, resume_split: str | None, resume_line: int
+        self,
+        context: _LineContext,
+        split_dir: Path,
+        media_files: list[Path] | None,
+        resume_split: str | None,
+        resume_line: int,
     ) -> Iterator[BatchBundle]:
-        media_files = self._media_only_files(context, PreflightReport(), split_dir)
         if media_files is None:
             raise SpecValidationError(
                 f"Split '{split_dir.name}' has no {METADATA_FILENAME} and the schema does not declare "
@@ -623,7 +836,18 @@ class PixanoJsonlImporter(DatasetImporter):
         namespace = self.effective_namespace(spec, source)
         report = PreflightReport()
         folders = frames_mode(spec) == "folders"
-        layout = discover_layout(source.path, view_kinds_of(info), report, folder_frames=folders)
+        # The discovery of the plan (IO-9): of the declared views only when the spec declares them, as
+        # analyze reads it; the views that resolve_info inferred would read the folders otherwise.
+        if _declares_views(spec):
+            layout = discover_layout(
+                source.path,
+                view_kinds_of(info),
+                report,
+                folder_frames=folders,
+                pixel_value_views=spec.pixel_values_of(info.pixel_values),
+            )
+        else:
+            layout = discover_layout(source.path, None, report, folder_frames=folders)
         if not report.is_valid:
             first = next(iter(report.errors))
             raise SpecValidationError(f"Invalid media-only source: {first.code} — {first.suggestion}")
@@ -742,7 +966,10 @@ class PixanoJsonlImporter(DatasetImporter):
             width = height = 0
             image_format = frame.suffix.removeprefix(".").upper()
             if resolved.raw_bytes:
-                width, height, image_format = probe_image(context.resolver.local_path(relative))
+                header = read_embedded_image(
+                    resolved.raw_bytes, relative, declared=context.pixel_values.get(view_name), adding=context.adding
+                )
+                width, height, image_format = header.width, header.height, header.format
             rows.append(
                 view_cls(
                     id=stable_id(record_id, "view", view_name, index),
@@ -841,9 +1068,17 @@ class PixanoJsonlImporter(DatasetImporter):
     ) -> LanceModel:
         resolved = context.resolver.resolve(uri, None)
         image_format = Path(uri).suffix.removeprefix(".").upper() or "UNKNOWN"
-        if resolved.raw_bytes and (width is None or height is None):
-            local = context.resolver.local_path(uri)
-            width, height, image_format = probe_image(local)
+        declared = context.pixel_values.get(view_name)
+        # Every .npy that the import embeds is read, and every image of a view that declares pixel values
+        # (IO-145); another image only when its source gives no size, as before. One left at its URI keeps
+        # the size that its source gives, else 0 × 0, and no type is guessed (IO-146).
+        if resolved.raw_bytes and reads_and_checks(uri, declared, width, height):
+            header = read_embedded_image(
+                resolved.raw_bytes, uri, declared=declared, width=width, height=height, adding=context.adding
+            )
+            value_image = header.is_value_image(declared.dtype if declared is not None else None)
+            if width is None or height is None or (value_image and not (width and height)):
+                width, height, image_format = header.width, header.height, header.format
         view_cls = context.info.views[view_name]
         return view_cls(
             id=stable_id(record_id, "view", view_name),
@@ -922,7 +1157,10 @@ class PixanoJsonlImporter(DatasetImporter):
             width = height = 0
             image_format = Path(uri).suffix.removeprefix(".").upper()
             if resolved.raw_bytes:
-                width, height, image_format = probe_image(context.resolver.local_path(uri))
+                header = read_embedded_image(
+                    resolved.raw_bytes, uri, declared=context.pixel_values.get(view_name), adding=context.adding
+                )
+                width, height, image_format = header.width, header.height, header.format
             rows.append(
                 (
                     Path(uri).stem,

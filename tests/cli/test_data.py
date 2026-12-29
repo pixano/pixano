@@ -15,6 +15,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 import pytest
 import typer
 import yaml
@@ -304,6 +305,8 @@ class TestPixelValues:
             "- View 'image': Image — pixel values: depth uint8; unit m; value = number × 0.01 + 0.0; valid 1 to 254; "
             "invalid 0, 255; shown on 10 to 200"
         ) in created.output
+        # Its images are JPEGs, not value images: they import with a warning (IO-145).
+        assert "- Warning: ordinary_image_in_value_view" in created.output
 
         self._declare(source, {**self.DEPTH, "unit": "mm"})
         added = runner.invoke(app, ["data", "import", str(data_dir), str(source), "--yes", "--mode", "add"])
@@ -331,6 +334,32 @@ class TestPixelValues:
 
         assert result.exit_code == 0, result.output
         assert "pixel values" not in result.output
+
+    @staticmethod
+    def _npy_source(root: Path, dtype: str, pixel_values: dict | None) -> Path:
+        """A JSONL source of one view `depth` of one `.npy`, of the type given, which declares these pixel values."""
+        (root / "train").mkdir(parents=True)
+        np.save(root / "train" / "a.npy", np.arange(12, dtype=dtype).reshape(3, 4))
+        (root / "train" / "metadata.jsonl").write_text(json.dumps({"id": "a", "views": {"depth": "a.npy"}}) + "\n")
+        view: dict = {"kind": "image"}
+        if pixel_values is not None:
+            view["pixel_values"] = pixel_values
+        spec = {"format": "pixano_jsonl", "dataset": {"name": "depth"}, "schema": {"views": {"depth": view}}}
+        (root / "dataset.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
+        return root
+
+    def test_an_add_that_declares_none_checks_its_images_at_analyze(self, tmp_path: Path):
+        """Against the dataset's pixel values, which its analysis reads in the catalogue (IO-126, IO-145)."""
+        data_dir = _init(tmp_path / "data")
+        first = self._npy_source(tmp_path / "first", "uint16", {"modality": "depth", "dtype": "uint16"})
+        assert runner.invoke(app, ["data", "import", str(data_dir), str(first), "--yes"]).exit_code == 0
+        second = self._npy_source(tmp_path / "second", "float32", None)
+
+        added = runner.invoke(app, ["data", "import", str(data_dir), str(second), "--dry-run", "--mode", "add"])
+
+        assert added.exit_code == 1, added.output
+        assert "- Error: pixel_type_mismatch" in added.output
+        assert "since a dataset keeps the pixel values of its views" in added.output
 
 
 class TestExportCommand:

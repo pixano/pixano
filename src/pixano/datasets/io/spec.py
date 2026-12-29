@@ -14,11 +14,12 @@ Python objects with data.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 from pydantic_core import ErrorDetails
 
 from pixano.datasets.dataset_info import DatasetInfo
@@ -387,6 +388,38 @@ class ImportSpec(BaseModel):
     ids: IdPolicy = Field(default_factory=IdPolicy)
     mode: Literal["create", "overwrite", "add"] = "create"
     options: dict[str, Any] = Field(default_factory=dict)
+
+    # The pixel values of the dataset that an `add` import adds to. Analyze and the engine read them
+    # from the dataset, which importers do not see; no spec file sets them, and the fingerprint
+    # leaves them out (IO-126).
+    _dataset_pixel_values: dict[str, PixelValueSpec] = PrivateAttr(default_factory=dict)
+
+    def adding_to(self, pixel_values: Mapping[str, PixelValueSpec]) -> "ImportSpec":
+        """Return a copy of the spec for an import that adds to a dataset of these pixel values (IO-126).
+
+        Args:
+            pixel_values: The pixel values of the dataset's views, by logical name.
+
+        Returns:
+            The copy, whose views that declare none take the dataset's (`pixel_values_of`).
+        """
+        spec = self.model_copy()
+        spec._dataset_pixel_values = dict(pixel_values)
+        return spec
+
+    def pixel_values_of(self, declared: Mapping[str, PixelValueSpec]) -> dict[str, PixelValueSpec]:
+        """Return the pixel values that the images of each view are checked against (IO-126, IO-145).
+
+        Those that the import declares, else, for an import that adds to a dataset, the dataset's: the
+        two cannot differ, since analyze refuses an import that declares them otherwise.
+
+        Args:
+            declared: The pixel values that the import declares: those of the schema that it resolves.
+
+        Returns:
+            The pixel values, by logical view name.
+        """
+        return {**self._dataset_pixel_values, **declared}
 
     @classmethod
     def from_yaml(cls, path: Path) -> "ImportSpec":

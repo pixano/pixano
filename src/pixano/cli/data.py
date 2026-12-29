@@ -90,14 +90,6 @@ def _attr_summary(descriptor: dict) -> str:
     )
 
 
-def _declares_pixel_values(spec: ImportSpec) -> bool:
-    """Whether a view of the import spec declares pixel values (IO-144), which an `add` compares (IO-126)."""
-    schemas = [spec.schema_.views if spec.schema_ is not None else {}]
-    if spec.schema_manifest is not None:
-        schemas.append(spec.schema_manifest.get("views") or {})
-    return any(isinstance(entry, dict) and "pixel_values" in entry for views in schemas for entry in views.values())
-
-
 def _pixel_values_summary(pixel_values: dict) -> str:
     """One-line summary of the pixel values that a view declares (IO-144)."""
     parts = [f"{pixel_values.get('modality')} {pixel_values.get('dtype')}"]
@@ -459,8 +451,10 @@ def import_command(
         info = load_info(info_py)
 
     try:
-        if spec.mode == "add" and _declares_pixel_values(spec):
-            # The dataset that it adds to is read in the catalogue, to compare the pixel values of its views (IO-126).
+        if spec.mode == "add":
+            # The dataset that it adds to is read in the catalogue: the pixel values that the import declares are
+            # compared with those of its views, and the images of a view that declares none are checked against
+            # them (IO-126, IO-145).
             with _open_library(data_dir, "Nothing was imported", to_import=False) as catalogue:
                 plan = analyze(resolved_source, spec, importer=importer, catalogue=catalogue)
         else:

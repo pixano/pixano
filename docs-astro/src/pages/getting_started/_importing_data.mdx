@@ -41,8 +41,14 @@ Choose the format from the icon cards in Source:
 
 Raw-media layouts can be wrapped in optional `train/`, `val/` and `test/` folders; `training`,
 `valid`, `validation` and `testing` are recognised too. Supported media extensions are images `.jpg`
-`.jpeg` `.png` `.bmp` `.gif` `.tiff` `.webp`, videos `.mp4` `.avi` `.mov` `.mkv` `.webm` `.flv`
-`.vob`, and text `.txt` `.md`. Other files are skipped and counted.
+`.jpeg` `.png` `.bmp` `.gif` `.tif` `.tiff` `.webp` `.npy`, videos `.mp4` `.avi` `.mov` `.mkv` `.webm`
+`.flv` `.vob`, and text `.txt` `.md`. Other files are skipped and counted.
+
+A `.npy` file, of version 1.0, 2.0 or 3.0, is an image when it holds one number per pixel, in rows and columns. The `.npy` and
+TIFF files of a source that holds other media never change how those import: the ones that share
+a folder with images of another format are left out, with a warning, and so is a folder of them
+that holds no images, or that would make the layout unclear. To import them, give them a folder of
+their own beside the folder of the pictures: it becomes a view.
 
 Choose a folder on your computer to upload it. Raw media is checked against the selected
 layout first, and only matching media files are uploaded. The detected layout shows the
@@ -392,6 +398,10 @@ schema:
 ```
 
 `modality` and `dtype` are required. `dtype` is numpy's name of an integer or floating-point type of 8 to 64 bits. The ranges and the invalid values are numbers as the files hold them, before the conversion: here, 1500 reads as 1.5 m. The import that creates the dataset gives them; an `add` import declares the same, or nothing.
+
+The import reads the type and the size of each file of such a view, of each `.npy`, and of each image whose source gives no size, from the file itself. It refuses a file of another type than `dtype`, or of another size than its source gives, a width or a height given alone included, and names the file and what differs: the analysis does so for the files it probes, the import for the others. It refuses too a `.npy` that holds fewer numbers than its header says, and a TIFF compressed otherwise than with LZW, Deflate or PackBits, such as with JPEG, which loses numbers, LZMA, ZSTD or WebP, or with the LZW of the TIFFs from before TIFF 5.0: save such a TIFF without compression, or with LZW, Deflate or PackBits. A TIFF of any `dtype` is read from its strips or its tiles, compressed or not, with a predictor or not, in either byte order and either fill order, classic or BigTIFF; a strip or a tile that runs past the end of the file is read when the bytes it holds give its rows, and refused when they do not. It refuses a value image in PNG, such as a 16-bit PNG, whose IHDR chunk is not of 13 bytes, does not match its CRC, or gives a compression, filter or interlace method that PNG does not have, as libpng refuses it, and one whose image data ends before the rows that its header says, as a copy cut short leaves it, breaks before them or right after them, or ends with an Adler-32 checksum that is not that of the bytes it gives, and says how many of its rows the data gives when it ends: save such a PNG again. It refuses a value image of more than 268,435,456 pixels, and a compressed TIFF of tiles that big, before it reads their numbers: save it as smaller images, or with smaller tiles. Each refusal says how to save the file. The numbers of a PNG are those of its first IHDR chunk and of its image data, whatever its other chunks hold, such as a text or an ICC profile. Pixano reads the numbers that a file stores, in the order that it stores them, those of a TIFF where 0 is white included, whatever its orientation says, or none: a compressed TIFF whose strips or tiles are damaged imports without a preview, and Pixano does not read its numbers: save it again. A view left at remote URIs is not read: its images keep the size their source gives. The analysis warns of an ordinary image, such as a photo, in a view that declares `pixel_values`, and of a value image, such as a 16-bit PNG or a `.npy`, in a view that declares none.
+
+The small pictures of a value image show it in gray: its preview, its thumbnails, its thumbnail in the plan of the import and its place in the dataset's mosaic. The gray goes from black at the low end of a range to white at its high end; a number at or below the low end is black, one at or above the high end white, and a pixel that holds no value (NaN, one of `invalid_values`, or a number outside `valid_range`) black. The range is the view's `default_display_range`, else the range of the image's own numbers: from the 1st to the 99th percentile of those that hold a value and are finite, so that a few extreme pixels do not take the grays of all the others. A file of another type than `dtype` is shown on the range of its own numbers, without the view's `pixel_values`.
 
 Every number keeps its exact value. Write a whole number above 9007199254740991 (2⁵³ − 1), or below −9007199254740991, as the string of its digits, in quotes, as a `uint64` view needs for its largest numbers:
 

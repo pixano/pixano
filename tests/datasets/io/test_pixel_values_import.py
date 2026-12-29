@@ -11,6 +11,7 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 from lancedb.pydantic import Vector
@@ -156,7 +157,7 @@ class TestExactNumbers:
 
     @pytest.mark.parametrize("given", [UINT64, UINT64_IN_JSON], ids=["numbers", "strings"])
     def test_the_plan_writes_them_as_strings(self, tmp_path: Path, given: dict):
-        plan = analyze(_seed_depth_folder(tmp_path / "raw"), _depth_spec(pixel_values=given))
+        plan = analyze(_seed_uint64_folder(tmp_path / "raw"), _depth_spec(pixel_values=given))
 
         assert plan.report.is_valid
         assert plan.inferred_schema["views"]["depth"]["pixel_values"] == UINT64_ANSWERED
@@ -164,7 +165,7 @@ class TestExactNumbers:
 
     def test_the_export_writes_them_as_strings_and_the_round_trip_keeps_them(self, tmp_path: Path):
         first = import_dataset(
-            _seed_depth_folder(tmp_path / "raw"), tmp_path / "data1", _depth_spec(pixel_values=UINT64)
+            _seed_uint64_folder(tmp_path / "raw"), tmp_path / "data1", _depth_spec(pixel_values=UINT64)
         )
         assert open_dataset(first.dataset_path).info.pixel_values["depth"].to_json() == UINT64_ANSWERED
         exported = export_dataset(open_dataset(first.dataset_path), tmp_path / "exported")
@@ -280,6 +281,14 @@ def _seed_depth_folder(directory: Path) -> Path:
     directory.mkdir(parents=True)
     for image in sorted(DEPTH_IMAGES.glob("*.png")):
         shutil.copy(image, directory / image.name)
+    return directory
+
+
+def _seed_uint64_folder(directory: Path) -> Path:
+    """Arrays of the type that the uint64 view declares: an import refuses a file of another type (IO-145)."""
+    directory.mkdir(parents=True)
+    for name, largest in (("near", 1500), ("far", 2**64 - 1)):
+        np.save(directory / f"{name}.npy", np.array([[0, 1], [largest - 1, largest]], dtype=np.uint64))
     return directory
 
 
