@@ -12,6 +12,7 @@ from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
+from pixano.features import NDArrayFloat
 from pixano.schemas import BBox, Entity, Image, Record
 
 
@@ -152,3 +153,51 @@ class TestUpsertsOfRowsThatLackAColumn:
 
         stored = dataset.open_table("entities").to_arrow().to_pylist()
         assert [(row["id"], row["parent_id"], row["category"]) for row in stored] == [("e0", "p", "cat")]
+
+    def test_an_array_that_the_rows_lack_has_no_value(self, tmp_path: Path) -> None:
+        pet = create_model("Pet", __base__=Entity, embedding=(NDArrayFloat | None, None))
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
+        array = NDArrayFloat(values=[1.0, 2.0], shape=[2])
+        dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", embedding=array)})
+
+        for _ in range(2):
+            rows = [Entity(id=id, record_id="r") for id in ("e0", "e1")]
+            dataset.merge_records({"entities": rows}, check_integrity="none")
+
+        assert {row.id: row.embedding for row in dataset.get_data("entities")} == {"e0": array, "e1": None}
+
+
+class TestValuesOfAnotherType:
+    """The rows of an import can have other types than the table. What it stores does not depend on their columns."""
+
+    #: The attributes of the table beside `value`, and those of the rows, `value` last.
+    COLUMNS = [
+        pytest.param({}, {}, id="the same"),
+        pytest.param({"note": (str | None, None)}, {"note": (str | None, None)}, id="in another order"),
+        pytest.param({"note": (str | None, None)}, {}, id="one missing"),
+        pytest.param({"vector": (list[float] | None, None)}, {"vector": (list[float] | None, None)}, id="a vector"),
+    ]
+
+    @pytest.mark.parametrize(("stored", "given"), COLUMNS)
+    @pytest.mark.parametrize(
+        ("column", "value", "result"),
+        [(int, 7.5, None), (list[str], "cat", None), (int, 7.0, 7), (str, 12, "12"), (int, True, 1)],
+    )
+    def test_they_are_cast_or_refused(
+        self, tmp_path: Path, stored: dict, given: dict, column: type, value: object, result: object
+    ) -> None:
+        pet = create_model("Pet", __base__=Entity, value=(column | None, None), **stored)
+        row = create_model("Row", __base__=Entity, **given, value=(type(value) | None, None))
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
+        dataset.add_records({"records": Record(id="r")})
+
+        def upsert() -> None:
+            dataset.merge_records({"entities": [row(id="e", record_id="r", value=value)]}, check_integrity="none")
+
+        if result is None:
+            with pytest.raises(Exception, match="lance|pyarrow"):  # each in its own words
+                upsert()
+        else:
+            upsert()
+        rows = dataset.open_table("entities").to_arrow().to_pylist()
+        assert [item["value"] for item in rows] == ([] if result is None else [result])

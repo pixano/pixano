@@ -1854,8 +1854,7 @@ class Dataset:
             names = list(type(data[0]).model_fields)
             if not set(names) <= set(table.schema.names):
                 return data  # LanceDB says which field the table lacks, where a rebuilt row would lose it
-            fields = pa.schema([table.schema.field(name) for name in names])
-            data = pa.Table.from_pylist([row.model_dump() for row in data], schema=fields)
+            data = Dataset._as_arrow(data, names)
         position = data.schema.get_field_index(VECTOR_COLUMN_NAME)
         if position < 0:
             return data
@@ -1894,18 +1893,28 @@ class Dataset:
         fields = data.schema.names if isinstance(data, pa.Table) else list(type(data[0]).model_fields)
         if fields != names and set(fields) <= set(names) and "id" in fields:
             if not isinstance(data, pa.Table):
-                given = pa.schema([table.schema.field(name) for name in names if name in fields])
-                data = pa.Table.from_pylist([row.model_dump() for row in data], schema=given)
+                data = Dataset._as_arrow(data, [name for name in names if name in fields])
             data = Dataset._with_stored_columns(table, data, [name for name in names if name not in fields])
             if len(data.schema.names) == len(names):
                 data = data.select(names)
         return Dataset.as_plain_lists(table, data)
 
     @staticmethod
+    def _as_arrow(rows: list[LanceModel], columns: list[str]) -> pa.Table:
+        """These columns of the rows, with the types of their own class: Lance casts them to those of the table.
+
+        It refuses a value that the table cannot hold, where PyArrow, given the types of the table, stores 7 for 7.5.
+        """
+        types = type(rows[0]).to_arrow_schema()
+        schema = pa.schema([types.field(name) for name in columns])
+        return pa.Table.from_pylist([row.model_dump(include=set(columns)) for row in rows], schema=schema)
+
+    @staticmethod
     def _with_stored_columns(table: LanceTable, data: pa.Table, columns: list[str]) -> pa.Table:
         """Add columns to rows: the values that the table stores for their ids, and null for the ids it lacks.
 
-        The rows come back as they were when one of them is new and one of these columns cannot be null.
+        The rows come back as they were when Lance would refuse the null of one of these columns: one that cannot be
+        null, or an array with its shape, whose parts cannot.
         """
         if not columns:
             return data
@@ -1922,12 +1931,13 @@ class Dataset:
         stored = pa.concat_tables(found) if found else table.schema.empty_table()
         position = {id: index for index, id in enumerate(stored.column("id").to_pylist())}
         rows = pa.array([position.get(id) for id in ids], pa.int64())
-        fields = [table.schema.field(name) for name in columns]
-        if rows.null_count and not all(field.nullable for field in fields):
-            return data
-        for field in fields:
-            data = data.append_column(field, stored.column(field.name).take(rows).cast(field.type))
-        return data
+        whole = data
+        for field in (table.schema.field(name) for name in columns):
+            values = stored.column(field.name).take(rows)
+            if values.null_count and (not field.nullable or pa.types.is_struct(field.type)):
+                return data
+            whole = whole.append_column(field, values)
+        return whole
 
     def _in_time_order(self, table_name: str, rows: list[LanceModel]) -> list[LanceModel]:
         """Sort the rows of a table that has a time by it, so that it stores together what is read together."""
