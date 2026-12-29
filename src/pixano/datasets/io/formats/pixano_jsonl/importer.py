@@ -1382,9 +1382,16 @@ class PixanoJsonlImporter(DatasetImporter):
             for track_object in decode_track_json(sidecar_file).objects:
                 if track_object.track_id not in entities:
                     entity_id = stable_id(record_id, "ent", "track", track_object.track_id)
-                    attrs = {"category": track_object.category} if "category" in entity_cls.model_fields else {}
-                    entities[track_object.track_id] = entity_cls(id=entity_id, record_id=record_id, **attrs)
-                    add("entities", entities[track_object.track_id])
+                    category = entity_cls.model_fields.get("category")
+                    given = "category" in track_object.model_fields_set
+                    attrs = {}
+                    if category is not None and (given or category.is_required()):
+                        attrs["category"] = track_object.category
+                    entity = entity_cls(id=entity_id, record_id=record_id, **attrs)
+                    if not given:  # an import repeated leaves the one that a person gave
+                        entity.model_fields_set.discard("category")
+                    entities[track_object.track_id] = entity
+                    add("entities", entity)
                     appearances[track_object.track_id] = []
                 appearances[track_object.track_id].append(frame_index)
                 add(

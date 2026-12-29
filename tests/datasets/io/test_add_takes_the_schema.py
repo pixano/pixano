@@ -17,7 +17,15 @@ from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.creation import create_dataset_of_images
 from pixano.datasets.dataset_info import LAYOUT_VERSION
 from pixano.datasets.entity_attributes import EntityAttribute
-from pixano.datasets.io import ImportPlan, ImportSpec, PlanMismatchError, SpecValidationError, analyze, engine
+from pixano.datasets.io import (
+    ImportPlan,
+    ImportSpec,
+    PlanMismatchError,
+    SourceRef,
+    SpecValidationError,
+    analyze,
+    engine,
+)
 from pixano.datasets.io.formats.pixano_jsonl.importer import PixanoJsonlImporter
 from pixano.datasets.io.testing import import_dataset, import_engine
 from pixano.datasets.utils.errors import DatasetSpecVersionError
@@ -67,6 +75,35 @@ def _images(dataset: Dataset) -> dict[str, tuple[str, str]]:
     images = dataset.get_data("images", limit=None)
     assert len(images) == len(splits)
     return {image.record_id: (image.logical_name, splits[image.record_id]) for image in images}
+
+
+def _stop_after_an_image(catalogue: Catalogue, source: Path) -> dict[str, Any]:
+    """Interrupt the import `stopped` once its first image is written; return its cursor."""
+    cursors: list[dict[str, Any]] = []
+
+    def stop(cursor: Any, counts: Any) -> None:
+        cursors.append(dict(cursor))
+        raise RuntimeError("interrupted")
+
+    interrupted = import_engine(catalogue.library_dir.parent, checkpoint=stop, flush_rows=1)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _import(catalogue, source, engine=interrupted, job_id="stopped")
+    return cursors[0]
+
+
+def _clip(root: Path, *tracks: dict[str, Any]) -> Path:
+    """A video of one frame, whose file of boxes holds these tracks."""
+    source = _folder(root, "train/frames/0.jpg")
+    header = {"$pixano": "jsonl/2", "defaults": {"bbox": {"format": "xywh", "is_normalized": True}}}
+    line = {
+        "views": {"clip": {"frames": [{"uri": "frames/0.jpg"}]}},
+        "annotation_files": [{"kind": "bbox", "view": "clip", "pattern": "boxes/*.json", "encoding": "track_json"}],
+    }
+    (source / "train" / "metadata.jsonl").write_text(f"{json.dumps(header)}\n{json.dumps(line)}\n")
+    (source / "train" / "boxes").mkdir()
+    objects = [{"bbox": [0.1, 0.1, 0.2, 0.2], **track} for track in tracks]
+    (source / "train" / "boxes" / "0.json").write_text(json.dumps({"objects": objects}))
+    return source
 
 
 class TestAnEmptyDatasetOfImages:
@@ -312,6 +349,53 @@ class TestARepeatedImport:
         other = _folder(tmp_path / "other", *files)
         assert _analyze(catalogue, other).report.is_valid
 
+    @pytest.mark.parametrize("folders", [["猫"], ["📷"], ["cats", "猫"], ["猫", "犬"]])
+    def test_folders_whose_names_give_no_view_are_read_as_splits(
+        self, catalogue: Catalogue, tmp_path: Path, folders: list[str]
+    ) -> None:
+        """No earlier import can have read them as views: there is none to look for."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", *(f"{folder}/a.jpg" for folder in folders))
+
+        plan = _analyze(catalogue, source)
+        assert plan.report.is_valid, plan.report.findings
+        for _ in range(2):
+            images = _images(_import(catalogue, source))
+            assert sorted(images.values()) == sorted(("image", folder) for folder in folders)
+
+    def test_a_source_that_cannot_be_read_is_not_taken_for_a_new_one(self, tmp_path: Path) -> None:
+        """An error of the disk says nothing of the views that its folders gave."""
+
+        class Unreadable(PixanoJsonlImporter):
+            def resolve_info(self, spec: ImportSpec, source: SourceRef | None = None) -> DatasetInfo:
+                raise PermissionError("the folder cannot be listed")
+
+        with pytest.raises(PermissionError):
+            engine.former_views(Unreadable(), SourceRef.from_string(str(tmp_path)), _spec(), DatasetInfo())
+
+    @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+    def test_a_track_leaves_the_category_that_its_file_does_not_give(
+        self, catalogue: Catalogue, tmp_path: Path, required: bool
+    ) -> None:
+        source = _clip(tmp_path / "source", {"track_id": 1}, {"track_id": 2, "category": "dog"})
+        category = {"type": "str", "required": required}
+        schema = {
+            "views": {"clip": "sequence_frames"},
+            "entity": {"attrs": {"category": category}},
+            "annotations": ["bbox"],
+        }
+        dataset = _import(catalogue, source, _spec("create", schema=schema))
+        entities = dataset.get_data("entities", limit=None)
+        assert sorted(entity.category for entity in entities) == ["", "dog"]
+        for entity in entities:
+            entity.category = "picked"
+        dataset.update_data("entities", entities)
+
+        dataset = _import(catalogue, source)
+
+        values = sorted(entity.category for entity in dataset.get_data("entities", limit=None))
+        assert values == ["dog", "picked"]
+
 
 def test_a_dataset_that_is_not_there_leaves_the_plan_to_the_source(catalogue: Catalogue, tmp_path: Path) -> None:
     plan = _analyze(catalogue, _folder(tmp_path / "source", "left/a.jpg", "right/a.jpg"))
@@ -340,6 +424,25 @@ def test_a_format_that_has_a_schema_keeps_it(catalogue: Catalogue, tmp_path: Pat
 
 class TestThePlanIsWhatIsImported:
     """IO-19: a person reviewed the plan, and the schema of the dataset is a part of what it says."""
+
+    @pytest.mark.parametrize("resumed", [False, True], ids=["started", "resumed"])
+    def test_a_source_added_with_other_views_since_the_analysis_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, resumed: bool
+    ) -> None:
+        """The plan, valid when it was made, would now add each record a second time (IO-54)."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "cats/a.jpg", "dogs/a.jpg", "dogs/b.jpg")
+        plan = _analyze(catalogue, source)
+        cursor = _stop_after_an_image(catalogue, source) if resumed else None
+        dataset = _import(catalogue, source, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+        added = {image.id for image in dataset.get_data("images", limit=None)}
+
+        with pytest.raises(PlanMismatchError, match="views cats, dogs.*added a second time"):
+            _import(catalogue, source, plan=plan, job_id="stopped", resume_cursor=cursor)
+
+        dataset = catalogue.open(catalogue.resolve("pets"))
+        assert {image.id for image in dataset.get_data("images", limit=None)} == added
+        assert (catalogue.find_import(dataset.incarnation, "stopped") is not None) == resumed
 
     def test_a_dataset_made_since_the_analysis_is_another_plan(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Read without a dataset, two folders are two views of the same records. In this one they are splits."""
@@ -406,17 +509,7 @@ class TestAResume:
     def cursor(self, catalogue: Catalogue, source: Path) -> dict[str, Any]:
         """That of an import into an empty dataset, which stopped once its first image was written."""
         create_dataset_of_images(catalogue, "pets")
-        cursors: list[dict[str, Any]] = []
-
-        def stop(cursor: Any, counts: Any) -> None:
-            cursors.append(dict(cursor))
-            raise RuntimeError("interrupted")
-
-        data_dir = catalogue.library_dir.parent
-        stopped = import_engine(data_dir, checkpoint=stop, flush_rows=1)
-        with pytest.raises(RuntimeError, match="interrupted"):
-            _import(catalogue, source, engine=stopped, job_id="stopped")
-        return cursors[0]
+        return _stop_after_an_image(catalogue, source)
 
     def test_it_ends_the_import_of_a_dataset_that_did_not_change(
         self, catalogue: Catalogue, source: Path, cursor: dict[str, Any]
@@ -480,6 +573,21 @@ class TestTheStorageOfTheMedia:
         dataset = _import(catalogue, _folder(tmp_path / "two", "b.jpg"), _spec(media=self.URI))
 
         assert dataset.info.storage_mode == "mixed"
+
+
+@pytest.mark.parametrize("type_name", ["float", "str"])
+def test_an_attribute_named_timestamp_is_no_time(catalogue: Catalogue, tmp_path: Path, type_name: str) -> None:
+    """An object can have no value of it (DATA-80)."""
+    timestamp = EntityAttribute.model_validate({"name": "timestamp", "type": type_name})
+    create_dataset_of_images(catalogue, "pets", attributes=[timestamp])
+    source = _folder(tmp_path / "source", "train/a.jpg")
+    values = {"e0": 2.5, "e1": None, "e2": 1.5} if type_name == "float" else {"e0": "b", "e1": None, "e2": "a"}
+    entities = [{"id": id, "attrs": {} if value is None else {"timestamp": value}} for id, value in values.items()]
+    (source / "train" / "metadata.jsonl").write_text(json.dumps({"views": {"image": "a.jpg"}, "entities": entities}))
+
+    dataset = _import(catalogue, source)
+
+    assert {entity.id: entity.timestamp for entity in dataset.get_data("entities", limit=None)} == values
 
 
 def test_lists_of_numbers_named_vector_are_imported(catalogue: Catalogue, tmp_path: Path) -> None:

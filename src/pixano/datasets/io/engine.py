@@ -65,9 +65,10 @@ from pixano.datasets.utils.names import checked_name
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
 from pixano.utils import to_snake_case
+from pixano.utils.python import to_sql_list
 
 from .errors import JobStateError, PlanMismatchError, ResumeError, SpecValidationError, UnsupportedStorageError
-from .ids import IdLedger
+from .ids import IdLedger, namespace_prefix
 from .importer import Cursor, DatasetImporter, SourceRef
 from .plan import ImportPlan, fingerprint
 from .progress import ProgressEvent, ProgressSink
@@ -270,6 +271,59 @@ def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
             "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
             "made without it. Analyze again before importing, in Python with the `catalogue` of the library."
         )
+
+
+def former_views(importer: DatasetImporter, source: SourceRef, spec: ImportSpec, dataset: DatasetInfo) -> list[str]:
+    """The views that a source gives itself and its dataset lacks: an `add` import read it with them before IO-151.
+
+    Args:
+        importer: The importer.
+        source: The source.
+        spec: The spec of the import, which declares no schema.
+        dataset: The dataset that the import fills, and whose schema it takes.
+
+    Returns:
+        Their names. None when no import can have read the source so: the name of a folder such as `猫/` leaves nothing
+        for that of a view.
+    """
+    try:
+        given = importer.resolve_info(spec, source).views
+    except OSError:  # it says nothing of the views
+        raise
+    except Exception:  # noqa: BLE001 - only the former import would read the source so, and this one reads it otherwise
+        return []
+    return sorted(given.keys() - dataset.views.keys())
+
+
+def why_added_already(
+    dataset: Dataset, importer: DatasetImporter, source: SourceRef, spec: ImportSpec, names: list[str]
+) -> str:
+    """Why a source cannot be read as its dataset is: a former import added it with other views (IO-54).
+
+    Read otherwise, the same files have other ids, and each record would be added a second time.
+
+    Args:
+        dataset: The dataset that an `add` import fills.
+        importer: The importer.
+        source: The source.
+        spec: The spec of the import.
+        names: The views of that import (`former_views`).
+
+    Returns:
+        What to tell the person. Empty when the dataset holds no row of this source under such a view.
+    """
+    if not names:
+        return ""
+    of_source = f"starts_with(record_id, '{namespace_prefix(importer.effective_namespace(spec, source))}-')"
+    where = f"logical_name IN {to_sql_list(names)} AND {of_source}"
+    tables = [table for table, schema in dataset.info.tables.items() if is_view(schema)]
+    if not any(dataset.open_table(table).count_rows(where) for table in tables):
+        return ""
+    return (
+        f"An earlier import of this source read its folders as the views {', '.join(names)}, which the dataset "
+        f"'{dataset.info.name}' does not have. Read as the dataset is, its records would be added a second time. To "
+        "import it as before, declare these views in `schema.views`."
+    )
 
 
 def is_same_folder(one: Path, other: Path) -> bool:
@@ -781,11 +835,16 @@ class ImportEngine:
         resume_cursor: Cursor | None = None,
     ) -> ImportResult:
         read_with = spec_to_read_with(importer, spec, dataset.info)
+        # Before the lock: it reads the folders of the source.
+        names = former_views(importer, source, spec, dataset.info) if read_with is not spec else []
         # What undoes the import is written before its first row, and refused when the dataset was replaced since it
         # was found (IO-54).
         with dataset.write_lock():
             if read_with is not spec:  # again, now that nobody else writes
                 _require_schema_of_plan(_schema_of(importer, source, read_with), plan)
+                # The plan may be older than the import that added this source.
+                if added := why_added_already(dataset, importer, source, spec, names):
+                    raise PlanMismatchError(added)
             before = self.catalogue.find_import(dataset.incarnation, job_id)
             if before is not None:
                 # Resume: the versions before the FIRST run are still what a rollback restores. But the lock was

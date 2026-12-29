@@ -25,17 +25,23 @@ from pixano.datasets.utils.errors import (
     LibraryMissingError,
     unless_library_lost,
 )
-from pixano.schemas import View
-from pixano.utils.python import to_sql_list
 
 
 if TYPE_CHECKING:
     from pixano.datasets.dataset import Dataset
     from pixano.db import Catalogue
 
-from .engine import ImportEngine, ImportResult, dataset_to_fill, importer_identity, is_same_folder, spec_to_read_with
+from .engine import (
+    ImportEngine,
+    ImportResult,
+    dataset_to_fill,
+    former_views,
+    importer_identity,
+    is_same_folder,
+    spec_to_read_with,
+    why_added_already,
+)
 from .errors import SpecValidationError
-from .ids import namespace_prefix
 from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan
 from .progress import ProgressSink
@@ -120,37 +126,19 @@ def analyze(
 def _report_former_views(
     catalogue: Catalogue, name: str, importer: DatasetImporter, source: SourceRef, spec: ImportSpec, plan: ImportPlan
 ) -> None:
-    """Refuse a source that the dataset holds already, read with views that its folders gave (IO-54).
-
-    An `add` import took them for views before it took the schema of its dataset (IO-151). Read as the dataset is, the
-    same files have other ids, and each record would be added a second time.
-    """
-    from .errors import PixanoDataError
+    """Refuse a source that its dataset holds already, read with the views that its folders gave (IO-54)."""
     from .plan import Provenance
 
     described = dataset_to_fill(catalogue, name, spec)
-    try:
-        given = importer.resolve_info(spec, source).views
-    except PixanoDataError:  # the source alone gives no views: no import read any
-        return
-    names = sorted(given.keys() - described.views.keys()) if described is not None else []
+    names = former_views(importer, source, spec, described) if described is not None else []
     if not names:
         return
     try:
         dataset = catalogue.open(catalogue.resolve(name))
     except (DatasetNotFoundError, DatasetReplacedError, LibraryMissingError):  # the import says so when it starts
         return
-    of_source = f"starts_with(record_id, '{namespace_prefix(importer.effective_namespace(spec, source))}-')"
-    where = f"logical_name IN {to_sql_list(names)} AND {of_source}"
-    views = [table for table, schema in dataset.info.tables.items() if issubclass(schema, View)]
-    if any(dataset.open_table(table).count_rows(where) for table in views):
-        plan.report.add(
-            "source_added_with_other_views",
-            Provenance(file=source.location()),
-            suggestion=f"An earlier import of this source read its folders as the views {', '.join(names)}, which the "
-            f"dataset '{name}' does not have. Read as the dataset is, its records would be added a second time. To "
-            "import it as before, declare these views in `schema.views`.",
-        )
+    if added := why_added_already(dataset, importer, source, spec, names):
+        plan.report.add("source_added_with_other_views", Provenance(file=source.location()), suggestion=added)
 
 
 def name_of_import(source: str | Path, spec: ImportSpec, info: DatasetInfo | None = None) -> str:
