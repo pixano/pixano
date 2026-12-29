@@ -17,6 +17,7 @@ from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.source_fingerprint import local_source_fingerprint
 from pixano.datasets.io.testing import catalogue_of, import_dataset, import_engine, open_dataset
 from pixano.schemas import Video
+from tests.datasets.io._toy_importer import ToyImporter
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset
 
 
@@ -126,6 +127,43 @@ def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path)
     with pytest.raises(PlanMismatchError, match="source changed after analysis"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
     assert not (tmp_path / "data" / "library").exists()
+
+
+def test_saved_plan_rejects_another_version_of_its_importer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A release between the analysis and the import can read the source in another way, or refuse it (IO-19)."""
+    source = tmp_path / "source"
+    _write_records(source, ["one"])
+    plan = analyze(source, _spec())
+    monkeypatch.setattr(PixanoJsonlImporter, "importer_version", "99.0.0")
+
+    with pytest.raises(PlanMismatchError, match=f"version {plan.importer_version} .* version 99.0.0. Analyze again"):
+        import_dataset(source, tmp_path / "data", _spec(), plan=plan)
+    assert not (tmp_path / "data" / "library").exists()
+
+    result = import_dataset(source, tmp_path / "data", _spec(), plan=analyze(source, _spec()))
+    assert result.table_counts["records"] == 1
+
+
+def test_a_plan_names_the_version_of_an_importer_that_leaves_it_out(tmp_path: Path):
+    """Those of a plug-in too are refused by another version."""
+
+    class Silent(ToyImporter):
+        importer_version = "2.0.0"
+
+        def analyze(self, source, spec, limits):
+            return super().analyze(source, spec, limits).model_copy(update={"importer_version": ""})
+
+    class Upgraded(Silent):
+        importer_version = "3.0.0"
+
+    spec = ImportSpec.model_validate(
+        {"format": "toy", "dataset": {"name": "toys"}, "schema": {"views": {"image": "image"}}}
+    )
+    plan = analyze("anything", spec, importer=Silent(num_records=1))
+
+    assert plan.importer_version == "2.0.0"
+    with pytest.raises(PlanMismatchError, match="Analyze again"):
+        import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=Upgraded(num_records=1))
 
 
 @pytest.mark.parametrize("external", [False, True])

@@ -80,6 +80,7 @@ def analyze(
     resolved = _resolve_importer(source_ref, spec, importer)
     read_with = _spec_to_read_with(source, spec, resolved, catalogue, info)
     plan = resolved.analyze(source_ref, read_with, limits or AnalyzeLimits())
+    plan.importer_version = resolved.importer_version  # a plug-in may leave it out
     plan.spec_fingerprint = spec.fingerprint()
     if plan.report.is_valid:
         plan.source_fingerprint = resolved.source_fingerprint(source_ref, read_with)
