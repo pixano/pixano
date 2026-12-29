@@ -12,7 +12,6 @@ import pytest
 
 from pixano.datasets import DatasetInfo
 from pixano.datasets.io import ImportSpec, export_dataset
-from pixano.datasets.io.formats.coco.exporter import CocoExporter
 from pixano.datasets.io.testing import create_dataset, import_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, Image, Record
@@ -130,17 +129,48 @@ def test_a_file_name_is_that_of_the_file_and_the_address_is_kept(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("uri", "name"),
+    "names",
     [
-        ("https://example.com/a%20b.jpg", "a b.jpg"),
-        ("HTTPS://example.com/a%231.jpg", "a#1.jpg"),
-        ("https://example.com/get?file=a.jpg", "get?file=a.jpg"),
-        ("https://example.com/cats#1/a.jpg", "a.jpg"),
-        ("https://example.com/o/cats%2Fa.jpg", "cats%2Fa.jpg"),
-        ("s3://bucket/a%20b.jpg", "a%20b.jpg"),
+        {
+            "https://example.com/a%20b.jpg": "a b.jpg",
+            "HTTPS://example.com/a%231.jpg": "a#1.jpg",
+            "https://example.com/get?file=a.jpg": "get?file=a.jpg",
+            "https://example.com/get?file=b.jpg": "get?file=b.jpg",
+            "https://example.com/cats#1/a.jpg": "a.jpg",
+            "https://example.com/o/cats%2Fa.jpg": "cats%2Fa.jpg",
+            "s3://bucket/c%20d.jpg": "c%20d.jpg",
+        },
+        {
+            "https://example.com/get?file=a.jpg": "get?file=a.jpg",
+            "https://example.com/get%3Ffile%3Da.jpg": "get%3Ffile%3Da.jpg",
+            "https://example.com/a%20b.jpg": "a b.jpg",
+        },
+        {
+            "https://example.com/a%2523.jpg": "a%2523.jpg",
+            "https://example.com/a%23.jpg": "a%23.jpg",
+            "s3://bucket/a#.jpg": "a#.jpg",
+        },
     ],
+    ids=["decoded", "decoded-as-another", "encoded-as-another"],
 )
-def test_a_name_that_no_import_encoded_is_kept(tmp_path: Path, uri: str, name: str):
-    """Decoded, the names of two images could become one."""
-    image = Image(id="image", record_id="record", logical_name="image", uri=uri, width=1, height=1, format="JPEG")
-    assert CocoExporter(media="uris")._media_ref(image, tmp_path, "train") == name
+def test_images_of_two_names_never_get_one(tmp_path: Path, names: dict[str, str]):
+    """Only the name that an import encoded is decoded, and only when no other image of the split has it."""
+    dataset = create_dataset(
+        tmp_path / "dataset",
+        DatasetInfo(name="addresses", workspace=WorkspaceType.IMAGE, record=Record, views={"image": Image}),
+    )
+    # Another split has a JSON of its own, and so names of its own.
+    images = [("train", uri) for uri in names] + [("val", "https://example.com/get%3Ffile%3Da.jpg")]
+    dataset.add_data("records", [Record(id=f"r{index}", split=split) for index, (split, _) in enumerate(images)])
+    view = {"logical_name": "image", "width": 1, "height": 1, "format": "JPEG"}
+    dataset.add_data(
+        "images",
+        [Image(id=f"i{index}", record_id=f"r{index}", uri=uri, **view) for index, (_, uri) in enumerate(images)],
+    )
+
+    exported = export_dataset(dataset, tmp_path / "out", format="coco", media="uris")
+
+    images = json.loads((exported / "instances_train.json").read_text())["images"]
+    assert {image["coco_url"]: image["file_name"] for image in images} == names
+    (other,) = json.loads((exported / "instances_val.json").read_text())["images"]
+    assert other["file_name"] == "get?file=a.jpg"
