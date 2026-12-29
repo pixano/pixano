@@ -173,6 +173,7 @@ class TestDiscovery:
             (["image/a.jpg", "image/._a.jpg", "image/.cache/a.jpg"], ["image/a.jpg"]),
             (["train/a.jpg", "train/.thumbs/a.jpg", ".hidden.jpg"], ["train/a.jpg"]),
             (["a.jpg", "._a.jpg", ".cache/x.mp4"], ["a.jpg"]),
+            (["image/a.jpg", ".b.jpg"], ["image/a.jpg"]),
         ],
         ids=lambda files: files[0],
     )
@@ -278,6 +279,8 @@ class TestDiscovery:
         box = BBox(id="box", entity_id="cat", coords=[0.1, 0.1, 0.2, 0.2], format="xywh", is_normalized=True, **at)
         dataset.add_data("bboxes", [box])
 
+        visible = {record_id for file, record_id in files.items() if "/." not in file}
+        assert analyze(source, _spec(payload)).totals.records == len(visible)
         import_dataset(source, tmp_path / "data", _spec({**payload, "mode": "add"}))
 
         dataset = open_dataset(result.dataset_path)
