@@ -93,7 +93,7 @@ def test_a_resume_says_that_the_importer_changed(tmp_path: Path, monkeypatch: py
     began = json.loads(guard.read_text())
     guard.write_text(json.dumps({**began, "importer_version": "1.0.0", "dataset_fingerprint": "of another release"}))
 
-    with pytest.raises(PlanMismatchError, match="version 1.0.0 of the importer 'pixano_jsonl'.*restart the import"):
+    with pytest.raises(PlanMismatchError, match="importer changed.*version 1.0.0 of 'pixano_jsonl'.*restart"):
         import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
 
 

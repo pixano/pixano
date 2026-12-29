@@ -124,8 +124,8 @@ def verify_import_source(
         began_with = (original.get("importer"), original.get("importer_version"))
         if began_with != (importer, importer_version):  # first: another version records other things of its dataset
             raise PlanMismatchError(
-                f"This import began with version {began_with[1]} of the importer '{began_with[0]}', and would go on "
-                f"with version {importer_version} of '{importer}': restart the import instead of resuming."
+                f"The importer changed since this import began (version {began_with[1]} of '{began_with[0]}', now "
+                f"version {importer_version} of '{importer}'); restart the import instead of resuming."
             )
         if original.get("dataset_name", dataset_name) != dataset_name:
             raise PlanMismatchError(
