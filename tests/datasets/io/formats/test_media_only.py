@@ -171,6 +171,7 @@ class TestDiscovery:
             (["image/a.jpg", "train/.cache/x.jpg"], ["image/a.jpg"]),
             (["image/._a.jpg", "dogs/a.jpg"], ["dogs/a.jpg"]),
             (["image/a.jpg", "image/._a.jpg", "image/.cache/a.jpg"], ["image/a.jpg"]),
+            (["image/b.jpg", "image/.t/a.jpg", "image/.t/a.png"], ["image/b.jpg"]),
             (["train/a.jpg", "train/.thumbs/a.jpg", ".hidden.jpg"], ["train/a.jpg"]),
             (["a.jpg", "._a.jpg", ".cache/x.mp4"], ["a.jpg"]),
             (["image/a.jpg", ".b.jpg"], ["image/a.jpg"]),

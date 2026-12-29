@@ -218,6 +218,15 @@ def spec_to_read_with(importer: DatasetImporter, spec: ImportSpec, dataset: Data
     return spec.with_schema_of(dataset)
 
 
+def importer_identity(importer: DatasetImporter) -> tuple[str, str]:
+    """The format and the version of an importer, by which a plan is held to it (IO-19).
+
+    A plug-in that gives an empty version has the one of a plug-in that gives none: a plan with an empty version names
+    no importer that can be verified.
+    """
+    return importer.format_name, importer.importer_version or DatasetImporter.importer_version
+
+
 def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> DatasetInfo | None:
     """What the catalogue says of the dataset that an `add` import fills, by the name that the import gives.
 
@@ -259,7 +268,7 @@ def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
     if schema != plan.inferred_schema:
         raise PlanMismatchError(
             "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
-            "made without it. Analyze again before importing."
+            "made without it. Analyze again before importing, in Python with the `catalogue` of the library."
         )
 
 
@@ -519,7 +528,7 @@ class ImportEngine:
         # Another importer, or version of it, may read the source in another way, or refuse it: the plan does not say
         # what it would write. One that gives no version was saved by a release that let a plug-in leave it out
         # (`analyze` fills it in). A resume is held to the importer that it began with (`verify_import_source`).
-        reads_with = (importer.format_name, importer.importer_version)
+        reads_with = importer_identity(importer)
         if resume_cursor is None and (plan.format, plan.importer_version) != reads_with:
             made_with = f"version {plan.importer_version}" if plan.importer_version else "an unknown version"
             raise PlanMismatchError(
@@ -812,6 +821,7 @@ class ImportEngine:
                 census,
                 sinks,
                 add_mode=True,
+                keep_attributes=read_with is not spec,
                 start_cursor=resume_cursor,
             ):
                 if self.checkpoint is not None:
@@ -856,6 +866,7 @@ class ImportEngine:
         census: "_MediaCensus",
         sinks: Sequence[ProgressSink],
         add_mode: bool = False,
+        keep_attributes: bool = False,
         start_cursor: Cursor | None = None,
     ) -> Iterator[Cursor]:
         """Consume importer bundles through bounded buffers; yield committed cursors."""
@@ -868,7 +879,7 @@ class ImportEngine:
             nonlocal buffered_rows, buffered_bytes
             if not row_buffers:
                 return
-            self._flush_rows(dataset, row_buffers, ledger, table_counts, census, add_mode)
+            self._flush_rows(dataset, row_buffers, ledger, table_counts, census, add_mode, keep_attributes)
             row_buffers.clear()
             buffered_rows = 0
             buffered_bytes = 0
@@ -911,6 +922,7 @@ class ImportEngine:
         table_counts: dict[str, int],
         census: "_MediaCensus",
         add_mode: bool,
+        keep_attributes: bool,
     ) -> None:
         batch = {table: rows for table, rows in buffers.items() if rows}
         if not batch:
@@ -922,7 +934,9 @@ class ImportEngine:
         if add_mode:
             # Upsert path: merge_records owns validation with upsert semantics.
             known = None if ledger_spilled(ledger) else ledger.known_ids(list(dataset.info.tables))
-            dataset.merge_records(batch, check_integrity="raise", known_ids=known)
+            # People fill in, after an import, the attributes of the dataset that the source does not give: the same
+            # import leaves them when it is repeated.
+            dataset.merge_records(batch, check_integrity="raise", known_ids=known, keep_attributes=keep_attributes)
         else:
             # Fresh build: the ledger answers uniqueness and FK checks — no DB scans.
             pending_ids = {table: {row.id for row in rows if row.id} for table, rows in batch.items()}

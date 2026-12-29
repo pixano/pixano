@@ -17,7 +17,7 @@ from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.creation import create_dataset_of_images
 from pixano.datasets.dataset_info import LAYOUT_VERSION
 from pixano.datasets.entity_attributes import EntityAttribute
-from pixano.datasets.io import ImportPlan, ImportSpec, PlanMismatchError, analyze, engine
+from pixano.datasets.io import ImportPlan, ImportSpec, PlanMismatchError, SpecValidationError, analyze, engine
 from pixano.datasets.io.formats.pixano_jsonl.importer import PixanoJsonlImporter
 from pixano.datasets.io.testing import import_dataset, import_engine
 from pixano.datasets.utils.errors import DatasetSpecVersionError
@@ -240,6 +240,79 @@ class TestADatasetThatHoldsRecords:
         assert _images(_import(catalogue, source)) == made
 
 
+class TestARepeatedImport:
+    """The same `add` again, once people worked in the dataset, or after a release that read its source otherwise."""
+
+    def test_it_leaves_the_values_of_the_records_that_its_source_does_not_give(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        source = _folder(tmp_path / "source", "a.jpg", "b.jpg")
+        attributes = {"site": "str", "tags": {"type": "str", "collection": True}, "vector": "float"}
+        dataset = _import(catalogue, source, _spec("create", schema={"record": {"attrs": attributes}}))
+        records = dataset.get_data("records", limit=None)
+        for record in records:
+            record.site, record.tags, record.vector = "paris", ["rain", "night"], 1.5
+        dataset.update_data("records", records)
+        _folder(source, "c.jpg")
+
+        dataset = _import(catalogue, source)
+
+        values = [(record.site, record.tags, record.vector) for record in dataset.get_data("records", limit=None)]
+        assert values.count(("paris", ["rain", "night"], 1.5)) == 2
+        assert values.count(("", [], 0.0)) == len(values) - 2 == 1
+
+    def test_it_writes_the_values_that_its_source_gives_and_no_other(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        attributes = [EntityAttribute(name=name, type="str") for name in ("category", "note")]
+        attributes.append(EntityAttribute(name="vector", type="float", collection=True))
+        create_dataset_of_images(catalogue, "pets", attributes=attributes)
+        source = _folder(tmp_path / "source", "train/a.jpg")
+        given: list[dict[str, Any]] = [{"category": "cat"}, {"category": "dog"}, {"category": None}, {}]
+        line = {"views": {"image": "a.jpg"}, "entities": [{"id": f"e{n}", "attrs": a} for n, a in enumerate(given)]}
+        (source / "train" / "metadata.jsonl").write_text(json.dumps(line))
+        dataset = _import(catalogue, source)
+        entities = dataset.get_data("entities", limit=None)
+        for entity in entities:
+            entity.category, entity.note, entity.vector = "bird", f"of {entity.id}", [0.5, 1.5]
+        dataset.update_data("entities", entities)
+
+        dataset = _import(catalogue, source)
+
+        values = {e.id: (e.category, e.note, e.vector) for e in dataset.get_data("entities", limit=None)}
+        assert values == {
+            "e0": ("cat", "of e0", [0.5, 1.5]),
+            "e1": ("dog", "of e1", [0.5, 1.5]),
+            "e2": (None, "of e2", [0.5, 1.5]),
+            "e3": ("bird", "of e3", [0.5, 1.5]),
+        }
+
+    @pytest.mark.parametrize("files", [["cats/a.jpg", "dogs/a.jpg", "dogs/b.jpg"], ["photos/a.jpg", "photos/b.jpg"]])
+    def test_a_source_that_was_added_with_the_views_of_its_folders_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, files: list[str]
+    ) -> None:
+        """Before IO-151, an `add` took them for views: read as splits, each record would be added again (IO-54)."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", *files)
+        views = {file.split("/")[0]: "image" for file in files}
+        dataset = _import(catalogue, source, _spec(schema={"views": views}))
+        tables = ("records", "images")
+        added = {table: {row.id for row in dataset.get_data(table, limit=None)} for table in tables}
+
+        plan = _analyze(catalogue, source)
+
+        assert [finding.code for finding in plan.report.errors] == ["source_added_with_other_views"]
+        assert ", ".join(sorted(views)) in plan.report.errors[0].suggestion
+        with pytest.raises(SpecValidationError, match="added a second time"):
+            _import(catalogue, source)
+        # What the message says to do adds nothing twice.
+        dataset = _import(catalogue, source, _spec(schema={"views": views}))
+        assert {table: {row.id for row in dataset.get_data(table, limit=None)} for table in tables} == added
+        # Another source with folders of these names is not that one.
+        other = _folder(tmp_path / "other", *files)
+        assert _analyze(catalogue, other).report.is_valid
+
+
 def test_a_dataset_that_is_not_there_leaves_the_plan_to_the_source(catalogue: Catalogue, tmp_path: Path) -> None:
     plan = _analyze(catalogue, _folder(tmp_path / "source", "left/a.jpg", "right/a.jpg"))
 
@@ -318,7 +391,7 @@ class TestThePlanIsWhatIsImported:
         create_dataset_of_images(catalogue, "pets")
         source = _folder(tmp_path / "source", "cats/a.jpg", "dogs/a.jpg")
 
-        with pytest.raises(PlanMismatchError, match="made without it"):
+        with pytest.raises(PlanMismatchError, match="made without it.*with the `catalogue`"):
             _import(catalogue, source, plan=analyze(source, _spec()))
 
 

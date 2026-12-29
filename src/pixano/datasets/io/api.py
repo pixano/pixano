@@ -19,15 +19,23 @@ from typing import TYPE_CHECKING, Any, Sequence
 from pydantic import ValidationError
 
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.datasets.utils.errors import unless_library_lost
+from pixano.datasets.utils.errors import (
+    DatasetNotFoundError,
+    DatasetReplacedError,
+    LibraryMissingError,
+    unless_library_lost,
+)
+from pixano.schemas import View
+from pixano.utils.python import to_sql_list
 
 
 if TYPE_CHECKING:
     from pixano.datasets.dataset import Dataset
     from pixano.db import Catalogue
 
-from .engine import ImportEngine, ImportResult, dataset_to_fill, is_same_folder, spec_to_read_with
+from .engine import ImportEngine, ImportResult, dataset_to_fill, importer_identity, is_same_folder, spec_to_read_with
 from .errors import SpecValidationError
+from .ids import namespace_prefix
 from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan
 from .progress import ProgressSink
@@ -80,7 +88,8 @@ def analyze(
     resolved = _resolve_importer(source_ref, spec, importer)
     read_with = _spec_to_read_with(source, spec, resolved, catalogue, info)
     plan = resolved.analyze(source_ref, read_with, limits or AnalyzeLimits())
-    plan.format, plan.importer_version = resolved.format_name, resolved.importer_version  # a plug-in may err
+    # A plug-in may leave them out, or name others.
+    plan.format, plan.importer_version = importer_identity(resolved)
     plan.spec_fingerprint = spec.fingerprint()
     if plan.report.is_valid:
         plan.source_fingerprint = resolved.source_fingerprint(source_ref, read_with)
@@ -91,6 +100,8 @@ def analyze(
             plan.inferred_schema = serialize_dataset_info_schema(resolved.resolve_info(read_with, source_ref))
         except PixanoDataError:
             pass
+    if catalogue is not None and read_with is not spec and plan.report.is_valid:
+        _report_former_views(catalogue, name_of_import(source, spec, info), resolved, source_ref, spec, plan)
     if plan.totals.records == 0 and plan.report.is_valid:
         # A source that yields nothing to import is never a success: surface it
         # loudly (a stray metadata.jsonl next to bare media, a wrong layout, an
@@ -104,6 +115,42 @@ def analyze(
             "in the folder or in per-view subfolders, and no stray metadata.jsonl in a raw-media folder.",
         )
     return plan
+
+
+def _report_former_views(
+    catalogue: Catalogue, name: str, importer: DatasetImporter, source: SourceRef, spec: ImportSpec, plan: ImportPlan
+) -> None:
+    """Refuse a source that the dataset holds already, read with views that its folders gave (IO-54).
+
+    An `add` import took them for views before it took the schema of its dataset (IO-151). Read as the dataset is, the
+    same files have other ids, and each record would be added a second time.
+    """
+    from .errors import PixanoDataError
+    from .plan import Provenance
+
+    described = dataset_to_fill(catalogue, name, spec)
+    try:
+        given = importer.resolve_info(spec, source).views
+    except PixanoDataError:  # the source alone gives no views: no import read any
+        return
+    names = sorted(given.keys() - described.views.keys()) if described is not None else []
+    if not names:
+        return
+    try:
+        dataset = catalogue.open(catalogue.resolve(name))
+    except (DatasetNotFoundError, DatasetReplacedError, LibraryMissingError):  # the import says so when it starts
+        return
+    of_source = f"starts_with(record_id, '{namespace_prefix(importer.effective_namespace(spec, source))}-')"
+    where = f"logical_name IN {to_sql_list(names)} AND {of_source}"
+    views = [table for table, schema in dataset.info.tables.items() if issubclass(schema, View)]
+    if any(dataset.open_table(table).count_rows(where) for table in views):
+        plan.report.add(
+            "source_added_with_other_views",
+            Provenance(file=source.location()),
+            suggestion=f"An earlier import of this source read its folders as the views {', '.join(names)}, which the "
+            f"dataset '{name}' does not have. Read as the dataset is, its records would be added a second time. To "
+            "import it as before, declare these views in `schema.views`.",
+        )
 
 
 def name_of_import(source: str | Path, spec: ImportSpec, info: DatasetInfo | None = None) -> str:

@@ -84,6 +84,19 @@ def test_insert_before_checkpoint_is_rejected_before_any_dataset_write(tmp_path:
     assert not (data_dir / "library").exists() or catalogue_of(data_dir / "library").list_datasets() == []
 
 
+def test_a_resume_says_that_the_importer_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Another version may record other things of the dataset: that one is not said to have changed (IO-62)."""
+    source, data_dir = tmp_path / "source", tmp_path / "data"
+    _write_records(source, ["one", "two"])
+    cursor = _interrupt(source, data_dir, _spec())
+    guard = state_dir(data_dir) / "sources" / "sourcejob.json"
+    began = json.loads(guard.read_text())
+    guard.write_text(json.dumps({**began, "importer_version": "1.0.0", "dataset_fingerprint": "of another release"}))
+
+    with pytest.raises(PlanMismatchError, match="version 1.0.0 of the importer 'pixano_jsonl'.*restart the import"):
+        import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
+
+
 def test_unchanged_source_resumes_without_gaps_or_duplicates(tmp_path: Path):
     source, data_dir = tmp_path / "source", tmp_path / "data"
     _write_records(source, ["one", "two", "three"])
@@ -175,6 +188,25 @@ def test_a_plan_names_its_importer_even_when_that_one_does_not(tmp_path: Path):
             import_dataset("anything", tmp_path / "data", spec, plan=unversioned, importer=importer)
     assert not (tmp_path / "data" / "library").exists()
     assert import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=Silent(num_records=1))
+
+
+def test_a_plug_in_with_an_empty_version_makes_plans_that_can_be_verified(tmp_path: Path):
+    """An empty version in a plan names no importer, that of such a plug-in included."""
+
+    class Unversioned(ToyImporter):
+        importer_version = ""
+
+    spec = ImportSpec.model_validate(
+        {"format": "toy", "dataset": {"name": "toys"}, "schema": {"views": {"image": "image"}}}
+    )
+    importer = Unversioned(num_records=1)
+    plan = analyze("anything", spec, importer=importer)
+
+    assert plan.importer_version == "0.0.0"
+    with pytest.raises(PlanMismatchError, match="an unknown version"):
+        unversioned = plan.model_copy(update={"importer_version": ""})
+        import_dataset("anything", tmp_path / "data", spec, plan=unversioned, importer=importer)
+    assert import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=importer)
 
 
 @pytest.mark.parametrize("external", [False, True])

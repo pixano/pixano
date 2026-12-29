@@ -121,6 +121,12 @@ def verify_import_source(
                 f"Job '{job_id}' began at layout version {began}, and this release of Pixano opens only version "
                 f"{LAYOUT_VERSION}: the import cannot resume. Import it again with this release, from its source."
             )
+        began_with = (original.get("importer"), original.get("importer_version"))
+        if began_with != (importer, importer_version):  # first: another version records other things of its dataset
+            raise PlanMismatchError(
+                f"This import began with version {began_with[1]} of the importer '{began_with[0]}', and would go on "
+                f"with version {importer_version} of '{importer}': restart the import instead of resuming."
+            )
         if original.get("dataset_name", dataset_name) != dataset_name:
             raise PlanMismatchError(
                 f"This import began as the dataset '{original['dataset_name']}', not '{dataset_name}'. Resume it with "
@@ -139,7 +145,7 @@ def verify_import_source(
             )
         if original != expected:
             raise PlanMismatchError(
-                "The source, import settings, or importer changed after this job started; "
+                "The source or the import settings changed after this job started; "
                 "restart the import instead of resuming."
             )
         return

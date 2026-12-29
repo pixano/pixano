@@ -59,7 +59,7 @@ from pixano.schemas import (
     statistics_slot,
     validate_canonical_table_map,
 )
-from pixano.schemas.table_names import canonical_family_spec_for_slot
+from pixano.schemas.table_names import canonical_base_schema_for_schema, canonical_family_spec_for_slot
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import COLUMN_NAME_PATTERN, MAX_COLUMN_NAME_LENGTH, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list, unique_list
@@ -1710,6 +1710,7 @@ class Dataset:
         data: dict[str, LanceModel | list[LanceModel] | pa.RecordBatch | pa.Table],
         check_integrity: Literal["raise", "warn", "none"] = "raise",
         known_ids: dict[str, set[str]] | None = None,
+        keep_attributes: bool = False,
     ) -> dict[str, int]:
         """Upsert rows into multiple tables in a single call.
 
@@ -1733,6 +1734,9 @@ class Dataset:
             known_ids: Optional ``table → ids`` mapping (e.g. an import
                 engine's id ledger) used to resolve foreign keys without DB
                 lookups.
+            keep_attributes: Whether a stored row keeps its value of each attribute that
+                the new row was built without. The default writes the default of the
+                attribute over it.
 
         Returns:
             Mapping of table name to number of rows upserted.
@@ -1809,6 +1813,8 @@ class Dataset:
             if table_name in row_payloads:
                 rows = row_payloads[table_name]
                 self._stamp_upsert_timestamps(table, rows)
+                if keep_attributes:
+                    self._keep_stored_attributes(table, rows)
                 table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
                     self._in_table_order(table, rows)
                 )
@@ -1918,6 +1924,22 @@ class Dataset:
             if hasattr(row, "created_at"):
                 existing = stored_created_at.get(row.id)
                 row.created_at = existing if existing is not None else now
+
+    def _keep_stored_attributes(self, table: LanceTable, rows: list[LanceModel]) -> None:
+        """Give the rows that are stored already the attributes that they were built without, as they are stored."""
+        of_every_dataset = canonical_base_schema_for_schema(type(rows[0])).model_fields.keys()
+        attributes = type(rows[0]).model_fields.keys() - of_every_dataset
+        unset = {row.id: attributes - row.model_fields_set for row in rows if row.id}
+        columns = sorted(set().union(*unset.values()) & set(table.schema.names))
+        if not columns:
+            return
+        by_id = {row.id: row for row in rows}
+        ids = list(unset)
+        for start in range(0, len(ids), IDS_PER_QUERY):
+            of_ids = f"id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
+            for stored in table.search(None).select(["id", *columns]).where(of_ids).limit(None).to_list():
+                for name in unset[stored["id"]].intersection(columns):
+                    setattr(by_id[stored["id"]], name, stored[name])
 
     def _with_timestamp_columns(self, table: LanceTable, arrow_table: pa.Table) -> pa.Table:
         """Append missing ``created_at``/``updated_at`` columns to an Arrow payload."""
