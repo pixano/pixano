@@ -6,6 +6,7 @@
 
 import shutil
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -157,6 +158,54 @@ class TestDiscovery:
         assert not plan.report.is_valid
         assert {error.code: error.count for error in plan.report.errors} == {code: count}
 
+    @pytest.mark.parametrize(
+        "views", [{"image": "image"}, {"photo": "image"}, None], ids=["image", "photo", "inferred"]
+    )
+    @pytest.mark.parametrize(
+        ("files", "read"),
+        [
+            (["image/.cache/x.jpg", "train/a.jpg"], ["train/a.jpg"]),
+            (["image/a.jpg", "train/.cache/x.jpg"], ["image/a.jpg"]),
+            (["image/a.jpg", "image/._a.jpg", "image/.cache/a.jpg"], ["image/a.jpg"]),
+            (["train/a.jpg", "train/.thumbs/a.jpg", ".hidden.jpg"], ["train/a.jpg"]),
+            (["a.jpg", "._a.jpg", ".cache/x.mp4"], ["a.jpg"]),
+        ],
+        ids=lambda files: files[0],
+    )
+    def test_a_hidden_file_decides_nothing_and_is_counted(
+        self, tmp_path: Path, views: dict[str, str] | None, files: list[str], read: list[str]
+    ) -> None:
+        for file in files:
+            _seed_frames((tmp_path / file).parent, (Path(file).name,))
+        spec = _spec({} if views is None else {"schema": {"views": views}})
+
+        plan = analyze(tmp_path, spec)
+        layout = discover_layout(tmp_path, views, PreflightReport())
+
+        assert plan.report.is_valid
+        assert plan.report.findings["hidden_files"].count == len(files) - len(read)
+        found = [path for split in layout.splits for group in split.records for path in group.files.values()]
+        assert [path.relative_to(tmp_path).as_posix() for path in found] == read
+        assert plan.totals.records == len(read)
+
+    def test_a_split_without_metadata_leaves_its_hidden_files_out(self, tmp_path: Path) -> None:
+        """Beside a split that has some, in a source that is not media-only."""
+        _seed_frames(tmp_path / "cats", ("a.jpg", "._a.jpg"))
+        (tmp_path / "birds").mkdir()
+        (tmp_path / "birds" / "metadata.jsonl").write_text("")
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
+
+        assert plan.splits == {"birds": 0, "cats": 1}
+        assert plan.report.findings["hidden_files"].count == 1
+
+    def test_a_source_of_hidden_files_alone_holds_nothing(self, tmp_path: Path) -> None:
+        _seed_frames(tmp_path / "image" / ".cache", ("x.jpg",))
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
+
+        assert (plan.report.is_valid, plan.totals.records) == (False, 0)
+
     def test_an_empty_split_folder_beside_the_view_is_no_split(self, tmp_path: Path) -> None:
         (tmp_path / "image").mkdir()
         (tmp_path / "train" / ".cache").mkdir(parents=True)
@@ -168,7 +217,10 @@ class TestDiscovery:
         assert (plan.report.is_valid, plan.totals.records) == (True, 1)
 
     @pytest.mark.parametrize("described", [False, True], ids=["no metadata", "metadata in another split"])
-    @pytest.mark.parametrize("files", [["cats/a.jpg", "dogs/a.jpg"], ["train/image/a.jpg", "val/image/a.jpg"]])
+    @pytest.mark.parametrize(
+        "files",
+        [["cats/a.jpg", "dogs/a.jpg"], ["train/image/a.jpg", "val/image/a.jpg"], ["cats#1/a.jpg", "cats#2/a b.jpg"]],
+    )
     def test_a_uri_holds_the_path_of_the_file_in_its_source(
         self, tmp_path: Path, files: list[str], described: bool
     ) -> None:
@@ -187,7 +239,8 @@ class TestDiscovery:
         )
 
         images = open_dataset(result.dataset_path).get_data("images")
-        assert sorted(image.uri for image in images) == [f"https://media.example.com/pets/{file}" for file in files]
+        paths = [urlsplit(image.uri).path for image in images]
+        assert sorted(unquote(path) for path in paths) == [f"/pets/{file}" for file in files]
 
     def test_a_folder_of_frames_beside_the_view_is_counted(self, tmp_path: Path) -> None:
         """IO-152."""

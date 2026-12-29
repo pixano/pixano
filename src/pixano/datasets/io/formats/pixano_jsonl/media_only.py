@@ -20,6 +20,7 @@ import subprocess
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
+from typing import Iterator
 
 from pixano.utils import to_snake_case
 
@@ -152,7 +153,7 @@ def is_media_only_source(source_dir: Path) -> bool:
     for subdir in _subdirs(source_dir):
         if (subdir / METADATA_FILENAME).is_file():
             return False
-    return any(classify_media(p) is not None for p in source_dir.rglob("*") if p.is_file())
+    return _has_media(source_dir)
 
 
 def discover_layout(
@@ -233,7 +234,7 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
         )
         return []
 
-    subdirs = _subdirs(source_dir)
+    subdirs = [d for d in _subdirs(source_dir) if _has_media(d)]  # another is neither a split nor a view
     split_named = bool(subdirs) and all(d.name.lower() in _SPLIT_DIR_NAMES for d in subdirs)
     if _mixes_splits_and_views(source_dir, view_kinds, report):
         return []
@@ -269,7 +270,7 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
     matched = _match_view_dirs(source_dir, view_kinds, report)
     if matched is None:
         return []
-    if view_name in matched:
+    if matched.get(view_name) in subdirs:
         # <source>/<view>/ at the root: one 'default' split (mirrors inference).
         per_view = {view_name: _keyed_files(matched[view_name], file_kind, report)}
         return [SplitLayout(name="default", root=source_dir, records=_group_by_key(per_view, report))]
@@ -292,7 +293,7 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
 
 def _mixes_splits_and_views(source_dir: Path, view_kinds: dict[str, str], report: PreflightReport) -> bool:
     """Whether split folders sit beside the folder of a view: an error, since either could be the layout (IO-37)."""
-    media_dirs = [d for d in _subdirs(source_dir) if _split_media_files(d)]  # none in a hidden folder
+    media_dirs = [d for d in _subdirs(source_dir) if _has_media(d)]
     of_a_split = [d.name for d in media_dirs if d.name.lower() in _SPLIT_DIR_NAMES]
     of_a_view = [d.name for d in media_dirs if {d.name, to_snake_case(d.name)} & set(view_kinds)]
     if not of_a_split or not of_a_view:
@@ -417,7 +418,7 @@ def _infer_split_views(
     if is_source_root:
         subdirs = [d for d in subdirs if d.name.lower() not in _SPLIT_DIR_NAMES]
     view_dirs = [d for d in subdirs if _has_media(d)]
-    direct = sorted(p for p in split_root.iterdir() if p.is_file() and classify_media(p) is not None)
+    direct = _direct_media_files(split_root)
 
     if view_dirs and direct:
         report.add(
@@ -443,8 +444,7 @@ def _infer_split_views(
     views: dict[str, tuple[str, dict[str, Path]]] = {}
     named_dirs: dict[str, Path] = {}
     for view_dir in sorted(view_dirs):
-        files = sorted(p for p in view_dir.rglob("*") if p.is_file() and classify_media(p) is not None)
-        kind = _sole_kind(files, view_dir, report)
+        kind = _sole_kind(media_files_of(view_dir), view_dir, report)
         if kind is None:
             return None
         name = to_snake_case(view_dir.name)
@@ -509,7 +509,7 @@ def _frames_split_views(
     split_root: Path, declared: dict[str, str] | None, report: PreflightReport
 ) -> dict[str, dict[str, Path]] | None:
     """One split's frame-folder views as {view: {video_name: folder}}, or None on a blocking problem."""
-    files = _split_media_files(split_root)
+    files = media_files_of(split_root)
     kinds = sorted({kind for f in files if (kind := classify_media(f)) is not None})
     if kinds and kinds != ["image"]:
         report.add(
@@ -594,15 +594,34 @@ def _video_folders_of(view_dir: Path) -> dict[str, Path]:
     return {d.name: d for d in _subdirs(view_dir) if frame_folder_files(d)}
 
 
-def _split_media_files(split_root: Path) -> list[Path]:
-    """Every media file under the split root, skipping dot segments (mirrors the client preflight)."""
-    return sorted(
-        p
-        for p in split_root.rglob("*")
-        if p.is_file()
-        and classify_media(p) is not None
-        and not any(part.startswith(".") for part in p.relative_to(split_root).parts)
-    )
+def _iter_media_files(root: Path, *, hidden: bool = False) -> Iterator[Path]:
+    """The media files under a folder that are hidden, or those that are not (mirrors the client preflight).
+
+    Whatever looks for the files of a source goes through here: a cache such as `image/.cache/` or a file such as
+    `._cat.jpg` would otherwise make a view, a split or a record that nobody sees in the folder.
+    """
+    for path in root.rglob("*"):
+        if classify_media(path) is None or not path.is_file():
+            continue
+        if any(part.startswith(".") for part in path.relative_to(root).parts) == hidden:
+            yield path
+
+
+def media_files_of(root: Path) -> list[Path]:
+    """Every media file under a folder, sorted, without the hidden ones."""
+    return sorted(_iter_media_files(root))
+
+
+def report_hidden_files(root: Path, report: PreflightReport) -> None:
+    """Count the hidden media files under a folder, which no import reads."""
+    for file in sorted(_iter_media_files(root, hidden=True)):
+        report.add(
+            "hidden_files",
+            Provenance(file=str(file)),
+            severity="warning",
+            suggestion="These files give no record: their name, or the one of a folder that holds them, starts with "
+            "a dot. Rename them to import them.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -615,12 +634,16 @@ def _subdirs(directory: Path) -> list[Path]:
 
 
 def _has_media(directory: Path) -> bool:
-    return any(classify_media(p) is not None for p in directory.rglob("*") if p.is_file())
+    return next(_iter_media_files(directory), None) is not None
+
+
+def _direct_media_files(directory: Path) -> list[Path]:
+    return sorted(p for p in directory.iterdir() if classify_media(p) and p.is_file() and not p.name.startswith("."))
 
 
 def _scan_files(root: Path, file_kind: str) -> list[Path]:
     suffixes = _KIND_SUFFIXES[file_kind]
-    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in suffixes)
+    return [p for p in media_files_of(root) if p.suffix.lower() in suffixes]
 
 
 def _keyed_files(view_dir: Path, file_kind: str, report: PreflightReport) -> dict[str, Path]:
@@ -697,10 +720,11 @@ def report_files_left_out(source_dir: Path, layout: MediaLayout, report: Preflig
     One beside files of another kind that do give records is an error: its folder mixes kinds (IO-37). The schema says
     what the views take, and not that the person knows what is left out.
     """
+    report_hidden_files(source_dir, report)
     taken = {path for split in layout.splits for group in split.records for path in group.files.values()}
     kinds = {"image" if kind == "frames" else kind for kind in layout.view_kinds.values()}
     kind_read_in = {path.parent: classify_media(path) for path in taken}
-    for file in _split_media_files(source_dir):
+    for file in media_files_of(source_dir):
         if file in taken or file.parent in taken:  # a folder of frames is taken whole
             continue
         if file.parent == source_dir and "files_outside_splits" in report.findings:
@@ -732,14 +756,13 @@ def report_files_left_out(source_dir: Path, layout: MediaLayout, report: Preflig
 
 
 def _warn_root_files(source_dir: Path, report: PreflightReport) -> None:
-    for f in sorted(source_dir.iterdir()):
-        if f.is_file() and classify_media(f) is not None:
-            report.add(
-                "files_outside_splits",
-                Provenance(file=str(f)),
-                severity="warning",
-                suggestion="Media files at the source root are ignored when the source has split folders.",
-            )
+    for f in _direct_media_files(source_dir):
+        report.add(
+            "files_outside_splits",
+            Provenance(file=str(f)),
+            severity="warning",
+            suggestion="Media files at the source root are ignored when the source has split folders.",
+        )
 
 
 # ---------------------------------------------------------------------------

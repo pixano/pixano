@@ -40,7 +40,9 @@ from .media_only import (
     frames_fps,
     frames_mode,
     is_media_only_source,
+    media_files_of,
     report_files_left_out,
+    report_hidden_files,
     thumbnail_data_url,
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
@@ -416,7 +418,8 @@ class PixanoJsonlImporter(DatasetImporter):
                 "schema declares exactly one image view.",
             )
             return None
-        return sorted(p for p in split_dir.rglob("*") if p.is_file() and classify_media(p) == "image")
+        report_hidden_files(split_dir, report)
+        return [p for p in media_files_of(split_dir) if classify_media(p) == "image"]
 
     _ANNOTATION_SLOT_OF_KIND = {
         "bbox": "bbox",
