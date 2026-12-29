@@ -168,6 +168,12 @@ def test_a_plan_names_its_importer_even_when_that_one_does_not(tmp_path: Path):
     for importer in (Upgraded(num_records=1), Other(num_records=1)):
         with pytest.raises(PlanMismatchError, match="Analyze again"):
             import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=importer)
+    # Saved by a release that kept what the plug-in said: nothing tells which importer made it.
+    for importer in (Silent(num_records=1), Other(num_records=1)):
+        with pytest.raises(PlanMismatchError, match="an unknown version of the importer 'toy'.* Analyze again"):
+            unversioned = plan.model_copy(update={"importer_version": ""})
+            import_dataset("anything", tmp_path / "data", spec, plan=unversioned, importer=importer)
+    assert not (tmp_path / "data" / "library").exists()
     assert import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=Silent(num_records=1))
 
 

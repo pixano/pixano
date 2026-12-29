@@ -517,12 +517,14 @@ class ImportEngine:
         # Before the staging is looked for: a crash may have left it in the library.
         replay_journals(self.data_dir, self.catalogue)
         # Another importer, or version of it, may read the source in another way, or refuse it: the plan does not say
-        # what it would write. A resume is held to the one that it began with (`verify_import_source`).
+        # what it would write. One that gives no version was saved by a release that let a plug-in leave it out
+        # (`analyze` fills it in). A resume is held to the importer that it began with (`verify_import_source`).
         reads_with = (importer.format_name, importer.importer_version)
-        if resume_cursor is None and plan.importer_version and (plan.format, plan.importer_version) != reads_with:
+        if resume_cursor is None and (plan.format, plan.importer_version) != reads_with:
+            made_with = f"version {plan.importer_version}" if plan.importer_version else "an unknown version"
             raise PlanMismatchError(
-                f"This plan was made with version {plan.importer_version} of the importer '{plan.format}', and the "
-                f"import would use version {reads_with[1]} of '{reads_with[0]}'. Analyze again before importing."
+                f"This plan was made with {made_with} of the importer '{plan.format}', and the import would use "
+                f"version {reads_with[1]} of '{reads_with[0]}'. Analyze again before importing."
             )
         # Read as analyze read it, or the two would not find the same files.
         read_with = spec_to_read_with(importer, spec, dataset_to_fill(self.catalogue, name, spec))

@@ -399,14 +399,15 @@ class TestJobRunner:
         assert final.status == "error"
         assert final.error.get("message")
 
-    def test_a_plan_saved_by_another_version_of_the_importer_is_refused(self, tmp_path: Path):
+    @pytest.mark.parametrize("version", ["1.0.0", ""], ids=["another", "unknown"])
+    def test_a_plan_saved_by_another_version_of_the_importer_is_refused(self, tmp_path: Path, version: str):
         """The server was upgraded between the review of the plan and its confirmation (IO-19)."""
         (tmp_path / "library").mkdir()
         store = JobStore.for_data_dir(tmp_path)
         runner = JobRunner(store, tmp_path, catalogue_of(tmp_path))
         source = str(_image_source(tmp_path))
         reviewed = analyze(source, ImportSpec.model_validate(IMAGE_SPEC))
-        saved = store.save_plan(reviewed.model_copy(update={"importer_version": "1.0.0"}), source=source)
+        saved = store.save_plan(reviewed.model_copy(update={"importer_version": version}), source=source)
 
         refused = runner.submit_import(source, IMAGE_SPEC, plan_id=saved)
         runner.join(timeout=60)
