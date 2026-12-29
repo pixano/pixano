@@ -29,7 +29,6 @@ from __future__ import annotations
 import io
 import json
 import logging
-import math
 import os
 import shutil
 import time
@@ -74,7 +73,7 @@ from .importer import Cursor, DatasetImporter, SourceRef
 from .plan import ImportPlan, fingerprint
 from .progress import ProgressEvent, ProgressSink
 from .source_fingerprint import verify_import_source
-from .spec import ImportSpec
+from .spec import ImportSpec, kind_of_view
 
 
 if TYPE_CHECKING:
@@ -254,15 +253,6 @@ def _schema_of(importer: DatasetImporter, source: SourceRef, read_with: ImportSp
     return serialize_dataset_info_schema(importer.resolve_info(read_with, source))
 
 
-def _as_saved(schema: Any) -> Any:
-    """A schema as a saved plan holds it: its JSON has no word for a default that is no number, or infinite."""
-    if isinstance(schema, dict):
-        return {key: _as_saved(value) for key, value in schema.items()}
-    if isinstance(schema, list):
-        return [_as_saved(value) for value in schema]
-    return None if isinstance(schema, float) and not math.isfinite(schema) else schema
-
-
 def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
     """Refuse an `add` import that takes the schema of its dataset, when its plan shows another one (IO-19).
 
@@ -276,7 +266,7 @@ def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
     Raises:
         PlanMismatchError: The two schemas differ. Nothing was written.
     """
-    if _as_saved(schema) != _as_saved(plan.inferred_schema):
+    if fingerprint(schema) != plan.schema_fingerprint:
         raise PlanMismatchError(
             "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
             "made without it. Analyze again before importing, in Python with the `catalogue` of the library."
@@ -300,21 +290,30 @@ def why_added_already(dataset: Dataset, importer: DatasetImporter, source: Sourc
         What to tell the person. Empty when each row of this source has a view of the dataset.
     """
     namespace = importer.effective_namespace(spec, source)
-    of_source = f"starts_with(record_id, '{namespace_prefix(namespace)}-')"
     # A plug-in may give no name to its views: such a row says nothing.
-    where = f"logical_name NOT IN {to_sql_list(['', *sorted(dataset.info.views)])} AND {of_source}"
-    names: set[str] = set()
-    for table, schema in dataset.info.tables.items():
-        if is_view(schema):
-            rows = dataset.open_table(table).search(None).select(["logical_name"]).where(where).limit(None)
-            names.update(rows.to_arrow().column("logical_name").to_pylist())
-    if not names:
+    of_source = f"starts_with(record_id, '{namespace_prefix(namespace)}-') AND logical_name != ''"
+    unknown = f"logical_name NOT IN {to_sql_list(sorted(dataset.info.views))}"
+
+    def views_of(where: str) -> dict[str, str]:
+        """The views of the rows that this selects, each with its kind."""
+        found: dict[str, str] = {}
+        for name, schema in dataset.info.tables.items():
+            if is_view(schema):
+                rows = dataset.open_table(name).search(None).select(["logical_name"]).where(where).limit(None)
+                views = pc.unique(rows.to_arrow().column("logical_name")).to_pylist()
+                found.update(dict.fromkeys(views, kind_of_view(schema) or schema.__name__))
+        return dict(sorted(found.items()))
+
+    missing = views_of(f"{of_source} AND {unknown}" if dataset.info.views else of_source)
+    if not missing:
         return ""
+    # All of them, and not the missing ones alone: the views that an import declares decide the ids of its records.
+    declared = json.dumps({"views": views_of(of_source)}, ensure_ascii=False)
     return (
-        f"A source with the id namespace '{namespace}' was added already, with the views {', '.join(sorted(names))}, "
-        f"which the dataset '{dataset.info.name}' does not have. Read as the dataset is, its records would be added a "
-        "second time. To import it as before, declare these views in `schema.views`. If this is another source of the "
-        "same name, give it another `ids.namespace`."
+        f"A source with the id namespace '{namespace}' was added already, with views that the dataset "
+        f"'{dataset.info.name}' does not have: {', '.join(missing)}. Read as the dataset is, its records would be "
+        f"added a second time. To import it as before, declare all the views that it was added with: `schema` is "
+        f"{declared}. If this is another source of the same name, give it another `ids.namespace`."
     )
 
 

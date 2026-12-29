@@ -90,6 +90,12 @@ _VIEW_KINDS: dict[str, type[View]] = {
 }
 _KIND_BY_VIEW: dict[type[View], str] = {cls: kind for kind, cls in _VIEW_KINDS.items()}
 
+
+def kind_of_view(schema: type) -> str | None:
+    """The kind that a spec gives the views of this schema. None for a schema that no kind names."""
+    return next((_KIND_BY_VIEW[base] for base in schema.__mro__ if base in _KIND_BY_VIEW), None)
+
+
 # Zero-values used when an attr declares neither a default nor required=true.
 _ZERO_DEFAULTS: dict[str, Any] = {"str": "", "int": 0, "float": 0.0, "bool": False}
 
@@ -162,7 +168,7 @@ def _attrs_from_schema(schema_cls: type) -> dict[str, Any]:
 class SchemaSpec(BaseModel):
     """Hand-authorable schema shorthand (spec §4), compiled onto the manifest dialect."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", ser_json_inf_nan="constants")
 
     views: dict[str, Any] = Field(default_factory=dict)
     record: dict[str, Any] = Field(default_factory=dict)
@@ -255,13 +261,13 @@ class SchemaSpec(BaseModel):
 
         views: dict[str, Any] = {}
         for logical_name, view_cls in info.views.items():
-            base = next((b for b in view_cls.__mro__ if b in _KIND_BY_VIEW), None)
-            if base is None:
+            kind = kind_of_view(view_cls)
+            if kind is None:
                 raise SpecValidationError(
                     f"View '{logical_name}' ({view_cls.__name__}) is outside the declarative dialect."
                 )
-            view_payload: dict[str, Any] = {"kind": _KIND_BY_VIEW[base]}
-            if view_cls is not base:
+            view_payload: dict[str, Any] = {"kind": kind}
+            if view_cls is not _VIEW_KINDS[kind]:
                 view_payload["attrs"] = _attrs_from_schema(view_cls)
             views[logical_name] = view_payload
 
@@ -297,7 +303,8 @@ class SchemaSpec(BaseModel):
 class ImportSpec(BaseModel):
     """Declarative description of one import job (spec §4)."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    # A default that is infinite, or no number, stays what it is in the JSON that importers and `fingerprint` read.
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, ser_json_inf_nan="constants")
 
     pixano: Literal[2] = 2
     dataset: DatasetSpec = Field(default_factory=DatasetSpec)

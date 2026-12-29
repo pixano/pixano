@@ -38,7 +38,7 @@ from .engine import (
 )
 from .errors import SpecValidationError
 from .importer import DatasetImporter, SourceRef
-from .plan import AnalyzeLimits, ImportPlan
+from .plan import AnalyzeLimits, ImportPlan, fingerprint
 from .progress import ProgressSink
 from .registry import FORMATS
 from .spec import ExportSpec, ImportSpec
@@ -104,6 +104,8 @@ def analyze(
             plan.inferred_schema = serialize_dataset_info_schema(resolved.resolve_info(read_with, source_ref))
         except PixanoDataError:
             pass
+    if plan.inferred_schema is not None:
+        plan.schema_fingerprint = fingerprint(plan.inferred_schema)
     if catalogue is not None and read_with is not spec and plan.report.is_valid:
         _report_former_views(catalogue, name_of_import(source, spec, info), resolved, source_ref, spec, plan)
     if plan.totals.records == 0 and plan.report.is_valid:

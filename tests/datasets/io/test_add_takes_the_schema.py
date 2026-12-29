@@ -388,7 +388,21 @@ class TestARepeatedImport:
         findings = _analyze(catalogue, source).report.errors
 
         assert [finding.code for finding in findings] == ["source_added_with_other_views"]
-        assert "with the views cats, dogs," in findings[0].suggestion
+        assert '{"views": {"cats": "image", "dogs": "image"}}' in findings[0].suggestion
+
+    def test_the_refusal_names_every_view_to_declare(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """One of them is a view of the dataset, and decides the ids of the records as the other does."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
+        views = {"cats": "image", "image": "image"}
+        before = _images(_import(catalogue, source, _spec(schema={"views": views})))
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+        assert "does not have: cats." in reason
+        declared = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
+
+        assert declared == {"views": views}
+        assert _images(_import(catalogue, source, _spec(schema=declared))) == before
 
     @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
     def test_a_track_leaves_the_category_that_its_file_does_not_give(
@@ -469,7 +483,7 @@ class TestThePlanIsWhatIsImported:
         dataset = _import(catalogue, source, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
         added = {image.id for image in dataset.get_data("images", limit=None)}
 
-        with pytest.raises(PlanMismatchError, match="views cats, dogs.*added a second time"):
+        with pytest.raises(PlanMismatchError, match="cats, dogs.*added a second time"):
             _import(catalogue, source, plan=plan, job_id="stopped", resume_cursor=cursor)
 
         dataset = catalogue.open(catalogue.resolve("pets"))
@@ -534,6 +548,25 @@ class TestThePlanIsWhatIsImported:
             plan = ImportPlan.model_validate_json(plan.model_dump_json())
 
         assert _import(catalogue, source, plan=plan).num_rows == 1
+
+    @pytest.mark.parametrize("other", [float("-inf"), float("nan"), None])
+    def test_a_saved_plan_tells_such_defaults_apart(
+        self, catalogue: Catalogue, tmp_path: Path, other: float | None
+    ) -> None:
+        """Its JSON gives null for each of them."""
+        source = _folder(tmp_path / "source", "a.jpg")
+
+        def make(mode: str, default: float | None) -> None:
+            attributes = {"score": {"type": "float", "default": default}}
+            schema = {"views": {"image": "image"}, "entity": {"attrs": attributes}}
+            _import(catalogue, source, _spec(mode, schema=schema))
+
+        make("create", float("inf"))
+        plan = ImportPlan.model_validate_json(_analyze(catalogue, source).model_dump_json())
+        make("overwrite", other)
+
+        with pytest.raises(PlanMismatchError, match="changed after analysis"):
+            _import(catalogue, source, plan=plan)
 
     def test_a_dataset_that_cannot_be_opened_leaves_the_plan_to_its_import(
         self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
