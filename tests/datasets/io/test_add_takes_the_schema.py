@@ -356,7 +356,7 @@ class TestARepeatedImport:
     def test_folders_whose_names_give_no_view_are_read_as_splits(
         self, catalogue: Catalogue, tmp_path: Path, folders: list[str]
     ) -> None:
-        """No earlier import can have read them as views: there is none to look for."""
+        """The name of such a folder leaves nothing for that of a view."""
         create_dataset_of_images(catalogue, "pets")
         source = _folder(tmp_path / "batch", *(f"{folder}/a.jpg" for folder in folders))
 
@@ -366,15 +366,29 @@ class TestARepeatedImport:
             images = _images(_import(catalogue, source))
             assert sorted(images.values()) == sorted(("image", folder) for folder in folders)
 
-    def test_a_source_that_cannot_be_read_is_not_taken_for_a_new_one(self, tmp_path: Path) -> None:
-        """An error of the disk says nothing of the views that its folders gave."""
+    def test_a_view_without_a_name_is_not_another_view(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """A plug-in may leave the name out."""
+        dataset_id = create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "a.jpg")
+        _import(catalogue, source)
+        catalogue.open(dataset_id).open_table("images").update(values={"logical_name": ""})
 
-        class Unreadable(PixanoJsonlImporter):
-            def resolve_info(self, spec: ImportSpec, source: SourceRef | None = None) -> DatasetInfo:
-                raise PermissionError("the folder cannot be listed")
+        assert _import(catalogue, source).num_rows == 1
 
-        with pytest.raises(PermissionError):
-            engine.former_views(Unreadable(), SourceRef.from_string(str(tmp_path)), _spec(), DatasetInfo())
+    @pytest.mark.parametrize("new", ["猫/9.jpg", "train/9.jpg", "9.jpg", "birds/9.jpg", "cats/9.jpg"])
+    def test_such_a_source_is_refused_whatever_it_got_since(
+        self, catalogue: Catalogue, tmp_path: Path, new: str
+    ) -> None:
+        """Its folders of today may not say with which views it was added. The rows of the dataset do."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, source, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+        _folder(source, new)
+
+        findings = _analyze(catalogue, source).report.errors
+
+        assert [finding.code for finding in findings] == ["source_added_with_other_views"]
+        assert "with the views cats, dogs," in findings[0].suggestion
 
     @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
     def test_a_track_leaves_the_category_that_its_file_does_not_give(

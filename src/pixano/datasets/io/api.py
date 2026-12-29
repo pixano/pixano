@@ -31,7 +31,6 @@ from .engine import (
     ImportEngine,
     ImportResult,
     dataset_to_fill,
-    former_views,
     importer_identity,
     is_same_folder,
     spec_to_read_with,
@@ -125,15 +124,11 @@ def analyze(
 def _report_former_views(
     catalogue: Catalogue, name: str, importer: DatasetImporter, source: SourceRef, spec: ImportSpec, plan: ImportPlan
 ) -> None:
-    """Refuse a source that its dataset holds already, read with the views that its folders gave (IO-54)."""
+    """Refuse a source that its dataset holds already, read with other views (IO-54)."""
     from .plan import Provenance
 
-    described = dataset_to_fill(catalogue, name, spec)
-    names = former_views(importer, source, spec, described) if described is not None else []
-    if not names:
-        return
     try:
-        added = why_added_already(catalogue.open(catalogue.resolve(name)), importer, source, spec, names)
+        added = why_added_already(catalogue.open(catalogue.resolve(name)), importer, source, spec)
     except Exception as error:  # noqa: BLE001 - the import looks again, and says it when it starts
         logger.warning("Could not look for an earlier import of %s in '%s': %s", source.location(), name, error)
         return
