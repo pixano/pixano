@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @jrabary
-**Last agreed change:** 2026-12-28
+**Last agreed change:** 2026-12-29
 **Covers:** `src/pixano/api/routers/ingest.py`, `src/pixano/datasets/ingest/`
 
 ## Purpose and concepts
@@ -774,3 +774,4 @@ GET /ingest/v1/datasets/D3/episodes/E9           (with K3)
 - 2026-12-27: proposed here, for @jrabary to approve: a delivery is named by its dataset's ID and its episode ID, with no incarnation. No import replaces a dataset any more ([DATA-69](./data-model.md#snapshots-manifests-and-lineage), target), and Pixano never gives an ID twice ([DATA-67](./data-model.md#storage-roots-platform-and-catalogue), target), so the ID alone keeps a recorder out of the dataset that takes the name of a deleted one. The paths, the answers and the proof lose the incarnation, and `incarnation_gone` goes: `unknown_dataset` says that the dataset was deleted, for good, even when it is restored (ING-3 to ING-5, ING-14, ING-19, ING-21, ING-22, ING-24, ING-26, ING-27, ING-28 to ING-31 and ING-33 amended; the worked sequence). The snapshot of a delivery without a proof is kept until the clean-up of the trash takes its dataset (ING-21), which deletes the files of the deliveries into it too (ING-22, ING-27). `ingest/1` changes in place, since no server serves it yet (ING-2) ([#941](https://github.com/pixano/pixano/pull/941)).
 - 2026-12-28: decided by @jrabary: ingestion is for datasets of episodes, and no contract lets a device push still images. Proposed here, for @jrabary to approve: a dataset takes episodes once a person opens it, where making it opened it too (ING-33 amended), and one made for images can never be opened (ING-29 amended, with [API-96](./rest-api.md#the-datasets) and [API-97](./rest-api.md#the-datasets)). The routes and the format of `ingest/1` do not change ([#943](https://github.com/pixano/pixano/pull/943)).
 - 2026-12-28: decided by @jrabary: no ingestion stops people from working in a dataset. The ingest of an episode holds the dataset only to write it, read it back and make it visible, not while it is uploaded or checked (ING-20 amended), as [DATA-41](./data-model.md#concurrency-write-leases-and-read-only-open) (target) asks of a worker ([#944](https://github.com/pixano/pixano/pull/944)).
+- 2026-12-29: proposed here, for @jrabary to approve: Pixano adds to the row of each camera the longest distance between its keyframes, `keyframe_distance` ([DATA-81](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), one more column that the format leaves to it (ING-8). What a recorder sends and the proof that it gets do not change, so `ingest/1` stays the same (ING-2) ([#951](https://github.com/pixano/pixano/pull/951)).
