@@ -49,8 +49,11 @@ from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_o
 from pixano.schemas import (
     Conversation,
     Message,
+    PointCloudFrame,
     Record,
     SchemaGroup,
+    SequenceFrame,
+    TimeSeries,
     ViewEmbedding,
     build_record_embedding_schema,
     canonical_table_name_for_slot,
@@ -80,6 +83,10 @@ from .locking import dataset_mutation_lock, dataset_write
 
 
 logger = logging.getLogger(__name__)
+
+#: The schemas whose rows have a time. A `timestamp` elsewhere is an attribute, which says what a dataset wants and
+#: may have no value (DATA-80).
+_SCHEMAS_WITH_A_TIME = (SequenceFrame, PointCloudFrame, TimeSeries)
 
 
 def _combine_where_clauses(*clauses: str | None) -> str | None:
@@ -1660,12 +1667,8 @@ class Dataset:
         # Determine insertion order
         ordered_tables = self._table_insert_order(list(normalized.keys()))
 
-        # Sort temporal batches (sequence frames) by timestamp for
-        # storage co-locality
         for table_name, rows in normalized.items():
-            schema_type = self.info.tables.get(table_name)
-            if schema_type is not None and "timestamp" in schema_type.model_fields:
-                normalized[table_name] = sorted(rows, key=lambda s: (getattr(s, "timestamp", 0),))
+            normalized[table_name] = self._in_time_order(table_name, rows)
 
         # Integrity checks: build pending_ids so that sibling tables in
         # the same batch can resolve each other's FKs
@@ -1761,11 +1764,8 @@ class Dataset:
 
         ordered_tables = self._table_insert_order([*row_payloads.keys(), *arrow_payloads.keys()])
 
-        # Sort temporal row batches by timestamp for storage co-locality.
         for table_name, rows in row_payloads.items():
-            schema_type = self.info.tables.get(table_name)
-            if schema_type is not None and "timestamp" in schema_type.model_fields:
-                row_payloads[table_name] = sorted(rows, key=lambda s: (getattr(s, "timestamp", 0),))
+            row_payloads[table_name] = self._in_time_order(table_name, rows)
 
         if check_integrity != "none":
             pending_ids: dict[str, set[str]] = {
@@ -1899,6 +1899,13 @@ class Dataset:
         if fields == names or set(fields) != set(names):
             return data
         return pa.Table.from_pylist([row.model_dump() for row in data], schema=table.schema)
+
+    def _in_time_order(self, table_name: str, rows: list[LanceModel]) -> list[LanceModel]:
+        """Sort the rows of a table that has a time by it, so that it stores together what is read together."""
+        schema = self.info.tables.get(table_name)
+        if schema is None or not issubclass(schema, _SCHEMAS_WITH_A_TIME):
+            return rows
+        return sorted(rows, key=lambda row: getattr(row, "timestamp", 0))
 
     def _stamp_upsert_timestamps(self, table: LanceTable, rows: list[LanceModel]) -> None:
         """Stamp ``updated_at`` and preserve stored ``created_at`` for existing rows."""

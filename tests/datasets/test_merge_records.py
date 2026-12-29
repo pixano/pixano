@@ -11,13 +11,15 @@ from pathlib import Path
 import lancedb
 import pyarrow as pa
 import pytest
+from lancedb.pydantic import LanceModel
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.db import Catalogue
-from pixano.schemas import BBox, Entity, Image, Record
+from pixano.schemas import BBox, Entity, Image, PointCloudFrame, Record, SequenceFrame, View
+from pixano.schemas.table_names import canonical_table_name_for_schema
 
 
 def _make_dataset(path: Path) -> Dataset:
@@ -145,6 +147,39 @@ class TestMergeRecords:
         # Re-merging the same Arrow payload stays idempotent.
         dataset.merge_records({"records": arrow_table}, check_integrity="none")
         assert dataset.open_table("records").count_rows() == 1
+
+
+class TestATimestamp:
+    """The rows of a table that has a time are stored by it. An attribute of this name is no time (DATA-80)."""
+
+    @pytest.mark.parametrize("write", ["add_records", "merge_records"])
+    def test_that_of_an_attribute_can_have_no_value(self, tmp_path: Path, write: str) -> None:
+        entity = create_model("Pet", __base__=Entity, timestamp=(float | None, None))
+        info = DatasetInfo(name="pets", record=Record, entity=entity, views={"image": Image})
+        dataset = create_dataset(tmp_path / "ds", info)
+        values = {"e0": 2.5, "e1": None, "e2": 1.5}
+        rows = [entity(id=id, record_id="r", timestamp=value) for id, value in values.items()]
+
+        getattr(dataset, write)({"records": Record(id="r"), "entities": rows})
+
+        stored = dataset.open_table("entities").to_arrow().to_pylist()
+        assert {row["id"]: row["timestamp"] for row in stored} == values
+
+    @pytest.mark.parametrize("schema", [SequenceFrame, PointCloudFrame])
+    def test_frames_are_stored_by_time(self, tmp_path: Path, schema: type[View]) -> None:
+        info = DatasetInfo(name="clips", record=Record, views={"clip": schema})
+        dataset = create_dataset(tmp_path / "ds", info)
+        size = {"width": 4, "height": 4, "format": "JPEG"} if schema is SequenceFrame else {}
+        frames: list[LanceModel] = [
+            schema(id=f"f{n}", record_id="r", logical_name="clip", uri="f", timestamp=2.0 - n, frame_index=n, **size)
+            for n in range(3)
+        ]
+        table = canonical_table_name_for_schema(schema)
+
+        dataset.add_records({"records": Record(id="r"), table: frames})
+
+        stored = dataset.open_table(table).to_arrow().to_pylist()
+        assert [row["id"] for row in stored] == ["f2", "f1", "f0"]
 
 
 class TestCreateScalarIndexes:
