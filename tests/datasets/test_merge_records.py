@@ -8,8 +8,10 @@ import gc
 import weakref
 from pathlib import Path
 
+import lancedb
 import pyarrow as pa
 import pytest
+from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
@@ -258,3 +260,45 @@ class TestFeaturesValuesBridges:
         assert constraints[0].name == "status"
         reopened = open_dataset(tmp_path / "ds")
         assert reopened.features_values.records["records"][0].values == ["new", "validated"]
+
+
+class TestAListNamedVector:
+    """LanceDB takes a column of this name for an embedding. An attribute can have it (DATA-80)."""
+
+    ROWS: dict[str, list[float] | None] = {"none": None, "one": [0.5], "empty": [], "nan": [float("nan"), 2.0]}
+
+    @pytest.fixture
+    def dataset(self, tmp_path: Path) -> Dataset:
+        entity = create_model("Thing", __base__=Entity, vector=(list[float] | None, None))
+        info = DatasetInfo(name="lists", record=Record, entity=entity, views={"image": Image})
+        dataset = create_dataset(tmp_path / "ds", info)
+        dataset.add_records({"records": [Record(id="rec1")]})
+        return dataset
+
+    @pytest.mark.parametrize("write", ["add_data", "add_records", "merge_records", "update_data", "arrow"])
+    @pytest.mark.parametrize("extended", [False, True], ids=["as made", "with a column added since"])
+    def test_every_write_stores_it_as_given(self, dataset: Dataset, write: str, extended: bool) -> None:
+        if extended:
+            dataset.ensure_entity_text_field("category")
+        rows = [dataset.info.entity(id=id, record_id="rec1", vector=value) for id, value in self.ROWS.items()]
+
+        if write in ("add_data", "update_data"):
+            getattr(dataset, write)("entities", rows)
+        elif write == "arrow":
+            schema = dataset.open_table("entities").schema
+            # A slice, as a reader of batches gives: its first list does not begin at the first number.
+            before = dataset.info.entity(id="before", record_id="rec1", vector=[9.0, 9.0])
+            table = pa.Table.from_pylist([row.model_dump() for row in [before, *rows]], schema=schema)
+            dataset.merge_records({"entities": table.slice(1)})
+        else:
+            getattr(dataset, write)({"entities": rows})
+
+        stored = {row.id: row.vector for row in dataset.get_data("entities", limit=None)}
+        assert repr(stored) == repr({id: self.ROWS[id] for id in stored}) and set(stored) == set(self.ROWS)
+
+    def test_an_embedding_is_still_checked(self, tmp_path: Path) -> None:
+        """Its vectors all have the length of its table."""
+        table = lancedb.connect(tmp_path).create_table("e", schema=pa.schema([("vector", pa.list_(pa.float32(), 2))]))
+        rows = pa.table({"vector": pa.array([[1.0]], pa.list_(pa.float32()))})
+
+        assert Dataset.as_plain_lists(table, rows) is rows

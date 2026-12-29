@@ -322,6 +322,25 @@ class TestThePlanIsWhatIsImported:
             _import(catalogue, source, plan=analyze(source, _spec()))
 
 
+def test_lists_of_numbers_named_vector_are_imported(catalogue: Catalogue, tmp_path: Path) -> None:
+    """LanceDB takes a column of this name for an embedding, whose lists all have one length."""
+    create_dataset_of_images(
+        catalogue, "pets", attributes=[EntityAttribute(name="vector", type="float", collection=True)]
+    )
+    source = _folder(tmp_path / "source", "train/a.jpg", "train/b.jpg", "train/c.jpg", "train/d.jpg")
+    given = {"a.jpg": [1.5], "b.jpg": [1.0, 2.0], "c.jpg": [], "d.jpg": None}
+    lines = [
+        {"views": {"image": file}, "entities": [{"attrs": {} if vector is None else {"vector": vector}}]}
+        for file, vector in given.items()
+    ]
+    (source / "train" / "metadata.jsonl").write_text("\n".join(json.dumps(line) for line in lines))
+
+    dataset = _import(catalogue, source)
+
+    vectors = [entity.vector for entity in dataset.get_data("entities", limit=None)]
+    assert sorted(vectors, key=str) == sorted(given.values(), key=str)
+
+
 class TestAnImporterOfAPlugIn:
     def test_one_without_a_schema_is_given_that_of_the_dataset(self, catalogue: Catalogue, tmp_path: Path) -> None:
         create_dataset_of_images(catalogue, "pets", attributes=[EntityAttribute(name="category", type="str")])

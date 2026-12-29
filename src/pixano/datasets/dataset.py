@@ -22,6 +22,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import shortuuid
+from lancedb.common import VECTOR_COLUMN_NAME
 from lancedb.pydantic import LanceModel
 from lancedb.table import LanceTable
 from pydantic import create_model
@@ -1581,7 +1582,7 @@ class Dataset:
                 d.created_at = datetime.now()
             if hasattr(d, "updated_at"):
                 d.updated_at = d.created_at if hasattr(d, "created_at") else datetime.now()
-        table.add(data)
+        table.add(self.as_plain_lists(table, data))
         self.wrote(actual_table_name, data)
 
         return data
@@ -1700,7 +1701,7 @@ class Dataset:
                     if hasattr(row, "updated_at"):
                         row.updated_at = row.created_at if hasattr(row, "created_at") else datetime.now()
             table = self.open_table(table_name)
-            table.add(rows)
+            table.add(self.as_plain_lists(table, rows))
             self.wrote(table_name, rows)
 
     @dataset_write
@@ -1824,6 +1825,47 @@ class Dataset:
         return counts
 
     @staticmethod
+    def as_plain_lists(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
+        """Have LanceDB store a list of decimal numbers named `vector` as any other list.
+
+        LanceDB takes a column of this name for an embedding: it refuses a write whose lists differ in length, hold a
+        NaN or are all null. An attribute can have this name (DATA-80). LanceDB knows such a column by the type of its
+        items, so they are given as a dictionary, which it casts back to the type of the table: no value changes.
+
+        Args:
+            table: The table that is written. One whose `vector` is an embedding, of a fixed length, is left alone.
+            data: The rows.
+
+        Returns:
+            The rows as they came, or as an Arrow table when they have such a column.
+        """
+        if VECTOR_COLUMN_NAME not in table.schema.names or not data:
+            return data
+        list_type = table.schema.field(VECTOR_COLUMN_NAME).type
+        if not pa.types.is_list(list_type) or not pa.types.is_floating(list_type.value_type):
+            return data
+        if not isinstance(data, pa.Table):
+            names = list(type(data[0]).model_fields)
+            if not set(names) <= set(table.schema.names):
+                return data  # LanceDB says which field the table lacks, where a rebuilt row would lose it
+            fields = pa.schema([table.schema.field(name) for name in names])
+            data = pa.Table.from_pylist([row.model_dump() for row in data], schema=fields)
+        position = data.schema.get_field_index(VECTOR_COLUMN_NAME)
+        if position < 0:
+            return data
+        lists = pa.concat_arrays(data.column(position).cast(list_type).chunks)
+        numbers = pa.DictionaryArray.from_arrays(pa.array(range(len(lists.values)), pa.int64()), lists.values)
+        plain = pa.ListArray.from_buffers(
+            pa.list_(pa.field("item", numbers.type)),
+            len(lists),
+            lists.buffers()[:2],
+            lists.null_count,
+            lists.offset,
+            [numbers],
+        )
+        return data.set_column(position, VECTOR_COLUMN_NAME, plain)
+
+    @staticmethod
     def _in_table_order(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
         """Give an upsert its columns in the order the table stores them.
 
@@ -1839,6 +1881,7 @@ class Dataset:
         reaches Lance as it came, which refuses a column the table does not store and leaves
         alone a column the rows do not carry.
         """
+        data = Dataset.as_plain_lists(table, data)
         names = table.schema.names
         if isinstance(data, pa.Table):
             if data.schema.names == names or set(data.schema.names) != set(names):

@@ -405,6 +405,24 @@ def test_a_name_that_pixano_uses_elsewhere_holds_what_a_person_enters(
     assert '"raw_bytes"' in (tmp_path / "out" / "default" / "metadata.jsonl").read_text()
 
 
+def test_a_list_of_numbers_named_vector_is_a_list_like_another(client: TestClient, source: Path) -> None:
+    """LanceDB takes a column of this name for an embedding: never null, and of one length."""
+    id = _create(client, attributes=[{"name": "vector", "type": "float", "collection": True}]).json()["id"]
+    _add(client, source)
+    record_id = client.get(f"/datasets/{id}/records").json()["items"][0]["id"]
+    entered = {"none": None, "one": [0.5], "three": [0.5, -0.0, 2.0], "empty": []}
+
+    for entity_id, value in entered.items():
+        given = {} if value is None else {"vector": value}
+        answer = client.post(f"/datasets/{id}/entities", json={"id": entity_id, "record_id": record_id, **given})
+        assert answer.status_code == 201, answer.text
+    changed = client.put(f"/datasets/{id}/entities/one", json={"vector": [1.0, 2.0]})
+
+    assert changed.status_code == 200, changed.text
+    entities = client.get(f"/datasets/{id}/entities").json()["items"]
+    assert {entity["id"]: entity["vector"] for entity in entities} == {**entered, "one": [1.0, 2.0]}
+
+
 # ----------------------------------------------------------------------
 # Filling it, without an annotation type
 # ----------------------------------------------------------------------
