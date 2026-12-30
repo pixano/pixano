@@ -871,6 +871,34 @@ class TestARepeatedImport:
 
         assert "the dataset does not tell with which views to read it" in reason and "`schema` is" not in reason
 
+    @pytest.mark.parametrize(
+        ("views", "files"),
+        [
+            pytest.param(["left", "right"], ["left/a", "left/a-1", "left/b", "left/d"], id="a view without a file"),
+            pytest.param(["image"], ["image/a", "zebra/b", "zebra/d"], id="a folder with the name of the view"),
+        ],
+    )
+    def test_a_source_that_lost_a_file_and_got_another_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, views: list[str], files: list[str]
+    ) -> None:
+        """Some files still have the record that holds them, and the others would get a new one."""
+        _dataset_with_views(catalogue, tmp_path, *views)
+        source = tmp_path / "batch"
+        for width, file in enumerate(files, start=20):
+            _pictures(source, **{f"train/{file}".replace("/", "__"): width})
+        for view in views:
+            (source / "train" / view).mkdir(exist_ok=True)
+        folders = {"schema": {"views": {file.split("/")[0]: "image" for file in files}}}
+        widths = _widths(_import(catalogue, source, _spec(**folders)))
+        last = source / "train" / f"{files[-1]}.png"
+        last.unlink()
+        _pictures(source, **{f"train/{files[-1][:-1]}e".replace("/", "__"): 50})
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "the dataset does not tell with which views to read it" in reason and "`schema` is" not in reason
+        assert _widths(catalogue.open(catalogue.resolve("pets"))) == widths
+
     def test_a_new_version_of_a_file_in_the_folder_of_its_view_replaces_it(
         self, catalogue: Catalogue, tmp_path: Path
     ) -> None:

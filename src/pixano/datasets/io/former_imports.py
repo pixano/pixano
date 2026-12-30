@@ -179,6 +179,7 @@ def why_added_already(
         of_folders = importer.view_names(source, spec) & set(kinds)
         of_its_records = {name for id, _ in now.values() for name in stored.get(id, ())}
         is_readable = True
+        former: set[str] = set()
         # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
         # two sources can share the id of one.
         for names, is_former in ((of_folders, any), (of_its_records, all)):
@@ -197,10 +198,12 @@ def why_added_already(
             ids = {id for id, _ in before.values()}
             is_sure = ids <= stored.keys() or not any(of & names for id, of in stored.items() if id not in ids)
             # Declared again, one view would replace the images of the files that moved to another folder since.
-            if before and is_of_source and is_sure and not replaced_by(before):
-                return added_with(names)
-        if not as_now or not is_readable:
-            missing = (of_folders | of_its_records) - own
+            if before and is_of_source:
+                if is_sure and not replaced_by(before):
+                    return added_with(names)
+                former |= names
+        if former or not as_now or not is_readable:
+            missing = former or (of_folders | of_its_records) - own
             if missing:
                 pass
             elif by_folders is None:
