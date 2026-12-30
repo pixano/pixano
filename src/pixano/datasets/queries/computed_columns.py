@@ -30,6 +30,8 @@ import pyarrow as pa
 from pixano.schemas import SchemaGroup, canonical_table_name_for_slot
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list
 
+from .table import where_as_read
+
 
 if TYPE_CHECKING:
     from pixano.datasets import Dataset
@@ -431,7 +433,7 @@ def _read(table: Any, columns: list[str] | dict[str, str], where: str | None) ->
     # LanceDB applies its default limit of ten rows unless told otherwise; a limit of zero is refused.
     query = table.search(None).select(columns).limit(max(table.count_rows(), 1))
     if where is not None:
-        query = query.where(where)
+        query = query.where(where_as_read(where, table.schema))
     return query.to_arrow()
 
 

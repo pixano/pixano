@@ -31,7 +31,7 @@ from s3path import S3Path
 from pixano.datasets.contents import Contents, Incarnation, ShownImage, WrittenRows, make_preview
 from pixano.datasets.description import Description, Draft, Registration
 from pixano.datasets.queries import TableQueryBuilder
-from pixano.datasets.queries.table import as_stored
+from pixano.datasets.queries.table import as_stored, where_as_read
 from pixano.datasets.utils.errors import (
     DatasetAccessError,
     DatasetPaginationError,
@@ -871,7 +871,7 @@ class Dataset:
             Number of matching rows.
         """
         table = self.open_table(table_name)
-        return table.count_rows(where)
+        return table.count_rows(where if where is None else where_as_read(where, table.schema))
 
     def get_splits_count(self) -> list[SplitStatusCount]:
         """Get record counts grouped by split and status.
@@ -1502,7 +1502,7 @@ class Dataset:
             "total": int}``.
         """
         table = self.open_table(table_name)
-        total = table.count_rows(where) if where else table.count_rows()
+        total = self.count_rows_where(table_name, where or None)
 
         sortcol = sortcol or "id"
         descending = order == "desc"

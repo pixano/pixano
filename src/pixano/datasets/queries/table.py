@@ -54,6 +54,74 @@ def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
     return with_empty.take(pc.if_else(column.is_null(), len(column), pa.array(range(len(column)), pa.int64())))
 
 
+# The words of a condition: a space or a comment, a text in either kind of quotes for LanceDB, a quoted name, a name or
+# a number, and any other character.
+_WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\w+|.""", re.DOTALL)
+
+
+def where_as_read(where: str, schema: pa.Schema) -> str:
+    """A condition on the rows of a table, where an array that has no value is null, as in the rows read (`as_read`).
+
+    LanceDB tests what is stored. So `embedding IS NULL`, and the same of a part of the array, becomes a test of what
+    stands for no value, which holds for a column that the files lack too. Nothing else is changed.
+
+    Args:
+        where: The condition, as LanceDB reads it.
+        schema: The schema of the table.
+
+    Returns:
+        The condition to give to LanceDB.
+    """
+    arrays = {field.name for field in schema if _is_array(field.type)}
+    if not arrays or not re.search(r"\bNULL\b", where, re.IGNORECASE):
+        return where
+    words = [match for match in _WORD.finditer(where) if match["gap"] is None]
+    said = [match[0] if match[0][0] in "'\"`" else match[0].lower() for match in words]
+    rewritten, done = [], 0
+    for at, word in enumerate(said):
+        is_not = said[at + 1 : at + 3] == ["not", "null"]
+        if word != "is" or not (is_not or said[at + 1 : at + 2] == ["null"]):
+            continue
+        first = _start_of_array(words, said, at, arrays, set(schema.names))
+        if first is None:
+            continue
+        array = next(match[0] for match in words[first:at] if match[0] != "(")
+        test, both = ("IS NOT NULL", "OR") if is_not else ("IS NULL", "AND")
+        rewritten += [
+            where[done : words[first].start()],
+            f"({array}.shape[1] {test} {both} {array}.values[1] {test})",
+        ]
+        done = words[at + (2 if is_not else 1)].end()
+    return "".join([*rewritten, where[done:]])
+
+
+def _start_of_array(words: list[re.Match], said: list[str], end: int, arrays: set[str], names: set[str]) -> int | None:
+    """Where the array, or the part of one, that ends before a word starts, its parentheses included. None for else."""
+    at = end - 1
+    while at >= 0 and said[at] == ")":
+        at -= 1
+    closed = end - 1 - at
+    if at >= 2 and said[at - 1] == "." and said[at].strip("`") in ("values", "shape"):
+        at -= 2
+    elif at >= 3 and said[at] == "]" and said[at - 1] in ("'values'", "'shape'") and said[at - 2] == "[":
+        at -= 3
+    if at < 0 or (at and said[at - 1] == "."):
+        return None
+    name = words[at][0].strip("`")
+    # LanceDB takes a name without quotes in any case, when it is the one of no other column.
+    if name not in arrays and (words[at][0] != name or name in names or name.lower() not in arrays):
+        return None
+    first = at - closed
+    if first < 0 or said[first:at] != ["("] * closed:
+        return None
+    is_argument = closed and first and re.fullmatch(r"\w+", said[first - 1]) and said[first - 1] not in _BEFORE_A_TEST
+    return None if is_argument else first
+
+
+# The words that a parenthesis can follow without being a function.
+_BEFORE_A_TEST = ("not", "and", "or")
+
+
 class _PixanoEmptyQueryBuilder(LanceEmptyQueryBuilder):
     def __init__(self, arrow_table):
         self._arrow_table = arrow_table
@@ -166,7 +234,7 @@ class TableQueryBuilder:
         self._check_called("where")
         if not isinstance(where, str):
             raise ValueError("where must be a string.")
-        self._where = where
+        self._where = where_as_read(where, self.table.schema)
         return self
 
     def force_full_scan(self, force: bool = True) -> Self:
@@ -264,9 +332,9 @@ class TableQueryBuilder:
             return True
         try:
             schema_names = set(self.table.schema.names)
-            referenced = {
-                token for token in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", self._where) if token in schema_names
-            }
+            # A part of a column (`embedding.shape`) is read from the column.
+            named = {token.split(".")[0] for token in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", self._where)}
+            referenced = named & schema_names
             if not referenced:
                 return False
             indexed: set[str] = set()

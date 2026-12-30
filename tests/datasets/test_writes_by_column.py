@@ -13,7 +13,8 @@ from pydantic import create_model
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.queries import TableQueryBuilder
-from pixano.datasets.queries.table import as_read
+from pixano.datasets.queries.computed_columns import matching_record_ids
+from pixano.datasets.queries.table import as_read, where_as_read
 from pixano.features import NDArrayFloat
 from pixano.schemas import BBox, Entity, Image, Record
 
@@ -209,6 +210,57 @@ class TestAnArrayWithoutAValue:
         assert [row["embedding"] for row in query().select(["embedding"]).to_list()] == [None, array]
         assert [row["embedding"] for row in query().order_by("id", descending=True).to_list()] == [array, None]
         assert query().select(["embedding"]).to_arrow().column("embedding").null_count == 1
+
+    @pytest.mark.parametrize(
+        ("where", "ids"),
+        [
+            ("embedding IS NULL", ["0"]),
+            ("embedding IS NOT NULL", ["1"]),
+            ("NOT(embedding)is  null", ["1"]),
+            ("Embedding IS /* it's */ NOT -- )\n NULL", ["1"]),
+            ("((`embedding` )) IS NULL AND id LIKE '%0'", ["0"]),
+            ("id LIKE '%1' OR(embedding IS NULL)", ["0", "1"]),
+            ("(embedding.shape) IS NULL", ["0"]),
+            ("embedding['values'] IS NOT NULL", ["1"]),
+            ("id != 'embedding IS NULL'", ["0", "1"]),
+            ("id = 'it''s' OR embedding IS NULL", ["0"]),
+        ],
+    )
+    def test_a_condition_takes_it_as_null(self, dataset: Dataset, where: str, ids: list[str]) -> None:
+        for table in ("records", "entities"):
+            of_table = [f"{table[0]}{number}" for number in ids]
+            assert [row.id for row in dataset.get_data(table, where=where)] == of_table
+            assert dataset.count_rows_where(table, where) == len(ids)
+            assert sorted(dataset.get_all_ids(table, where=where)) == of_table
+        assert matching_record_ids(dataset, where, None) == [f"r{number}" for number in ids]
+        assert dataset.get_neighbors(f"r{ids[0]}", where=where)["total"] == len(ids)
+
+    @pytest.mark.parametrize("table", ["records", "entities"])
+    def test_a_condition_takes_a_column_that_the_files_lack_as_null(self, dataset: Dataset, table: str) -> None:
+        """As an import leaves it, when it gives no value to the attribute."""
+        held = dataset.open_table(table)
+        row = held.search(None).limit(1).to_arrow().drop_columns(["embedding"])
+        held.add(row.set_column(row.schema.get_field_index("id"), held.schema.field("id"), [["without"]]))
+
+        assert [row.id for row in dataset.get_data(table, where="embedding IS NULL")] == [f"{table[0]}0", "without"]
+        assert dataset.count_rows_where(table, "embedding IS NULL") == 2
+        assert dataset.count_rows_where(table, "embedding IS NOT NULL") == 1
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            "id IS NULL",
+            "coalesce(embedding, embedding) IS NULL",
+            "array_length(embedding.values) IS NULL",
+            "embedding.shape[1] IS NULL",
+            "other.embedding IS NULL",
+            "embedding) IS NULL",
+            "shape IS NULL",
+            "IS NULL",
+        ],
+    )
+    def test_no_other_condition_is_changed(self, dataset: Dataset, where: str) -> None:
+        assert where_as_read(where, dataset.open_table("entities").schema) == where
 
     def test_values_without_a_shape_are_not_null(self) -> None:
         """No array is like this either, but it says something: its reader fails, and nothing hides it."""
