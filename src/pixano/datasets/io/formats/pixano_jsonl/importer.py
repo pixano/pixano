@@ -639,6 +639,7 @@ class PixanoJsonlImporter(DatasetImporter):
     def comparison_with(self, source: SourceRef, spec: ImportSpec, path: str) -> Callable[[dict[str, Any]], bool]:
         """An address tells its file, and the first frame of a video tells the others."""
         assert source.path is not None
+        gives_addresses = spec.media.mode == "uri" and bool(spec.media.uri_prefix)
         file = source.path / path
         frames = [(frame, f"{path}/{frame.name}") for frame in frame_folder_files(file)] if file.is_dir() else []
 
@@ -648,7 +649,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 return True  # the import writes nothing in this row
             written, name = frames[index] if frames else (file, path)
             if uri := row.get("uri"):
-                return uri in self._addresses_of(spec, name)
+                return gives_addresses and uri == MediaResolver(spec.media).resolve(name).uri
             if row.get("content") is not None:
                 return written.read_text(encoding="utf-8", errors="replace") == row["content"]
             if frames or "frame_index" not in row:
@@ -656,19 +657,6 @@ class PixanoJsonlImporter(DatasetImporter):
             return index > 0 or self._is_first_frame(written, row["raw_bytes"], frames_fps(spec))
 
         return is_stored
-
-    @staticmethod
-    def _addresses_of(spec: ImportSpec, path: str) -> set[str]:
-        """The one that an import gives to a file of the source, and those that it gave before 1.1.0."""
-        prefix = (spec.media.uri_prefix or "").rstrip("/")
-        if spec.media.mode != "uri" or not prefix:
-            return set()
-        addresses = {str(MediaResolver(spec.media, None).resolve(path).uri), f"{prefix}/{path}"}
-        split, _, in_split = path.partition("/")
-        # It encoded nothing, and left the folder of the split out. In `train/train/`, that would be another file.
-        if in_split and not in_split.startswith(f"{split}/"):
-            addresses.add(f"{prefix}/{in_split}")
-        return addresses
 
     @staticmethod
     def _is_first_frame(video: Path, stored: bytes, fps: float) -> bool:

@@ -223,6 +223,12 @@ that give no record. It is refused when one folder mixes kinds of files, such as
 among images, and when `train/` or another split folder is beside the folder of a view. A COCO or LeRobot
 source keeps its own schema.
 
+Add a source again to import what it got since. Unless a `dataset.yaml` declares a schema, such an import of
+images, videos or texts without metadata replaces none that the dataset holds: it compares them first, and is
+refused if one differs. To replace those that differ, under what people annotated, declare the views in a
+`schema`, as the refusal says. If the source is another one with the same folder name, give it another
+`--namespace`. Of a video cut into images, only the first image is compared.
+
 An import that was interrupted resumes only if the dataset still has the schema that the import began with.
 Otherwise, start it again: records that it wrote already are not added twice.
 

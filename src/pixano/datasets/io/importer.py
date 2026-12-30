@@ -168,8 +168,8 @@ class DatasetImporter(ABC):
         """The record and the view that each file of a source gives with this spec, where they depend on its views.
 
         An `add` import compares them with what its dataset holds, to tell whether an earlier one read this source
-        with other views (IO-54). When the spec declares no schema, the views are those that the layout of the source
-        gives. No media is read.
+        with other views (IO-54), then the files themselves (`comparison_with`). When the spec declares no schema, the
+        views are those that the layout of the source gives. No media is read.
 
         Returns:
             For the path of each file or folder of frames, relative to the source: the id of its record and the name
