@@ -599,26 +599,27 @@ class PixanoJsonlImporter(DatasetImporter):
                 )
 
     def record_ids(self, source: SourceRef, spec: ImportSpec) -> set[str] | None:
-        """Those of the files that no `metadata.jsonl` describes: a line gives its own, whatever the views.
-
-        An importer that extends this one may give others: it says its own.
-        """
-        if source.path is None or type(self) is not PixanoJsonlImporter:
+        """Those of the files that no `metadata.jsonl` describes: a line gives its own, whatever the views."""
+        if source.path is None or type(self).iter_batches is not PixanoJsonlImporter.iter_batches:
             return None
         report = PreflightReport()
         namespace = self.effective_namespace(spec, source)
-        try:
-            info = self.resolve_info(spec, source)
-        except PixanoDataError:
-            return None
         ids: set[str] = set()
         if is_media_only_source(source.path):
-            folders = frames_mode(spec) == "folders"
-            layout = discover_layout(source.path, view_kinds_of(info), report, folder_frames=folders)
+            views = None  # those of its folders, whatever their names
+            if spec.declares_schema:
+                try:
+                    views = view_kinds_of(self.resolve_info(spec, source))
+                except PixanoDataError:
+                    return None
+            layout = discover_layout(source.path, views, report, folder_frames=frames_mode(spec) == "folders")
             for split in layout.splits:
                 ids.update(stable_id(namespace, split.name, group.key, group.ordinal) for group in split.records)
         else:
-            context = _LineContext(info, spec, source.path, namespace)
+            try:
+                context = _LineContext(self.resolve_info(spec, source), spec, source.path, namespace)
+            except PixanoDataError:
+                return None
             for split_dir in _splits_of(source.path):
                 if not (split_dir / METADATA_FILENAME).is_file():
                     files = self._media_only_files(context, report, split_dir) or []

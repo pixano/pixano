@@ -456,6 +456,58 @@ class TestARepeatedImport:
         assert _import(catalogue, june, _spec(ids={"namespace": "june"})).num_rows == 4
 
     @pytest.mark.parametrize(
+        ("moves", "new"),
+        [
+            ({"cats": "felines", "dogs": "hounds"}, "z.jpg"),
+            ({"cats": "felines", "dogs": "hounds"}, "train/z.jpg"),
+            ({"cats": "Left Cam", "dogs": "left_cam"}, None),
+            ({"cats": "猫", "dogs": "犬"}, None),
+            ({"cats": "猫", "dogs": "hounds"}, None),
+        ],
+        ids=["a file at the root", "a split", "names alike", "no name for the views", "no name for one"],
+    )
+    def test_a_source_whose_folders_give_no_views_any_more_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, moves: dict[str, str], new: str | None
+    ) -> None:
+        """Nothing tells whether it was added: a refusal can be answered, and records added twice cannot."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, source, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+        for old, name in moves.items():
+            (source / old).rename(source / name)
+        if new:
+            _folder(source, new)
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "does not have: cats, dogs." in reason and "`schema` is" not in reason
+
+    def test_a_folder_whose_name_gives_no_view_is_added_beside_a_source_of_its_name(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        june = _folder(tmp_path / "june" / "photos", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, june, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+
+        assert _import(catalogue, _folder(tmp_path / "may" / "photos", "猫/c.jpg")).num_rows == 3
+
+    def test_an_importer_that_extends_a_format_of_pixano_repeats_its_source(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """Its ids are those of the format, as long as it reads the source in the same way."""
+        create_dataset_of_images(catalogue, "pets")
+
+        class Importer(PixanoJsonlImporter):
+            format_name = "mine"
+
+        flat = _folder(tmp_path / "may" / "photos", "m1.jpg")
+        _import(catalogue, flat, importer=Importer())
+        pets = _folder(tmp_path / "june" / "photos", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, pets, _spec(schema={"views": {"cats": "image", "dogs": "image"}}), importer=Importer())
+
+        assert _import(catalogue, flat, importer=Importer()).num_rows == 3
+
+    @pytest.mark.parametrize(
         ("views", "files", "moves"),
         [
             (["cats", "dogs"], ["cats/a.jpg", "dogs/b.jpg"], {"cats": "felines", "dogs": "hounds"}),

@@ -361,13 +361,14 @@ def why_added_already(dataset: Dataset, importer: DatasetImporter, source: Sourc
     missing = (of_folders | of_its_records) - own
     if not missing:
         # Its folders may all have another name now: the ids of its records hold none.
-        renamed = otherwise & (importer.record_ids(source, spec.with_views({})) or set())
+        with_its_folders = importer.record_ids(source, spec.with_views({}))
+        renamed = otherwise if with_its_folders is None else otherwise & with_its_folders  # refused when in doubt
         missing = {name for id in renamed for name in of_records[id]} - own
     if not missing:
         return ""
     return reason(
         missing,
-        "its files or its folders changed since, and its records would be added a second time. Import what is new "
+        "its files or its folders changed since, and its records could be added a second time. Import what is new "
         "alone, with another `ids.namespace`.",
     )
 
