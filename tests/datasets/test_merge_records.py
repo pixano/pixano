@@ -91,6 +91,33 @@ class TestMergeRecords:
         assert record.created_at == record_created_at_before
         assert record.updated_at >= record_created_at_before
 
+    @pytest.mark.parametrize("as_arrow", [False, True], ids=["rows", "arrow"])
+    def test_large_rows_are_written_in_parts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_arrow: bool
+    ) -> None:
+        """LanceDB cannot merge more than 100 MB at once."""
+
+        sizes = {name: 900 if name == "c" else 400 for name in "abcdefgh"}
+
+        def images(names: str, content: bytes) -> list[Image]:
+            of_record = {"record_id": "rec1", "logical_name": "image"}
+            return [Image(id=name, raw_bytes=content * sizes[name], **of_record) for name in names]
+
+        monkeypatch.setattr(Dataset, "_MERGED_AT_ONCE", 1000)
+        dataset = _make_dataset(tmp_path / "ds")
+        dataset.merge_records({"records": Record(id="rec1"), "images": images("acdf", b"1")})
+
+        for rows in (images("abcdef", b"2"), images("gh", b"2"), images("a", b"3")):
+            data = pa.Table.from_pylist([row.model_dump() for row in rows], Image.to_arrow_schema())
+            assert dataset.merge_records({"images": data if as_arrow else rows}, check_integrity="none") == {
+                "images": len(rows)
+            }
+
+        rows = dataset.open_table("images").to_arrow().select(["id", "raw_bytes"]).to_pylist()
+        stored = {row["id"]: row["raw_bytes"] for row in rows}
+        assert stored == {name: (b"3" if name == "a" else b"2") * size for name, size in sizes.items()}
+        assert len(rows) == len(sizes)
+
     def test_dangling_fk_raises(self, tmp_path: Path):
         dataset = _make_dataset(tmp_path / "ds")
         payload = _payload()

@@ -1816,20 +1816,55 @@ class Dataset:
                 self._stamp_upsert_timestamps(table, rows)
                 if keep_attributes:
                     self._keep_stored_attributes(table, rows)
-                table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
-                    self._in_table_order(table, rows)
-                )
+                self._upsert(table_name, table, rows)
                 self.wrote(table_name, rows)
                 counts[table_name] = len(rows)
             else:
                 arrow_table = self._with_timestamp_columns(table, arrow_payloads[table_name])
-                table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
-                    self._in_table_order(table, arrow_table)
-                )
+                self._upsert(table_name, table, arrow_table)
                 self.wrote(table_name, arrow_table)
                 counts[table_name] = arrow_table.num_rows
 
         return counts
+
+    # LanceDB joins the rows that it merges with those of the table in a memory of 100 MB, and fails past it (Lance
+    # 2.0.0, "Resources exhausted"): a few dozen photos are enough.
+    _MERGED_AT_ONCE = 64 * 1024 * 1024
+
+    def _upsert(self, table_name: str, table: LanceTable, data: list[LanceModel] | pa.Table) -> None:
+        """Write rows over those that have their ids, and add the others.
+
+        Rows too large for one merge are written in several steps: those that are new first, which need no merge.
+        """
+
+        def merge(rows: list[LanceModel] | pa.Table) -> None:
+            table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
+
+        data = self._in_table_order(table, data)
+        if isinstance(data, pa.Table):
+            size = data.nbytes
+        else:
+            size = sum(len(value) for row in data for value in vars(row).values() if isinstance(value, (bytes, str)))
+        if size <= self._MERGED_AT_ONCE:
+            merge(data)
+            return
+        if not isinstance(data, pa.Table):
+            data = self._as_arrow(data, list(type(data[0]).model_fields))
+        ids = data.column("id").to_pylist()
+        stored = self._existing_ids(table_name, ids)
+        if new := [index for index, id in enumerate(ids) if id not in stored]:
+            table.add(data.take(new))
+        part: list[int] = []
+        size = 0
+        for index in (index for index, id in enumerate(ids) if id in stored):
+            size_of_row = data.slice(index, 1).nbytes
+            if part and size + size_of_row > self._MERGED_AT_ONCE:
+                merge(data.take(part))  # a copy: LanceDB counts the whole memory that a slice points to
+                part, size = [], 0
+            part.append(index)
+            size += size_of_row
+        if part:
+            merge(data.take(part))
 
     @staticmethod
     def as_plain_lists(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
