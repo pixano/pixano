@@ -304,9 +304,13 @@ This section names a few of their methods. The reader's and the writer's lists i
 - **`reader.image_size(table, view)`** — an image's `(width, height)` in pixels, as the dataset
   records it, else from the image's header; `None` when the worker cannot read one. A mask's
   `size` runs the other way, `[height, width]`.
-
-No kind adds a table: a dataset has every table a job writes from its creation (DATA-54, JOB-162).
-A kind refuses at planning a dataset that lacks one of those it writes, and names it.
+- **`reader.has_table(table)`** — whether the dataset declares this table and holds its files.
+  No job creates or declares a canonical table (JOB-162): a dataset has them all from its creation
+  (DATA-54). Call it from `plan`, with every table the kind writes into, and refuse a dataset that
+  lacks one, naming it: detection names `bboxes` and `entities`, segmentation `masks`. A table the
+  dataset declares but no longer holds on disk is refused there too, rather than at the first
+  write. A slot's table is `canonical_table_name_for_slot(slot)`, from `pixano.schemas` (`mask`
+  gives `masks`).
 
 The geometry kinds share lives beside them, in `kinds/boxes.py` and `kinds/masks.py`: where a
 box lands in pixels, where a box prompts a model, the box around a mask, and the checks a mask
@@ -323,9 +327,10 @@ A kind reaches the dataset through these two only. The statistics kind brought
 - **`reader.image_size(table, view)`** — an image's `(width, height)` in pixels, as the dataset
   records it, else from the image's header; `None` when the worker cannot read one.
 - **`writer.ensure_statistics(definitions)`** — a nullable column per statistic, added to the
-  statistics tables of their levels where missing. Call it from `prepare`,
-  and again before writing. Columns the dataset holds already are answered from its tables,
-  without its lock.
+  statistics table of its level where missing. It adds no table: `plan` refuses a dataset
+  without the table of a level the job computes (`reader.has_table`, JOB-162). Call it from
+  `prepare`, and again before writing: a dataset imported again since has none of the columns.
+  Columns a table holds already are answered from its schema, without the dataset's lock.
 - **`writer.write_statistics(level, rows, columns)`** — the values of these columns, one row
   per record or per object, naming its record, and its object for an object: the dataset makes
   the row's identifier the record's or the object's. A merge that writes these columns only,
