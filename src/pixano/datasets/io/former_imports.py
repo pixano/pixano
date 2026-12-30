@@ -168,18 +168,18 @@ def why_added_already(
         if source.path is None:
             return ""
         # Read by folders, such a file has another record or another view: the dataset can hold another file there.
-        unsure = {
+        to_compare = {
             path: (id, view)
             for path, (id, view) in files.items()
             if view in stored.get(id, ()) and (by_folders or {}).get(path) != (id, view)
         }
-        return _file_not_held(dataset, importer, source, spec, unsure, compared)
+        return _file_not_held(dataset, importer, source, spec, to_compare, compared)
 
     if len(as_now) < len(now):
         of_folders = importer.view_names(source, spec) & set(kinds)
         of_its_records = {name for id, _ in now.values() for name in stored.get(id, ())}
         is_readable = True
-        former: set[str] = set()
+        unsure: set[str] = set()
         # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
         # two sources can share the id of one.
         for names, is_former in ((of_folders, any), (of_its_records, all)):
@@ -193,17 +193,19 @@ def why_added_already(
                 id in otherwise and view in stored[id] and now.get(path) != (id, view)
                 for path, (id, view) in before.items()
             )
+            if not before or not is_of_source:
+                continue
             # Records that are new, where others are not found again, can be the same ones under other ids: a file is
             # gone, or the source was added with one more view, which holds nothing.
             ids = {id for id, _ in before.values()}
-            is_sure = ids <= stored.keys() or not any(of & names for id, of in stored.items() if id not in ids)
-            # Declared again, one view would replace the images of the files that moved to another folder since.
-            if before and is_of_source:
-                if is_sure and not replaced_by(before):
-                    return added_with(names)
-                former |= names
-        if former or not as_now or not is_readable:
-            missing = former or (of_folders | of_its_records) - own
+            if not ids <= stored.keys() and any(of & names for id, of in stored.items() if id not in ids):
+                unsure |= names
+            # Declared again, one view would replace the images of the files that moved to another folder since. Those
+            # of a second view, which comes after the first one, are other images too: they are added.
+            elif not replaced_by(before):
+                return added_with(names)
+        if unsure or not as_now or not is_readable:
+            missing = unsure or (of_folders | of_its_records) - own
             if missing:
                 pass
             elif by_folders is None:
