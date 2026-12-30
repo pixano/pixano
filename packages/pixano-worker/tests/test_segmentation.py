@@ -333,8 +333,7 @@ def _process(scene: _Scene, view_ids: list[str], **params: Any) -> tuple[dict[st
 
 def _masks(scene: _Scene) -> list[CompressedRLE]:
     """Every mask of the dataset, read through an instance opened now."""
-    dataset = open_dataset(scene.path)
-    return dataset.get_data("masks", limit=None) if "masks" in dataset.info.tables else []
+    return open_dataset(scene.path).get_data("masks", limit=None)
 
 
 def _model_of(mask: Any) -> str:

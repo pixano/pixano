@@ -37,8 +37,8 @@ class FakeParams(JobParams):
         skip_per_chunk: Tasks declared as having nothing to do in each chunk.
         quarantine_per_chunk: Tasks declared as failed in each chunk, to exercise the
             quarantine.
-        write_to: Toy table to write meaningless rows into, to exercise the idempotence of
-            writes. Empty, the kind writes nothing.
+        write_to: Table to write meaningless rows into, to exercise the idempotence of writes:
+            `classifications`, the one that takes them. Empty, the kind writes nothing.
     """
 
     task_count: int = Field(default=200, ge=1, le=1_000_000)
@@ -50,7 +50,7 @@ class FakeParams(JobParams):
     quarantine_per_chunk: int = Field(default=0, ge=0)
     write_to: str | None = Field(
         default=None,
-        description="Toy table to write meaningless rows into. Leave empty to write nothing.",
+        description="Table to write meaningless rows into: classifications. Leave empty to write nothing.",
     )
 
 
@@ -63,7 +63,13 @@ class FakeKind(JobKind[FakeParams]):
     source_type = "other"
 
     def plan(self, reader: JobReader, params: FakeParams) -> Iterable[Chunk]:
-        """Split into fixed-size chunks. Nothing to read: the count is in the parameters."""
+        """Split into fixed-size chunks. No row to read: the count is in the parameters.
+
+        Raises:
+            ValueError: The dataset lacks the table to write into: no job makes one (JOB-162).
+        """
+        if params.write_to and not reader.has_table(params.write_to):
+            raise ValueError(f"this dataset has no '{params.write_to}' table to write into")
         remaining = params.task_count
         first = 0
         while remaining > 0:
@@ -111,9 +117,9 @@ class FakeKind(JobKind[FakeParams]):
         )
 
     def write(self, writer: JobWriter, result: dict[str, Any], payload: dict[str, Any], params: FakeParams) -> None:
-        """Write a meaningless classification into a toy table.
+        """Write a meaningless classification for each task.
 
-        The table's name says what it is. This kind exists to exercise the engine, and what it
+        Its label says what it is. This kind exists to exercise the engine, and what it
         produces means nothing: nothing must be able to pass for a real annotation, nor linger
         in a dataset without anyone knowing where it came from.
         """

@@ -54,7 +54,13 @@ class LabelKind(JobKind[LabelParams]):
     source_type = "other"
 
     def plan(self, reader: JobReader, params: LabelParams) -> Iterable[Chunk]:
-        """Split the selection into chunks. Nothing to read: the selection is given."""
+        """Split the selection into chunks. No row to read: the selection is given.
+
+        Raises:
+            ValueError: The dataset lacks the table to write into: no job makes one (JOB-162).
+        """
+        if params.write_to and not reader.has_table(params.write_to):
+            raise ValueError(f"this dataset has no '{params.write_to}' table to write into")
         ids = params.record_ids
         for start in range(0, len(ids), params.chunk_size):
             batch = ids[start : start + params.chunk_size]
