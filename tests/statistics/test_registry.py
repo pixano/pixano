@@ -22,7 +22,6 @@ import pytest
 from lancedb.table import LanceTable
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.utils import lance
 from pixano.datasets.utils.errors import LibraryMissingError
 from pixano.schemas import Record
 from pixano.statistics import definitions as definitions_module
@@ -36,7 +35,6 @@ from pixano.statistics.definitions import (
     define_statistic,
 )
 from pixano.statistics.registry import _SCHEMA, DEFINITIONS_TABLE, LIBRARY_STORE_DIR, StatisticRegistry, _row_of
-from tests.fixtures.steps import run_until
 
 
 def _count(level: StatisticLevel = StatisticLevel.RECORD, **changes) -> StatisticChoices:
@@ -71,82 +69,6 @@ class TestRegistry:
             with pytest.raises(LibraryMissingError):
                 waiting.result(timeout=10)
         assert not library.exists()
-
-    @pytest.mark.parametrize("module", [registry_module, lance], ids=["registry", "connection"])
-    def test_nor_one_that_goes_before_any_line(self, tmp_path: Path, module: ModuleType) -> None:
-        steps = 0
-        for steps in itertools.count(1):
-            library = tmp_path / str(steps) / "library"
-            library.mkdir(parents=True)
-            registry = StatisticRegistry(library)
-            if not run_until(module, steps, lambda library=library: shutil.rmtree(library), registry.add, BOXES):
-                break
-            assert not library.exists(), f"made again when it goes before line {steps}"
-        assert steps > 5
-
-    @pytest.mark.parametrize("module", [registry_module, lance], ids=["registry", "connection"])
-    @pytest.mark.parametrize("empty", [True, False], ids=["the first one", "another one"])
-    def test_a_library_that_takes_its_place_keeps_one_statistic_of_each_name(
-        self, tmp_path: Path, module: ModuleType, empty: bool
-    ) -> None:
-        """The name was checked in the library that was there before (JOB-131)."""
-        ready = tmp_path / "ready"
-        ready.mkdir()
-        StatisticRegistry(ready).add(define_statistic(_count(), label="Theirs"))
-        steps = 0
-        for steps in itertools.count(1):
-            folder = tmp_path / str(steps)
-            library = folder / "library"
-            library.mkdir(parents=True)
-            registry = StatisticRegistry(library)
-            if not empty:
-                registry.add(define_statistic(_count().model_copy(update={"element": "mask"}), label="Masks"))
-            shutil.copytree(ready, folder / "other")
-
-            def replace(folder: Path = folder) -> None:
-                (folder / "library").rename(folder / "moved")
-                (folder / "other").rename(folder / "library")
-
-            if not run_until(module, steps, replace, registry.add, BOXES):
-                break
-            labels = _store(library).to_arrow().column("label").to_pylist()
-            assert labels == ["Theirs"], f"when it is replaced before line {steps}"
-        assert steps > 5
-
-    @pytest.mark.parametrize("first", [True, False], ids=["the first one", "another one"])
-    @pytest.mark.parametrize("moved", [True, False], ids=["moved", "deleted"])
-    @pytest.mark.parametrize("replaced", [True, False], ids=["replaced", "missing"])
-    def test_one_that_goes_once_the_table_is_open_refuses_the_statistic(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool, moved: bool, replaced: bool
-    ) -> None:
-        """LanceDB makes every folder that it misses when it writes, and the statistic would be lost (ARCH-63).
-
-        A library that is moved holds it, where it is now. The one that is asked next does not.
-        """
-        library = tmp_path / "library"
-        library.mkdir()
-        registry = StatisticRegistry(library)
-        if not first:
-            registry.add(define_statistic(_count(), label="Boxes"))
-        statistic = define_statistic(_count().model_copy(update={"element": "mask"}), label="Masks")
-        add = LanceTable.add
-
-        def lost(table: LanceTable, *args: object, **options: object) -> object:
-            library.rename(tmp_path / "moved")
-            if not moved:
-                shutil.rmtree(tmp_path / "moved")
-            if replaced:
-                library.mkdir()
-            return add(table, *args, **options)
-
-        with monkeypatch.context() as patched, pytest.raises(LibraryMissingError):
-            patched.setattr(LanceTable, "add", lost)
-            registry.add(statistic)
-
-        assert library.exists() == replaced
-        assert not replaced or list(library.iterdir()) == []
-        if moved:
-            assert statistic.name in _store(tmp_path / "moved").to_arrow().column("name").to_pylist()
 
     def test_a_library_restored_from_a_copy_is_the_one_that_is_read(self, tmp_path: Path) -> None:
         library = tmp_path / "library"

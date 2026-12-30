@@ -7,6 +7,7 @@
 from unittest.mock import patch
 
 import pyarrow as pa
+import pytest
 from lancedb.embeddings import EmbeddingFunction
 from lancedb.embeddings.registry import get_registry
 from lancedb.pydantic import FixedSizeListMixin, pydantic_to_schema
@@ -144,12 +145,16 @@ class TestViewEmbeddingFunction:
 
         assert view_embedding_fn.__name__ == "ViewEmbeddingFunction"
         assert issubclass(view_embedding_fn, dumb_embedding_function)
+        with pytest.raises(KeyError, match="test_view_embedding_fn"):
+            create_view_embedding_function(
+                dumb_embedding_function, "test_view_embedding_fn", dataset_image_bboxes_keypoint_copy
+            )
 
     def test_compute_source_embeddings(
         self, dumb_embedding_function: type[EmbeddingFunction], dataset_image_bboxes_keypoint_copy: Dataset
     ):
         view_embedding_fn_type = create_view_embedding_function(
-            dumb_embedding_function, "test_view_embedding_fn", dataset_image_bboxes_keypoint_copy
+            dumb_embedding_function, "test_compute_source_embeddings", dataset_image_bboxes_keypoint_copy
         )
         view_embedding_fn = view_embedding_fn_type.create()
 

@@ -3,7 +3,7 @@ name = "pixano"
 dynamic = ["version"]
 description = 'Data-centric AI building blocks for computer vision applications'
 readme = "README.md"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.15"
 license = "CeCILL-C"
 authors = [{ name = "Pixano Developers", email = "pixano@cea.fr" }]
 keywords = [
@@ -15,10 +15,10 @@ keywords = [
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "License :: CeCILL-C Free Software License Agreement (CECILL-C)",
 ]
 dependencies = [
@@ -32,8 +32,8 @@ dependencies = [
   "ipython >= 8.0.0, < 10.0.0",
   "jinja2 >= 3.1.2, < 4.0.0",
   "jsonschema >= 4.0.0, < 5.0.0",
-  "lance-namespace >= 0.5.0, < 0.6.0",
-  "lancedb >= 0.29.0, < 0.30.0",
+  "lance-namespace >= 0.13.0, < 0.14.0",
+  "lancedb >= 0.42.1, < 0.43.0",
   "numpy >= 1.26.0, < 3.0.0",
   "opencv-python >= 4.7.0, < 5.0.0",
   "pandas >= 1.5.0, < 3.0.0",

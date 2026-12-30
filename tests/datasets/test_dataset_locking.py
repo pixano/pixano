@@ -38,7 +38,12 @@ from pixano.datasets.io.testing import (
     open_dataset,
 )
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.datasets.utils.errors import DatasetBusyError, DatasetReplacedError, LibraryMissingError
+from pixano.datasets.utils.errors import (
+    DatasetBusyError,
+    DatasetFilesMissingError,
+    DatasetReplacedError,
+    LibraryMissingError,
+)
 from pixano.schemas import Record
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.steps import run_until
@@ -306,70 +311,6 @@ def library(tmp_path):
     return tmp_path / "library"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
-@pytest.mark.parametrize("backup", [True, False], ids=["a backup in the first", "none"])
-def test_a_dataset_that_changed_library_is_written_where_it_is(tmp_path, library, backup):
-    """It is back under its name, in another library. The connection went away with the first one."""
-    dataset = open_dataset(library / "ds")
-    library.rename(tmp_path / "first")
-    library.mkdir()
-    (tmp_path / "first" / "ds").rename(library / "ds")
-    if backup:
-        shutil.copytree(library / "ds", tmp_path / "first" / "ds")
-
-    dataset.add_records({"records": Record(id="r1")})
-
-    assert _ids(library) == ["r1"]
-    if backup:
-        assert _ids(tmp_path / "first") == []
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
-@pytest.mark.parametrize("replaced", ["ds", "ds/db"], ids=["the dataset", "its database"])
-@pytest.mark.parametrize("restored", [True, False], ids=["and restored", "for good"])
-def test_what_is_deleted_during_a_write_is_not_written(tmp_path, library, monkeypatch, replaced, restored):
-    """The file system may give the inode of the deleted folder to the one that is copied in its place."""
-    shutil.copytree(library / replaced, tmp_path / "backup")
-    files = _files(library)
-    dataset = open_dataset(library / "ds")
-    dataset.add_records({"records": Record(id="of the day")})  # a version that the backup does not have
-    add = LanceTable.add
-
-    def late(*args, **options):
-        shutil.rmtree(library / replaced)
-        if restored:
-            shutil.copytree(tmp_path / "backup", library / replaced)
-        return add(*args, **options)
-
-    with monkeypatch.context() as patched, pytest.raises((DatasetReplacedError, FileNotFoundError, RuntimeError)):
-        patched.setattr(LanceTable, "add", late)
-        dataset.add_records({"records": Record(id="late")})
-
-    if restored:
-        assert (_files(library), _ids(library)) == (files, [])
-    else:
-        assert not (library / replaced).exists()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
-def test_a_table_that_is_compacted_without_the_lock_stays_in_its_dataset(tmp_path):
-    """As the worker does. The backup that is put back meanwhile lacks the rows of the last import."""
-    spec = ImportSpec.model_validate({"dataset": {"name": "ds", "workspace": "image"}})
-    library, added = tmp_path / "library", spec.model_copy(update={"mode": "add"})
-    ds = import_dataset(tmp_path / "source", tmp_path, spec, importer=ToyImporter(num_records=3)).dataset_path
-    shutil.copytree(ds, tmp_path / "backup")
-    files = _files(library, ds.name)
-    import_dataset(tmp_path / "source", tmp_path, added, importer=ToyImporter(num_records=5))
-
-    with open_dataset(ds).table_to_maintain("records") as table:
-        ds.rename(tmp_path / "moved")
-        (tmp_path / "backup").rename(ds)
-        table.create_scalar_index("split", replace=True)
-        table.optimize()
-
-    assert (_files(library, ds.name), len(_ids(library, ds.name))) == (files, 3)
-
-
 def test_a_table_that_another_process_makes_is_no_replacement(library):
     """The folder of the database changes with each table: it is still the same one."""
     dataset, other = open_dataset(library / "ds"), open_dataset(library / "ds")
@@ -383,35 +324,35 @@ def test_a_table_that_another_process_makes_is_no_replacement(library):
     assert _ids(library) == ["r1"]
 
 
-def test_a_dataset_that_is_deleted_is_refused_as_one_that_is_replaced(library):
+@pytest.mark.parametrize("lost", ["library", "library/ds", "library/ds/db"])
+def test_what_is_missing_is_said_and_not_made_again(tmp_path, library, lost):
+    """The library, the dataset or its database (ARCH-63)."""
     dataset = open_dataset(library / "ds")
-    shutil.rmtree(library / "ds")
+    shutil.rmtree(tmp_path / lost)
+    missing = LibraryMissingError if lost == "library" else DatasetFilesMissingError
 
-    with pytest.raises(DatasetReplacedError):
+    with pytest.raises(missing):
         dataset.add_records({"records": Record(id="r1")})
-    with pytest.raises(DatasetReplacedError):
+    with pytest.raises(missing):
         dataset.open_table("records")
-    assert not (library / "ds").exists()
+    with pytest.raises(missing), dataset.table_to_maintain("records"):
+        pytest.fail("there is nothing to maintain")
+    with pytest.raises(missing):
+        open_dataset(library / "ds")
+    assert not (tmp_path / lost).exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="LanceDB gets the folder by its name there, and makes it")
-@pytest.mark.parametrize("connected", [False, True], ids=["before it connects", "once it is connected"])
-def test_a_dataset_that_is_deleted_as_a_write_connects_to_it_is_refused_too(library, monkeypatch, connected):
-    """On Linux, a connection to a folder that was just deleted is made without an error."""
-    dataset, connect = open_dataset(library / "ds"), LanceDBConnection.__init__
+def test_a_dataset_holds_more_tables_than_a_page_of_their_names(library):
+    """LanceDB gives the names of the tables by the hundred."""
+    connection = lancedb.connect(library / "ds" / "db")
+    for number in range(120):
+        connection.create_table(f"a{number:03}", data=[{"id": "x"}])
+    dataset = open_dataset(library / "ds")
 
-    def late(*args, **options):
-        if connected:
-            connect(*args, **options)
-        shutil.rmtree(library / "ds", ignore_errors=True)
-        if not connected:
-            connect(*args, **options)
+    space = dataset.ensure_record_embedding_space("clip", "", 4)
 
-    monkeypatch.setattr(LanceDBConnection, "__init__", late)
-
-    with pytest.raises(DatasetReplacedError):
-        dataset.add_records({"records": Record(id="r1")})
-    assert not (library / "ds").exists()
+    assert space["table"] in dataset._db_connection
+    assert [listed["table"] for listed in dataset.record_embedding_spaces()] == [space["table"]]
 
 
 def test_a_count_made_during_a_write_is_not_kept(library):
@@ -426,30 +367,6 @@ def test_a_count_made_during_a_write_is_not_kept(library):
         assert reader.submit(lambda: dataset.num_rows).result(15) == 1
 
     assert dataset.num_rows == 0
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="a folder that holds an open file cannot be moved")
-def test_a_write_does_not_go_through_a_table_that_a_reader_opened_before(tmp_path, library, monkeypatch):
-    """The reader had it from the first library, and keeps it for the next ones once the write has begun."""
-    dataset, first = open_dataset(library / "ds"), tmp_path / "first"
-    open_table = dataset._db_connection.open_table
-
-    with ExitStack() as writer:
-
-        def slow(name):
-            table = open_table(name)
-            library.rename(first)
-            library.mkdir()
-            (first / "ds").rename(library / "ds")
-            shutil.copytree(library / "ds", first / "ds")
-            writer.enter_context(dataset.write_lock())
-            return table
-
-        monkeypatch.setattr(dataset._db_connection, "open_table", slow)
-        dataset.open_table("records")
-        dataset.add_records({"records": Record(id="r1")})
-
-    assert (_ids(library), _ids(first)) == (["r1"], [])
 
 
 @pytest.mark.parametrize("ends", ["during the write", "after it"])

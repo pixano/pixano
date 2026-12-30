@@ -5,7 +5,7 @@
 # =====================================
 
 import re
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import duckdb
 import lancedb
@@ -14,19 +14,10 @@ import polars as pl
 import pyarrow as pa
 from lancedb.db import LanceTable
 from lancedb.pydantic import LanceModel as _LanceModel
-from lancedb.query import LanceEmptyQueryBuilder
 from typing_extensions import Self
 
 
 T = TypeVar("T", bound=_LanceModel)
-
-
-class _PixanoEmptyQueryBuilder(LanceEmptyQueryBuilder):
-    def __init__(self, arrow_table):
-        self._arrow_table = arrow_table
-
-    def to_arrow(self, **kwargs) -> pa.Table:
-        return self._arrow_table
 
 
 class TableQueryBuilder:
@@ -143,8 +134,8 @@ class TableQueryBuilder:
         columns a filter references, not which operators it uses. Some operators
         (`!=`, `NOT IN`, `LIKE`, `array_contains`) are not served correctly by a
         scalar index, so a filter using them on an indexed column would wrongly
-        take the native fast path and, under the lancedb 0.29 limit-before-filter
-        caveat, silently under-return. Callers that build such a filter set this
+        take the native fast path and, under the limit-before-filter caveat of
+        `_execute`, silently under-return. Callers that build such a filter set this
         so the whole table is scanned and sliced afterwards.
 
         Args:
@@ -282,7 +273,7 @@ class TableQueryBuilder:
             needs_duckdb = False
 
         if not needs_duckdb:
-            # LanceDB native path. CAUTION: in lancedb 0.29 plain scans apply
+            # LanceDB native path. CAUTION: plain scans were seen, in lancedb 0.29, to apply
             # `limit` BEFORE any non-index-covered part of the `where` filter —
             # a filtered query whose matches are not at the head of the table
             # silently under-returns. When every predicate column carries a
@@ -356,7 +347,7 @@ class TableQueryBuilder:
             # The table's own connection: `lancedb.connect` would make a folder that was lost again (ARCH-63).
             db = self._db_connection if self._db_connection is not None else self.table._conn
             count_name = self._order_by[0][1:]
-            if count_name in db.list_tables().tables:
+            if count_name in db.list_tables():
                 count_tbl = db.open_table(count_name)
                 count_table = (
                     count_tbl.search(None)
@@ -418,7 +409,7 @@ class TableQueryBuilder:
         Returns:
             The result as a pandas DataFrame.
         """
-        return _PixanoEmptyQueryBuilder(self._execute()).to_pandas()
+        return self._execute().to_pandas()
 
     def to_list(self) -> list[dict[str, Any]]:
         """Builds the query and returns the result as a list of dictionaries.
@@ -426,7 +417,7 @@ class TableQueryBuilder:
         Returns:
             The result as a list of dictionaries.
         """
-        return _PixanoEmptyQueryBuilder(self._execute()).to_list()
+        return self._execute().to_pylist()
 
     def to_pydantic(self, model: type[T]) -> list[T]:
         """Builds the query and returns the result as a list of Pydantic models.
@@ -441,7 +432,7 @@ class TableQueryBuilder:
                 if blob_col not in result.column_names:
                     null_col = pa.array([b""] * result.num_rows, type=pa.binary())
                     result = result.append_column(blob_col, null_col)
-        return _PixanoEmptyQueryBuilder(result).to_pydantic(model)
+        return [model(**row) for row in result.to_pylist()]
 
     def to_polars(self) -> pl.DataFrame:
         """Builds the query and returns the result as a polars DataFrame.
@@ -449,4 +440,4 @@ class TableQueryBuilder:
         Returns:
             The result as a polars DataFrame.
         """
-        return _PixanoEmptyQueryBuilder(self._execute()).to_polars()
+        return cast(pl.DataFrame, pl.from_arrow(self._execute()))

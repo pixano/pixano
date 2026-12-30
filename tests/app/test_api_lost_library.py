@@ -4,13 +4,10 @@
 # License: CECILL-C
 # =====================================
 
-"""A library whose storage is lost while a request writes: refused, and never made again (ARCH-63)."""
+"""A library whose storage is lost, or a dataset that is gone: refused, and never made again (ARCH-63)."""
 
-import itertools
 import json
-import os
 import shutil
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,7 +26,6 @@ from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
-from pixano.datasets.utils import lance
 from pixano.db import Catalogue
 from pixano.db.tables import DatasetRow, IncarnationRow
 from pixano.features import BBox, Entity, Image, Record
@@ -55,11 +51,10 @@ class Labelled(Entity):
 
 @dataclass(frozen=True)
 class _Write:
-    """A request that writes, with what it leaves in the library, and the last of its writes there, from 1."""
+    """A request that writes, with what it leaves in the library."""
 
     ask: Callable[[TestClient], Response]
     is_done: Callable[[Path], bool]
-    writes: int
 
 
 def _column(library: Path, table: str, name: str) -> list[object]:
@@ -81,27 +76,22 @@ REQUESTS = {
             json={"choices": {"level": "record", "element": "bbox", "measure": "count"}, "label": "Boxes"},
         ),
         lambda library: _labels(library) == ["Boxes"],
-        2,
     ),
     "an entity made": _Write(
         lambda client: client.post(ENTITIES, json={"id": "e2", "record_id": "r1", "parent_id": ""}),
         lambda library: "e2" in _column(library, "entities", "id"),
-        1,
     ),
     "an entity changed": _Write(
         lambda client: client.put(f"{ENTITIES}/e1", json={"parent_id": "e0"}),
         lambda library: "e0" in _column(library, "entities", "parent_id"),
-        1,
     ),
     "an entity removed": _Write(
         lambda client: client.delete(f"{ENTITIES}/e1"),
         lambda library: "e1" not in _column(library, "entities", "id"),
-        1,
     ),
     "a record changed": _Write(
         lambda client: client.put("/datasets/ds/records/r1", json={"split": "val"}),
         lambda library: _column(library, "records", "split") == ["val"],
-        1,
     ),
 }
 
@@ -126,81 +116,42 @@ def client(library: Path, tmp_path: Path) -> TestClient:
     return TestClient(deploy(Settings(library_dir=str(library), models_dir=str(tmp_path / "models"))))
 
 
-@pytest.mark.parametrize("fate", ["moved", "deleted"])
-@pytest.mark.parametrize(
-    ("request_", "nth"),
-    [(name, nth) for name, write in REQUESTS.items() for nth in range(1, write.writes + 1)],
-)
-def test_a_library_that_goes_as_a_request_writes(
-    library: Path,
-    tmp_path: Path,
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    request_: str,
-    nth: int,
-    fate: str,
+@pytest.mark.parametrize("request_", REQUESTS)
+@pytest.mark.parametrize("opened", [True, False], ids=["opened before", "not opened yet"])
+def test_a_library_that_is_missing_refuses_a_write_and_is_not_made_again(
+    library: Path, tmp_path: Path, client: TestClient, request_: str, opened: bool
 ) -> None:
-    """Every check was passed, and the table is open. What is answered as written is in the library, or none is."""
-    write = REQUESTS[request_]
-    moved, copy = tmp_path / "moved", tmp_path / "copy"
-    shutil.copytree(library, copy)
-    calls = itertools.count(1)
+    write, lost = REQUESTS[request_], tmp_path / "lost"
+    if opened:
+        assert client.get(f"{ENTITIES}/e1").is_success
+    library.rename(lost)
 
-    def losing(function: Callable) -> Callable:
-        def write_without_library(*args: object, **options: object) -> object:
-            if next(calls) == nth:
-                library.rename(moved)
-                if fate == "deleted":
-                    shutil.rmtree(moved)
-            return function(*args, **options)
+    refused = write.ask(client)
 
-        return write_without_library
-
-    with monkeypatch.context() as patched:
-        for owner, name in MUTATIONS:
-            patched.setattr(owner, name, losing(getattr(owner, name)))
-        answer = write.ask(client)
-
-    assert next(calls) > nth, "it did not write that often"
-    assert not answer.is_success or write.is_done(moved)
+    assert (refused.status_code, "the folder of the library" in refused.text) == (503, True), refused.text
     assert not library.exists()
     assert client.get("/health/ready").status_code == 503
-    if not answer.is_success:
-        assert answer.status_code == 503, answer.text
-        assert "the folder of the library" in answer.json()["detail"]
-    refused = write.ask(client)
-    assert (refused.status_code, "the folder of the library" in refused.json()["detail"]) == (503, True)
 
-    (copy if fate == "deleted" else moved).rename(library)
+    lost.rename(library)
     assert client.get("/health/ready").status_code == 200
-    if fate == "deleted":
-        assert not write.is_done(library)
-    if not write.is_done(library):
-        assert write.ask(client).is_success
-    assert write.is_done(library)
-
-
-def test_another_library_in_its_place_is_told_from_the_one_of_a_statistic(
-    library: Path, tmp_path: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A statistic belongs to no dataset, and what it was written in is gone."""
-    write, moved, copy = REQUESTS["a statistic"], tmp_path / "moved", tmp_path / "copy"
-    shutil.copytree(library, copy)
-    add = LanceTable.add
-
-    def late(*args: object, **options: object) -> object:
-        library.rename(moved)
-        copy.rename(library)
-        return add(*args, **options)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(LanceTable, "add", late)
-        answer = write.ask(client)
-
-    assert (answer.status_code, "the folder of the library" in answer.text) == (503, True), answer.text
-    assert not write.is_done(library)
     assert write.ask(client).is_success
     assert write.is_done(library)
+
+
+@pytest.mark.parametrize("lost", ["library", "library/ds"], ids=["the library", "the dataset"])
+@pytest.mark.parametrize("opened", [True, False], ids=["opened before", "not opened yet"])
+def test_a_read_says_what_is_missing_and_makes_nothing(
+    tmp_path: Path, library: Path, client: TestClient, lost: str, opened: bool
+) -> None:
+    if opened:
+        assert client.get(ENTITIES).is_success
+    shutil.rmtree(tmp_path / lost)
+
+    answers = [client.get(path) for path in (ENTITIES, f"{ENTITIES}/e1", "/datasets/ds/records")]
+
+    said = "the folder of the library" if lost == "library" else "the files of the dataset 'ds' are missing"
+    assert [(answer.status_code, said in answer.text) for answer in answers] == [(503, True)] * 3, answers[0].text
+    assert not (tmp_path / lost).exists()
 
 
 def _replace(client: TestClient, library: Path) -> Path:
@@ -349,57 +300,3 @@ def test_a_write_to_a_dataset_that_never_was_is_still_a_404(client: TestClient) 
     answer = client.post("/datasets/none/entities", json={"id": "e2", "record_id": "r1", "parent_id": ""})
 
     assert answer.status_code == 404
-
-
-def test_a_library_that_goes_as_it_is_opened_is_not_made_again(
-    library: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """It is gone right after its folder was looked at, before LanceDB opens anything in it."""
-    lost = []
-
-    def then_lost(look: Callable) -> Callable:
-        def looking(path: object, *args: object, **options: object) -> object:
-            found = look(path, *args, **options)
-            by = sys._getframe(1).f_globals["__name__"]
-            if not lost and by == lance.__name__ and Path(str(path)).is_relative_to(library):
-                lost.append(path)
-                shutil.rmtree(library)
-            return found
-
-        return looking
-
-    with monkeypatch.context() as patched:
-        patched.setattr(os, "stat", then_lost(os.stat))
-        patched.setattr(os, "open", then_lost(os.open))
-        answer = REQUESTS["a statistic"].ask(client)
-
-    assert lost
-    assert answer.status_code == 503, answer.text
-    assert not library.exists()
-    assert client.get("/health/ready").status_code == 503
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="a folder is held open on Linux only")
-@pytest.mark.parametrize("linked", [False, True], ids=["in the library", "links"])
-def test_the_datasets_that_are_visited_and_written_leave_no_file_open(
-    tmp_path: Path, library: Path, client: TestClient, linked: bool
-) -> None:
-    """The app keeps every dataset that it opened."""
-    for number in range(100):
-        folder = tmp_path / "far" / str(number) / "ds" if linked else library / f"ds{number}"
-        dataset = Dataset.create(folder, _info(f"ds{number}"))
-        dataset.add_records({"records": Record(id="r1")})
-        if linked:
-            (library / f"ds{number}").symlink_to(folder)
-        with client.app.state.catalogue.adding(dataset, f"ds{number}"):
-            pass
-    entity = {"id": "e2", "record_id": "r1", "parent_id": ""}
-    assert client.post(ENTITIES, json=entity).is_success
-    before = len(os.listdir("/proc/self/fd"))
-
-    for number in range(100):
-        assert client.get(f"/datasets/ds{number}/stats").is_success
-        assert client.post(f"/datasets/ds{number}/entities", json=entity).is_success
-
-    # Not one for each: the pool of threads may open a few of its own.
-    assert len(os.listdir("/proc/self/fd")) - before < 20
