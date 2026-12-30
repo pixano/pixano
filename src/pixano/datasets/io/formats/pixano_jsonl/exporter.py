@@ -27,7 +27,7 @@ from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.dataset_schema import _serialize_table_schema
 from pixano.datasets.utils.errors import make_folder
-from pixano.schemas import Entity, EntityDynamicState, Record
+from pixano.schemas import STATISTICS_SLOTS, Entity, EntityDynamicState, Record, supported_dataset_info_slots
 from pixano.schemas.annotations.entity_annotation import EntityAnnotation
 from pixano.schemas.annotations.per_frame_annotation import PerFrameAnnotation
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
@@ -66,6 +66,24 @@ _PFA_BASE_FIELDS = set(PerFrameAnnotation.model_fields)
 
 # Per-frame annotation kinds carry extra temporal fields that must be excluded.
 _PFA_KINDS = {"bbox", "mask", "keypoints", "multi_path"}
+
+
+def _schema_manifest(info: DatasetInfo) -> dict[str, Any]:
+    """The `schema_manifest` of a dataset whose schema the shorthand cannot write (IO-138).
+
+    It holds every slot the shorthand would declare, as its description holds it: the record, the
+    entity, the per-frame states of an entity when the dataset has them, the annotation slots and
+    the views, in the order its description holds them. The statistics are left out: an import takes
+    none (IO-10). Each slot is serialized as its description serializes it (`_serialize_table_schema`).
+    """
+    manifest: dict[str, Any] = {}
+    for slot in supported_dataset_info_slots():
+        schema_cls = getattr(info, slot)
+        if slot in STATISTICS_SLOTS or schema_cls is None:
+            continue
+        manifest[slot] = _serialize_table_schema(schema_cls)
+    manifest["views"] = {name: _serialize_table_schema(view_cls) for name, view_cls in info.views.items()}
+    return manifest
 
 
 def _json_default(obj: Any) -> Any:
@@ -152,17 +170,13 @@ class PixanoJsonlExporter:
             export_options["review_statuses"] = list(self.reader.review_statuses)
         if export_options:
             spec_payload["options"] = export_options
+        # The shorthand and the manifest it falls back on declare the slots of the same info (IO-138).
+        info = _declared(dataset.info, filled)
         try:
-            schema = SchemaSpec.from_dataset_info(_declared(dataset.info, filled))
+            schema = SchemaSpec.from_dataset_info(info)
             spec_payload["schema"] = schema.model_dump(exclude_defaults=True, exclude_none=True)
         except SpecValidationError:
-            manifest: dict[str, Any] = {"views": {}}
-            for slot_name, schema_cls in dataset.info.tables.items():
-                if slot_name == "records":
-                    manifest["record"] = _serialize_table_schema(schema_cls)
-            for logical_name, view_cls in dataset.info.views.items():
-                manifest["views"][logical_name] = _serialize_table_schema(view_cls)
-            spec_payload["schema_manifest"] = manifest
+            spec_payload["schema_manifest"] = _schema_manifest(info)
         (destination / "dataset.yaml").write_text(yaml.safe_dump(spec_payload, sort_keys=False), encoding="utf-8")
 
     # ------------------------------------------------------------------
