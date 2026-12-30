@@ -264,6 +264,22 @@ class TestAnArrayWithoutAValue:
         for where in ("vec IS NULL", "VEC IS NULL", "`Vec` IS NULL"):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ["none"]
 
+    @pytest.mark.parametrize("name", ["or", "null", "Is", "double"])
+    def test_an_array_can_have_the_name_of_a_word_of_sql(self, tmp_path: Path, name: str) -> None:
+        """As in LanceDB, the backticks tell that it is the column."""
+        pet = create_model("Pet", __base__=Entity, size=(float | None, None), **{name: (NDArrayFloat | None, None)})
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
+        rows = [pet(id="e0", record_id="r"), pet(id="e1", record_id="r", size=2.0, **{name: self.ARRAY})]
+        dataset.add_records({"records": Record(id="r"), "entities": rows})
+
+        for where, ids in (
+            ("id = 'e0' or id = 'e1'", ["e0", "e1"]),
+            ("size is null", ["e0"]),
+            ("cast(size as double) = 2", ["e1"]),
+            (f"`{name}` IS NULL", ["e0"]),
+        ):
+            assert [row.id for row in dataset.get_data("entities", where=where)] == ids
+
     @pytest.mark.parametrize("half", [{"values": [3.0], "shape": []}, {"values": [], "shape": [0]}])
     def test_a_condition_does_not_take_half_an_array_as_null(self, dataset: Dataset, half: dict[str, list]) -> None:
         held = dataset.open_table("entities")

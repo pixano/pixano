@@ -58,6 +58,12 @@ def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
 # a number, and any other character.
 _WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\w+|.""", re.DOTALL)
 
+# The words that mean something else than a column, unless they are in backticks.
+_OF_SQL = frozenset(
+    "and array as between boolean case cast date double else end escape false float ilike in int integer interval is "
+    "like not null or string then timestamp true when".split()
+)
+
 
 def where_as_read(where: str, schema: pa.Schema) -> str:
     """A condition on the rows of a table, where an array that has no value is null, as in the rows read (`as_read`).
@@ -74,7 +80,9 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
     """
     # LanceDB takes the name of a column in any case, unless it is in backticks.
     names = {field.name.lower(): field for field in schema}
-    names |= {written: field for field in schema for written in (field.name, f"`{field.name}`")}
+    names |= {field.name: field for field in schema}
+    names = {name: field for name, field in names.items() if name.lower() not in _OF_SQL}
+    names |= {f"`{field.name}`": field for field in schema}
     if not any(_is_array(field.type) for field in schema):
         return where
     words = [match for match in _WORD.finditer(where) if match["gap"] is None]
