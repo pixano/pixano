@@ -14,11 +14,13 @@ two storage modes (§6): local paths embed, remote URIs pass through.
 from __future__ import annotations
 
 import tempfile
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator
-from urllib.parse import unquote
+from typing import Any, Callable, Iterator
 
+import PIL.Image
+import PIL.ImageChops
 from lancedb.pydantic import LanceModel
 from pydantic import ValidationError
 
@@ -34,7 +36,6 @@ from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, Samp
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 from .media_only import (
-    classify_media,
     decode_video_frames,
     discover_layout,
     frame_folder_files,
@@ -53,6 +54,8 @@ from .spec import HEADER_KEY, EntitySpec, LineModel, SidecarSpec
 
 
 METADATA_FILENAME = "metadata.jsonl"
+# How much two versions of ffmpeg, or the same on two machines, can differ in a colour of a frame, of 255.
+_ROUNDING = 16
 
 
 def _splits_of(source_dir: Path) -> list[Path]:
@@ -633,31 +636,52 @@ class PixanoJsonlImporter(DatasetImporter):
             return None
         return {file.relative_to(source.path).as_posix(): of_file for file, of_file in given.items()}
 
-    def is_stored(self, source: SourceRef, spec: ImportSpec, path: str, row: dict[str, Any]) -> bool:
-        """An address tells its file by its path, and the frames of a video by the first one alone."""
+    def comparison_with(self, source: SourceRef, spec: ImportSpec, path: str) -> Callable[[dict[str, Any]], bool]:
+        """An address tells its file, and the first frame of a video tells the others."""
         assert source.path is not None
         file = source.path / path
-        index = row.get("frame_index") or 0
-        if file.is_dir():
-            frames = frame_folder_files(file)
-            if index >= len(frames):
+        frames = [(frame, f"{path}/{frame.name}") for frame in frame_folder_files(file)] if file.is_dir() else []
+
+        def is_stored(row: dict[str, Any]) -> bool:
+            index = row.get("frame_index") or 0
+            if frames and index >= len(frames):
                 return True  # the import writes nothing in this row
-            file = frames[index]
-            path = f"{path}/{file.name}"
-        if uri := row.get("uri"):
-            prefix = (spec.media.uri_prefix or "").rstrip("/")
-            # An import left the folder of the split out, before 1.1.0, and encoded nothing.
-            addresses = {f"{prefix}/{end}" for end in (path, path.partition("/")[2]) if end}
-            return uri in addresses or unquote(uri) in addresses
-        if row.get("content") is not None:
-            return file.read_text(encoding="utf-8") == row["content"]
-        if "frame_index" not in row or classify_media(file) == "image":
-            return file.read_bytes() == row["raw_bytes"]
-        if index:
-            return True
+            written, name = frames[index] if frames else (file, path)
+            if uri := row.get("uri"):
+                return uri in self._addresses_of(spec, name)
+            if row.get("content") is not None:
+                return written.read_text(encoding="utf-8", errors="replace") == row["content"]
+            if frames or "frame_index" not in row:
+                return written.read_bytes() == row["raw_bytes"]
+            return index > 0 or self._is_first_frame(written, row["raw_bytes"], frames_fps(spec))
+
+        return is_stored
+
+    @staticmethod
+    def _addresses_of(spec: ImportSpec, path: str) -> set[str]:
+        """The one that an import gives to a file of the source, and those that it gave before 1.1.0."""
+        prefix = (spec.media.uri_prefix or "").rstrip("/")
+        if spec.media.mode != "uri" or not prefix:
+            return set()
+        addresses = {str(MediaResolver(spec.media, None).resolve(path).uri), f"{prefix}/{path}"}
+        split, _, in_split = path.partition("/")
+        # It encoded nothing, and left the folder of the split out. In `train/train/`, that would be another file.
+        if in_split and not in_split.startswith(f"{split}/"):
+            addresses.add(f"{prefix}/{in_split}")
+        return addresses
+
+    @staticmethod
+    def _is_first_frame(video: Path, stored: bytes, fps: float) -> bool:
+        """Whether a stored image shows the first frame of a video. Two versions of ffmpeg do not write one alike."""
         with tempfile.TemporaryDirectory(prefix="pixano-first-frame-") as folder:
-            first = decode_video_frames(file, folder, fps=frames_fps(spec) or None, frames=1)
-            return bool(first) and first[0].read_bytes() == row["raw_bytes"]
+            decoded = decode_video_frames(video, folder, fps=fps or None, frames=1)
+            if not decoded:
+                return False
+            with PIL.Image.open(decoded[0]) as first, PIL.Image.open(BytesIO(stored)) as other:
+                if first.size != other.size:
+                    return False
+                difference = PIL.ImageChops.difference(first.convert("RGB"), other.convert("RGB"))
+        return max(high for _, high in difference.getextrema()) <= _ROUNDING
 
     def view_names(self, source: SourceRef, spec: ImportSpec) -> set[str]:
         """Those of its folders, or of its kind of files. None for a source with metadata, whose lines name views."""

@@ -25,7 +25,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Iterator, Literal
 
 from pixano.datasets.dataset_info import DatasetInfo  # noqa: TC001
 
@@ -177,8 +177,8 @@ class DatasetImporter(ABC):
         """
         return None
 
-    def is_stored(self, source: SourceRef, spec: "ImportSpec", path: str, row: dict[str, Any]) -> bool:
-        """Whether a row of a view holds already what an import with this spec would write in it.
+    def comparison_with(self, source: SourceRef, spec: "ImportSpec", path: str) -> Callable[[dict[str, Any]], bool]:
+        """What tells whether the rows of a view hold already what an import with this spec would write in them.
 
         An `add` import asks it for the files that `files_read` names, and that may replace another one.
 
@@ -186,9 +186,12 @@ class DatasetImporter(ABC):
             source: The source.
             spec: The spec of the import.
             path: The path of the file or folder of frames, as `files_read` gives it.
-            row: The columns `uri`, `raw_bytes`, `content` and `frame_index` of the row that the table has.
+
+        Returns:
+            A function that takes the columns `uri`, `raw_bytes`, `content` and `frame_index` of a row, those that its
+            table has.
         """
-        return True
+        return lambda row: True
 
     def view_names(self, source: SourceRef, spec: "ImportSpec") -> set[str]:
         """The names that the layout of a source can have given to views, when its spec declared none."""

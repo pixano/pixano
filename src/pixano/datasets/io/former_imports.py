@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any, Callable
 
 import pyarrow as pa
 
@@ -71,12 +72,17 @@ def _file_not_held(
     """
     paths = {of_file: path for path, of_file in files.items()}
     ids = sorted({record_id for record_id, _ in paths})
+    comparisons: dict[str, Callable[[dict[str, Any]], bool]] = {}
+    assert source.path is not None
     for name, schema in dataset.info.tables.items():
         if not is_view(schema):
             continue
         columns = [column for column in _MEDIA_COLUMNS if column in schema.model_fields]
+        # The frames of a video are not files: only the first one is compared.
+        of_folders = "frame_index" not in columns or any((source.path / path).is_dir() for path in files)
         for start in range(0, len(ids), IDS_PER_QUERY):
             of_records = f"record_id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
+            of_records += "" if of_folders else " AND frame_index = 0"
             rows = dataset.open_table(name).search(None).select(columns).where(of_records).limit(None)
             for batch in rows.to_batches(_MEDIA_PER_BATCH):
                 for row in batch.to_pylist():
@@ -86,7 +92,9 @@ def _file_not_held(
                     if compared == 0:
                         return ""
                     compared = None if compared is None else compared - 1
-                    if not importer.is_stored(source, spec, path, row):
+                    if path not in comparisons:
+                        comparisons[path] = importer.comparison_with(source, spec, path)
+                    if not comparisons[path](row):
                         return path
     return ""
 
@@ -127,7 +135,8 @@ def why_added_already(
     def reason(names: set[str], if_the_same: str) -> str:
         # Another source comes first: with the views of the first one, its files would replace those of the same names.
         others = f"views that the dataset '{dataset.info.name}' does not have: {', '.join(sorted(names - own))}"
-        some = f"some views only of the dataset '{dataset.info.name}': {', '.join(sorted(names))}"
+        of_dataset = "some views only" if names < own else "the views"
+        some = f"{of_dataset} of the dataset '{dataset.info.name}': {', '.join(sorted(names))}"
         return (
             f"A source with the id namespace '{namespace}' was added already, with {others if names - own else some}. "
             "If this is another source of the same name, which was never added, give it another `ids.namespace`, or "
@@ -183,8 +192,12 @@ def why_added_already(
                 id in otherwise and view in stored[id] and now.get(path) != (id, view)
                 for path, (id, view) in before.items()
             )
+            # Records that are new, where others are not found again, can be the same ones under other ids: a file is
+            # gone, or the source was added with one more view, which holds nothing.
+            ids = {id for id, _ in before.values()}
+            is_sure = ids <= stored.keys() or not any(of & names for id, of in stored.items() if id not in ids)
             # Declared again, one view would replace the images of the files that moved to another folder since.
-            if before and is_of_source and not replaced_by(before):
+            if before and is_of_source and is_sure and not replaced_by(before):
                 return added_with(names)
         if not as_now or not is_readable:
             missing = (of_folders | of_its_records) - own
@@ -199,8 +212,9 @@ def why_added_already(
             if missing:
                 return reason(
                     missing,
-                    "its files or its folders changed since, and its records could be added a second time. Import "
-                    "what is new alone, with another `ids.namespace`.",
+                    "the dataset does not tell with which views to read it, for example because its files or its "
+                    "folders changed since: its records could be added a second time. Import what is new alone, with "
+                    "another `ids.namespace`.",
                 )
 
     if other := replaced_by(now):
@@ -208,8 +222,9 @@ def why_added_already(
         views = {name: kind_of_view(schema) or schema.__name__ for name, schema in dataset.info.views.items()}
         return (
             f"A source with the id namespace '{namespace}' was added already, and the view '{view}' of the record "
-            f"'{record_id}' does not hold '{other}' as it is now: the import would replace what it holds, under what "
-            f"people annotated. If '{other}' is a new version of the same file, declare the views to replace it: "
-            f"`schema` is {_schema_of(views)}. If not, import what is new alone, with another `ids.namespace`."
+            f"'{record_id}' does not hold what this import reads in '{other}': the import would replace it, under "
+            f"what people annotated. If '{other}' is a new version of the same file, or if you changed the options of "
+            f"the import, declare the views to replace it: `schema` is {_schema_of(views)}. If not, import what is "
+            "new alone, with another `ids.namespace`."
         )
     return ""
