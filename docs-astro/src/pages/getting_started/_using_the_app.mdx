@@ -208,8 +208,12 @@ to review. Saving an edit of a model's annotation, or of its entity, accepts it 
 
 A job only adds: it writes everything its model finds beside what the record holds, and never
 changes or deletes an annotation or an entity, yours or another model's. Run several models on the
-same images, then keep the proposals you want. Submitting the same job again proposes everything
-again.
+same images, then keep the proposals you want.
+
+A job submitted again with the same model and the same settings skips the images it already processed:
+what you rejected does not come back, and the **Jobs** panel counts these images as skipped. To have a
+model look at them again, change what you ask of it, such as the threshold or the classes of a `detection`
+job. A `segmentation` job still outlines the boxes you added or moved since.
 
 The **Review** switch at the top of the **Entities** tab puts the record in review: what is still
 to review stays in view on the image and the rest fades. It says how much is left on the record,
@@ -283,8 +287,12 @@ nothing.
 
 The masks or boxes of a video arrive together once it is tracked, *pending review*, with a tracklet
 spanning them: open the record again to see them. They come beside what the video holds: on a frame
-where you drew the entity's mask, the model's is there too. Running the job again adds another track
-beside the first, with its own tracklet. An entity deleted while its video is tracked gets nothing.
+where you drew the entity's mask, the model's is there too. An entity deleted while its video is tracked
+gets nothing.
+
+Running the job again skips the entities it already followed, unless you changed the annotation they start
+from. With another model or other settings, it follows them again. The new track comes beside the first,
+with its own tracklet.
 
 ## Next steps
 

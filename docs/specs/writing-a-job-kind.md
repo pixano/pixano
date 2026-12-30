@@ -11,7 +11,9 @@ list of what the writer offers name `writer.replace`, `writer.drop_pending` and
 calls `reader.has_table` from `plan` instead (§1). Its paragraph on geometry names how much
 two boxes or two masks overlap, for the filters that JOB-112 and JOB-113 remove. A kind
 writes with `writer.add` (§1, §2), which also makes the check that list gives `writer.read`:
-whether the entities a kind's rows name still exist.
+whether the entities a kind's rows name still exist. That section's steps 3 and 5 also say how a
+kind that writes annotations or entities skips what an earlier job processed, which §1, "What an
+earlier job processed", sums up.
 **Audience:** anyone adding a processing to the backend — pre-annotation, statistics, indexing.
 
 A job kind is a plugin. It brings its parameters, knows how to split its work, how to process
@@ -74,8 +76,8 @@ items, such as the label kind's `record_ids`, which would copy every identifier 
 
 A kind whose `source_type` is `model` also gets `review_status = "pending"` in its
 provenance: its rows arrive to be reviewed. A human's annotation, or the output of a kind that
-runs no model, carries no status. A later run touches no row, pending or accepted: it adds its
-own beside them (§2).
+runs no model, carries no status. A later run touches no row, pending or accepted: when it runs at
+all (§1, "What an earlier job processed"), it adds its own beside them (§2).
 
 ### `prepare(writer, params)` — optional
 
@@ -245,8 +247,8 @@ part, asks for confirmation on any truthy value.
 ### `outcome(result, payload, task_count) -> Outcome`
 
 Optional. Says what each task of the chunk became: **produced**, **skipped** — the calculation
-does not apply, such as a record without an image for a kind that plans by record, which is
-not a failure —
+does not apply, such as a record without an image for a kind that plans by record, or an earlier
+job processed it ("What an earlier job processed", below), which is not a failure —
 or **quarantined**, one `QuarantinedItem` per failed item. The default is "every task
 produced", which is right for a kind that neither skips nor loses anything.
 
@@ -265,6 +267,48 @@ workers one day without touching any kind — a writer role that runs each `writ
 per dataset (backend-processing §20). The runner waits five minutes at most for that lock
 (`CHUNK_WRITE_LOCK_WAIT_S`); past them, the chunk is handed back as after a transient failure.
 
+### What an earlier job processed
+
+A kind that writes annotations or entities does not ask its model again what an earlier job
+already processed (JOB-161): the same model, asked the same thing about the same key, would only
+propose again what a person is already comparing. With another model, other parameters or another
+prompt, it runs. The engine keeps what each job processed in the history of the runs, in
+PostgreSQL. A kind never reaches it: it goes through its reader and its writer (JOB-165).
+
+- **`self.request_id(params, key, prompt)`** (`JobKind.request_id`) — the identifier of what the
+  kind asks its model about a key, the same in every job that asks it: a digest of the kind, the
+  parameters its provenance records (`provenance_params`, above), the model's name among them,
+  the key and the prompt. Detection gives no prompt: it asks about an image. Segmentation asks
+  about each box at its place, and tracking about an object from the annotation on its keyframe.
+- **`reader.processed(request_ids)`** — those of these requests an earlier job processed on the
+  dataset. Call it in `process`, before reading a medium, and count those as skipped. What the
+  same job recorded does not count: a chunk run again does its work again (JOB-82). The readers
+  given to `plan` and to `finalize` have no history (`NO_HISTORY`), and asking them raises.
+- **`writer.record_processed(requests, entities)`** — lists what the chunk processed: for each
+  request, by its identifier, the record it is about and its key. Call it at the end of `write`,
+  after the rows: listed before them, a request would be skipped by every later job, though the
+  dataset might hold no answer to it. Processed means produced or skipped, never quarantined: a
+  quarantined key got no answer, and runs again. `entities` gives the object a request's rows name,
+  when it was there before the job. Only such a request is left out, when the write finds its
+  object deleted (JOB-85): `add` reads whether the object still exists as it writes rows naming it,
+  and the listing reads it again as the write ends, both under the dataset's lock. When another
+  process holds the lock as the listing runs — a person's save —, the listing reads nothing and
+  goes by what was read before. A deletion after the last read is not seen, whoever made it, and
+  the request is recorded as processed: one before the rows were written is always seen, one once
+  the write ended never, and one in between only if the object is read again, as the listing does
+  when it gets the lock. A segmentation gives the object each of its masks names, read from the
+  mask once `add` returned: a mask an earlier attempt of the chunk wrote names the object its box
+  named then, and `add` gives the row that object (§2). A box left out is asked about again, once
+  it names another object. Tracking gives none: its request names the object it follows, and a
+  later job could add nothing on that object once it is deleted. The writer keeps the list, and the
+  engine records it when it finishes the chunk, fails it or hands it back as transient. Detection
+  and segmentation list in a `finally`, image by image, so that a job submitted again does not ask
+  again what they wrote before a later image failed. Tracking lists only once every object of its
+  video is written.
+
+A kind that computes derived data, vectors or statistics, computes it again in every job: it
+neither asks nor lists.
+
 ### What the writer offers a kind that writes annotations or entities
 
 A kind reaches the dataset through the reader and the writer only. What a kind needs from the
@@ -280,6 +324,8 @@ annotations or entities, the writer offers:
   of its key, the same when the chunk runs again: a number, or the identifier of the row it comes
   from. By default, a row's rank is its place among `rows`. It returns the identifiers of the
   rows added: none when an earlier attempt added them all.
+- **`writer.record_processed(requests, entities)`** — lists what the chunk processed, at the end
+  of `write`, after the rows, for the engine to record ("What an earlier job processed", above).
 - **`writer.ensure_label_field()`** — the entity field a class goes into, chosen as the
   interface reads a class (`category`, `label`, `name`, `class`, else the first text field). A
   dataset whose entities hold no text field gains `category`, empty for the entities already
@@ -359,22 +405,25 @@ work — the job, the key, the rank (`derive_row_id`) — and adds only the rows
 the table does not hold yet. A replayed chunk gives its rows the identifiers they had, so it
 adds nothing twice, and never writes over a row a person reviewed between two attempts. Another
 job's rows, even of the same kind and model, take identifiers of their own, and are added
-beside. The write only inserts: no row is updated or deleted, whoever made it, and nothing the
-dataset holds keeps a result out (JOB-83 to JOB-85).
+beside, unless that job asks what an earlier one processed, and skips it (§1, "What an earlier job
+processed"). The write only inserts: no row is updated or deleted, whoever made it, and nothing
+the dataset holds keeps a result out (JOB-83 to JOB-85).
 
 Rows can come with the objects they name — a detected box and its entity, which shares the
 box's identifier (`add(..., entities=...)`). The entities are written first, since the rows
 name them. An entity whose row the table holds already is not added again: a person may have
 given that row to another object since, and deleted this one. Without entities — a kind writing
 on objects it does not own, as segmentation and tracking do — a row that names an entity
-deleted since the job read it is left out: it would name nothing. What `add` reads and what it
-writes share one hold of the dataset's own write lock, so a deletion another process saved is
-seen.
+deleted since the job read it is left out: it would name nothing. A row the table holds already,
+an earlier attempt's, gets the entity the table's row names, which may not be the one the kind
+gave: a person may have given the box that prompted a mask another object in between. What `add`
+reads and what it writes share one hold of the dataset's own write lock, so a deletion another
+process saved is seen.
 
 **Choose the key carefully.** It should be the smallest thing the output is about — an image
 for detection and segmentation, a video and an entity for tracking. The identifiers of its rows
-derive from it: with one key per item, what an item gets does not depend on how the selection
-was split.
+derive from it, and whether a later job runs is decided on it (JOB-161): with one key per item,
+what an item gets does not depend on how the selection was split.
 
 **Choose the ranks carefully.** A rank tells a row from the others of its key, and must be the
 same when the chunk runs again, or a replay adds a row twice. By default it is a row's place
@@ -420,8 +469,8 @@ means for a kind:
   edited stays as they left it. A model's row with no status — re-imported from JSONL — counts
   as pending where the worker tells a person's work (`is_a_persons_work`): it reads the status
   from the definition the application reads too, `pixano.schemas.NOT_REVIEWED_STATUSES`. The
-  contract suite checks that a later job adds its rows beside an earlier one's, which stay as
-  they were (`test_kind_contract.py`).
+  contract suite checks that a later job of another model adds its rows beside an earlier one's,
+  which stay as they were, and that one asking the same adds nothing (`test_kind_contract.py`).
 - **Fixing what an entity says accepts.** A person who changes an entity a kind wrote or
   annotated — the class of a detected object, for instance — saves an edit of every model
   annotation that names it and is still pending: the API makes them `accepted`, so the review
@@ -430,9 +479,10 @@ means for a kind:
   entity gets this without asking — and so does a kind that writes its rows on another kind's
   objects, whose pending rows a person's fix of the object accepts, though nobody looked at them
   (backend-processing §19).
-- **Nothing keeps a result out.** A later job that finds an object again writes it again,
-  pending, beside the row already there, whoever made that row: a kind compares no result with
-  the annotations and entities of the dataset, and leaves none out because of them (JOB-85). A
+- **Nothing keeps a result out.** A later job that runs — it asks what no earlier job processed
+  (§1, "What an earlier job processed") — and finds an object again writes it again, pending,
+  beside the row already there, whoever made that row: a kind compares no result with the
+  annotations and entities of the dataset, and leaves none out because of them (JOB-85). A
   person compares the proposals, and keeps the ones they want.
 - **A kind can annotate another kind's objects.** The segmentation kind writes each mask on
   the object of the box that prompted it, and no object of its own (`add` without `entities`);

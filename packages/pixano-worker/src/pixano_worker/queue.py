@@ -16,6 +16,9 @@ mostly waits on the network.
 Nothing here joins the jobs table. Claiming must remain a query over a single partial index:
 that is why cancelling a job flips its pending chunks, rather than having the queue ask for
 the job's state on every round.
+
+What a chunk processed goes to the history of the runs in the transaction that ends its attempt —
+finished, failed or handed back —, once that attempt's fenced statement matched (JOB-40, JOB-165).
 """
 
 import os
@@ -28,6 +31,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .config import MAX_HEARTBEAT_AGE_S
+from .history import Processed, record_processed
 from .schema import NOTIFY_CHANNEL, SCHEMA_NAME
 
 
@@ -425,6 +429,7 @@ async def finish(
     produced: int | None = None,
     skipped: int = 0,
     quarantined: Sequence[QuarantinedItem] = (),
+    processed: Processed | None = None,
 ) -> Finished | None:
     """Mark a chunk finished, record its outcome, and advance its job's progress.
 
@@ -432,19 +437,23 @@ async def finish(
     transaction: a chunk cannot be counted done without its set-aside items being recorded
     nor without the interface learning of it. The `running` event of the first finished chunk
     is written here too, under the job row's lock: this is what guarantees that its identifier
-    precedes that of the `done` the last chunk will write.
+    precedes that of the `done` the last chunk will write. What the chunk processed goes to the
+    history of the runs in the same transaction (JOB-165): its rows are written by now, and a
+    history that refuses it loses it, said in the log, without holding the chunk back.
 
     Args:
         conn: The chunk's connection.
         chunk: The claimed chunk.
         produced: Tasks produced. By default, all those that are neither skipped nor
             quarantined.
-        skipped: Tasks not applicable.
+        skipped: Tasks not applicable, or that an earlier job already processed.
         quarantined: Failed items.
+        processed: What the chunk's kind listed as processed (`JobWriter.listed`).
 
     Returns:
         None if the chunk had been taken over by another worker in the meantime; the caller
-        must then discard its result rather than overwrite its successor's.
+        must then discard its result rather than overwrite its successor's, and nothing it
+        processed is recorded.
     """
     if produced is None:
         produced = chunk.task_count - skipped - len(quarantined)
@@ -452,6 +461,7 @@ async def finish(
         row = await (await conn.execute(FINISH, (produced, skipped, chunk.id, chunk.attempts))).fetchone()
         if row is None:
             return None
+        await record_processed(conn, chunk.job_id, processed)
         for item in quarantined:
             await conn.execute(
                 QUARANTINE,
@@ -504,28 +514,46 @@ async def _record_job_progress(conn: psycopg.AsyncConnection, job_id: str) -> No
 
 
 async def retry_later(
-    conn: psycopg.AsyncConnection, chunk: Chunk, error: dict[str, Any], max_attempts: int = MAX_ATTEMPTS
+    conn: psycopg.AsyncConnection,
+    chunk: Chunk,
+    error: dict[str, Any],
+    max_attempts: int = MAX_ATTEMPTS,
+    processed: Processed | None = None,
 ) -> str | None:
     """Return to the queue, after a delay, a chunk that hit a transient failure.
+
+    What it processed before the failure — the images written before a write that stayed busy — goes to
+    the history of the runs in the same transaction, if the chunk still belonged to it (JOB-165).
+
+    Args:
+        conn: The chunk's connection.
+        chunk: The claimed chunk.
+        error: Why, as the chunk says it.
+        max_attempts: How many attempts a chunk gets before it is set aside.
+        processed: What the chunk's kind listed as processed (`JobWriter.listed`).
 
     Returns:
         `pending` if it will be replayed, `error` if it has used up its attempts, None if the
         chunk no longer belonged to it.
     """
-    row = await (
-        await conn.execute(
-            RETRY,
-            {
-                "max_attempts": max_attempts,
-                "base": RETRY_BASE_DELAY,
-                "cap": RETRY_MAX_DELAY,
-                "error": Jsonb(error),
-                "id": chunk.id,
-                "attempts": chunk.attempts,
-            },
-        )
-    ).fetchone()
-    return row[0] if row is not None else None
+    async with conn.transaction():
+        row = await (
+            await conn.execute(
+                RETRY,
+                {
+                    "max_attempts": max_attempts,
+                    "base": RETRY_BASE_DELAY,
+                    "cap": RETRY_MAX_DELAY,
+                    "error": Jsonb(error),
+                    "id": chunk.id,
+                    "attempts": chunk.attempts,
+                },
+            )
+        ).fetchone()
+        if row is None:
+            return None
+        await record_processed(conn, chunk.job_id, processed)
+    return row[0]
 
 
 async def refresh_lease(conn: psycopg.AsyncConnection, chunk: Chunk) -> bool:
@@ -537,10 +565,30 @@ async def refresh_lease(conn: psycopg.AsyncConnection, chunk: Chunk) -> bool:
     return (await conn.execute(REFRESH_LEASE, (LEASE_TTL, chunk.id, chunk.attempts))).rowcount > 0
 
 
-async def fail(conn: psycopg.AsyncConnection, chunk: Chunk, error: dict[str, Any]) -> bool:
-    """Mark a chunk failed. Same guard as `finish`."""
-    cursor = await conn.execute(FAIL, (Jsonb(error), chunk.id, chunk.attempts))
-    return await cursor.fetchone() is not None
+async def fail(
+    conn: psycopg.AsyncConnection, chunk: Chunk, error: dict[str, Any], processed: Processed | None = None
+) -> bool:
+    """Mark a chunk failed. Same guard as `finish`.
+
+    What it processed before it failed — the images written before the one that failed the write — goes to
+    the history of the runs in the same transaction, if the chunk still belonged to it (JOB-165): a job
+    submitted again proposes none of it a second time.
+
+    Args:
+        conn: The chunk's connection.
+        chunk: The claimed chunk.
+        error: Why, as the chunk says it.
+        processed: What the chunk's kind listed as processed (`JobWriter.listed`).
+
+    Returns:
+        False if the chunk no longer belonged to it: nothing is recorded.
+    """
+    async with conn.transaction():
+        cursor = await conn.execute(FAIL, (Jsonb(error), chunk.id, chunk.attempts))
+        if await cursor.fetchone() is None:
+            return False
+        await record_processed(conn, chunk.job_id, processed)
+    return True
 
 
 async def release(conn: psycopg.AsyncConnection, chunk: Chunk) -> bool:

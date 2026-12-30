@@ -438,8 +438,9 @@ export function deleteGestureFor(
  * collection.
  *
  * A model's annotation is deleted like any other: that is its rejection
- * (`deleteGestureFor`). No row is left to mark it, so a later run of the model
- * may propose it again. While "Save & next" runs, it is held back (`locked`)
+ * (`deleteGestureFor`). No row is left to mark it, so another model, or the same
+ * one with other settings, may propose it again. While "Save & next" runs, it is
+ * held back (`locked`)
  * and nothing is done.
  *
  * What the queue holds for a stored row — its update, an entity a reassignment

@@ -51,6 +51,13 @@ among the proposals, a job never does. `write` adds them all, through `JobWriter
 creates a table either, except the embeddings kind for its model's vectors: `plan` refuses a dataset
 that lacks one the job writes into, and names it (`reader.has_table`).
 
+**A job does not ask its model again what an earlier one processed** (JOB-161): the same model, the same
+parameters and the same prompt, about the same key. A kind that writes annotations or entities identifies what it
+asks (`JobKind.request_id`), and skips, before it reads a medium, what an earlier job processed
+(`JobReader.processed`). Its `write` ends by listing what it processed itself (`JobWriter.record_processed`).
+Neither is in the dataset: the engine records what `write` listed in the history of the runs, in PostgreSQL,
+when the chunk's attempt ends, and answers `JobReader.processed` from it (JOB-165). A kind never reaches it.
+
 `write` must be **idempotent**. Results go to LanceDB while progress goes to PostgreSQL: the
 two writes cannot share a transaction, so a worker that dies between the two will redo the
 chunk. The writer makes the replay harmless: it derives the identifier of an annotation or an entity
@@ -64,7 +71,7 @@ from typing import Any, Generic, Iterable, Iterator, TypeVar
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..reader import JobReader
-from ..writer import JobWriter, ModelIdentity
+from ..writer import JobWriter, ModelIdentity, derive_request_id
 
 
 class JobParams(BaseModel):
@@ -145,7 +152,8 @@ class Outcome(BaseModel):
     Attributes:
         produced: Tasks that yielded a result.
         skipped: Tasks with nothing to do — a record without an image, for a computation on
-            images. This is not a failure, and nothing goes to quarantine.
+            images, or what an earlier job processed. This is not a failure, and nothing goes to
+            quarantine.
         quarantined: Failed tasks, one per item.
     """
 
@@ -218,6 +226,16 @@ class JobKind(ABC, Generic[ParamsT]):
         """
         dumped = params.model_dump(mode="json")
         return {key: value for key, value in dumped.items() if key not in self.params_not_in_provenance}
+
+    def request_id(self, params: ParamsT, key: str, prompt: Any = None) -> str:
+        """The identifier of what this job asks its model about a key, the same in every job that asks it.
+
+        Args:
+            params: The validated parameters. Those the provenance leaves out do not count.
+            key: What it asks about: an image, or a video and an entity.
+            prompt: What prompts the model about the key, beside the medium: None for nothing.
+        """
+        return derive_request_id(self.name, self.provenance_params(params), key, prompt)
 
     def prepare(self, writer: "JobWriter", params: ParamsT) -> None:
         """Put the dataset in shape before the job's chunks run.
@@ -338,10 +356,15 @@ class JobKind(ABC, Generic[ParamsT]):
         The kind does not know how to open a dataset: it receives a writer, which is the
         system's single point of writing, and reads through it only. It writes everything
         `process` found: the one thing the dataset decides is whether an entity a row names still
-        exists, and the writer reads it (`JobWriter.add`). What is read here belongs to the same
-        serialisation as the write: the runner holds its per-dataset write lock around the whole
-        call. A writer role that serialises whole `write` calls across workers, as the runner does
-        within one, will need no change to a single job kind (backend-processing §20).
+        exists, and the writer reads it (`JobWriter.add`). Listing what the job processed reads that
+        same thing again, for the requests whose rows name an entity that was there before the job,
+        when the kind gives it: a request whose rows, as the dataset holds them, name one deleted
+        since is not processed, unless another process holds the dataset's lock as the listing runs.
+        The listing then reads nothing, and goes by what was read before (`JobWriter.record_processed`).
+        What is read here belongs to the same serialisation as the write: the runner holds its
+        per-dataset write lock around the whole call. A writer role that serialises whole `write`
+        calls across workers, as the runner does within one, will need no change to a single job
+        kind (backend-processing §20).
 
         Args:
             writer: Where to write through, already bound to the dataset and the job.

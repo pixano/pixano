@@ -58,6 +58,11 @@ def placed(
     return boxes, kept_scores, kept_classes
 
 
+def drawn(row: Any) -> list[Any]:
+    """Where a stored box is, as it is stored: what tells a box a person moved from the one a job asked about."""
+    return [*row.coords, row.format, row.is_normalized]
+
+
 def normalized_corners(row: Any, width: int, height: int) -> Box:
     """A stored box as normalised corners, whatever layout it was stored in."""
     x, y, a, b = row.coords

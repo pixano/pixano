@@ -203,6 +203,24 @@ cover —, where the worker runs that job; a dataset with nothing to count needs
 A dataset has every table a job writes into from its creation, and a job creates none but its
 model's embeddings: one that finds a table missing is refused, and names it.
 
+A detection, segmentation or tracking job skips what an earlier one processed with the same model and the
+same settings: the Jobs panel counts it as skipped, and the worker's log says why. A model is known by its
+name. To run new weights on images already processed, serve them under another name.
+
+What jobs processed, and the jobs that ran — their dataset, kind, model, checkpoint and settings —, are kept
+in PostgreSQL, in the schema `pixano_history`, which the worker creates and upgrades when it starts and never
+drops. Emptying or dropping the queue (`pixano_jobs`) keeps it; `docker compose down -v` deletes it with the
+database. A dataset is known there by its identifier and its creation date, as Pixano's database records
+them: a dataset imported again starts with nothing processed. To make the jobs forget what they processed on
+one dataset, while no job of that dataset is in flight:
+
+```sh
+psql "$PIXANO_DATABASE_URL" -c "DELETE FROM pixano_history.processed \
+  WHERE dataset_id = '<id>' AND dataset_creation_date = '<creation_date>'"
+```
+
+The runs stay: they say which jobs ran, whatever they processed.
+
 ## The demo, by hand
 
 `docs/demo-etape1.md` prepares its datasets with a script that references the damaged images
@@ -216,7 +234,8 @@ uv run --directory packages/pixano-worker python scripts/prepare_demo.py \
 Then the demo runs as written, with `kill -9` on the worker's process where it says
 `docker compose kill`, and a restart of the worker where it says `docker compose start`.
 Empty the queue with `psql "$PIXANO_DATABASE_URL" -c 'TRUNCATE pixano_jobs.jobs CASCADE'` and
-restart the worker before each run.
+restart the worker before each run. That keeps the history of the runs, which the prepared
+datasets do not share: the script gives them new identifiers.
 
 ## Stopping
 
