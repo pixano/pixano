@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Callable, NamedTuple
 
 import pyarrow as pa
@@ -48,11 +47,6 @@ def _views_stored(dataset: Dataset, namespace: str) -> tuple[dict[str, str], dic
     return kinds, of_records
 
 
-def _schema_of(views: dict[str, str]) -> str:
-    """What a person writes in an import spec to declare these views."""
-    return json.dumps({"views": dict(sorted(views.items()))}, ensure_ascii=False)
-
-
 class _Comparison(NamedTuple):
     """What the files of a source are, beside what their views hold in the dataset."""
 
@@ -60,8 +54,6 @@ class _Comparison(NamedTuple):
     different: str = ""
     #: Whether a file is what its view holds.
     is_any_held: bool = False
-    #: Whether each file was compared.
-    is_complete: bool = True
 
 
 def _compare(
@@ -105,7 +97,7 @@ def _compare(
                     if path is None:
                         continue
                     if most == 0:
-                        return found._replace(is_complete=False)
+                        return found
                     most = None if most is None else most - 1
                     if path not in comparisons:
                         comparisons[path] = importer.comparison_with(source, spec, path)
@@ -150,112 +142,72 @@ def why_added_already(
     if not stored:
         return ""
     own = set(dataset.info.views)
+    added = f"A source with the id namespace '{namespace}' was added to the dataset '{dataset.info.name}' already"
 
-    def reason(names: set[str], if_the_same: str) -> str:
-        # Another source comes first: with the views of the first one, its files would replace those of the same names.
-        others = f"views that the dataset '{dataset.info.name}' does not have: {', '.join(sorted(names - own))}"
-        of_dataset = "some views only" if names < own else "the views"
-        some = f"{of_dataset} of the dataset '{dataset.info.name}': {', '.join(sorted(names))}"
+    def read_otherwise(names: set[str]) -> str:
         return (
-            f"A source with the id namespace '{namespace}' was added already, with {others if names - own else some}. "
-            "If this is another source of the same name, which was never added, give it another `ids.namespace`, or "
-            f"its files could replace those of the first. If it is the same source, {if_the_same}"
-        )
-
-    def added_with(names: set[str]) -> str:
-        # All of them, and not the missing ones alone: the views that an import declares decide the ids of its records.
-        declared = _schema_of({name: kinds[name] for name in names})
-        return reason(
-            names,
-            "its records would be added a second time, or get the image of another view, read as the dataset is. To "
-            f"import it as before, declare all the views that it was added with: `schema` is {declared}.",
-        )
-
-    def not_compared(names: set[str]) -> str:
-        return reason(
-            names,
-            "its records would be added a second time, or get the image of another view, read as the dataset is. Its "
-            "files were not all compared with those that the dataset holds, so this gives no `schema` to import it as "
-            "before: with these views, the import would replace what the dataset holds of each file that changed "
-            "since, under what people annotated. Import what is new alone, with another `ids.namespace`.",
+            f"{added}, read with other views: {', '.join(sorted(names))}. Read with those of the dataset, its records "
+            "could be added a second time, or get the image of another view. Import what is new alone, with another "
+            "`ids.namespace`: another source of the same name needs one too. An import whose `schema` declares the "
+            "views that the source was added with reads it as before, and replaces what the dataset holds of each "
+            "file that changed since, under what people annotated."
         )
 
     now = importer.files_read(source, read_with)
     if now is None:
-        return not_compared(set(kinds)) if set(kinds) - own else ""
-    given: dict[str, set[str]] = {}
-    for record_id, view in now.values():
-        given.setdefault(record_id, set()).add(view)
-    # Each has a view that this reading does not give it: it was read otherwise, or comes from another source.
-    otherwise = {record_id for record_id, names in stored.items() if not names <= given.get(record_id, set())}
-    as_now = {path for path, (id, view) in now.items() if id not in otherwise and view in stored.get(id, ())}
-    by_folders = importer.files_read(source, spec.with_views({}))
+        return read_otherwise(set(kinds)) if set(kinds) - own else ""
 
     def compare(files: dict[str, tuple[str, str]]) -> _Comparison:
         """Compare the files, read like this, with those that they would replace."""
         held = {path: (id, view) for path, (id, view) in files.items() if view in stored.get(id, ())}
         return _compare(dataset, importer, source, spec, held, compared) if source.path else _Comparison()
 
-    if len(as_now) < len(now):
+    if any(view not in stored.get(id, ()) for id, view in now.values()):
+        given: dict[str, set[str]] = {}
+        for id, view in now.values():
+            given.setdefault(id, set()).add(view)
+        # Each has a view that this reading does not give it: it was read otherwise, or comes from another source.
+        otherwise = {id for id, names in stored.items() if not names <= given.get(id, set())}
+        # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
+        # two sources can share the id of one. And one view can have been given to the whole source.
         of_folders = importer.view_names(source, spec) & set(kinds)
         of_its_records = {name for id, _ in now.values() for name in stored.get(id, ())}
         is_readable = True
-        unsure: set[str] = set()
-        # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
-        # two sources can share the id of one.
-        for names, is_former in ((of_folders, any), (of_its_records, all)):
+        for names, is_former in ((of_folders, any), (of_its_records, all), *(({name}, all) for name in sorted(kinds))):
             if not names or names == own:
                 continue
             before = importer.files_read(source, spec.with_views({name: kinds[name] for name in sorted(names)}))
             if before is None:
                 is_readable = False
-                continue
-            is_of_source = is_former(
+            elif before and is_former(
                 id in otherwise and view in stored[id] and now.get(path) != (id, view)
                 for path, (id, view) in before.items()
-            )
-            if not before or not is_of_source:
-                continue
-            # Records that are new, where others are not found again, can be the same ones under other ids: a file is
-            # gone, or the source was added with one more view, which holds nothing.
-            ids = {id for id, _ in before.values()}
-            if not ids <= stored.keys() and any(of & names for id, of in stored.items() if id not in ids):
-                unsure |= names
-                continue
-            found = compare(before)
-            if not found.different:
-                return added_with(names) if found.is_complete else not_compared(names)
-            # With these views again, the others would be replaced. When none is held, they are all other images, such
-            # as those of a second view, which comes after the first one: they are added.
-            if found.is_any_held:
-                unsure |= names
-        if unsure or not as_now or not is_readable:
-            missing = unsure or (of_folders | of_its_records) - own
-            if missing:
-                pass
-            elif by_folders is None:
+            ):
+                found = compare(before)
+                # When each one differs, they are all other images, such as those of a second view, which comes after
+                # the first one: they are added.
+                if found.is_any_held or not found.different:
+                    return read_otherwise(names)
+        is_any_as_now = any(id not in otherwise and view in stored.get(id, ()) for id, view in now.values())
+        if not is_any_as_now or not is_readable:
+            missing = (of_folders | of_its_records) - own
+            by_folders = importer.files_read(source, spec.with_views({}))
+            if not missing and by_folders is None:
                 missing = {name for id in otherwise for name in stored[id]} - own  # refused when in doubt
-            else:
+            elif not missing and by_folders is not None:
                 # Its folders may all have another name now: the ids of its records hold none.
                 renamed = {id for path, (id, view) in by_folders.items() if now.get(path) != (id, view)}
                 missing = {name for id in renamed & otherwise for name in stored[id]}
             if missing:
-                return reason(
-                    missing,
-                    "the dataset does not tell with which views to read it, for example because its files or its "
-                    "folders changed since: its records could be added a second time. Import what is new alone, with "
-                    "another `ids.namespace`.",
-                )
+                return read_otherwise(missing)
 
     if other := compare(now).different:
         record_id, view = now[other]
-        views = {name: kind_of_view(schema) or schema.__name__ for name, schema in dataset.info.views.items()}
         return (
-            f"A source with the id namespace '{namespace}' was added already, and the view '{view}' of the record "
-            f"'{record_id}' does not hold what this import reads in '{other}': the import would replace it, under "
-            f"what people annotated. If '{other}' is a new version of the same file, or if you changed the options of "
-            "the import, or import again what an earlier release of Pixano added, declare the views to replace it, "
-            f"with every other file that differs: `schema` is {_schema_of(views)}. If not, import what is new alone, "
-            "with another `ids.namespace`."
+            f"{added}, and '{other}' is not what the view '{view}' of its record '{record_id}' holds. The import "
+            "would replace it, under what people annotated. Import what is new alone, with another `ids.namespace`. "
+            f"If '{other}' is a new version of the same file, or if an earlier release of Pixano or an import with "
+            "other options added it, an import that declares the `schema` of the dataset replaces it, and every "
+            "other file that differs."
         )
     return ""

@@ -825,7 +825,6 @@ class ImportEngine:
                 census,
                 sinks,
                 add_mode=True,
-                keep_attributes=read_with is not spec,
                 start_cursor=resume_cursor,
             ):
                 if self.checkpoint is not None:
@@ -870,7 +869,6 @@ class ImportEngine:
         census: "_MediaCensus",
         sinks: Sequence[ProgressSink],
         add_mode: bool = False,
-        keep_attributes: bool = False,
         start_cursor: Cursor | None = None,
     ) -> Iterator[Cursor]:
         """Consume importer bundles through bounded buffers; yield committed cursors."""
@@ -883,7 +881,7 @@ class ImportEngine:
             nonlocal buffered_rows, buffered_bytes
             if not row_buffers:
                 return
-            self._flush_rows(dataset, row_buffers, ledger, table_counts, census, add_mode, keep_attributes)
+            self._flush_rows(dataset, row_buffers, ledger, table_counts, census, add_mode)
             row_buffers.clear()
             buffered_rows = 0
             buffered_bytes = 0
@@ -926,7 +924,6 @@ class ImportEngine:
         table_counts: dict[str, int],
         census: "_MediaCensus",
         add_mode: bool,
-        keep_attributes: bool,
     ) -> None:
         batch = {table: rows for table, rows in buffers.items() if rows}
         if not batch:
@@ -938,9 +935,9 @@ class ImportEngine:
         if add_mode:
             # Upsert path: merge_records owns validation with upsert semantics.
             known = None if ledger_spilled(ledger) else ledger.known_ids(list(dataset.info.tables))
-            # People fill in, after an import, the attributes of the dataset that the source does not give: the same
-            # import leaves them when it is repeated.
-            dataset.merge_records(batch, check_integrity="raise", known_ids=known, keep_attributes=keep_attributes)
+            # People fill in, after an import, what the source does not give, such as the status of a record: the same
+            # import leaves it when it is repeated.
+            dataset.merge_records(batch, check_integrity="raise", known_ids=known, keep_attributes=True)
         else:
             # Fresh build: the ledger answers uniqueness and FK checks — no DB scans.
             pending_ids = {table: {row.id for row in rows if row.id} for table, rows in batch.items()}

@@ -7,6 +7,7 @@
 """An `add` import that declares no schema reads its source with that of its dataset (IO-151)."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -87,6 +88,12 @@ def _spec(mode: str = "add", **fields: Any) -> ImportSpec:
 
 def _analyze(catalogue: Catalogue, source: Path, spec: ImportSpec | None = None) -> ImportPlan:
     return analyze(source, spec or _spec(), catalogue=catalogue)
+
+
+def _views_before(reason: str) -> list[str]:
+    """The views with which a refusal says that the source was read. Empty for another refusal."""
+    said = re.search(r" already, read with other views: (.*?)\. ", reason)
+    return said[1].split(", ") if said else []
 
 
 def _import(catalogue: Catalogue, source: Path, spec: ImportSpec | None = None, **options: Any) -> Dataset:
@@ -374,6 +381,25 @@ class TestARepeatedImport:
             "e3": ("bird", "of e3", [0.5, 1.5]),
         }
 
+    @pytest.mark.parametrize("schema", [None, {"views": {"image": "image"}, "record": {"attrs": {"place": "str"}}}])
+    def test_it_leaves_the_status_and_the_comment_of_a_record(
+        self, catalogue: Catalogue, tmp_path: Path, schema: dict[str, Any] | None
+    ) -> None:
+        """A person sets them, and the import gives none, with a schema of its own too."""
+        source = _pictures(tmp_path / "batch", a=10)
+        views = {"views": {"image": "image"}, "record": {"attrs": {"place": "str"}}}
+        dataset = _import(catalogue, source, _spec("create", schema=views))
+        (record,) = dataset.get_data("records")
+        given = {"status": "validated", "comment": "ask Ann", "place": "Paris"}
+        dataset.update_data("records", [record.model_copy(update=given)])
+        _pictures(source, b=11)
+
+        records = _import(catalogue, source, _spec(schema=schema) if schema else None).get_data("records")
+
+        (first,) = [row for row in records if row.id == record.id]
+        assert {name: getattr(first, name) for name in given} == given and first.created_at == record.created_at
+        assert [(row.status, row.comment, row.place) for row in records if row.id != record.id] == [("new", "", "")]
+
     @pytest.mark.parametrize("files", [["cats/a.jpg", "dogs/a.jpg", "dogs/b.jpg"], ["photos/a.jpg", "photos/b.jpg"]])
     def test_a_source_that_was_added_with_the_views_of_its_folders_is_refused(
         self, catalogue: Catalogue, tmp_path: Path, files: list[str]
@@ -435,10 +461,9 @@ class TestARepeatedImport:
         findings = _analyze(catalogue, source).report.errors
 
         assert [finding.code for finding in findings] == ["source_added_with_other_views"]
-        can_be_read = new != "train/9.jpg"  # a split beside the folders of the views cannot
-        assert ('`schema` is {"views": {"cats": "image", "dogs": "image"}}.' in findings[0].suggestion) == can_be_read
+        assert _views_before(findings[0].suggestion) == ["cats", "dogs"]
 
-    def test_the_refusal_names_every_view_to_declare(self, catalogue: Catalogue, tmp_path: Path) -> None:
+    def test_the_refusal_names_every_view_of_the_source(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """One of them is a view of the dataset, and decides the ids of the records as the other does.
 
         The view of another source is none of them.
@@ -451,11 +476,9 @@ class TestARepeatedImport:
         before = _images(_import(catalogue, source, _spec(schema={"views": views})))
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
-        assert "does not have: cats." in reason
-        declared = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
 
-        assert declared == {"views": views}
-        assert _images(_import(catalogue, source, _spec(schema=declared))) == before
+        assert _views_before(reason) == sorted(views)
+        assert _images(_import(catalogue, source, _spec(schema={"views": views}))) == before
 
     def test_a_source_that_would_add_nothing_is_not_refused(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Beside the folder of the view of the dataset, `cats/` is not read."""
@@ -484,10 +507,10 @@ class TestARepeatedImport:
 
         assert _images(_import(catalogue, flat)) == before
         for source, schema in declared.items():
-            assert json.dumps(schema) in _analyze(catalogue, source).report.errors[0].suggestion
+            assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == sorted(schema["views"])
             assert _images(_import(catalogue, source, _spec(schema=schema))) == before
 
-    def test_a_source_whose_records_would_all_get_other_ids_gets_no_schema_to_declare(
+    def test_a_source_whose_records_would_all_get_other_ids_is_refused(
         self, catalogue: Catalogue, tmp_path: Path
     ) -> None:
         """A file that comes first moves the others. Another source with folders of the same names looks the same."""
@@ -499,7 +522,7 @@ class TestARepeatedImport:
 
         for source in (may, june):
             reason = _analyze(catalogue, source).report.errors[0].suggestion
-            assert "the dataset does not tell with which views to read it" in reason and "`schema` is" not in reason
+            assert _views_before(reason) == ["cats", "dogs"]
         assert _import(catalogue, june, _spec(ids={"namespace": "june"})).num_rows == 4
 
     @pytest.mark.parametrize(
@@ -527,7 +550,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "does not have: cats, dogs." in reason and "`schema` is" not in reason
+        assert _views_before(reason) == ["cats", "dogs"]
 
     def test_a_folder_whose_name_gives_no_view_is_added_beside_a_source_of_its_name(
         self, catalogue: Catalogue, tmp_path: Path
@@ -581,7 +604,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert f"does not have: {', '.join(views)}." in reason and "`schema` is" not in reason
+        assert _views_before(reason) == views
         with pytest.raises(SpecValidationError):
             _import(catalogue, source)
         assert _images(catalogue.open(catalogue.resolve("pets"))) == before
@@ -596,21 +619,24 @@ class TestARepeatedImport:
         _import(catalogue, june, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
         _folder(june, "train/c.jpg")
 
-        reason = _analyze(catalogue, june).report.errors[0].suggestion
-        assert "the dataset does not tell with which views to read it" in reason
+        assert _views_before(_analyze(catalogue, june).report.errors[0].suggestion) == ["cats", "dogs"]
 
-    def test_the_refusal_speaks_of_another_source_first(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """With the views of the first one, a second source of its name would replace its images."""
+    def test_another_source_of_the_same_name_is_added_with_a_namespace(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """With the views of the first one, it would replace its images."""
         create_dataset_of_images(catalogue, "pets")
         june = _folder(tmp_path / "june" / "photos", "cats/a.jpg", "dogs/b.jpg")
         _import(catalogue, june, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
 
-        folders = _analyze(catalogue, _folder(tmp_path / "may" / "photos", "cats/a.jpg")).report.errors[0].suggestion
-        flat = _analyze(catalogue, _folder(tmp_path / "july" / "photos", "a.jpg", "b.jpg")).report.errors[0].suggestion
-
-        assert 0 < folders.index("another `ids.namespace`") < folders.index("`schema` is")
-        assert "another `ids.namespace`" in flat
-        assert "`schema` is" not in flat, "it has no folder for the views of the first one"
+        for month, files in (("may", ["cats/a.jpg"]), ("july", ["a.jpg", "b.jpg"])):
+            source = _folder(tmp_path / month / "photos", *files)
+            assert (
+                "another source of the same name needs one too"
+                in _analyze(catalogue, source).report.errors[0].suggestion
+            )
+            dataset = _import(catalogue, source, _spec(ids={"namespace": month}))
+        assert len(_images(dataset)) == 5
 
     def test_a_source_added_in_both_ways_is_repeated(self, catalogue: Catalogue, tmp_path: Path) -> None:
         create_dataset_of_images(catalogue, "pets")
@@ -621,7 +647,7 @@ class TestARepeatedImport:
         assert _images(_import(catalogue, source)) == before
 
         _folder(source, "birds/c.jpg")
-        assert '{"cats": "image", "dogs": "image"}' in _analyze(catalogue, source).report.errors[0].suggestion
+        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["cats", "dogs"]
 
     def test_a_flat_folder_added_with_a_view_of_another_name_is_refused(
         self, catalogue: Catalogue, tmp_path: Path
@@ -632,7 +658,7 @@ class TestARepeatedImport:
         declared = {"views": {"front": "image"}}
         before = _images(_import(catalogue, source, _spec(schema=declared)))
 
-        assert json.dumps(declared) in _analyze(catalogue, source).report.errors[0].suggestion
+        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["front"]
         assert _images(_import(catalogue, source, _spec(schema=declared))) == before
 
     @pytest.mark.parametrize(
@@ -678,8 +704,8 @@ class TestARepeatedImport:
 
         with pytest.raises(SpecValidationError):
             _import(catalogue, source)
-        given = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
-        assert _widths(_import(catalogue, source, _spec(schema=given))) == before
+        assert "'train/cats/a.png' is not what the view 'image' of its record" in reason
+        assert _widths(_import(catalogue, source, _spec(schema=declared))) == before
 
     @pytest.mark.parametrize("is_another", [True, False], ids=["another file", "the same file"])
     def test_a_file_of_another_folder_does_not_replace_the_one_of_its_record(
@@ -694,8 +720,7 @@ class TestARepeatedImport:
         errors = _analyze(catalogue, source).report.errors
 
         if is_another:
-            assert "the view 'image' of the record " in errors[0].suggestion
-            assert "does not hold what this import reads in 'train/cats/a.png'" in errors[0].suggestion
+            assert "'train/cats/a.png' is not what the view 'image' of its record" in errors[0].suggestion
             with pytest.raises(SpecValidationError):
                 _import(catalogue, source)
         else:
@@ -735,7 +760,7 @@ class TestARepeatedImport:
         write(split / moved, 101)
 
         errors = _analyze(catalogue, source, _spec(**options)).report.errors
-        assert "does not hold what this import reads in 'train/" in errors[0].suggestion
+        assert " is not what the view 'front' of its record" in errors[0].suggestion
 
     @pytest.mark.parametrize(
         "new",
@@ -755,7 +780,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source, _spec(media=media)).report.errors[0].suggestion
 
-        assert "the import would replace it, under what people annotated" in reason
+        assert "The import would replace it, under what people annotated" in reason
 
     def test_each_file_of_several_folders_is_compared(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """The names are in no order across the folders, as those of a dataset of classes."""
@@ -767,7 +792,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "does not hold what this import reads in 'train/cats/b.png'" in reason
+        assert "'train/cats/b.png' is not what the view 'image' of its record" in reason
 
     @pytest.mark.parametrize("media", [{"mode": "embed"}, TestTheStorageOfTheMedia.URI], ids=["images", "addresses"])
     def test_each_frame_of_a_folder_is_compared(
@@ -787,7 +812,7 @@ class TestARepeatedImport:
         assert _analyze(catalogue, source, _spec(**spec)).report.is_valid != (media["mode"] == "uri")
         _pictures(source, clip__0=10)
         reason = _analyze(catalogue, source, _spec(**spec)).report.errors[0].suggestion
-        assert "does not hold what this import reads in 'clip'" in reason
+        assert "'clip' is not what the view 'front' of its record" in reason
 
     def test_the_first_frame_of_a_video_is_compared(self, catalogue: Catalogue, tmp_path: Path) -> None:
         source = _folder(tmp_path / "batch", "train/cam/clip.mp4")
@@ -807,7 +832,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "does not hold what this import reads in 'train/cam/clip.mp4'" in reason
+        assert "'train/cam/clip.mp4' is not what the view 'front' of its record" in reason
 
     @pytest.mark.parametrize("prefix", ["https://media.example.com", "https://media.example.com/my%20data/", "s3://b"])
     def test_the_address_of_a_file_tells_that_it_did_not_change(
@@ -825,9 +850,8 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source, _spec(media=media)).report.errors[0].suggestion
 
-        assert "what an earlier release of Pixano added" in reason
-        declared = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
-        dataset = _import(catalogue, source, _spec(media=media, schema=declared))
+        assert "an earlier release of Pixano" in reason
+        dataset = _import(catalogue, source, _spec(media=media, schema={"views": {"image": "image"}}))
         assert [image.uri for image in dataset.get_data("images")] == [address]
 
     def test_a_folder_of_the_name_of_its_split_gives_another_address(
@@ -852,7 +876,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "was added already, with the views of the dataset 'pets': image." in reason
+        assert _views_before(reason) == ["image"]
 
     def test_a_text_that_cannot_be_read_any_more_is_another_one(self, catalogue: Catalogue, tmp_path: Path) -> None:
         source = _folder(tmp_path / "batch", "train/notes/a.txt")
@@ -861,9 +885,9 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[-1].suggestion
 
-        assert "does not hold what this import reads in 'train/notes/a.txt'" in reason
+        assert "'train/notes/a.txt' is not what the view 'front' of its record" in reason
 
-    def test_no_views_are_given_when_a_folder_of_one_holds_nothing(self, catalogue: Catalogue, tmp_path: Path) -> None:
+    def test_a_source_with_an_empty_folder_of_a_view_is_refused(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """The dataset does not tell that `image` was declared too: with `cats` alone, two records get other ids."""
         _dataset_with_views(catalogue, tmp_path, "photo")
         source = _pictures(tmp_path / "batch", train__cats__a=100, train__cats__a_1=101, train__cats__b=102)
@@ -872,7 +896,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "the dataset does not tell with which views to read it" in reason and "`schema` is" not in reason
+        assert _views_before(reason) == ["cats"]
 
     @pytest.mark.parametrize(
         ("views", "files"),
@@ -899,7 +923,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "the dataset does not tell with which views to read it" in reason and "`schema` is" not in reason
+        assert _views_before(reason)
         assert _widths(catalogue.open(catalogue.resolve("pets"))) == widths
 
     @pytest.mark.parametrize("before", ["train__cats__a", "train__image__a"], ids=["another folder", "the same one"])
@@ -915,35 +939,74 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "does not hold what this import reads in 'train/image/a.png'" in reason
+        assert "'train/image/a.png' is not what the view 'image' of its record" in reason
         with pytest.raises(SpecValidationError):
             _import(catalogue, source)
         assert _widths(catalogue.open(catalogue.resolve("pets"))) == widths
 
     @pytest.mark.parametrize("folder", ["left", "right"], ids=["in place", "moved"])
-    def test_a_plan_that_did_not_compare_every_file_gives_no_schema(
-        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+    @pytest.mark.parametrize("compared", [0, 1, 2, 3])
+    def test_a_source_of_other_views_is_refused_however_many_files_the_plan_compares(
+        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, compared: int
     ) -> None:
-        """With the views of the first import, the last file would replace another one."""
+        """It gives no schema to import the source with: one file changed, and would replace another one."""
+        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", compared)
         create_dataset_of_images(catalogue, "pets")
         source = _pictures(tmp_path / "batch", train__left__a=20, train__left__b=21, train__left__c=22)
-        declared = {"views": {"left": "image"}}
-        _import(catalogue, source, _spec(schema=declared))
-        for compared, is_given in ((2, False), (3, True)):
-            monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", compared)
-            reason = _analyze(catalogue, source).report.errors[0].suggestion
-            assert reason.endswith(f"`schema` is {json.dumps(declared)}.") == is_given
+        _import(catalogue, source, _spec(schema={"views": {"left": "image"}}))
+        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["left"]
         (source / "train" / "left").rename(source / "train" / folder)
         _pictures(source, **{f"train__{folder}__c": 50})
 
-        for compared in range(4):
-            monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", compared)
-            reason = _analyze(catalogue, source).report.errors[0].suggestion
-            assert "does not have: left." in reason and "`schema` is" not in reason
-            assert compared or "were not all compared" in reason
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-    def test_a_source_that_changed_in_part_is_not_added_twice(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        assert _views_before(reason) == ["left"] and "{" not in reason
+        assert "replaces what the dataset holds of each file that changed since" in reason
+
+    def test_a_plan_compares_a_bounded_number_of_files(
+        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """IO-18."""
+        compared = []
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", a=20, b=21, c=22)
+        _import(catalogue, source)
+        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", 2)
+        comparison_with = PixanoJsonlImporter.comparison_with
+
+        def count(self: PixanoJsonlImporter, *args: Any) -> Any:
+            compared.append(args[-1])
+            return comparison_with(self, *args)
+
+        monkeypatch.setattr(PixanoJsonlImporter, "comparison_with", count)
+
+        assert _analyze(catalogue, source).report.is_valid and len(compared) == 2
+
+    def test_a_source_that_would_write_what_is_there_is_accepted(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """It was added in both ways: read as the dataset is, each file has its record."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", val__cats__a=10)
+        _import(catalogue, source)
+        before = _widths(_import(catalogue, source, _spec(schema={"views": {"cats": "image"}})))
+
+        assert _widths(_import(catalogue, source)) == before and len(before) == 2
+
+    def test_a_source_added_with_a_view_that_no_folder_names_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """Read as the dataset is, `image/` gives other records, and `dogs/` none."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", image__a=10, dogs__b=11)
+        _import(catalogue, source, _spec(schema={"views": {"photo": "image"}}))
+
+        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["photo"]
+
+    @pytest.mark.parametrize("compared", [0, 100])
+    def test_a_source_that_changed_in_part_is_not_added_twice(
+        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compared: int
+    ) -> None:
         """With its views again, an image would be replaced. Without them, the other one would get a second record."""
+        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", compared)
         create_dataset_of_images(catalogue, "pets")
         source = _pictures(tmp_path / "batch", train__a=10)
         _import(catalogue, source)
@@ -953,14 +1016,40 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "the dataset does not tell with which views to read it" in reason
+        assert _views_before(reason) == ["front", "side"]
 
-    def test_an_address_is_not_replaced_by_an_image(self, catalogue: Catalogue, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("is_embedded_first", [True, False], ids=["an image", "an address"])
+    def test_an_image_and_an_address_do_not_replace_each_other(
+        self, catalogue: Catalogue, tmp_path: Path, is_embedded_first: bool
+    ) -> None:
+        """An address gives no size, which the export of an annotation needs, and may lead nowhere."""
         create_dataset_of_images(catalogue, "pets")
         source = _pictures(tmp_path / "batch", a=10)
-        _import(catalogue, source, _spec(media=TestTheStorageOfTheMedia.URI))
+        media = [{"mode": "embed"}, TestTheStorageOfTheMedia.URI]
+        first, second = media if is_embedded_first else reversed(media)
+        _import(catalogue, source, _spec(media=first))
+        assert _analyze(catalogue, source, _spec(media=first)).report.is_valid
 
-        assert "if you changed the options of the import" in _analyze(catalogue, source).report.errors[0].suggestion
+        reason = _analyze(catalogue, source, _spec(media=second)).report.errors[0].suggestion
+
+        assert "'a.png' is not what the view" in reason and "an import with other options" in reason
+
+    def test_the_frames_of_a_video_are_stored_in_each_media_mode(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        source = _folder(tmp_path / "batch", "train/cam/clip.mp4")
+        _import(catalogue, source, _spec("create", schema={"views": {"front": "sequence_frames"}}))
+
+        assert _analyze(catalogue, source, _spec(media=TestTheStorageOfTheMedia.URI)).report.is_valid
+
+    def test_a_video_does_not_replace_the_addresses_of_frames(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        source = _pictures(tmp_path / "batch", train__clip__0=10)
+        spec = {"media": TestTheStorageOfTheMedia.URI, "schema": {"views": {"front": "sequence_frames"}}}
+        _import(catalogue, source, _spec("create", options={"frames": "folders"}, **spec))
+        shutil.rmtree(source / "train" / "clip")
+        _folder(source, "train/clip.mp4")
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "'train/clip.mp4' is not what the view 'front' of its record" in reason
 
     @pytest.mark.parametrize("name", ["frame_index", "content"])
     def test_an_attribute_of_the_images_is_not_taken_for_a_column_of_other_media(
@@ -975,7 +1064,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "does not hold what this import reads in 'train/cats/a.png'" in reason
+        assert "'train/cats/a.png' is not what the view 'front' of its record" in reason
 
     @pytest.mark.parametrize(
         ("before", "after"),
@@ -1000,7 +1089,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source, spec).report.errors[0].suggestion
 
-        assert f"does not hold what this import reads in '{after}'" in reason
+        assert f"'{after}' is not what the view 'image' of its record" in reason
 
     def test_a_second_view_can_come_after_the_first(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Even without the files of the first one, which are other images of the same names."""
@@ -1025,11 +1114,10 @@ class TestARepeatedImport:
         before = _widths(_import(catalogue, source))
         _pictures(source, train__cats__b=586)
         reason = _analyze(catalogue, source).report.errors[0].suggestion
-        declared = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
+        assert "is a new version of the same file" in reason
 
-        after = _widths(_import(catalogue, source, _spec(schema=declared)))
+        after = _widths(_import(catalogue, source, _spec(schema={"views": {"image": "image"}})))
 
-        assert declared == {"views": {"image": "image"}}
         assert after == {id: 586 if width == 641 else width for id, width in before.items()}
 
     def test_an_import_compares_the_files_that_its_plan_left_out(
@@ -1044,7 +1132,7 @@ class TestARepeatedImport:
         plan = _analyze(catalogue, source)
         assert plan.report.is_valid
 
-        with pytest.raises(PlanMismatchError, match="does not hold what this import reads in 'train/cats/b.png'"):
+        with pytest.raises(PlanMismatchError, match="'train/cats/b.png' is not what the view 'image' of its record"):
             _import(catalogue, source, plan=plan)
 
         assert _widths(catalogue.open(catalogue.resolve("pets"))) == before
@@ -1066,12 +1154,11 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "with some views only of the dataset 'pets': left." in reason
-        assert reason.endswith(f"`schema` is {json.dumps(declared)}.")
+        assert _views_before(reason) == ["left"]
         assert _widths(_import(catalogue, source, _spec(schema=declared))) == before
 
-    def test_the_views_to_declare_replace_no_image(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """Declared again, the one view would take the files that are now in another folder of the split."""
+    def test_a_source_whose_files_moved_and_changed_is_refused(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Declared again, its one view would take the files that are now in another folder of the split."""
         _dataset_with_views(catalogue, tmp_path, "cats")
         source = _pictures(tmp_path / "batch", train__left__a=100, train__left__b=101)
         _import(catalogue, source, _spec(schema={"views": {"left": "image"}}))
@@ -1080,8 +1167,7 @@ class TestARepeatedImport:
 
         reason = _analyze(catalogue, source).report.errors[0].suggestion
 
-        assert "does not have: left." in reason and "the dataset does not tell with which views to read it" in reason
-        assert "`schema` is" not in reason
+        assert _views_before(reason) == ["left"]
 
     @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
     def test_a_track_leaves_the_category_that_its_file_does_not_give(

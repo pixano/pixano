@@ -637,24 +637,21 @@ class PixanoJsonlImporter(DatasetImporter):
         return {file.relative_to(source.path).as_posix(): of_file for file, of_file in given.items()}
 
     def comparison_with(self, source: SourceRef, spec: ImportSpec, path: str) -> Callable[[dict[str, Any]], bool]:
-        """An address tells its file, and the first frame of a video tells the others."""
+        """A video is asked for its first frame only, which tells the others."""
         assert source.path is not None
-        gives_addresses = spec.media.mode == "uri" and bool(spec.media.uri_prefix)
+        resolver = MediaResolver(spec.media, base_dir=source.path)
         file = source.path / path
-        frames = [(frame, f"{path}/{frame.name}") for frame in frame_folder_files(file)] if file.is_dir() else []
+        frames = [f"{path}/{frame.name}" for frame in frame_folder_files(file)] if file.is_dir() else []
 
         def is_stored(row: dict[str, Any]) -> bool:
-            index = row.get("frame_index") or 0
-            if frames and index >= len(frames):
+            if "content" in row:
+                return file.read_text(encoding="utf-8", errors="replace") == row["content"]
+            if frames and row["frame_index"] >= len(frames):
                 return True  # the import writes nothing in this row
-            written, name = frames[index] if frames else (file, path)
-            if uri := row.get("uri"):
-                return gives_addresses and uri == MediaResolver(spec.media).resolve(name).uri
-            if row.get("content") is not None:
-                return written.read_text(encoding="utf-8", errors="replace") == row["content"]
-            if frames or "frame_index" not in row:
-                return written.read_bytes() == row["raw_bytes"]
-            return index > 0 or self._is_first_frame(written, row["raw_bytes"], frames_fps(spec))
+            if "frame_index" in row and not frames:  # those of a video are stored in each media mode
+                return not row["uri"] and self._is_first_frame(file, row["raw_bytes"], frames_fps(spec))
+            written = resolver.resolve(frames[row["frame_index"]] if frames else path)
+            return (written.uri, written.raw_bytes) == (row["uri"], row["raw_bytes"])
 
         return is_stored
 

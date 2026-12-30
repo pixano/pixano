@@ -1738,9 +1738,9 @@ class Dataset:
             known_ids: Optional ``table → ids`` mapping (e.g. an import
                 engine's id ledger) used to resolve foreign keys without DB
                 lookups.
-            keep_attributes: Whether a stored row keeps its value of each attribute that
-                the new row was built without. The default writes the default of the
-                attribute over it.
+            keep_attributes: Whether a stored row keeps its value of each attribute, and a
+                record its status and its comment, when the new row was built without it.
+                The default writes the default of the column over it.
 
         Returns:
             Mapping of table name to number of rows upserted.
@@ -2013,8 +2013,9 @@ class Dataset:
 
     def _keep_stored_attributes(self, table: LanceTable, rows: list[LanceModel]) -> None:
         """Give the rows that are stored already the attributes that they were built without, as they are stored."""
-        of_every_dataset = canonical_base_schema_for_schema(type(rows[0])).model_fields.keys()
-        attributes = type(rows[0]).model_fields.keys() - of_every_dataset
+        base = canonical_base_schema_for_schema(type(rows[0]))
+        # A person sets the status and the comment of a record too.
+        attributes = type(rows[0]).model_fields.keys() - (set() if base is Record else base.model_fields.keys())
         unset = {row.id: attributes - row.model_fields_set for row in rows if row.id}
         columns = sorted(set().union(*unset.values()) & set(table.schema.names))
         if not columns:
