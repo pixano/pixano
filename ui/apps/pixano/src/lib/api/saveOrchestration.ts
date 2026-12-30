@@ -93,7 +93,24 @@ async function persistMutation(
       mutation.body ?? {},
     );
   }
-  await deleteResource(datasetId, mutation.target.resource, mutation.table, mutation.target.id);
+  if (mutation.editBefore) {
+    // The entity's edit staged before its delete: the server may keep the entity. It leaves at
+    // the delete's turn, after the record's other writes, not with the entities' writes first.
+    const edit = { ...mutation, op: "update" as const, body: mutation.editBefore };
+    try {
+      await updateResource(datasetId, edit.target.resource, edit.table, edit.target.id, edit.body);
+    } catch (error) {
+      // An entity already gone has no edit to take; its delete then finds nothing, as before.
+      if (!updatesARowGone(edit, error)) throw error;
+    }
+  }
+  await deleteResource(
+    datasetId,
+    mutation.target.resource,
+    mutation.table,
+    mutation.target.id,
+    mutation.onlyIfUnnamed === true,
+  );
   return undefined;
 }
 

@@ -21,6 +21,16 @@ export interface ResourceMutation {
   target: MutationTarget;
   body?: Record<string, unknown>;
   table: string;
+  /**
+   * On the delete of an entity: delete it only when no stored row names it (`only_if_unnamed`,
+   * API-35). The server decides, since it sees every table and this app one record.
+   */
+  onlyIfUnnamed?: boolean;
+  /**
+   * On a delete with `onlyIfUnnamed`: the body of the entity's edit staged before it, saved
+   * first, since the server may keep the entity (UI-35).
+   */
+  editBefore?: Record<string, unknown>;
 }
 
 /** The resource of the entities, whose edits the review reads (`createReviewReflection`). */
@@ -192,6 +202,11 @@ export function toAcceptMutation(schema: Schema): ResourceMutation {
     body: { [REVIEW_STATUS_FIELD]: REVIEW_STATUS.ACCEPTED },
     table: schema.table_info.name,
   };
+}
+
+/** The delete of an entity that spares it while a stored row names it (`only_if_unnamed`). */
+export function toDeleteIfUnnamedMutation(entity: Schema): ResourceMutation {
+  return { ...toResourceMutation("delete", entity), onlyIfUnnamed: true };
 }
 
 /**

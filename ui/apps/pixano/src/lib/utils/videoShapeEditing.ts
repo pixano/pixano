@@ -8,7 +8,7 @@ import { nanoid } from "nanoid";
 
 import { BaseSchema, BBox, Keypoints, type Annotation, type SaveItem } from "$lib/types/dataset";
 import { ShapeType, type EditShape } from "$lib/types/shapeTypes";
-import { applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
+import { applyEditSourceFields, applyPixanoSourceFields } from "$lib/utils/entityLookupUtils";
 import { applyEditedShapeDataToAnnotation } from "$lib/utils/entityOperations";
 import { verticesToCoordsAndStates } from "$lib/utils/keypointsUtils";
 
@@ -45,7 +45,7 @@ export function editKeyItemInTracklet(
         `ERROR: mismatching types ${shape.type} & ${existingAnn.table_info.base_schema}`,
       );
     }
-    applyPixanoSourceFields(existingAnn);
+    applyEditSourceFields(existingAnn);
     updatedAnnotations = allAnnotations.map((ann) =>
       ann.id === existingAnn.id ? existingAnn : ann,
     );

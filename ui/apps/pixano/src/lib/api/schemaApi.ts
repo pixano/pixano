@@ -57,9 +57,20 @@ export function updateResource(
   );
 }
 
-export function deleteResource(datasetId: string, resource: string, table: string, id: string) {
+/**
+ * Delete a row. With `onlyIfUnnamed`, an entity is deleted only when no stored row names it
+ * (API-35): the server then answers whether it deleted it, which this app does not read.
+ */
+export function deleteResource(
+  datasetId: string,
+  resource: string,
+  table: string,
+  id: string,
+  onlyIfUnnamed = false,
+) {
+  const url = resourceUrl(datasetId, resource, table, id);
   return apiMutate(
-    resourceUrl(datasetId, resource, table, id),
+    onlyIfUnnamed ? `${url}?only_if_unnamed=true` : url,
     { method: "DELETE" },
     "deleteResource",
     true,

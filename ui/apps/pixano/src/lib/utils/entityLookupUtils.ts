@@ -4,6 +4,7 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
+import { MODEL_SOURCE_TYPE } from "$lib/constants/reviewConstants";
 import { PRE_ANNOTATION } from "$lib/constants/workspaceConstants";
 import { entities } from "$lib/stores/workspaceStores.svelte";
 import {
@@ -103,6 +104,16 @@ export const applyPixanoSourceFields = <T extends SourceFieldStampedSchema>(obj:
   obj.data.source_name = PIXANO_SOURCE.name;
   obj.data.source_metadata = PIXANO_SOURCE.metadata;
   return obj;
+};
+
+/**
+ * Give an edited row a person's source, unless it is a model's row, which keeps its own: the
+ * server keeps a model's source through a person's edit (API-40), and a source changed on the
+ * screen alone would show another provenance than the dataset holds (UI-55).
+ */
+export const applyEditSourceFields = <T extends SourceFieldStampedSchema>(obj: T): T => {
+  if (obj.data.source_type === MODEL_SOURCE_TYPE) return obj;
+  return applyPixanoSourceFields(obj);
 };
 
 export const getAnnotationsToPreAnnotate = (objects: Annotation[]): Annotation[] => {
