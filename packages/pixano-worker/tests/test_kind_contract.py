@@ -16,15 +16,22 @@ from the contract. Its destructive parameters are found the same way, from the `
 its schema carries, and each is exercised set.
 """
 
+import itertools
 import json
 import re
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import lancedb
 import numpy as np
 import pytest
+from pixano_worker import runner
 from pixano_worker.kinds import CONFIRM_MARKER, JobParams, default_registry
 from pixano_worker.kinds.base import Chunk, JobKind
 from pixano_worker.media import MediaResolver
@@ -33,8 +40,19 @@ from pixano_worker.writer import JobWriter
 from pycocotools import mask as mask_api
 from pydantic import BaseModel, create_model
 
-from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces
-from pixano.schemas import BBox, Entity, Image, Record, SchemaGroup, SequenceFrame, statistics_slot
+from pixano.datasets import DatasetInfo
+from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpaces, is_embeddings_table
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
+from pixano.schemas import (
+    DEFAULT_LABEL_FIELD,
+    BBox,
+    Entity,
+    Image,
+    Record,
+    SchemaGroup,
+    SequenceFrame,
+    statistics_slot,
+)
 from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET, canonical_family_spec_for_slot
 from pixano.statistics.definitions import (
     StatisticAggregation,
@@ -50,7 +68,7 @@ SOURCE_TYPES = {"model", "human", "ground_truth", "other"}
 
 #: What it takes to exercise each kind: valid parameters, and a table to write into.
 CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
-    "fake": {"task_count": 40, "chunk_size": 10, "seconds_per_task": 0.0, "write_to": "toy"},
+    "fake": {"task_count": 40, "chunk_size": 10, "seconds_per_task": 0.0, "write_to": "classifications"},
     # The contract's dataset is empty, so planning produces no chunk and nothing is called on
     # the inference — which is the point: the contract exercises the shape, not the model. The
     # real path is checked end to end on the stack, in the demo (docs/demo-etape1.md).
@@ -65,7 +83,7 @@ CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
         "record_ids": [f"rec-{n}" for n in range(25)],
         "label": "to-review",
         "chunk_size": 10,
-        "write_to": "toy",
+        "write_to": "classifications",
     },
     # Per record and per object, and an area, which reads the images' sizes.
     "statistics": {
@@ -86,6 +104,16 @@ CONTRACT_EXAMPLES: dict[str, dict[str, Any]] = {
             ).model_dump(mode="json")
         ],
         "chunk_size": 10,
+    },
+}
+
+#: The columns a job adds to the tables of the contract's dataset, whose objects hold no text: a class for
+#: the objects it detects (JOB-109), and one per statistic (JOB-136). No other job adds any (JOB-162).
+ADDED_COLUMNS: dict[str, dict[str, set[str]]] = {
+    "detection": {"entities": {DEFAULT_LABEL_FIELD}},
+    "statistics": {
+        "record_statistics": {"bbox_count", "bbox_area_mean_px"},
+        "entity_statistics": {"bbox_count"},
     },
 }
 
@@ -933,6 +961,135 @@ class TestExecution:
             kind.write(writer, kind.process(_reader(), chunk.payload, params), chunk.payload, params)
 
         assert target.rows == {}
+
+
+DATASET_ID = "contract"
+
+
+def _stored(schema: type[BaseModel], rows: Iterable[_Row]) -> list[Any]:
+    """The stand-ins of a table's rows, of the schema the table holds."""
+    return [
+        schema.model_validate({name: vars(row)[name] for name in schema.model_fields if name in vars(row)})
+        for row in rows
+    ]
+
+
+@pytest.fixture
+def libraries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]
+) -> Callable[..., Path]:
+    """Make a library holding the contract's dataset as LanceDB holds it — its records, its media and what a
+    person drew —, which no worker has opened, and without these tables (`drop_tables`): a new one each time."""
+    monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
+    made = itertools.count()
+
+    def library(lacking: Iterable[str] = ()) -> Path:
+        library = tmp_path / f"library-{next(made)}"
+        views: dict[str, Any] = {"image": Image, "video": SequenceFrame}
+        dataset = create_dataset(
+            library / DATASET_ID, DatasetInfo(id=DATASET_ID, name="Contract", record=Record, views=views)
+        )
+        records = [f"rec-{n}" for n in range(CONTRACT_RECORDS)] + [f"vid-{n}" for n in range(CONTRACT_VIDEOS)]
+        # The fake kind writes as if its tasks were records.
+        records += [f"task-{n}" for n in range(CONTRACT_EXAMPLES["fake"]["task_count"])]
+        dataset.add_data("records", [Record(id=record_id) for record_id in records])
+        dataset.add_data("images", _stored(Image, _Source().get_data("images")))
+        dataset.add_data("sequence_frames", _stored(SequenceFrame, _frames().values()))
+        for table in ("entities", "bboxes"):
+            dataset.add_data(table, list(_seeded_prompts()[table].values()))
+        slots = [family.slot_name for family in FAMILIES_OF_EVERY_DATASET if family.table_name in set(lacking)]
+        if slots:
+            drop_tables(dataset.path, *slots)
+        return library
+
+    return library
+
+
+class TestTheTablesOfADataset:
+    """A job creates none but its model's embeddings, adds no column but those it may, and refuses a dataset
+    that lacks a table it writes into (JOB-162). Each kind runs as the runner runs it, on a real dataset."""
+
+    MEDIA = MediaResolver("/medias", "/medias")
+
+    def _plan(self, kind: JobKind, library: Path) -> list[Chunk]:
+        params = _params(kind)
+        catalogue = catalogue_of(library)
+        return runner._plan_and_prepare(kind, catalogue, DATASET_ID, self.MEDIA, "job-1", params, threading.Event())
+
+    def _work(self, kind: JobKind, library: Path, chunks: list[Chunk]) -> None:
+        """Every chunk, then the closing step, on the dataset reopened."""
+        params = _params(kind)
+        catalogue = catalogue_of(library)
+        for chunk in chunks:
+            result = kind.process(runner._reader_for(catalogue, DATASET_ID, self.MEDIA), chunk.payload, params)
+            kind.write(runner._writer_for(catalogue, DATASET_ID, kind, "job-1", params), result, chunk.payload, params)
+        if kind.finalizes:
+            runner._reopen_dataset(catalogue, DATASET_ID)
+            reader = runner._reader_for(catalogue, DATASET_ID, self.MEDIA)
+            kind.finalize(reader, runner._writer_for(catalogue, DATASET_ID, kind, "job-1", params), params)
+
+    def _written(self, kind: JobKind, library: Path) -> set[str]:
+        """The tables a kind writes into, seen from what its job changes: a new kind has nothing to tell."""
+        before = self._versions(library)
+        self._work(kind, library, self._plan(kind, library))
+        return {table for table, version in self._versions(library).items() if before.get(table) != version}
+
+    @staticmethod
+    def _versions(library: Path) -> dict[str, int]:
+        """The version of each table, which any write changes."""
+        dataset = open_dataset(library / DATASET_ID)
+        return {table: dataset.open_table(table).version for table in dataset.info.tables}
+
+    @staticmethod
+    def _tables(library: Path) -> tuple[dict[str, set[str]], set[str]]:
+        """The tables on disk, each with its columns, and those the description declares."""
+        path = library / DATASET_ID
+        database = lancedb.connect(path / "db")
+        on_disk = {table.stem: set(database.open_table(table.stem).schema.names) for table in path.glob("db/*.lance")}
+        return on_disk, set(open_dataset(path).description.info.tables)
+
+    @staticmethod
+    def _files(library: Path) -> dict[Path, tuple[int, int, int]]:
+        """What a write changes, for every file of the dataset: its inode, its modification time and its size."""
+        stats = {path: path.stat() for path in (library / DATASET_ID).rglob("*") if path.is_file()}
+        return {path: (stat.st_ino, stat.st_mtime_ns, stat.st_size) for path, stat in stats.items()}
+
+    def test_a_job_adds_to_them_only_what_it_may(self, kind: JobKind, libraries: Callable[..., Path]) -> None:
+        """On a dataset that holds those the job needs, and lacks every other."""
+        written = self._written(kind, libraries())
+        library = libraries(set(TABLES_OF_EVERY_DATASET) - written - set(_seeded_prompts()))
+        before, declared = self._tables(library)
+
+        self._work(kind, library, self._plan(kind, library))
+
+        after, declared_after = self._tables(library)
+        created = [table for table in after if table not in before]
+        assert [is_embeddings_table(table) for table in created] == ([True] if kind.name == "embeddings" else [])
+        assert declared_after == declared
+        added = {table: after[table] - columns for table, columns in before.items() if after[table] != columns}
+        assert added == ADDED_COLUMNS.get(kind.name, {})
+
+    def test_a_dataset_that_lacks_one_the_job_writes_into_is_refused_and_left_as_it_is(
+        self, kind: JobKind, libraries: Callable[..., Path]
+    ) -> None:
+        needed = self._written(kind, libraries()) & set(TABLES_OF_EVERY_DATASET)
+        assert needed or kind.name == "embeddings"
+        for table in needed:
+            library = libraries({table})
+            before = self._files(library)
+            revision = open_dataset(library / DATASET_ID).description.revision
+
+            with pytest.raises(ValueError, match=f"no '{table}' table"):
+                self._plan(kind, library)
+
+            assert self._files(library) == before
+            assert open_dataset(library / DATASET_ID).description.revision == revision
+
+    def test_a_demonstration_kind_refuses_a_table_the_dataset_lacks(self) -> None:
+        kind = _registered("fake")
+
+        with pytest.raises(ValueError, match="this dataset has no 'toy' table"):
+            list(kind.plan(_reader(), _params(kind, write_to="toy")))
 
 
 class TestTheDoubles:

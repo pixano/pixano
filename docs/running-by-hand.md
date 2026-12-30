@@ -200,9 +200,8 @@ cover —, where the worker runs that job; a dataset with nothing to count needs
 `PIXANO_STATISTICS_AFTER_IMPORT=false` to stop that by default, or pass `--no-statistics` to
 `pixano data import`.
 
-A segmentation job gives a dataset that had no masks its `masks` table. The legacy app reads a
-dataset's tables once, when it opens the dataset: if it was open when that first job ran,
-reload the page to see the masks.
+A dataset has every table a job writes into from its creation, and a job creates none but its
+model's embeddings: one that finds a table missing is refused, and names it.
 
 ## The demo, by hand
 

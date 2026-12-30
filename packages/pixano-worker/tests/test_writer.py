@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from conftest import rows_of
 from lancedb.table import LanceTable
+from pixano_worker.media import MediaResolver
 from pixano_worker.reader import JobReader
 from pixano_worker.writer import JobWriter, ModelIdentity, derive_id, derive_row_id, is_a_persons_work
 
@@ -30,6 +31,7 @@ from pixano.datasets.embedding_spaces import AmbiguousModelError, EmbeddingSpace
 from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.datasets.utils.errors import DatasetAccessError, DatasetBusyError, DatasetReplacedError
 from pixano.schemas import Record
+from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
 from pixano.utils.python import IDS_PER_QUERY
 
 
@@ -152,53 +154,6 @@ def _space(dataset: Any, model: str) -> dict[str, Any]:
 @pytest.fixture
 def dataset() -> _FakeDataset:
     return _FakeDataset()
-
-
-class _EmptySource:
-    """An empty dataset: the fake kind reads nothing from it, but the contract wants a reader."""
-
-    info = SimpleNamespace(tables={})
-
-    def count_rows_where(self, table_name: str, where: str | None = None) -> int:
-        return 0
-
-    def open_latest_table(self, name: str) -> Any:
-        return SimpleNamespace(count_rows=lambda: 0)
-
-    def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
-        return None
-
-    def record_embeddings_fully_read(self) -> bool:
-        return True
-
-    def read_record_vectors(self, model: str | None = None) -> None:
-        return None
-
-    def record_embedding_spaces(self) -> list[dict[str, Any]]:
-        return []
-
-    def get_all_ids(self, table_name: str = "records") -> list[str]:
-        return []
-
-    def get_data(
-        self,
-        table_name: str,
-        ids: list[str] | None = None,
-        limit: int | None = None,
-        skip: int = 0,
-        where: str | None = None,
-        record_ids: list[str] | None = None,
-    ) -> list[Any]:
-        return []
-
-    def get_view_binary(self, table_name: str, row_id: str) -> tuple[bytes, str] | None:
-        return None
-
-
-def _reader() -> JobReader:
-    from pixano_worker.media import MediaResolver
-
-    return JobReader(lambda: _EmptySource(), MediaResolver("/medias", "/medias"))
 
 
 def _writer(dataset: _FakeDataset, job_id: str = "job-1") -> JobWriter:
@@ -369,9 +324,10 @@ class TestAgainstRealLance:
 
         kind = FakeKind()
         params = FakeParams(task_count=task_count, chunk_size=20, seconds_per_task=0.0, write_to="classifications")
-        for chunk in kind.plan(_reader(), params):
+        reader = JobReader(lambda: toy, MediaResolver.unconfigured())
+        for chunk in kind.plan(reader, params):
             writer = JobWriter(lambda: toy, kind.name, job_id, kind.source_type)
-            kind.write(writer, kind.process(_reader(), chunk.payload, params), chunk.payload, params)
+            kind.write(writer, kind.process(reader, chunk.payload, params), chunk.payload, params)
 
     @staticmethod
     def _fingerprint(toy) -> tuple[int, str]:
@@ -654,6 +610,51 @@ class TestDetectedObjects:
             self._detect(scene, ["dog"], "job-2")
 
         assert rows_of(scene.path) == before
+
+
+class TestStatisticColumns:
+    """A job gives the statistics tables the columns they lack (JOB-94)."""
+
+    COUNT = define_statistic(
+        StatisticChoices(level=StatisticLevel.RECORD, element="bbox", measure=StatisticMeasure.COUNT)
+    )
+
+    @pytest.fixture
+    def path(self, tmp_path):
+        return create_dataset(tmp_path / "counted", DatasetInfo(id="counted", name="Counted", record=Record)).path
+
+    def _ensure(self, path) -> None:
+        JobWriter(lambda: open_dataset(path), "statistics", "job-1", "other").ensure_statistics([self.COUNT])
+
+    @staticmethod
+    def _columns(path) -> list[str]:
+        return open_dataset(path).open_table("record_statistics").schema.names
+
+    @staticmethod
+    def _versions(path) -> dict[str, int]:
+        """The version of each table, which any write changes."""
+        dataset = open_dataset(path)
+        return {table: dataset.open_table(table).version for table in dataset.info.tables}
+
+    def test_columns_already_there_are_found_while_someone_else_writes_the_dataset(self, path, writing) -> None:
+        """Every statistics job ensures its columns at planning. Taking the dataset's write lock for that,
+        which never waits, refused the job whenever a person was saving or another job's chunk writing —
+        and wrote into the dataset for nothing."""
+        self._ensure(path)
+        versions = self._versions(path)
+
+        with writing(path):
+            self._ensure(path)
+
+        assert self._versions(path) == versions
+
+    def test_adding_a_column_waits_for_no_one(self, path, writing) -> None:
+        """Only adding a column takes the dataset's lock, and that lock does not wait: met busy, the
+        dataset says so — the runner plans the job again later rather than failing it."""
+        with writing(path), pytest.raises(DatasetBusyError):
+            self._ensure(path)
+
+        assert self.COUNT.name not in self._columns(path)
 
 
 class TestMediaEmbeddings:

@@ -47,7 +47,9 @@ Failures fall into three families, and the engine handles each differently:
 
 **A job only adds.** No kind deletes an annotation or an entity, nor writes over one, whoever made
 it, and none leaves out what its model found because of what the dataset holds: a person chooses
-among the proposals, a job never does. `write` adds them all, through `JobWriter.add`.
+among the proposals, a job never does. `write` adds them all, through `JobWriter.add`. No kind
+creates a table either, except the embeddings kind for its model's vectors: `plan` refuses a dataset
+that lacks one the job writes into, and names it (`reader.has_table`).
 
 `write` must be **idempotent**. Results go to LanceDB while progress goes to PostgreSQL: the
 two writes cannot share a transaction, so a worker that dies between the two will redo the

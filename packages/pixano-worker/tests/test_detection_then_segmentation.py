@@ -304,7 +304,7 @@ def _objects(deployment: _Deployment) -> dict[str, _Object]:
     field = label_field_of(dataset.info.entity)
     assert field is not None
     boxes = dataset.get_data("bboxes", limit=None)
-    masks = dataset.get_data("masks", limit=None) if "masks" in dataset.info.tables else []
+    masks = dataset.get_data("masks", limit=None)
     return {
         entity.id: _Object(
             entity=entity,
