@@ -419,11 +419,14 @@ class TestARepeatedImport:
         assert _images(_import(catalogue, source)) == before
 
     def test_two_sources_of_one_name_are_told_apart(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """Their records have one id namespace: a camera names each month's folder alike."""
+        """Their records have one id namespace: a camera names each month's folder alike.
+
+        A file beside the folders of the views is in no view, even where the flat source has one of its kind.
+        """
         create_dataset_of_images(catalogue, "pets")
         flat = _folder(tmp_path / "may" / "photos", "m1.jpg", "m2.jpg")
-        sides = _folder(tmp_path / "june" / "photos", "left/j1.jpg", "right/j2.jpg")
-        pets = _folder(tmp_path / "july" / "photos", "cats/y1.jpg", "dogs/y2.jpg")
+        sides = _folder(tmp_path / "june" / "photos", "train/left/j1.jpg", "train/right/j2.jpg", "j3.jpg")
+        pets = _folder(tmp_path / "july" / "photos", "cats/y1.jpg", "dogs/y2.jpg", "y3.jpg")
         declared = {}
         _import(catalogue, flat)
         for source, *names in ((sides, "left", "right"), (pets, "cats", "dogs")):
