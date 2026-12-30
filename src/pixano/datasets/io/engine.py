@@ -65,15 +65,15 @@ from pixano.datasets.utils.names import checked_name
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
 from pixano.utils import to_snake_case
-from pixano.utils.python import to_sql_list
 
 from .errors import JobStateError, PlanMismatchError, ResumeError, SpecValidationError, UnsupportedStorageError
-from .ids import IdLedger, namespace_prefix
+from .former_imports import why_added_already
+from .ids import IdLedger
 from .importer import Cursor, DatasetImporter, SourceRef
 from .plan import ImportPlan, fingerprint
 from .progress import ProgressEvent, ProgressSink
 from .source_fingerprint import verify_import_source
-from .spec import ImportSpec, kind_of_view
+from .spec import ImportSpec
 
 
 if TYPE_CHECKING:
@@ -271,106 +271,6 @@ def _require_schema_of_plan(schema: dict[str, Any], plan: ImportPlan) -> None:
             "The dataset does not have the schema that the plan shows: it changed after analysis, or the plan was "
             "made without it. Analyze again before importing, in Python with the `catalogue` of the library."
         )
-
-
-def _views_added(dataset: Dataset, namespace: str) -> tuple[dict[str, str], dict[str, set[str]]]:
-    """The views that the imports of an id namespace added: the kind of each, and the names of those of each record.
-
-    Both are empty when the dataset has all these views.
-    """
-    # A plug-in may give no name to its views: such a row says nothing.
-    of_source = f"starts_with(record_id, '{namespace_prefix(namespace)}-') AND logical_name != ''"
-    unknown = f"logical_name NOT IN {to_sql_list(sorted(dataset.info.views))}" if dataset.info.views else "true"
-    tables = {name: schema for name, schema in dataset.info.tables.items() if is_view(schema)}
-    if not any(dataset.open_table(name).count_rows(f"{of_source} AND {unknown}") for name in tables):
-        return {}, {}
-    kinds: dict[str, str] = {}
-    of_records: dict[str, set[str]] = {}
-    for name, schema in tables.items():
-        rows = dataset.open_table(name).search(None).select(["record_id", "logical_name"]).where(of_source)
-        # Once each: a video has a row per frame.
-        for row in rows.limit(None).to_arrow().group_by(["record_id", "logical_name"]).aggregate([]).to_pylist():
-            kinds[row["logical_name"]] = kind_of_view(schema) or schema.__name__
-            of_records.setdefault(row["record_id"], set()).add(row["logical_name"])
-    return kinds, of_records
-
-
-def why_added_already(dataset: Dataset, importer: DatasetImporter, source: SourceRef, spec: ImportSpec) -> str:
-    """Why a source cannot be read as its dataset is: a former import added it with other views (IO-54).
-
-    An `add` import took the folders of its source for views before IO-151, and one that declares views still does.
-    Read otherwise, the same files have other ids, and each record would be added a second time. The rows of the
-    dataset say it, and not the source alone, whose folders may have changed since. Other sources may have its name,
-    and so its id namespace: the ids that it gives its records tell which rows are its own.
-
-    Args:
-        dataset: The dataset that an `add` import fills, and whose schema it takes.
-        importer: The importer.
-        source: The source.
-        spec: The spec of the import.
-
-    Returns:
-        What to tell the person. Empty when nothing would be added a second time.
-    """
-    namespace = importer.effective_namespace(spec, source)
-    kinds, of_records = _views_added(dataset, namespace)
-    own = set(dataset.info.views)
-
-    def reason(names: set[str], if_the_same: str) -> str:
-        # Another source comes first: with the views of the first one, its files would replace those of the same names.
-        return (
-            f"A source with the id namespace '{namespace}' was added already, with views that the dataset "
-            f"'{dataset.info.name}' does not have: {', '.join(sorted(names - own))}. If this is another source of the "
-            "same name, which was never added, give it another `ids.namespace`, or its files could replace those of "
-            f"the first. If it is the same source, {if_the_same}"
-        )
-
-    def added_with(names: set[str]) -> str:
-        # All of them, and not the missing ones alone: the views that an import declares decide the ids of its records.
-        declared = json.dumps({"views": {name: kinds[name] for name in sorted(names)}}, ensure_ascii=False)
-        return reason(
-            names,
-            "its records would be added a second time, read as the dataset is. To import it as before, declare all "
-            f"the views that it was added with: `schema` is {declared}.",
-        )
-
-    if not kinds:
-        return ""
-    ids = importer.record_ids(source, spec_to_read_with(importer, spec, dataset.info))
-    if ids is None:
-        return added_with(set(kinds))
-    as_the_dataset_is = {id for id in ids if of_records.get(id, set()) & own}
-    if as_the_dataset_is == ids:
-        return ""
-    otherwise = {id for id, names in of_records.items() if names - own}
-    of_folders = importer.view_names(source, spec) & set(kinds)
-    of_its_records = {name for id in ids for name in of_records.get(id, set())}
-    is_readable = True
-    # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
-    # two sources can share the id of one.
-    for names, is_former in ((of_folders, any), (of_its_records, all)):
-        if names <= own:
-            continue
-        before = importer.record_ids(source, spec.with_views({name: kinds[name] for name in sorted(names)}))
-        if before is None:
-            is_readable = False
-        elif is_former(id in otherwise for id in before):
-            return added_with(names)
-    if as_the_dataset_is and is_readable:
-        return ""
-    missing = (of_folders | of_its_records) - own
-    if not missing:
-        # Its folders may all have another name now: the ids of its records hold none.
-        with_its_folders = importer.record_ids(source, spec.with_views({}))
-        renamed = otherwise if with_its_folders is None else otherwise & with_its_folders  # refused when in doubt
-        missing = {name for id in renamed for name in of_records[id]} - own
-    if not missing:
-        return ""
-    return reason(
-        missing,
-        "its files or its folders changed since, and its records could be added a second time. Import what is new "
-        "alone, with another `ids.namespace`.",
-    )
 
 
 def is_same_folder(one: Path, other: Path) -> bool:
@@ -888,7 +788,7 @@ class ImportEngine:
             if read_with is not spec:  # again, now that nobody else writes
                 _require_schema_of_plan(_schema_of(importer, source, read_with), plan)
                 # The plan may be older than the import that added this source.
-                if added := why_added_already(dataset, importer, source, spec):
+                if added := why_added_already(dataset, importer, source, spec, read_with):
                     raise PlanMismatchError(added)
             before = self.catalogue.find_import(dataset.incarnation, job_id)
             if before is not None:

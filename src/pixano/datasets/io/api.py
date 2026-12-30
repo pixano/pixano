@@ -34,9 +34,9 @@ from .engine import (
     importer_identity,
     is_same_folder,
     spec_to_read_with,
-    why_added_already,
 )
 from .errors import SpecValidationError
+from .former_imports import why_added_already
 from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan, fingerprint
 from .progress import ProgressSink
@@ -123,6 +123,10 @@ def analyze(
     return plan
 
 
+# A plan compares no more files with what the dataset holds. The import compares the others before it writes.
+_FILES_COMPARED = 100
+
+
 def _report_former_views(
     catalogue: Catalogue, name: str, importer: DatasetImporter, source: SourceRef, spec: ImportSpec, plan: ImportPlan
 ) -> None:
@@ -130,7 +134,9 @@ def _report_former_views(
     from .plan import Provenance
 
     try:
-        added = why_added_already(catalogue.open(catalogue.resolve(name)), importer, source, spec)
+        dataset = catalogue.open(catalogue.resolve(name))
+        read_with = spec_to_read_with(importer, spec, dataset.info)
+        added = why_added_already(dataset, importer, source, spec, read_with, compared=_FILES_COMPARED)
     except Exception as error:  # noqa: BLE001 - the import looks again, and says it when it starts
         logger.warning("Could not look for an earlier import of %s in '%s': %s", source.location(), name, error)
         return

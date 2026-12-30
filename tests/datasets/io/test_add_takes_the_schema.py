@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image as PILImage
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.creation import create_dataset_of_images
@@ -57,6 +58,25 @@ def _folder(root: Path, *files: str) -> Path:
         else:
             path.write_text("text")
     return root
+
+
+def _pictures(root: Path, **widths: int) -> Path:
+    """Images that their widths tell apart, each at its name, where `__` stands for a folder and `_1` for `-1`."""
+    for name, width in widths.items():
+        path = root / f"{name.replace('__', '/').replace('_1', '-1')}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.new("RGB", (width, 8)).save(path)
+    return root
+
+
+def _widths(dataset: Dataset) -> dict[str, int]:
+    """The width of the image of each view, by the id of its row: people annotate the row."""
+    return {image.id: image.width for image in dataset.get_data("images", limit=None)}
+
+
+def _dataset_with_views(catalogue: Catalogue, tmp_path: Path, *views: str) -> None:
+    first = _pictures(tmp_path / "first", **{f"{view}__first": 8 for view in views})
+    _import(catalogue, first, _spec("create", schema={"views": dict.fromkeys(views, "image")}))
 
 
 def _spec(mode: str = "add", **fields: Any) -> ImportSpec:
@@ -278,6 +298,31 @@ class TestADatasetThatHoldsRecords:
         assert len(made) == len(files)
 
         assert _images(_import(catalogue, source)) == made
+
+
+class TestTheStorageOfTheMedia:
+    """That of the media which the dataset holds, and not of those which it could have held."""
+
+    URI = {"mode": "uri", "uri_prefix": "https://media.example.com"}
+
+    def test_an_empty_dataset_has_that_of_its_first_import(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        source = _folder(tmp_path / "source", "a.jpg")
+        for name, media, storage in (("inside", {"mode": "embed"}, "embedded"), ("outside", self.URI, "filesystem")):
+            create_dataset_of_images(catalogue, name)
+            spec = ImportSpec.model_validate({"dataset": {"name": name}, "mode": "add", "media": media})
+
+            result = import_dataset(source, catalogue.library_dir.parent, spec)
+
+            assert result.storage_mode == storage
+            assert catalogue.open(catalogue.resolve(name)).info.storage_mode == storage
+
+    def test_media_of_both_kinds_are_mixed(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        _import(catalogue, _folder(tmp_path / "one", "a.jpg"))
+
+        dataset = _import(catalogue, _folder(tmp_path / "two", "b.jpg"), _spec(media=self.URI))
+
+        assert dataset.info.storage_mode == "mixed"
 
 
 class TestARepeatedImport:
@@ -597,7 +642,7 @@ class TestARepeatedImport:
             ["train/metadata.jsonl", "val/a.jpg", "val/b.jpg"],
         ],
     )
-    def test_an_importer_says_the_ids_that_it_gives(
+    def test_an_importer_says_the_record_and_the_view_of_each_file(
         self, catalogue: Catalogue, tmp_path: Path, files: list[str]
     ) -> None:
         create_dataset_of_images(catalogue, "pets")
@@ -608,11 +653,152 @@ class TestARepeatedImport:
             lines.write_text(json.dumps({"id": "of its line", "views": {"image": "a.jpg"}}) + "\n")
         dataset = _import(catalogue, source)
 
-        ids = PixanoJsonlImporter().record_ids(
+        read = PixanoJsonlImporter().files_read(
             SourceRef.from_string(str(source)), _spec().with_schema_of(dataset.info)
         )
 
-        assert ids == _images(dataset).keys() - {"of its line"}
+        assert read is not None and read.keys() <= set(files)
+        assert dict(read.values()) == {id: view for id, (view, _) in _images(dataset).items() if id != "of its line"}
+
+    def test_a_file_does_not_take_the_place_of_the_image_of_another_view(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """Both folders gave a view to one record. Without the first one, the dataset reads the other in its place."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", train__image__a=640, train__cats__a=586)
+        declared = {"views": {"cats": "image", "image": "image"}}
+        before = _widths(_import(catalogue, source, _spec(schema=declared)))
+        assert sorted(before.values()) == [586, 640]
+        (source / "train" / "image" / "a.png").unlink()
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        with pytest.raises(SpecValidationError):
+            _import(catalogue, source)
+        given = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
+        assert _widths(_import(catalogue, source, _spec(schema=given))) == before
+
+    @pytest.mark.parametrize("is_another", [True, False], ids=["another file", "the same file"])
+    def test_a_file_of_another_folder_does_not_replace_the_one_of_its_record(
+        self, catalogue: Catalogue, tmp_path: Path, is_another: bool
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", train__image__a=640)
+        before = _widths(_import(catalogue, source))
+        shutil.rmtree(source / "train" / "image")
+        _pictures(source, train__cats__a=586 if is_another else 640)
+
+        errors = _analyze(catalogue, source).report.errors
+
+        if is_another:
+            assert "holds another file than 'train/cats/a.png' in its view 'image'" in errors[0].suggestion
+            with pytest.raises(SpecValidationError):
+                _import(catalogue, source)
+        else:
+            assert not errors
+            _import(catalogue, source)
+        assert _widths(catalogue.open(catalogue.resolve("pets"))) == before
+
+    @pytest.mark.parametrize(
+        ("kind", "file", "moved", "options"),
+        [
+            ("text", "front/a.txt", "back/a.txt", {}),
+            ("text", "front/a.txt", "back/a.txt", {"media": TestTheStorageOfTheMedia.URI}),
+            ("image", "front/a é.png", "back/a é.png", {"media": TestTheStorageOfTheMedia.URI}),
+            ("sequence_frames", "clip/0.png", "clip/0.png", {"options": {"frames": "folders"}}),
+        ],
+        ids=["text", "text beside addresses", "address of an image", "folder of frames"],
+    )
+    def test_a_medium_of_each_kind_is_compared(
+        self, catalogue: Catalogue, tmp_path: Path, kind: str, file: str, moved: str, options: dict[str, Any]
+    ) -> None:
+        def write(path: Path, width: int) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix == ".txt":
+                path.write_text(f"é {width}", encoding="utf-8")
+            else:
+                PILImage.new("RGB", (width, 8)).save(path)
+
+        source = tmp_path / "batch"
+        split = source / "train"
+        write(split / file, 100)
+        _import(catalogue, source, _spec("create", schema={"views": {"front": kind}}, **options))
+        assert _analyze(catalogue, source, _spec(**options)).report.is_valid
+        (split / file).parent.rename((split / moved).parent)
+        is_address = kind == "image"  # the row holds no more: a file elsewhere is another one
+        assert _analyze(catalogue, source, _spec(**options)).report.is_valid != is_address
+
+        write(split / moved, 101)
+
+        errors = _analyze(catalogue, source, _spec(**options)).report.errors
+        assert "holds another file than 'train/" in errors[0].suggestion
+
+    def test_a_new_version_of_a_file_replaces_it_once_the_views_are_declared(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """An import updates the rows that it finds (IO-54), and the refusal says how, since it cannot tell."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", train__cats__a=640, train__cats__b=641)
+        before = _widths(_import(catalogue, source))
+        _pictures(source, train__cats__b=586)
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+        declared = json.loads(reason[reason.index("{") : reason.rindex("}") + 1])
+
+        after = _widths(_import(catalogue, source, _spec(schema=declared)))
+
+        assert declared == {"views": {"image": "image"}}
+        assert after == {id: 586 if width == 641 else width for id, width in before.items()}
+
+    def test_an_import_compares_the_files_that_its_plan_left_out(
+        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", train__image__a=640, train__image__b=641)
+        before = _widths(_import(catalogue, source))
+        shutil.rmtree(source / "train" / "image")
+        _pictures(source, train__cats__a=640, train__cats__b=586)
+        monkeypatch.setattr("pixano.datasets.io.api._FILES_COMPARED", 1)
+        plan = _analyze(catalogue, source)
+        assert plan.report.is_valid
+
+        with pytest.raises(PlanMismatchError, match="another file than 'train/cats/b.png'"):
+            _import(catalogue, source, plan=plan)
+
+        assert _widths(catalogue.open(catalogue.resolve("pets"))) == before
+
+    @pytest.mark.parametrize(
+        "widths",
+        [{"train__left__a": 100, "train__left__a_1": 101}, {"train__left__scene__a": 100}],
+        ids=["files in another order", "a folder in the one of the view"],
+    )
+    def test_a_source_added_with_some_views_of_the_dataset_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, widths: dict[str, int]
+    ) -> None:
+        """With one view, a split is read as a whole. With all of them, the ids of its records are not the same."""
+        _dataset_with_views(catalogue, tmp_path, "left", "right")
+        source = _pictures(tmp_path / "batch", **widths)
+        (source / "train" / "right").mkdir()
+        declared = {"views": {"left": "image"}}
+        before = _widths(_import(catalogue, source, _spec(schema=declared)))
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "with some views only of the dataset 'pets': left." in reason
+        assert reason.endswith(f"`schema` is {json.dumps(declared)}.")
+        assert _widths(_import(catalogue, source, _spec(schema=declared))) == before
+
+    def test_the_views_to_declare_replace_no_image(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Declared again, the one view would take the files that are now in another folder of the split."""
+        _dataset_with_views(catalogue, tmp_path, "cats")
+        source = _pictures(tmp_path / "batch", train__left__a=100, train__left__b=101)
+        _import(catalogue, source, _spec(schema={"views": {"left": "image"}}))
+        shutil.rmtree(source / "train" / "left")
+        _pictures(source, train__right__a=102, train__right__b=103)
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "does not have: left." in reason and "its files or its folders changed since" in reason
+        assert "`schema` is" not in reason
 
     @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
     def test_a_track_leaves_the_category_that_its_file_does_not_give(
@@ -871,31 +1057,6 @@ class TestAResume:
             _import(catalogue, source, job_id="stopped", resume_cursor=cursor)
 
         assert catalogue.open(catalogue.resolve("pets")).num_rows == 1
-
-
-class TestTheStorageOfTheMedia:
-    """That of the media which the dataset holds, and not of those which it could have held."""
-
-    URI = {"mode": "uri", "uri_prefix": "https://media.example.com"}
-
-    def test_an_empty_dataset_has_that_of_its_first_import(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        source = _folder(tmp_path / "source", "a.jpg")
-        for name, media, storage in (("inside", {"mode": "embed"}, "embedded"), ("outside", self.URI, "filesystem")):
-            create_dataset_of_images(catalogue, name)
-            spec = ImportSpec.model_validate({"dataset": {"name": name}, "mode": "add", "media": media})
-
-            result = import_dataset(source, catalogue.library_dir.parent, spec)
-
-            assert result.storage_mode == storage
-            assert catalogue.open(catalogue.resolve(name)).info.storage_mode == storage
-
-    def test_media_of_both_kinds_are_mixed(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        create_dataset_of_images(catalogue, "pets")
-        _import(catalogue, _folder(tmp_path / "one", "a.jpg"))
-
-        dataset = _import(catalogue, _folder(tmp_path / "two", "b.jpg"), _spec(media=self.URI))
-
-        assert dataset.info.storage_mode == "mixed"
 
 
 @pytest.mark.parametrize("type_name", ["float", "str"])

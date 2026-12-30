@@ -164,14 +164,16 @@ class DatasetImporter(ABC):
 
         return resolve_dataset_info(spec)
 
-    def record_ids(self, source: SourceRef, spec: "ImportSpec") -> set[str] | None:
-        """The ids of the records that a source gives with this spec, where they depend on its views (IO-35).
+    def files_read(self, source: SourceRef, spec: "ImportSpec") -> dict[str, tuple[str, str]] | None:
+        """The record and the view that each file of a source gives with this spec, where they depend on its views.
 
-        An `add` import looks for them, to tell whether an earlier one added this source with other views (IO-54).
-        When the spec declares no schema, the views are those that the layout of the source gives. No media is read.
+        An `add` import compares them with what its dataset holds, to tell whether an earlier one read this source
+        with other views (IO-54). When the spec declares no schema, the views are those that the layout of the source
+        gives. No media is read.
 
         Returns:
-            None when the source cannot be read with this spec, or when the importer does not say.
+            For the path of each file or folder of frames, relative to the source: the id of its record and the name
+            of its view. None when the source cannot be read with this spec, or when the importer does not say.
         """
         return None
 
