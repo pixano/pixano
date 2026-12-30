@@ -25,7 +25,7 @@ from pixano_worker.kinds.ner import (
 from pixano_worker.progress import ChunkCancelled, ChunkProgress
 from pixano_worker.writer import JobWriter, ModelIdentity
 
-from pixano.schemas import Entity, Text
+from pixano.schemas import Entity, Text, TextSpan
 
 
 SENTENCE = "Ada Lovelace met Charles Babbage in London."
@@ -88,8 +88,13 @@ class _Reader:
         self.files = files or {}
         self.progress = progress if progress is not None else ChunkProgress(0)
         self.dataset = SimpleNamespace(
-            info=SimpleNamespace(tables=tables if tables is not None else {"texts": Text, "entities": Entity})
+            info=SimpleNamespace(
+                tables=tables if tables is not None else {"texts": Text, "entities": Entity, "text_spans": TextSpan}
+            )
         )
+
+    def has_table(self, table_name: str) -> bool:
+        return table_name in self.dataset.info.tables
 
     def open_media(self, table_name: str, view: Any) -> Any:
         found = self.files.get(view.uri)
@@ -345,7 +350,11 @@ class TestPlanning:
 
     def test_a_dataset_without_an_entity_table_is_refused(self, inference: _Inference) -> None:
         with pytest.raises(ValueError, match="'entities' table"):
-            list(KIND.plan(_Reader({"t1": SENTENCE}, tables={"texts": Text}), PARAMS))  # type: ignore[arg-type]
+            list(KIND.plan(_Reader({"t1": SENTENCE}, tables={"texts": Text, "text_spans": TextSpan}), PARAMS))  # type: ignore[arg-type]
+
+    def test_a_dataset_without_a_text_spans_table_is_refused(self, inference: _Inference) -> None:
+        with pytest.raises(ValueError, match="'text_spans' table"):
+            list(KIND.plan(_Reader({"t1": SENTENCE}, tables={"texts": Text, "entities": Entity}), PARAMS))  # type: ignore[arg-type]
 
     def test_entities_whose_category_is_not_text_are_refused_before_anything_runs(self, inference: _Inference) -> None:
         from pydantic import create_model
@@ -353,7 +362,8 @@ class TestPlanning:
         Numbered = create_model("Numbered", __base__=Entity, category=(int, 0))
 
         with pytest.raises(ValueError, match="not text"):
-            list(KIND.plan(_Reader({"t1": SENTENCE}, tables={"texts": Text, "entities": Numbered}), PARAMS))  # type: ignore[arg-type]
+            tables = {"texts": Text, "entities": Numbered, "text_spans": TextSpan}
+            list(KIND.plan(_Reader({"t1": SENTENCE}, tables=tables), PARAMS))  # type: ignore[arg-type]
 
     def test_a_job_asking_for_another_media_type_is_refused_whole(self, inference: _Inference) -> None:
         params = KIND.validate_params({"model": "fake-ner", "media": ["image"]})
@@ -378,12 +388,12 @@ class TestAgainstRealLance:
 
     @pytest.fixture
     def corpus(self, tmp_path):
-        from pixano.datasets import Dataset
         from pixano.datasets.dataset_info import DatasetInfo
+        from pixano.datasets.io.testing import create_dataset
         from pixano.schemas import Record
 
-        dataset = Dataset.create(
-            tmp_path / "corpus",
+        dataset = create_dataset(
+            tmp_path / "library" / "corpus",
             DatasetInfo(id="corpus", name="Corpus", record=Record, entity=Entity, views={"text": Text}),
         )
         dataset.add_records(
@@ -448,12 +458,28 @@ class TestAgainstRealLance:
             for span in corpus.get_data("text_spans", limit=None)
         }
 
-    def test_gives_a_dataset_without_text_spans_their_table(self, corpus) -> None:
-        assert "text_spans" not in corpus.info.tables
+    def test_a_dataset_whose_text_spans_are_gone_is_refused_at_planning(self, corpus, tmp_path) -> None:
+        """No job makes the table it writes into: planning names the one that is missing (JOB-162)."""
+        import shutil
+        import threading
 
-        self._recognize(corpus, [(ADA, "PER")])
+        from pixano_worker import runner
 
-        assert "text_spans" in corpus.info.tables
+        from pixano.datasets import Dataset
+        from pixano.datasets.io.testing import catalogue_of
+
+        shutil.rmtree(corpus.path / Dataset._DB_PATH / "text_spans.lance")
+
+        with pytest.raises(ValueError, match="this dataset has no 'text_spans' table"):
+            runner._plan_and_prepare(
+                KIND,
+                catalogue_of(tmp_path / "library"),
+                "corpus",
+                None,
+                "job",
+                KIND.validate_params({"model": "fake-ner"}),
+                threading.Event(),
+            )
 
     def test_writes_each_mention_with_its_object_pending_review(self, corpus) -> None:
         self._recognize(corpus, [(ADA, "PER"), (LONDON, "LOC")])
@@ -591,23 +617,3 @@ class TestAgainstRealLance:
             ("Ada Lovelace", "PER"),
             ("London", "LOC"),
         ]
-
-    def test_a_worker_whose_dataset_predates_the_text_spans_table_still_writes(self, corpus, tmp_path) -> None:
-        """Its cached dataset holds metadata without the table another worker's planning added. The
-        entities have their class field already: adding it would reread the metadata, table included."""
-        from pixano.datasets import Dataset
-
-        self._writer(corpus).ensure_label_field()
-        stale = Dataset(tmp_path / "corpus")
-        KIND.prepare(self._writer(corpus), KIND.validate_params({"model": "fake-ner"}))
-        assert "text_spans" not in stale.info.tables
-        mention = {"text": "London", "label": "LOC", "start": LONDON[0], "end": LONDON[1]}
-
-        KIND.write(
-            self._writer(stale),
-            {"texts": [{"view_id": "t1", "record_id": "r1", "mentions": [mention]}], "skipped": 0, "quarantined": []},
-            {},
-            KIND.validate_params({"model": "fake-ner"}),  # type: ignore[arg-type]
-        )
-
-        assert [span.mention for span in Dataset(tmp_path / "corpus").get_data("text_spans", limit=None)] == ["London"]

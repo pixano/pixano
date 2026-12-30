@@ -37,6 +37,7 @@ from pydantic import Field
 
 from pixano.inference.types import TASK_TO_CAPABILITY, InferenceTask
 from pixano.schemas import DEFAULT_LABEL_FIELD, label_field_of
+from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.utils.python import to_sql_list
 
 from ..media import REMOTE_SCHEMES
@@ -75,6 +76,7 @@ TEXT_MEDIA = "text"
 
 # The annotation slot, and its canonical table, of the spans this kind writes.
 TEXT_SPAN_SLOT = "text_span"
+TEXT_SPAN_TABLE = canonical_table_name_for_slot(TEXT_SPAN_SLOT)
 
 # A text any NER model reads: sent when the server refused every text of a chunk, to tell a server
 # that is not well from texts it cannot read.
@@ -185,31 +187,31 @@ class NerKind(JobKind[NerParams]):
         return self.server.model_identity(params.model)
 
     def prepare(self, writer: JobWriter, params: NerParams) -> None:
-        """Give the dataset a table of text spans and its entities a field for their class, and clear
-        the spans still to review when asked.
+        """Give the entities a field for their class, and clear the spans still to review when asked.
 
-        Each is idempotent: the table and the field are added once, and a second clearing finds
-        nothing left. Destructive only on the explicit parameter, as the contract requires.
+        Both are idempotent: the field is added once, and a second clearing finds nothing left.
+        Destructive only on the explicit parameter, as the contract requires.
         """
-        table = writer.ensure_table(TEXT_SPAN_SLOT)
         field = writer.ensure_label_field()
         if params.replace_previous:
-            writer.drop_pending(table, with_entities=True, covers=_types_covered(params.entity_types, field))
+            writer.drop_pending(TEXT_SPAN_TABLE, with_entities=True, covers=_types_covered(params.entity_types, field))
 
     def plan(self, reader: JobReader, params: NerParams) -> Iterable[Chunk]:
         """Split the dataset's texts into batches, after checking the job can run at all.
 
         Raises:
             ValueError: A chosen media type cannot be processed, the dataset has no text, no table
-                to hold the objects a mention designates nor a field to hold their class, or the
-                inference serves no such model.
+                to hold the mentions or the objects they designate, no field to hold their class, or
+                the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
         tables = reader.dataset.info.tables
         if not reader.media_tables(TEXT_MEDIA):
             raise ValueError("this dataset has no text to recognize entities in")
-        if ENTITY_TABLE not in tables:
+        if not reader.has_table(ENTITY_TABLE):
             raise ValueError(f"this dataset has no '{ENTITY_TABLE}' table to write the recognized entities into")
+        if not reader.has_table(TEXT_SPAN_TABLE):
+            raise ValueError(f"this dataset has no '{TEXT_SPAN_TABLE}' table to write the recognized mentions into")
         entity = tables[ENTITY_TABLE]
         if label_field_of(entity) is None and DEFAULT_LABEL_FIELD in getattr(entity, "model_fields", {}):
             # The field a class would be added as exists with another type: every write would
@@ -324,9 +326,9 @@ class NerKind(JobKind[NerParams]):
         whose object a person worked on, which the writer keeps (`_protected_ranges`).
         """
         started = time.perf_counter()
-        # Again here and not only at planning: a worker whose dataset was opened before the table
-        # or the field was added still holds the schema without it.
-        table = writer.ensure_table(TEXT_SPAN_SLOT)
+        # Again here and not only at planning: a worker whose dataset was opened before the field was
+        # added still holds the schema without it.
+        table = TEXT_SPAN_TABLE
         field = writer.ensure_label_field()
         span_schema = writer.table_schema(table)
         entity_schema = writer.table_schema(ENTITY_TABLE)
