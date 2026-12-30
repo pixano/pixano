@@ -7,6 +7,7 @@
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -184,7 +185,9 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
     async def wrong_request_handler(_request, error: RequestValidationError):
         # The answer repeats what was sent. A request can spell half of a character, which has no UTF-8 form: the
         # answer spells it too, where the one of FastAPI would be a 500.
-        content = json.dumps({"detail": jsonable_encoder(error.errors())}, allow_nan=False)
+        # So with NaN, which JSON does not have.
+        errors = jsonable_encoder(error.errors(), custom_encoder={float: lambda x: x if math.isfinite(x) else str(x)})
+        content = json.dumps({"detail": errors}, allow_nan=False)
         return Response(content, status_code=422, media_type="application/json")
 
     @app.exception_handler(DatasetBusyError)

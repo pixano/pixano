@@ -123,6 +123,8 @@ def test_a_dataset_that_holds_nothing_answers_every_list(client: TestClient) -> 
         {"name": "cut \ud83d"},
         {"name": "pets", "holds": "cut \ud83d"},
         {"name": "pets", "holds": "images", "cut \ud83d": 1},
+        {"name": float("nan"), "holds": "images"},
+        {"name": "pets", "holds": [float("inf")]},
         {"name": "pets", "holds": "images", "attributes": [{"name": "cut \ud83d", "type": "str"}]},
         {"name": "pets", "holds": "images", "attributes": [{"name": "fine", "type": "cut \ud83d"}]},
     ],
