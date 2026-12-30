@@ -6,7 +6,6 @@
 
 """A library whose storage is lost, or a dataset that is gone: refused, and never made again (ARCH-63)."""
 
-import json
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,14 +19,14 @@ from httpx import Response
 from lancedb.db import LanceDBConnection
 from lancedb.merge import LanceMergeInsertBuilder
 from lancedb.table import LanceTable
-from sqlalchemy import delete, update
+from sqlalchemy import delete
 
 from pixano.api.routers import statistics as statistics_router
 from pixano.api.settings import Settings
 from pixano.datasets.dataset import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.db import Catalogue
-from pixano.db.tables import DatasetRow, IncarnationRow
+from pixano.db.tables import DatasetRow
 from pixano.features import BBox, Entity, Image, Record
 from tests.fixtures.deployment import deploy
 from tests.fixtures.storage import cut

@@ -177,13 +177,13 @@ class StatisticRegistry:
         if not isinstance(self._store_dir, S3Path):
             return connect(self._store_dir)
         if self._db is None:
-            self._db = connect(self._store_dir.as_uri())
+            self._db = connect(self._store_dir)
         return self._db
 
     @staticmethod
     def _table(connection: lancedb.DBConnection) -> lancedb.table.Table | None:
         """The registry's table, or None while nobody has added a statistic to the library."""
-        if DEFINITIONS_TABLE not in connection.list_tables():
+        if DEFINITIONS_TABLE not in connection:
             return None
         return connection.open_table(DEFINITIONS_TABLE)
 

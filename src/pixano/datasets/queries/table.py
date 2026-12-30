@@ -347,7 +347,7 @@ class TableQueryBuilder:
             # The table's own connection: `lancedb.connect` would make a folder that was lost again (ARCH-63).
             db = self._db_connection if self._db_connection is not None else self.table._conn
             count_name = self._order_by[0][1:]
-            if count_name in db.list_tables():
+            if count_name in db:
                 count_tbl = db.open_table(count_name)
                 count_table = (
                     count_tbl.search(None)

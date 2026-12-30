@@ -210,7 +210,7 @@ async def _checked(
     consequence = "degraded" if optional else "not ready"
     try:
         await asyncio.wait_for(probe(), timeout)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("%s: %s gave no answer within %g s", consequence, name, timeout)
         return DependencyCheck(status="unavailable", detail=f"no answer within {timeout:g} s")
     except Exception as error:  # noqa: BLE001 - whatever a dependency fails with, it is missing

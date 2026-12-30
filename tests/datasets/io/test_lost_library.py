@@ -21,7 +21,6 @@ from pixano.datasets.contents import Incarnation
 from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.io import engine, export_dataset
 from pixano.datasets.io.engine import ImportEngine
-from pixano.datasets.io.errors import SpecValidationError
 from pixano.datasets.io.formats.coco import exporter as coco
 from pixano.datasets.io.formats.pixano_jsonl import exporter as jsonl
 from pixano.datasets.io.jobs import JobRunner, JobStore

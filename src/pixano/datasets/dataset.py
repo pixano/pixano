@@ -36,6 +36,7 @@ from pixano.datasets.utils.errors import (
     DatasetFilesMissingError,
     DatasetPaginationError,
     DatasetReplacedError,
+    LibraryMissingError,
     TableMissingError,
     require_library,
     unless_library_lost,
@@ -1036,8 +1037,12 @@ class Dataset:
         try:
             with unless_library_lost(self.path.parent):
                 yield self.open_latest_table(name)
-        finally:
+        except LibraryMissingError:
+            raise
+        except Exception:
             self._require_current()  # if it was replaced meanwhile, that is why the block failed
+            raise
+        self._require_current()
 
     @overload
     def get_data(
@@ -2207,7 +2212,7 @@ class Dataset:
         base.update(id=space.id, model_id=space.model_id, checkpoint=space.checkpoint, dim=space.dim)
 
         try:
-            if space.table not in self._db_connection.list_tables():
+            if space.table not in self._db_connection:
                 return {**base, "status": "missing_table", "detail": "The embeddings table is missing."}
             table = self.open_table(space.table)
         except Exception as exc:  # noqa: BLE001 - corrupt storage must degrade, not raise
@@ -2414,7 +2419,7 @@ class Dataset:
             spaces = spaces.with_checkpoint(space, checkpoint)
             space = spaces.get(space.id) or space
             self._redescribe(spaces=spaces)
-        if space.table not in self._db_connection.list_tables():
+        if space.table not in self._db_connection:
             self._create_embedding_table(space, mode="create")
         return space.as_document()
 

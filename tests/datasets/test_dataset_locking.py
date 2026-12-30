@@ -5,7 +5,6 @@
 # =====================================
 
 import errno
-import itertools
 import multiprocessing
 import os
 import shutil
@@ -13,19 +12,16 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
 import lancedb
 import pytest
-from lancedb.db import LanceDBConnection
-from lancedb.table import LanceTable
 from s3path import S3Path
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets import dataset as dataset_module
 from pixano.datasets.contents import Contents, Incarnation
 from pixano.datasets.description import Description, Draft
 from pixano.datasets.io import ImportEngine, ImportSpec
@@ -46,7 +42,6 @@ from pixano.datasets.utils.errors import (
 )
 from pixano.schemas import Record
 from tests.datasets.io._toy_importer import ToyImporter
-from tests.fixtures.steps import run_until
 
 
 def _hold_process_lock(path, ready, release):
@@ -343,16 +338,28 @@ def test_what_is_missing_is_said_and_not_made_again(tmp_path, library, lost):
 
 
 def test_a_dataset_holds_more_tables_than_a_page_of_their_names(library):
-    """LanceDB gives the names of the tables by the hundred."""
+    """LanceDB gives the names of the tables by the hundred: these come before those of the dataset."""
     connection = lancedb.connect(library / "ds" / "db")
     for number in range(120):
         connection.create_table(f"a{number:03}", data=[{"id": "x"}])
     dataset = open_dataset(library / "ds")
-
     space = dataset.ensure_record_embedding_space("clip", "", 4)
 
-    assert space["table"] in dataset._db_connection
-    assert [listed["table"] for listed in dataset.record_embedding_spaces()] == [space["table"]]
+    assert dataset.ensure_record_embedding_space("clip", "", 4) == space
+    assert dataset.record_embedding_health(space["id"])["status"] == "empty"
+    assert Dataset.open_draft(dataset.path, dataset.info).num_rows == 0
+    dataset.drop_record_embeddings()
+    assert space["table"] not in dataset._db_connection
+
+
+def test_a_library_that_goes_as_a_table_is_maintained_is_the_reason_given(library, monkeypatch):
+    """The production database may have gone with it: what it then says would hide the reason."""
+    dataset = open_dataset(library / "ds")
+
+    with pytest.raises(LibraryMissingError), dataset.table_to_maintain("records"):
+        shutil.rmtree(library)
+        monkeypatch.setattr(dataset, "_require_current", lambda: pytest.fail("the database is asked"))
+        raise RuntimeError("lance error: Not found")
 
 
 def test_a_count_made_during_a_write_is_not_kept(library):

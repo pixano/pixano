@@ -7,25 +7,19 @@
 """The library's registry of statistics: composed once, kept for every dataset."""
 
 import hashlib
-import itertools
 import logging
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
-from types import ModuleType
 
 import lancedb
 import pyarrow as pa
 import pytest
-from lancedb.table import LanceTable
 
-from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.utils.errors import LibraryMissingError
-from pixano.schemas import Record
 from pixano.statistics import definitions as definitions_module
-from pixano.statistics import registry as registry_module
 from pixano.statistics.definitions import (
     AttributeFilter,
     StatisticAggregation,
