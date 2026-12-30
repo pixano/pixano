@@ -222,6 +222,7 @@ class TestAnArrayWithoutAValue:
             ("id LIKE '%1' OR(embedding IS NULL)", ["0", "1"]),
             ("(embedding.shape) IS NULL", ["0"]),
             ("embedding['values'] IS NOT NULL", ["1"]),
+            ("NOT ((EMBEDDING).values) IS NULL", ["1"]),
             ("id != 'embedding IS NULL'", ["0", "1"]),
             ("id = 'it''s' OR embedding IS NULL", ["0"]),
         ],
@@ -246,6 +247,25 @@ class TestAnArrayWithoutAValue:
         assert dataset.count_rows_where(table, "embedding IS NULL") == 2
         assert dataset.count_rows_where(table, "embedding IS NOT NULL") == 1
 
+    def test_a_condition_can_name_a_column_in_another_case(self, tmp_path: Path) -> None:
+        pet = create_model("Pet", __base__=Entity, Vec=(NDArrayFloat | None, None))
+        dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
+        dataset.add_records({"records": Record(id="r"), "entities": [pet(id="none", record_id="r")]})
+        dataset.add_records({"entities": [pet(id="some", record_id="r", Vec=self.ARRAY)]})
+
+        for where in ("vec IS NULL", "VEC IS NULL", "`Vec` IS NULL"):
+            assert [row.id for row in dataset.get_data("entities", where=where)] == ["none"]
+
+    def test_a_condition_does_not_take_values_without_a_shape_as_null(self, dataset: Dataset) -> None:
+        held = dataset.open_table("entities")
+        row = held.search(None).limit(1).to_arrow()
+        broken = pa.array([{"values": [3.0], "shape": []}], held.schema.field("embedding").type)
+        row = row.set_column(row.schema.get_field_index("id"), held.schema.field("id"), [["broken"]])
+        held.add(row.set_column(row.schema.get_field_index("embedding"), held.schema.field("embedding"), broken))
+
+        assert dataset.get_all_ids("entities", where="embedding IS NULL") == ["e0"]
+        assert sorted(dataset.get_all_ids("entities", where="embedding IS NOT NULL")) == ["broken", "e1"]
+
     @pytest.mark.parametrize(
         "where",
         [
@@ -256,6 +276,7 @@ class TestAnArrayWithoutAValue:
             "other.embedding IS NULL",
             "embedding) IS NULL",
             "shape IS NULL",
+            "`Embedding` IS NULL",
             "IS NULL",
         ],
     )

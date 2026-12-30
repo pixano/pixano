@@ -72,8 +72,10 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
     Returns:
         The condition to give to LanceDB.
     """
-    arrays = {field.name for field in schema if _is_array(field.type)}
-    if not arrays or not re.search(r"\bNULL\b", where, re.IGNORECASE):
+    # LanceDB takes the name of a column in any case, unless it is in backticks.
+    names = {field.name.lower(): field for field in schema}
+    names |= {written: field for field in schema for written in (field.name, f"`{field.name}`")}
+    if not any(_is_array(field.type) for field in schema) or not re.search(r"\bNULL\b", where, re.IGNORECASE):
         return where
     words = [match for match in _WORD.finditer(where) if match["gap"] is None]
     said = [match[0] if match[0][0] in "'\"`" else match[0].lower() for match in words]
@@ -82,10 +84,11 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
         is_not = said[at + 1 : at + 3] == ["not", "null"]
         if word != "is" or not (is_not or said[at + 1 : at + 2] == ["null"]):
             continue
-        first = _start_of_array(words, said, at, arrays, set(schema.names))
-        if first is None:
+        first, name = _operand(words, said, at)
+        column = names.get(name) or names.get(name.lower() if name[:1] != "`" else "")
+        if column is None or not _is_array(column.type):
             continue
-        array = next(match[0] for match in words[first:at] if match[0] != "(")
+        array = f"`{column.name}`"
         test, both = ("IS NOT NULL", "OR") if is_not else ("IS NULL", "AND")
         rewritten += [
             where[done : words[first].start()],
@@ -95,27 +98,31 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
     return "".join([*rewritten, where[done:]])
 
 
-def _start_of_array(words: list[re.Match], said: list[str], end: int, arrays: set[str], names: set[str]) -> int | None:
-    """Where the array, or the part of one, that ends before a word starts, its parentheses included. None for else."""
-    at = end - 1
-    while at >= 0 and said[at] == ")":
-        at -= 1
-    closed = end - 1 - at
-    if at >= 2 and said[at - 1] == "." and said[at].strip("`") in ("values", "shape"):
-        at -= 2
-    elif at >= 3 and said[at] == "]" and said[at - 1] in ("'values'", "'shape'") and said[at - 2] == "[":
-        at -= 3
-    if at < 0 or (at and said[at - 1] == "."):
-        return None
-    name = words[at][0].strip("`")
-    # LanceDB takes a name without quotes in any case, when it is the one of no other column.
-    if name not in arrays and (words[at][0] != name or name in names or name.lower() not in arrays):
-        return None
+def _operand(words: list[re.Match], said: list[str], end: int) -> tuple[int, str]:
+    """Where the column, or the part of an array, that ends before a word starts, its parentheses included; its name.
+
+    The name is empty for anything else, such as the call of a function.
+    """
+    at, closed = end - 1, 0
+    part_is_read = False
+    while at >= 0:
+        if said[at] == ")":
+            closed += 1
+            at -= 1
+        elif not part_is_read and at >= 2 and said[at - 1] == "." and said[at].strip("`") in ("values", "shape"):
+            part_is_read = True
+            at -= 2
+        elif not part_is_read and at >= 3 and said[at - 2 : at + 1] in (["[", "'values'", "]"], ["[", "'shape'", "]"]):
+            part_is_read = True
+            at -= 3
+        else:
+            break
     first = at - closed
-    if first < 0 or said[first:at] != ["("] * closed:
-        return None
-    is_argument = closed and first and re.fullmatch(r"\w+", said[first - 1]) and said[first - 1] not in _BEFORE_A_TEST
-    return None if is_argument else first
+    if first < 0 or (at and said[at - 1] == ".") or said[first:at] != ["("] * closed:
+        return 0, ""
+    if closed and first and re.fullmatch(r"\w+", said[first - 1]) and said[first - 1] not in _BEFORE_A_TEST:
+        return 0, ""
+    return first, words[at][0]
 
 
 # The words that a parenthesis can follow without being a function.
