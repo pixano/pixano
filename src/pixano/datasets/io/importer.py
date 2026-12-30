@@ -164,6 +164,21 @@ class DatasetImporter(ABC):
 
         return resolve_dataset_info(spec)
 
+    def record_ids(self, source: SourceRef, spec: "ImportSpec") -> set[str] | None:
+        """The ids of the records that a source gives with this spec, where they depend on its views (IO-35).
+
+        An `add` import looks for them, to tell whether an earlier one added this source with other views (IO-54).
+        No media is read.
+
+        Returns:
+            None when the source cannot be read with this spec, or when the importer does not say.
+        """
+        return None
+
+    def view_names(self, source: SourceRef, spec: "ImportSpec") -> set[str]:
+        """The names that the layout of a source can have given to views, when its spec declared none."""
+        return set()
+
     @abstractmethod
     def analyze(self, source: SourceRef, spec: "ImportSpec", limits: AnalyzeLimits) -> ImportPlan:
         """Inspect the source without side effects and produce an import plan."""

@@ -211,6 +211,22 @@ def discover_layout(
     return layout
 
 
+def view_names_of(source_dir: Path, *, folder_frames: bool = False) -> set[str]:
+    """The names that views can have got from a media-only source, as `_infer_layout` gives them.
+
+    Those of its folders, also where split folders came beside them since, or that of its kind of files without any.
+    """
+    names = {"video"} if folder_frames else set()
+    of_the_root = [d for d in _subdirs(source_dir) if _has_media(d)]
+    splits = [d for d in of_the_root if d.name.lower() in _SPLIT_DIR_NAMES]
+    for root in (source_dir, *splits):
+        folders = [d for d in _subdirs(root) if _has_media(d) and d not in splits]
+        names |= {name for folder in folders for name in (folder.name, to_snake_case(folder.name))}
+        if not folders and not (root == source_dir and splits):  # files beside folders are in no view
+            names |= {kind for file in _direct_media_files(root) if (kind := classify_media(file)) is not None}
+    return names
+
+
 def _media_path_bytes(path: Path) -> int:
     """Size of one grouped media path: a file's bytes, or a frame folder's summed frames."""
     if path.is_dir():

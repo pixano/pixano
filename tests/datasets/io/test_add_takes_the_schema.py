@@ -375,7 +375,7 @@ class TestARepeatedImport:
 
         assert _import(catalogue, source).num_rows == 1
 
-    @pytest.mark.parametrize("new", ["猫/9.jpg", "train/9.jpg", "9.jpg", "birds/9.jpg", "cats/9.jpg"])
+    @pytest.mark.parametrize("new", ["猫/9.jpg", "train/9.jpg", "9.jpg", "birds/9.jpg", "cats/z.jpg"])
     def test_such_a_source_is_refused_whatever_it_got_since(
         self, catalogue: Catalogue, tmp_path: Path, new: str
     ) -> None:
@@ -398,7 +398,7 @@ class TestARepeatedImport:
         create_dataset_of_images(catalogue, "pets")
         other = _folder(tmp_path / "other", "birds/a.jpg")
         _import(catalogue, other, _spec(schema={"views": {"birds": "image"}}))
-        source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
+        source = _folder(tmp_path / "batch", "train/image/a.jpg", "train/cats/b.jpg")
         views = {"cats": "image", "image": "image"}
         before = _images(_import(catalogue, source, _spec(schema={"views": views})))
 
@@ -408,6 +408,98 @@ class TestARepeatedImport:
 
         assert declared == {"views": views}
         assert _images(_import(catalogue, source, _spec(schema=declared))) == before
+
+    def test_a_source_that_would_add_nothing_is_not_refused(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Beside the folder of the view of the dataset, `cats/` is not read."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
+        views = {"cats": "image", "image": "image"}
+        before = _images(_import(catalogue, source, _spec(schema={"views": views})))
+
+        assert _images(_import(catalogue, source)) == before
+
+    def test_two_sources_of_one_name_are_told_apart(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Their records have one id namespace: a camera names each month's folder alike."""
+        create_dataset_of_images(catalogue, "pets")
+        flat = _folder(tmp_path / "may" / "photos", "m1.jpg", "m2.jpg")
+        sides = _folder(tmp_path / "june" / "photos", "left/j1.jpg", "right/j2.jpg")
+        pets = _folder(tmp_path / "july" / "photos", "cats/y1.jpg", "dogs/y2.jpg")
+        declared = {}
+        _import(catalogue, flat)
+        for source, *names in ((sides, "left", "right"), (pets, "cats", "dogs")):
+            declared[source] = {"views": dict.fromkeys(names, "image")}
+            dataset = _import(catalogue, source, _spec(schema=declared[source]))
+        before = _images(dataset)
+
+        assert _images(_import(catalogue, flat)) == before
+        for source, schema in declared.items():
+            assert json.dumps(schema) in _analyze(catalogue, source).report.errors[0].suggestion
+            assert _images(_import(catalogue, source, _spec(schema=schema))) == before
+
+    def test_a_source_whose_records_would_all_get_other_ids_gets_no_schema_to_declare(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """A file that comes first moves the others. Another source with folders of the same names looks the same."""
+        create_dataset_of_images(catalogue, "pets")
+        may = _folder(tmp_path / "may" / "photos", "cats/m1.jpg", "dogs/m2.jpg")
+        june = _folder(tmp_path / "june" / "photos", "cats/j1.jpg", "dogs/j2.jpg")
+        _import(catalogue, may, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+        _folder(may, "cats/a.jpg")
+
+        for source in (may, june):
+            reason = _analyze(catalogue, source).report.errors[0].suggestion
+            assert "whose files changed since" in reason and "`schema` is" not in reason
+        assert _import(catalogue, june, _spec(ids={"namespace": "june"})).num_rows == 4
+
+    def test_a_source_added_in_both_ways_is_repeated(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, source)
+        before = _images(_import(catalogue, source, _spec(schema={"views": {"cats": "image", "dogs": "image"}})))
+
+        assert _images(_import(catalogue, source)) == before
+
+        _folder(source, "birds/c.jpg")
+        assert '{"cats": "image", "dogs": "image"}' in _analyze(catalogue, source).report.errors[0].suggestion
+
+    def test_a_flat_folder_added_with_a_view_of_another_name_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """Its records keep their ids: each would get its image a second time, in the view of the dataset."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "a.jpg", "b.jpg")
+        declared = {"views": {"front": "image"}}
+        before = _images(_import(catalogue, source, _spec(schema=declared)))
+
+        assert json.dumps(declared) in _analyze(catalogue, source).report.errors[0].suggestion
+        assert _images(_import(catalogue, source, _spec(schema=declared))) == before
+
+    @pytest.mark.parametrize(
+        "files",
+        [
+            ["a.jpg", "b.jpg"],
+            ["cats/a.jpg", "dogs/b.jpg", "dogs/a.jpg"],
+            ["image/a.jpg", "cats/b.jpg"],
+            ["train/a.jpg", "train/.b.jpg", "train/c.jpg", "val/a.jpg"],
+            ["train/metadata.jsonl", "val/a.jpg", "val/b.jpg"],
+        ],
+    )
+    def test_an_importer_says_the_ids_that_it_gives(
+        self, catalogue: Catalogue, tmp_path: Path, files: list[str]
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", *files)
+        lines = source / "train" / "metadata.jsonl"
+        if lines.exists():
+            _folder(source, "train/a.jpg")
+            lines.write_text(json.dumps({"id": "of its line", "views": {"image": "a.jpg"}}) + "\n")
+        dataset = _import(catalogue, source)
+
+        ids = PixanoJsonlImporter().record_ids(
+            SourceRef.from_string(str(source)), _spec().with_schema_of(dataset.info)
+        )
+
+        assert ids == _images(dataset).keys() - {"of its line"}
 
     @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
     def test_a_track_leaves_the_category_that_its_file_does_not_give(

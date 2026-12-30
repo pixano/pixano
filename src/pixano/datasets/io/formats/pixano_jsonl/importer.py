@@ -43,6 +43,7 @@ from .media_only import (
     report_files_left_out,
     report_hidden_files,
     thumbnail_data_url,
+    view_names_of,
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
 from .sidecars import decode_index_png, decode_track_json
@@ -596,6 +597,36 @@ class PixanoJsonlImporter(DatasetImporter):
                     cursor={"split": split_dir.name, "line": line.line_number},
                     provenance=line.provenance,
                 )
+
+    def record_ids(self, source: SourceRef, spec: ImportSpec) -> set[str] | None:
+        """Those of the files that no `metadata.jsonl` describes: a line gives its own, whatever the views."""
+        if source.path is None or type(self).iter_batches is not PixanoJsonlImporter.iter_batches:
+            return None
+        report = PreflightReport()
+        namespace = self.effective_namespace(spec, source)
+        try:
+            info = self.resolve_info(spec, source)
+        except PixanoDataError:
+            return None
+        ids: set[str] = set()
+        if is_media_only_source(source.path):
+            folders = frames_mode(spec) == "folders"
+            layout = discover_layout(source.path, view_kinds_of(info), report, folder_frames=folders)
+            for split in layout.splits:
+                ids.update(stable_id(namespace, split.name, group.key, group.ordinal) for group in split.records)
+        else:
+            context = _LineContext(info, spec, source.path, namespace)
+            for split_dir in _splits_of(source.path):
+                if not (split_dir / METADATA_FILENAME).is_file():
+                    files = self._media_only_files(context, report, split_dir) or []
+                    ids.update(stable_id(namespace, split_dir.name, file.stem, ordinal) for ordinal, file in files)
+        return ids if report.is_valid else None
+
+    def view_names(self, source: SourceRef, spec: ImportSpec) -> set[str]:
+        """Those of its folders, or of its kind of files. None for a source with metadata, whose lines name views."""
+        if source.path is None or not is_media_only_source(source.path):
+            return set()
+        return view_names_of(source.path, folder_frames=frames_mode(spec) == "folders")
 
     def _iter_media_only(
         self, context: _LineContext, split_dir: Path, resume_split: str | None, resume_line: int

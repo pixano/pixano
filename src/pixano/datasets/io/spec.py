@@ -348,6 +348,10 @@ class ImportSpec(BaseModel):
         described = self.dataset.model_copy(update={"workspace": dataset.workspace})
         return self.model_copy(update={"dataset": described, "schema_": None, "schema_manifest": manifest})
 
+    def with_views(self, views: dict[str, str]) -> "ImportSpec":
+        """This spec, as if its schema declared these views, each with its kind, and nothing else."""
+        return self.model_copy(update={"schema_": SchemaSpec(views=views), "schema_manifest": None})
+
     def fingerprint(self) -> str:
         """Stable fingerprint of the spec (identity of the import configuration)."""
         return fingerprint(self.model_dump(mode="json", by_alias=True))
