@@ -2,7 +2,7 @@
 name = "pixano-inference-clip"
 version = "0.2.1"
 description = "CLIP-style image/text embedding models (default MobileCLIP2), packaged as a Pixano Inference plugin."
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.15"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [

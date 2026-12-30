@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     services:
       # The application is a client of the job queue: its enqueueing tests need a real
       # PostgreSQL, or they would be skipped silently.
@@ -154,8 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The package requires Python 3.11; the matrix above goes down to 3.10.
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     services:
       postgres:
         image: postgres:16

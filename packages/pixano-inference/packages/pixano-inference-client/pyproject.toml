@@ -2,7 +2,7 @@
 name = "pixano-inference-client"
 version = "0.2.0"
 description = "Deprecated alias: the Pixano Inference client and wire schemas ship in the base install of pixano-inference."
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.15"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [

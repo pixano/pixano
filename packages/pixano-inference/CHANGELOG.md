@@ -14,6 +14,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **Python 3.11 to 3.14.** The server, its client and every model package install and run on Python
+  3.14, and no longer on Python 3.10.
+
 ### Fixed
 
 - **The Docker image installs torch below 2.16,** from the torch index, and from PyPI too when

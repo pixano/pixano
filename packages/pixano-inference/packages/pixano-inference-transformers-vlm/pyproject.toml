@@ -2,7 +2,7 @@
 name = "pixano-inference-transformers-vlm"
 version = "0.2.1"
 description = "Hugging Face Transformers vision-language models, packaged as a Pixano Inference plugin."
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.15"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [

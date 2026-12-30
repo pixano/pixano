@@ -29,7 +29,7 @@ Before changing plugin discovery or implementing a model, read the [custom model
 
 ## Tech Stack & Package Boundaries
 
-Python 3.10–3.13, FastAPI, Pydantic v2, Ray Serve, and Typer form the server stack. Use `uv` for dependency management and Hatchling for builds. Documentation uses MkDocs Material.
+Python 3.11–3.14, FastAPI, Pydantic v2, Ray Serve, and Typer form the server stack. Use `uv` for dependency management and Hatchling for builds. Documentation uses MkDocs Material.
 
 - Keep the core free of ML frameworks such as PyTorch, TensorFlow, JAX, MLX, Transformers, and vLLM.
 - Keep the base install (no extra) usable without Ray, FastAPI, Pillow, or an ML framework: `schemas`, `models`, `configs`, `client`, `plugins`, and `utils` must import with httpx, pydantic, and numpy only. The server stack belongs to the `server` extra; only `ray/`, `api/`, `jobs.py`, `main.py`, `security.py`, `observability.py`, and `server_settings.py` may import it.

@@ -230,10 +230,7 @@ async def _stream(
                 return
             try:
                 event = await asyncio.wait_for(subscriber.queue.get(), timeout=_KEEPALIVE_S)
-            except asyncio.TimeoutError:
-                # asyncio.TimeoutError is the built-in TimeoutError only from Python 3.11, and
-                # the project supports 3.10: catching the built-in there would let the exception
-                # through and kill the stream at the first silence.
+            except TimeoutError:
                 yield ": keepalive\n\n"
                 continue
             if sent.already_sent(event.id):

@@ -112,7 +112,7 @@ class Draft:
     def incarnation(self) -> Incarnation:
         """The one that it is to be."""
         info = self._description.info
-        return Incarnation(info.id, _moment(info.creation_date))
+        return Incarnation(info.id, datetime.fromisoformat(info.creation_date))
 
     def read(self) -> tuple[Description, int]:
         """The description so far."""
@@ -130,8 +130,3 @@ class Draft:
     def update(self, contents: Callable[[], Contents]) -> int:
         """Nothing is shown of it yet: `adding` counts its records and makes its preview, once."""
         return 0
-
-
-def _moment(written: str) -> datetime:
-    """Read a date of RFC 3339 (DATA-10), whose `Z` Python reads from its version 3.11 only."""
-    return datetime.fromisoformat(written.removesuffix("Z") + "+00:00" if written.endswith("Z") else written)
