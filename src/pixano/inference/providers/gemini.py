@@ -63,14 +63,14 @@ class GeminiProvider(HTTPProvider):
         if task is not None and task != InferenceTask.VLM:
             return []
         response = await self.get("/v1beta/models")
-        data = response.json()
-        models: list[ModelInfo] = []
-        for model in data.get("models", []):
-            methods = model.get("supportedGenerationMethods", [])
-            if "generateContent" in methods:
-                model_name = model["name"].removeprefix("models/")
-                models.append(ModelInfo(name=model_name, task=InferenceTask.VLM.value))
-        return models
+        names: list[str] = []
+        with self._reading_answer():
+            data = response.json()
+            for model in data.get("models", []):
+                methods = model.get("supportedGenerationMethods", [])
+                if "generateContent" in methods:
+                    names.append(model["name"].removeprefix("models/"))
+        return [ModelInfo(name=name, task=InferenceTask.VLM.value) for name in names]
 
     async def get_server_info(self) -> ServerInfo:
         """Get server information."""
@@ -108,20 +108,18 @@ class GeminiProvider(HTTPProvider):
         )
         processing_time = time.monotonic() - start
 
-        data = response.json()
-        candidate = data["candidates"][0]
-        generated_text = candidate["content"]["parts"][0]["text"]
-        usage_metadata = data.get("usageMetadata", {})
+        with self._reading_answer():
+            data = response.json()
+            candidate = data["candidates"][0]
+            generated_text = candidate["content"]["parts"][0]["text"]
+            usage_metadata = data.get("usageMetadata", {})
+            prompt_tokens = usage_metadata.get("promptTokenCount", 0)
+            completion_tokens = usage_metadata.get("candidatesTokenCount", 0)
+            total_tokens = usage_metadata.get("totalTokenCount", 0)
 
+        usage = UsageInfo(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens)
         return VLMResult(
-            data=VLMOutput(
-                generated_text=generated_text,
-                usage=UsageInfo(
-                    prompt_tokens=usage_metadata.get("promptTokenCount", 0),
-                    completion_tokens=usage_metadata.get("candidatesTokenCount", 0),
-                    total_tokens=usage_metadata.get("totalTokenCount", 0),
-                ),
-            ),
+            data=VLMOutput(generated_text=generated_text, usage=usage),
             timestamp=datetime.now(tz=timezone.utc),
             processing_time=processing_time,
             metadata={"model": input_data.model, "provider": "gemini"},

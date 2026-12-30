@@ -69,8 +69,10 @@ class OpenAICompatibleProvider(HTTPProvider):
         if task is not None and task != InferenceTask.VLM:
             return []
         response = await self.get("/v1/models")
-        data = response.json()
-        return [ModelInfo(name=item["id"], task=InferenceTask.VLM.value) for item in data.get("data", [])]
+        with self._reading_answer():
+            data = response.json()
+            names = [item["id"] for item in data.get("data", [])]
+        return [ModelInfo(name=name, task=InferenceTask.VLM.value) for name in names]
 
     async def get_server_info(self) -> ServerInfo:
         """Get server information."""
@@ -96,20 +98,18 @@ class OpenAICompatibleProvider(HTTPProvider):
         response = await self.post("/v1/chat/completions", json=request_body, timeout=timeout)
         processing_time = time.monotonic() - start
 
-        data = response.json()
-        choice = data["choices"][0]
-        usage_data = data.get("usage", {})
-        generated_text = choice["message"].get("content") or ""
+        with self._reading_answer():
+            data = response.json()
+            choice = data["choices"][0]
+            usage_data = data.get("usage", {})
+            generated_text = choice["message"].get("content") or ""
+            prompt_tokens = usage_data.get("prompt_tokens", 0)
+            completion_tokens = usage_data.get("completion_tokens", 0)
+            total_tokens = usage_data.get("total_tokens", 0)
 
+        usage = UsageInfo(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens)
         return VLMResult(
-            data=VLMOutput(
-                generated_text=generated_text,
-                usage=UsageInfo(
-                    prompt_tokens=usage_data.get("prompt_tokens", 0),
-                    completion_tokens=usage_data.get("completion_tokens", 0),
-                    total_tokens=usage_data.get("total_tokens", 0),
-                ),
-            ),
+            data=VLMOutput(generated_text=generated_text, usage=usage),
             timestamp=datetime.now(tz=timezone.utc),
             processing_time=processing_time,
             metadata={"model": input_data.model, "provider": self.name},
@@ -252,20 +252,18 @@ class LiteLLMProvider(OpenAICompatibleProvider):
         response = await self.post("/v1/chat/completions", json=request_body, timeout=timeout)
         processing_time = time.monotonic() - start
 
-        data = response.json()
-        choice = data["choices"][0]
-        usage_data = data.get("usage", {})
-        generated_text = choice["message"].get("content") or ""
+        with self._reading_answer():
+            data = response.json()
+            choice = data["choices"][0]
+            usage_data = data.get("usage", {})
+            generated_text = choice["message"].get("content") or ""
+            prompt_tokens = usage_data.get("prompt_tokens", 0)
+            completion_tokens = usage_data.get("completion_tokens", 0)
+            total_tokens = usage_data.get("total_tokens", 0)
 
+        usage = UsageInfo(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens)
         return VLMResult(
-            data=VLMOutput(
-                generated_text=generated_text,
-                usage=UsageInfo(
-                    prompt_tokens=usage_data.get("prompt_tokens", 0),
-                    completion_tokens=usage_data.get("completion_tokens", 0),
-                    total_tokens=usage_data.get("total_tokens", 0),
-                ),
-            ),
+            data=VLMOutput(generated_text=generated_text, usage=usage),
             timestamp=datetime.now(tz=timezone.utc),
             processing_time=processing_time,
             metadata={"model": input_data.model, "provider": self.name},
