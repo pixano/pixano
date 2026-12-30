@@ -36,6 +36,7 @@ from pixano.datasets.io.jobs import (
     JobSink,
     JobStore,
     queue_import_follow_ups,
+    request_job_cancel,
 )
 from pixano.datasets.utils.errors import (
     DatasetBusyError,
@@ -621,7 +622,7 @@ def jobs_command(
         return
     if action == "cancel":
         try:
-            job = store.request_cancel(job_id)
+            job = request_job_cancel(store, data_dir, job_id)
         except PixanoDataError as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
