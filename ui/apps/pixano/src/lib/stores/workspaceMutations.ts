@@ -19,6 +19,7 @@ import {
   isSameInferenceModel,
   type CondititionalGenerationTextImageInput,
   type InferenceModelSelection,
+  type WireRange,
 } from "$lib/types/inference";
 import type {
   DeleteQuestionEvent,
@@ -65,6 +66,25 @@ function getQuestionContext(
     datasetId,
     imageIds,
   };
+}
+
+/**
+ * The images of a dataset that a vlm call is about, each with the range on which it shows, in the
+ * same order (UI-105). The ranges go only when an image has one, so that a call on ordinary images
+ * stays as it was, and only with the images that they go with, which the route reads.
+ */
+function vlmImagesOf(
+  datasetId: string,
+  imageIds: string[],
+  imageRanges: ReadonlyArray<WireRange | null> | undefined,
+): Pick<CondititionalGenerationTextImageInput, "dataset_id" | "image_ids" | "range"> {
+  const images = {
+    dataset_id: datasetId || null,
+    image_ids: imageIds.length > 0 ? imageIds : null,
+  };
+  if (images.dataset_id === null || images.image_ids === null) return images;
+  if (!imageRanges?.some((range) => range !== null)) return images;
+  return { ...images, range: [...imageRanges] };
 }
 
 // ─── Record History ─────────────────────────────────────────────────────────────
@@ -327,6 +347,7 @@ export const generateAnswer = async (
   question: Message,
   datasetId: string,
   imageIds: string[],
+  imageRanges?: ReadonlyArray<WireRange | null>,
 ): Promise<string | null> => {
   const questionData = question.data;
   const selectedCompletionModel =
@@ -358,8 +379,7 @@ export const generateAnswer = async (
       taskBody: answerTaskBody(questionType, questionContent, choices),
       historyContext,
     }),
-    dataset_id: datasetId || null,
-    image_ids: imageIds.length > 0 ? imageIds : null,
+    ...vlmImagesOf(datasetId, imageIds, imageRanges),
     temperature,
   };
 
@@ -403,8 +423,7 @@ export const generateQuestion = async (
       taskBody: questionTaskBody(questionType, historyContext.length > 0),
       historyContext,
     }),
-    dataset_id: context.datasetId || null,
-    image_ids: context.imageIds.length > 0 ? context.imageIds : null,
+    ...vlmImagesOf(context.datasetId, context.imageIds, context.imageRanges),
     temperature,
   };
 

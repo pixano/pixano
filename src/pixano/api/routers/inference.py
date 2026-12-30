@@ -9,9 +9,15 @@
 Exposes a single ``/inference`` surface: connect/discovery plus the execution routes
 (``image_mask_generation``/``video_mask_generation``/``vlm``/``detection``). App-level request
 models resolve dataset media and remap sequence-frame windows; the provider speaks to the server.
+
+A call that sends a value image carries the pixel values of its view and the range that its caller
+chose (INF-37). The routes that read a view of a dataset take the pixel values from the dataset, the
+others take them from their body, and every route takes the range from its body: two numbers, a whole
+number beyond ±(2⁵³ − 1) given as the string of its digits, read exactly (DATA-66). Without a range,
+the provider sends the ``default_display_range`` of the view, else none
+(`pixano.inference.wire_values.call_range`).
 """
 
-import base64
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,15 +28,19 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, SecretStr
+from pixano_inference.schemas import ValueRange
+from pixano_inference.schemas.value_images import check_aligned
+from pydantic import BaseModel, Field, SecretStr, model_validator
+from typing_extensions import Self
 
 from pixano.api.routers._deps import catalogue_dep, get_dataset_dep
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.utils.errors import DatasetAccessError
 from pixano.db import Catalogue
 from pixano.inference.exceptions import InferenceRequestError, ProviderConnectionError, ProviderNotFoundError
-from pixano.inference.media import detect_image_mime
+from pixano.inference.media import bytes_to_data_uri
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
 from pixano.inference.registry import get_provider
@@ -128,7 +138,12 @@ class ConnectInferenceServerRequest(BaseModel):
 
 
 class VLMRequest(BaseModel):
-    """Request schema for VLM inference."""
+    """Request schema for VLM inference.
+
+    ``range`` goes with the images that ``image_ids`` names, one per image, null for an image that the
+    caller gives none: each value image is read on its own range, else on the ``default_display_range``
+    of its view (INF-37). The pixel values come from the views of the dataset.
+    """
 
     model: str
     provider_name: str | None = None
@@ -137,10 +152,35 @@ class VLMRequest(BaseModel):
     image_ids: list[str] | None = None
     max_new_tokens: int | None = None
     temperature: float = 1.0
+    range: list[ValueRange | None] | None = None
+
+    @model_validator(mode="after")
+    def _ranges_go_with_the_images(self) -> Self:
+        """Refuse ranges that do not go with the images of the call, one per image (API-5).
+
+        The route reads the images only when the request names both the dataset and the images.
+        """
+        if self.range is None:
+            return self
+        if not self.dataset_id or not self.image_ids:
+            raise ValueError(
+                "'range' goes with the images that 'image_ids' names in the dataset 'dataset_id': "
+                "give both, or no range."
+            )
+        if len(self.range) != len(self.image_ids):
+            raise ValueError(
+                f"'range' has {len(self.range)} values for {len(self.image_ids)} images: give one per image "
+                "of 'image_ids', null for an image without one."
+            )
+        return self
 
 
 class DetectionRequest(BaseModel):
-    """Request schema for object detection inference."""
+    """Request schema for object detection inference.
+
+    The image comes with the pixel values of its view, in the JSON form that a dataset's description
+    answers them (API-95), and the range to read it on, if it is a value image (INF-37).
+    """
 
     model: str
     provider_name: str | None = None
@@ -148,16 +188,31 @@ class DetectionRequest(BaseModel):
     classes: list[str] | str
     box_threshold: float = 0.5
     text_threshold: float = 0.5
+    pixel_values: PixelValueSpec | None = None
+    range: ValueRange | None = None
 
 
 class EmbeddingRequest(BaseModel):
-    """Request schema for embedding inference (exactly one of image/text)."""
+    """Request schema for embedding inference (exactly one of image/text).
+
+    ``pixel_values`` and ``range`` go with the images: one value for one image, and for a list of images
+    a list as long, null for an image that has none (INF-37). A call of texts carries neither.
+    """
 
     model: str
     provider_name: str | None = None
     image: list[str] | str | None = None
     text: list[str] | str | None = None
     normalize: bool = True
+    pixel_values: list[PixelValueSpec | None] | PixelValueSpec | None = None
+    range: list[ValueRange | None] | ValueRange | None = None
+
+    @model_validator(mode="after")
+    def _values_go_with_the_images(self) -> Self:
+        """Refuse pixel values and ranges that are not one per image (API-5)."""
+        check_aligned(self.image, "pixel_values", self.pixel_values)
+        check_aligned(self.image, "range", self.range)
+        return self
 
 
 class NDArrayRequest(BaseModel):
@@ -168,7 +223,11 @@ class NDArrayRequest(BaseModel):
 
 
 class ImageMaskGenerationRequest(BaseModel):
-    """Request schema for image mask generation inference."""
+    """Request schema for image mask generation inference.
+
+    ``range`` is the range on which the caller shows the image of the view, if it is a value image: the
+    pixel values come from the view (INF-37).
+    """
 
     model: str
     provider_name: str | None = None
@@ -185,6 +244,7 @@ class ImageMaskGenerationRequest(BaseModel):
     multimask_output: bool = False
     return_image_embedding: bool = False
     return_logits: bool = False
+    range: ValueRange | None = None
 
 
 class VideoTrackingIntervalRequest(BaseModel):
@@ -234,6 +294,9 @@ class VideoMaskGenerationRequest(BaseModel):
     A prompted request names the objects (``objects_ids``, with one keyframe or flat prompt each). A
     prompt-free request (tracking by detection) names none; ``classes`` and ``box_threshold`` then
     restrict what the model follows.
+
+    ``range`` is the range of the view, on which the model reads each frame of the window that is a value
+    image: the pixel values come from the view (INF-37).
     """
 
     model: str
@@ -253,6 +316,7 @@ class VideoMaskGenerationRequest(BaseModel):
     keyframes: list[VideoTrackingKeyframeRequest] | None = None
     classes: list[str] | str | None = None
     box_threshold: float | None = None
+    range: ValueRange | None = None
 
 
 class VideoTrackingObjectResponse(BaseModel):
@@ -337,15 +401,27 @@ def _get_provider_name(settings: Settings, provider_name: str | None = None) -> 
     return settings.default_inference_provider
 
 
-def _resolve_view_binary(dataset: Dataset, view_id: str) -> bytes:
+def _resolve_view_media(dataset: Dataset, view_id: str) -> tuple[bytes, PixelValueSpec | None]:
+    """Read the file that a view row embeds, with the pixel values that its view declares (INF-37).
+
+    Args:
+        dataset: The dataset of the view.
+        view_id: The ID of the row, an image or a frame.
+
+    Returns:
+        The bytes that the row embeds, the file that the dataset holds (INF-36), and the pixel values of
+        its logical view, None when the view declares none.
+
+    Raises:
+        HTTPException: 400 when a view table cannot be read, 404 when no row of that ID embeds its bytes.
+    """
     for table_name in (IMAGE_TABLE, SFRAME_TABLE):
         try:
-            result = dataset.get_view_binary(table_name, view_id)
+            media = dataset.get_view_media(table_name, view_id)
         except DatasetAccessError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if result is not None:
-            blob_data, _ = result
-            return blob_data
+        if media is not None:
+            return media.raw_bytes, dataset.info.pixel_values.get(media.logical_name)
     raise HTTPException(
         status_code=404,
         detail=f"View '{view_id}' was not found or has no embedded binary content.",
@@ -625,20 +701,33 @@ def _build_video_mask_generation_input(
         keyframes=serialized_keyframes,
         classes=request.classes,
         box_threshold=request.box_threshold,
+        # The frames are the rows of the logical view that the request names (INF-37).
+        pixel_values=dataset.info.pixel_values.get(request.view_name),
+        range=request.range,
     )
     return input_data, resolved_frame_indexes
 
 
-def _resolve_dataset_images(dataset_id: str, image_ids: list[str], catalogue: Catalogue) -> list[str | Path]:
-    """Read image blobs from the dataset and encode them as base64 data URIs."""
+def _resolve_dataset_images(
+    dataset_id: str, image_ids: list[str], catalogue: Catalogue
+) -> tuple[list[str | Path], list[PixelValueSpec | None]]:
+    """Read the files of views of a dataset as ``data:`` URIs, each with the pixel values of its view.
+
+    Each URI names its file by its own type, a TIFF and a ``.npy`` included (INF-36), and the images of
+    one call may belong to several views, each declaring its own pixel values (INF-37).
+
+    Returns:
+        The URIs, in the order of the IDs, and the pixel values of the view of each, None for a view that
+        declares none.
+    """
     dataset = get_dataset_dep(dataset_id, catalogue)
-    result: list[str | Path] = []
+    images: list[str | Path] = []
+    pixel_values: list[PixelValueSpec | None] = []
     for image_id in image_ids:
-        blob_data = _resolve_view_binary(dataset, image_id)
-        mime = detect_image_mime(blob_data)
-        b64 = base64.b64encode(blob_data).decode("ascii")
-        result.append(f"data:{mime};base64,{b64}")
-    return result
+        blob_data, view_pixel_values = _resolve_view_media(dataset, image_id)
+        images.append(bytes_to_data_uri(blob_data))
+        pixel_values.append(view_pixel_values)
+    return images, pixel_values
 
 
 # --- Connection & discovery routes -------------------------------------------
@@ -775,19 +864,29 @@ async def vlm(
     settings: Annotated[Settings, Depends(get_settings)],
     catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> dict[str, Any]:
-    """Run vision-language model inference."""
+    """Run vision-language model inference.
+
+    Each image of the dataset goes with the pixel values of its own view and the range that the request
+    gives it (INF-37).
+    """
     provider = _get_provider(settings, request.provider_name)
     resolved_images: list[str | Path] | None = None
+    pixel_values: list[PixelValueSpec | None] | None = None
     if request.dataset_id and request.image_ids:
-        resolved_images = await run_in_threadpool(
+        resolved_images, views_pixel_values = await run_in_threadpool(
             _resolve_dataset_images, request.dataset_id, request.image_ids, catalogue
         )
+        # A call whose views declare none carries none, as a call of ordinary images did before.
+        if any(spec is not None for spec in views_pixel_values):
+            pixel_values = views_pixel_values
     input_data = VLMInput(
         model=request.model,
         prompt=request.prompt,
         images=resolved_images,
         max_new_tokens=request.max_new_tokens,
         temperature=request.temperature,
+        pixel_values=pixel_values,
+        range=request.range,
     )
     try:
         result = await provider.vlm(input_data=input_data)
@@ -798,7 +897,7 @@ async def vlm(
 
 @router.post("/detection", operation_id="detect")
 async def detect(request: DetectionRequest, settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, Any]:
-    """Run object detection inference."""
+    """Run object detection inference, on the pixel values and the range that the request gives (INF-37)."""
     provider = _get_provider(settings, request.provider_name)
     input_data = DetectionInput(
         model=request.model,
@@ -806,6 +905,8 @@ async def detect(request: DetectionRequest, settings: Annotated[Settings, Depend
         classes=request.classes,
         box_threshold=request.box_threshold,
         text_threshold=request.text_threshold,
+        pixel_values=request.pixel_values,
+        range=request.range,
     )
     try:
         result = await provider.detection(input_data=input_data)
@@ -816,10 +917,18 @@ async def detect(request: DetectionRequest, settings: Annotated[Settings, Depend
 
 @router.post("/embedding", operation_id="embedding")
 async def embedding(request: EmbeddingRequest, settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, Any]:
-    """Embed an image or text into a shared vector space (CLIP-style)."""
+    """Embed an image or text into a shared vector space (CLIP-style).
+
+    Each image goes with the pixel values and the range that the request gives it (INF-37).
+    """
     provider = _get_provider(settings, request.provider_name)
     input_data = EmbeddingInput(
-        model=request.model, image=request.image, text=request.text, normalize=request.normalize
+        model=request.model,
+        image=request.image,
+        text=request.text,
+        normalize=request.normalize,
+        pixel_values=request.pixel_values,
+        range=request.range,
     )
     try:
         result = await provider.embedding(input_data=input_data)
@@ -841,11 +950,14 @@ async def image_mask_generation(
     settings: Annotated[Settings, Depends(get_settings)],
     catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> dict[str, Any]:
-    """Run image mask generation inference."""
+    """Run image mask generation inference.
+
+    The image goes with the pixel values of its view and the range that the request gives (INF-37).
+    """
     provider = _get_provider(settings, request.provider_name)
     await _ensure_model_task(provider, request.model, InferenceTask.MASK_GENERATION)
     dataset = await run_in_threadpool(get_dataset_dep, request.dataset_id, catalogue)
-    image_bytes = await run_in_threadpool(_resolve_view_binary, dataset, request.view_id)
+    image_bytes, pixel_values = await run_in_threadpool(_resolve_view_media, dataset, request.view_id)
     input_data = ImageMaskGenerationInput(
         model=request.model,
         image=image_bytes,
@@ -860,6 +972,8 @@ async def image_mask_generation(
         multimask_output=request.multimask_output,
         return_image_embedding=request.return_image_embedding,
         return_logits=request.return_logits,
+        pixel_values=pixel_values,
+        range=request.range,
     )
     try:
         result = await provider.image_mask_generation(input_data=input_data)

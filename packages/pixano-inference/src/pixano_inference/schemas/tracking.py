@@ -19,6 +19,7 @@ from pydantic import Field, field_validator, model_validator
 
 from .base import _BaseModel
 from .rle import CompressedRLE
+from .value_images import ImageRead, PixelValues, ValueRange
 
 
 class TrackingPointPrompt(_BaseModel):
@@ -85,6 +86,10 @@ class TrackingInput(_BaseModel):
             model's own class set.
         box_threshold: Minimum detection confidence for an object to be tracked (prompt-free
             tracking). ``None`` means the model's default.
+        pixel_values: The pixel values that the view of the video declares, for value images.
+        range: The range to read every frame of value images on. Without it, the server reads the
+            first one that holds two different valid, finite values, and every frame after it, on that
+            frame's automatic range, and each frame before it on its own.
     """
 
     video: list[str | Path | bytes] | str | Path | bytes
@@ -98,6 +103,8 @@ class TrackingInput(_BaseModel):
     frame_indexes: list[int] = []
     classes: list[str] | str | None = None
     box_threshold: float | None = None
+    pixel_values: PixelValues | None = None
+    range: ValueRange | None = None
 
     @field_validator("points")
     @classmethod
@@ -198,9 +205,17 @@ class TrackingOutput(_BaseModel):
     Attributes:
         frames: Tracked frames, in the order the model processed them. A frame appears at most once;
             a frame where nothing is tracked may be omitted or have no objects.
+        range: The range of the video: the range of the call, else the automatic range of its first
+            frame that holds two different valid, finite values. ``None`` when no frame holds two such
+            values, and from a model that does not say it. A later call on the same video sends it back
+            as its range, so that every frame is read alike.
+        media: What the server read of each frame, in order: the range taken and the size read of a
+            value image. ``None`` from a model that does not say it.
     """
 
     frames: list[TrackedFrame]
+    range: ValueRange | None = None
+    media: list[ImageRead] | None = None
 
     @field_validator("frames")
     @classmethod

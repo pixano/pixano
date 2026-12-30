@@ -26,6 +26,7 @@ import type {
   VideoTrackingTaskOutput,
 } from "$lib/types/inference";
 import type { SaveMaskShape } from "$lib/types/shapeTypes";
+import { rangeToWire, type ValueRange } from "$lib/valueImages/exactNumbers";
 
 export interface Sam2VideoFrameSource {
   frameIndex: number;
@@ -54,6 +55,11 @@ export interface Sam2VideoTrackerJobClients {
   cancelTrackingJobClient: typeof cancelTrackingJob;
 }
 
+/** The range of a view of frames, which a call reads its value frames on, or null for none. */
+export type ViewRangeReader = () => ValueRange | null;
+
+const NO_VIEW_RANGE: ViewRangeReader = () => null;
+
 export class Sam2VideoTracker extends BaseTracker<Sam2TrackerKeyframe> {
   private frameSources: Sam2VideoFrameSource[] = [];
   private propagatedMasks = new Map<number, SaveMaskShape>();
@@ -65,17 +71,24 @@ export class Sam2VideoTracker extends BaseTracker<Sam2TrackerKeyframe> {
   private readonly cancelTrackingJobClient: typeof cancelTrackingJob;
   private readonly datasetId: string;
   private readonly recordId: string;
+  private readonly viewRange: ViewRangeReader;
 
+  /**
+   * @param viewRange - The range of its view when a call starts, which the model reads its value
+   *   frames on (UI-105): none for a view of ordinary frames, or one that has no range yet.
+   */
   constructor(
     datasetId: string,
     recordId: string,
     viewName: string,
     trackingClientImpl: typeof trackVideo = trackVideo,
     trackingJobClients: Partial<Sam2VideoTrackerJobClients> = {},
+    viewRange: ViewRangeReader = NO_VIEW_RANGE,
   ) {
     super(viewName);
     this.datasetId = datasetId;
     this.recordId = recordId;
+    this.viewRange = viewRange;
     this.trackingClient = trackingClientImpl;
     this.submitTrackingJobClient = trackingJobClients.submitTrackingJobClient ?? submitTrackingJob;
     this.getTrackingJobClient = trackingJobClients.getTrackingJobClient ?? getTrackingJob;
@@ -335,7 +348,7 @@ export class Sam2VideoTracker extends BaseTracker<Sam2TrackerKeyframe> {
         ]
       : null;
 
-    return {
+    const request: VideoTrackingTaskInput = {
       model: keyframe.model,
       provider_name: keyframe.providerName,
       dataset_id: this.datasetId,
@@ -375,6 +388,10 @@ export class Sam2VideoTracker extends BaseTracker<Sam2TrackerKeyframe> {
         },
       ],
     };
+    // The frames are read on the range of their view (UI-105); a call on ordinary frames, or on a
+    // view with no range yet, stays as it was.
+    const range = this.viewRange();
+    return range === null ? request : { ...request, range: rangeToWire(range) };
   }
 
   private async runTrackingRequest(

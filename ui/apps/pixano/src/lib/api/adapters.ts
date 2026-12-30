@@ -31,6 +31,7 @@ import {
   type TableRow,
 } from "$lib/types/dataset";
 import { STATISTIC_CELL_TYPE } from "$lib/utils/columns";
+import { readViewsPixelValues } from "$lib/valueImages/pixelValues";
 
 const BASE_SCHEMA_BY_NAME: Record<string, BaseSchema> = {
   Record: BaseSchema.Item,
@@ -162,6 +163,8 @@ export function toDataset(dto: DatasetResponse): Dataset {
     schema: toDatasetSchema(dto),
     featureValues: dto.feature_values,
     info: toDatasetInfo(dto.info),
+    // Every number exact (DATA-66): a whole number written as the string of its digits is a bigint.
+    pixelValues: readViewsPixelValues(dto.info.views),
   };
 }
 

@@ -80,4 +80,24 @@ describe("filterSelection with matchesTask", () => {
     const filtered = filterSelection(selection, (name) => matchesUpload(name, "video", "folders"));
     expect(filtered.entries.map((e) => e.relPath)).toEqual(["left/a.jpg", "right/a.JPG"]);
   });
+
+  it("drops by their path the .npy and TIFF files that the import leaves out (IO-143)", () => {
+    const withArrays = splitFolderSelection([
+      fakeFile("set/photos/a.jpg", 100),
+      fakeFile("set/photos/a.npy", 40),
+      fakeFile("set/depth/a.npy", 30),
+      fakeFile("set/depth/b.tif", 20),
+    ]);
+    const leftOut = new Set(["photos/a.npy"]);
+    const filtered = filterSelection(
+      withArrays,
+      (name, relPath) => matchesTask(name, "image") && !leftOut.has(relPath),
+    );
+    expect(filtered.entries.map((e) => e.relPath)).toEqual([
+      "photos/a.jpg",
+      "depth/a.npy",
+      "depth/b.tif",
+    ]);
+    expect(filtered.totalBytes).toBe(150);
+  });
 });

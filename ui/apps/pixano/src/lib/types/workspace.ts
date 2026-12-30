@@ -24,6 +24,7 @@ import type {
   ListInput as ListInputDef,
   OtherInput as OtherInputDef,
 } from "$lib/utils/featureValidationSchemas";
+import type { ViewsPixelValues } from "$lib/valueImages/pixelValues";
 
 export type MView = Record<string, Image | SequenceFrame[]>;
 export type WorkspaceViewerItem = {
@@ -32,6 +33,8 @@ export type WorkspaceViewerItem = {
   ui: {
     datasetId: string;
     type: WorkspaceType;
+    /** The pixel values that the dataset's views declare (DATA-62), by the view's logical name. */
+    pixelValues?: ViewsPixelValues;
   };
 };
 export type WorkspaceData = WorkspaceViewerItem & {
@@ -89,6 +92,11 @@ export type Feature =
 export interface InteractiveSegmentationEmbeddingCache {
   image_embedding: NDArrayPayload;
   high_resolution_features?: NDArrayPayload[];
+  /**
+   * The range on which the model read the value image of the view, as the JSON of its wire range
+   * (UI-105). An entry without one was computed with no range, as on an ordinary image.
+   */
+  range_key?: string;
 }
 
 export interface SmartSegmentationUiState {
@@ -115,7 +123,6 @@ export type ItemsMeta = {
   featuresList: FeaturesValues;
   item: Item;
   type: WorkspaceType;
-  format?: "1bit" | "8bit" | "16bit";
   color?: "grayscale" | "rgb" | "rgba";
 };
 
@@ -126,7 +133,6 @@ export type Filters = {
   redRange: number[];
   greenRange: number[];
   blueRange: number[];
-  u16BitRange: number[];
 };
 
 export type Merges = {

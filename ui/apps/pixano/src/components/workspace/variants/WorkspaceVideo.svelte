@@ -7,6 +7,7 @@ License: CECILL-C
 <script lang="ts">
   // Imports
   import { Canvas2D } from "$components/workspace/canvas2d";
+  import ValueImageNotices from "$components/workspace/ValueImageNotices.svelte";
   import { untrack } from "svelte";
 
   import TimelinePanel from "../VideoPlayer/TimelinePanel.svelte";
@@ -61,6 +62,7 @@ License: CECILL-C
     vosSession,
     vosTrackedMasks,
   } from "$lib/stores/trackingStore.svelte";
+  import { viewCallRangeOf } from "$lib/stores/valueImageStores.svelte";
   import {
     currentFrameIndex,
     currentItemId,
@@ -111,8 +113,9 @@ License: CECILL-C
   } from "$lib/utils/entityAnnotationEditing";
   import { scrollIntoView } from "$lib/utils/highlightOperations";
   import { saveTo } from "$lib/utils/saveItemUtils";
+  import { videoFrameSourcesOf } from "$lib/utils/videoFrameBudget";
   import { toggleFusionEntity } from "$lib/utils/videoFusion";
-  import { loadInitialFrames, setBufferSpecs } from "$lib/utils/videoOperations";
+  import { endVideoFrames, loadInitialFrames, setBufferSpecs } from "$lib/utils/videoOperations";
   import { editKeyItemInTracklet } from "$lib/utils/videoShapeEditing";
   import { commitNormalizedWorkspaceRuntime } from "$lib/utils/workspaceRuntimeMutations";
 
@@ -286,10 +289,18 @@ License: CECILL-C
       return null;
     }
 
+    // Its calls read the value frames of the view on the view's range (UI-105).
     const tracker =
       sam2Tracker && sam2Tracker.viewName === viewName
         ? sam2Tracker
-        : new Sam2VideoTracker(selectedItem.ui.datasetId, selectedItem.item.id, viewName);
+        : new Sam2VideoTracker(
+            selectedItem.ui.datasetId,
+            selectedItem.item.id,
+            viewName,
+            undefined,
+            undefined,
+            () => viewCallRangeOf(viewName),
+          );
     tracker.setFrameSources(frameSources);
     sam2Tracker = tracker;
     return tracker;
@@ -628,10 +639,13 @@ License: CECILL-C
       : 0;
     const nextLoadKey = `${nextItemId}:${viewNames.map((viewName) => `${viewName}:${nextViews[viewName].length}`).join("|")}`;
     if (!viewNames.length || longestView <= 0) {
+      // A load of the record before ends with nothing to show, and its frames go.
+      loadingCycle += 1;
       lastLoadedVideoKey = "";
       isLoaded = false;
       resetSmartTracking();
       resetTrackingByDetectionSession();
+      endVideoFrames();
       resetVideoStores();
       return;
     }
@@ -656,7 +670,12 @@ License: CECILL-C
       videoViewNames.value = viewNames;
 
       lastFrameIndex.value = longestView - 1;
-      setBufferSpecs();
+      // The frames of each view, planned by what their rows tell (UI-104).
+      setBufferSpecs({
+        datasetId,
+        views: videoFrameSourcesOf(nextViews),
+        pixelValues: selectedItem.ui.pixelValues,
+      });
 
       void loadInitialFrames(datasetId)
         .then(() => {
@@ -671,6 +690,13 @@ License: CECILL-C
           playbackState.update((old) => ({ ...old, isLoaded: false, isBuffering: false }));
         });
     });
+  });
+
+  // The workspace closes: the frames of its video go, and its worker removes them from disk. The
+  // effect reads nothing, so that it runs its cleanup only when the workspace closes.
+  $effect(() => () => {
+    loadingCycle += 1;
+    endVideoFrames();
   });
 
   // ─── Shape editing ──────────────────────────────────────────────────────────
@@ -941,6 +967,7 @@ License: CECILL-C
   tabindex="0"
 >
   <div class="overflow-hidden grow relative">
+    <ValueImageNotices />
     {#if !isRouteLoading && isLoaded && current_itemBBoxes.value && current_itemKeypoints.value}
       <Canvas2D
         confirmKeys={["t", "T"]}

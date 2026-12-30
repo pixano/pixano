@@ -5,6 +5,8 @@ License: CECILL-C
 -------------------------------------*/
 
 import { PRE_ANNOTATION } from "$lib/constants/workspaceConstants";
+import { shownViewImageOf } from "$lib/stores/valueImageStores.svelte";
+import { viewFramesSeen, type ViewFramesSeenOfView } from "$lib/stores/videoStores.svelte";
 import { entities } from "$lib/stores/workspaceStores.svelte";
 import {
   Annotation,
@@ -14,12 +16,19 @@ import {
   WorkspaceType,
   type AnnotationThumbnail,
   type BBox,
+  type FileThumbnail,
+  type FrameThumbnail,
   type Mask,
   type MultiPath,
   type Schema,
+  type ShownViewImage,
+  type StillThumbnail,
   type Tracklet,
 } from "$lib/types/dataset";
 import type { ItemsMeta, MView } from "$lib/types/workspace";
+import { regionInPixels, regionMayHaveCrop, shapeRegionOf } from "$lib/utils/imageCrops";
+import { formatClassOf, frameCropKindOf, noFramesSeen } from "$lib/utils/videoFrameBudget";
+import { findSequenceFrameByIndex } from "$lib/utils/videoFrameIdentity";
 import type { WorkspaceManifest, WorkspaceTableGroup } from "$lib/workspace/manifest";
 import { resolveWorkspaceTable } from "$lib/workspace/manifest";
 
@@ -164,11 +173,112 @@ export const sortAndFilterAnnotations = (
     });
 };
 
+/**
+ * The workspaces whose viewer does not show the images of a record through the Workspace's store,
+ * from which the crops are drawn: the video's, which shows the frames of a video, and the 3D one.
+ * Every other type opens a viewer that does (`resolveWorkspaceVariant`).
+ */
+const FILE_CROP_WORKSPACES: ReadonlySet<WorkspaceType> = new Set([
+  WorkspaceType.VIDEO,
+  WorkspaceType.PCL_3D,
+]);
+
+/** The crop of a frame that the browser decodes from its file, in an `<img>`, as before. */
+const FROM_FILE = "file";
+
+/** What the app has read of the frames of a view of the video open, or nothing yet. */
+export type FramesSeenOf = (view: string) => ViewFramesSeenOfView | undefined;
+
+/** What the app has read of the frames of a view of the video open, as the store keeps it. */
+const framesSeenOfStore: FramesSeenOf = (view) => {
+  const seen = viewFramesSeen.value;
+  return Object.hasOwn(seen, view) ? seen[view] : undefined;
+};
+
+/**
+ * The crop of the image of a view around a shape, which the inspector's preview, the entity cards
+ * and the relink menu show (UI-93). In a workspace that shows still images, it is drawn from the
+ * image that the Workspace shows for the view, and placed in the pixels of its file, whatever size
+ * the dataset records (DATA-64). In the video workspace, it is drawn from the frame that the app
+ * decodes, when the app decodes the frames of its row's format itself (`frameCropKindOf`); a JPEG
+ * or an 8-bit PNG frame, in a view that holds no value PNG, and the images of the 3D workspace, are
+ * decoded from their files, as before.
+ *
+ * @param imageOf - The image that the Workspace shows for a view: the store's by default.
+ * @param framesSeenOf - What the app has read of the frames of a view of the video: the store's by
+ *   default, read for each frame's crop, so that a crop derived again from it changes with it.
+ * @returns Null for a shape that has no rectangle, for a still image that the Workspace does not
+ *   show, and for a shape that lies outside its image.
+ */
 export const defineAnnotationThumbnail = (
   metas: ItemsMeta | undefined,
   views: MView,
   object: Annotation,
+  imageOf: (view: string) => ShownViewImage | undefined = shownViewImageOf,
+  framesSeenOf: FramesSeenOf = framesSeenOfStore,
 ): AnnotationThumbnail | null => {
+  if (!metas) return null;
+  if (metas.type === WorkspaceType.VIDEO) {
+    const frame = frameThumbnailOf(views, object, framesSeenOf);
+    if (frame !== FROM_FILE) return frame;
+  }
+  return FILE_CROP_WORKSPACES.has(metas.type)
+    ? fileThumbnailOf(metas, views, object)
+    : stillThumbnailOf(object, imageOf);
+};
+
+/**
+ * The crop of a shape on a frame of a video that the app decodes itself, as `frameCropKindOf` says
+ * from the format that the frame's row records and what the app has read of the frames of its
+ * view; `FROM_FILE` for a frame whose crop the browser decodes from its file, as before.
+ *
+ * @returns Null for a shape that has no rectangle, or none that can lie in its frame
+ *   (`regionMayHaveCrop`).
+ */
+const frameThumbnailOf = (
+  views: MView,
+  object: Annotation,
+  framesSeenOf: FramesSeenOf,
+): FrameThumbnail | null | typeof FROM_FILE => {
+  const view = object.data.view_name;
+  const frameIndex = object.ui.frame_index;
+  if (!view || frameIndex === undefined || !Object.hasOwn(views, view)) return FROM_FILE;
+  const frames = views[view];
+  if (!Array.isArray(frames)) return FROM_FILE;
+  const row = findSequenceFrameByIndex(frames, frameIndex);
+  if (!row) return FROM_FILE;
+  const seen = framesSeenOf(view);
+  const kind = frameCropKindOf(
+    formatClassOf(row.data.format),
+    seen?.seen ?? noFramesSeen,
+    seen?.declaredType ?? null,
+  );
+  if (kind === FROM_FILE) return FROM_FILE;
+  const region = shapeRegionOf(object);
+  if (!region || !regionMayHaveCrop(region)) return null;
+  return { kind: "frame", view, frameIndex, frameId: row.id, region };
+};
+
+/** The crop of a still image around a shape, drawn from the image that its view shows. */
+const stillThumbnailOf = (
+  object: Annotation,
+  imageOf: (view: string) => ShownViewImage | undefined,
+): StillThumbnail | null => {
+  const view = object.data.view_name;
+  if (!view) return null;
+  const image = imageOf(view);
+  const region = shapeRegionOf(object);
+  if (!image || !region) return null;
+  const rect = regionInPixels(region, image);
+  return rect ? { kind: "still", view, image, rect } : null;
+};
+
+/** The crop of an image or a frame around a shape, decoded from its file. */
+const fileThumbnailOf = (
+  metas: ItemsMeta,
+  views: MView,
+  object: Annotation,
+): FileThumbnail | null => {
   let coords: number[] | undefined = undefined;
   let frame_index: number | undefined = undefined;
 
@@ -204,7 +314,7 @@ export const defineAnnotationThumbnail = (
   }
 
   const view_name = object.data.view_name;
-  if (!coords || !view_name || !metas) return null;
+  if (!coords || !view_name) return null;
   if (!(view_name in views)) return null;
   const candidateView = views[view_name];
   if (!candidateView) return null;
@@ -237,6 +347,7 @@ export const defineAnnotationThumbnail = (
     ];
   }
   return {
+    kind: "file",
     baseImageDimensions: {
       width: viewData.width,
       height: viewData.height,

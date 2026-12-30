@@ -5,7 +5,7 @@ License: CECILL-C
 -------------------------------------*/
 
 import type { Message, QuestionTypeEnum } from "$lib/types/dataset";
-import type { InferenceModelSelection } from "$lib/types/inference";
+import type { InferenceModelSelection, WireRange } from "$lib/types/inference";
 
 // --- TextCanvas types ---
 
@@ -65,6 +65,11 @@ export interface VqaMessageContext {
   entityIds: string[];
   datasetId: string;
   imageIds: string[];
+  /**
+   * The range on which each image of `imageIds` shows, in the same order, as a model call sends
+   * it: null for an ordinary image (UI-105). Written for JSON, so that no context holds a bigint.
+   */
+  imageRanges?: Array<WireRange | null>;
 }
 
 export interface QuestionThread {

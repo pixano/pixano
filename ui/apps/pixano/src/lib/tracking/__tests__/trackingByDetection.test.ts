@@ -145,6 +145,27 @@ describe("resolveTrackingWindow / buildTrackingByDetectionRequest", () => {
     expect(buildTrackingByDetectionRequest({ ...requestInput(), classes: [] }).classes).toBeNull();
   });
 
+  it("reads the value frames of the view on the range of the view, exact (UI-105, DATA-66)", () => {
+    const request = buildTrackingByDetectionRequest({
+      ...requestInput(),
+      range: { min: -(2 ** 60), max: 18446744073709551615n },
+    });
+    expect(request.range).toEqual(["-1152921504606846976", "18446744073709551615"]);
+    expect(JSON.stringify(request)).toContain(
+      '"range":["-1152921504606846976","18446744073709551615"]',
+    );
+    expect(
+      buildTrackingByDetectionRequest({ ...requestInput(), range: { min: 0.5, max: 2 } }).range,
+    ).toEqual([0.5, 2]);
+  });
+
+  it("sends no range for a view that has none", () => {
+    expect(buildTrackingByDetectionRequest({ ...requestInput(), range: null })).not.toHaveProperty(
+      "range",
+    );
+    expect(buildTrackingByDetectionRequest(requestInput())).not.toHaveProperty("range");
+  });
+
   it("parses typed class lists", () => {
     expect(parseClassList(" person, car\ncar,,bike ")).toEqual(["person", "car", "bike"]);
     expect(parseClassList("")).toEqual([]);

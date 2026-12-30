@@ -40,7 +40,6 @@ export interface ImageFilters {
   readonly redRange: readonly [number, number];
   readonly greenRange: readonly [number, number];
   readonly blueRange: readonly [number, number];
-  readonly u16BitRange: readonly [number, number];
 }
 
 // ─── Vertex Types ──────────────────────────────────────────────────────────────

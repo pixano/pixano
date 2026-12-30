@@ -25,11 +25,14 @@ from pixano.datasets.dataset_info import LAYOUT_VERSION, DatasetInfo
 from pixano.datasets.dataset_schema import _deserialize_table_schema, _serialize_table_schema
 from pixano.datasets.description import Description
 from pixano.datasets.embedding_spaces import EmbeddingSpace, EmbeddingSpaces
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.schemas import (
     SchemaGroup,
     canonical_table_name_for_schema,
     canonical_table_name_for_slot,
+    is_image,
+    is_sequence_frame,
     supported_dataset_info_slots,
 )
 from pixano.statistics.computed import ComputedStatistic
@@ -58,6 +61,10 @@ _KEYS: dict[type[Base], tuple[str, ...]] = {
     StatisticRow: ("level", "name"),
     ConstraintRow: ("table_name", "field"),
 }
+
+_WRITTEN_ONCE: dict[type[Base], frozenset[str]] = {ViewRow: frozenset({"pixel_values"})}
+"""The columns that a row gets as it is added, and that no change writes again: the pixel values of a view, which
+only the import that makes the dataset gives (DATA-62). Those that this release does not read stay as they are."""
 
 _TEXTS = ("description", "size", "workspace", "storage_mode")
 """The columns of an incarnation that `DatasetInfo` names alike."""
@@ -185,6 +192,7 @@ def _info(row: Mapping[str, Any], tables: list[Mapping[str, Any]], views: list[M
         except Exception as error:  # noqa: BLE001
             what = (row["dataset_id"], table["name"])
             _log_unreadable(what, "Leaving out a table of views whose schema this release does not read", error)
+    read = {view["name"]: of_views[view["table_name"]] for view in views if view["table_name"] in of_views}
     return DatasetInfo(
         id=row["dataset_id"],
         name=row["name"],
@@ -192,8 +200,32 @@ def _info(row: Mapping[str, Any], tables: list[Mapping[str, Any]], views: list[M
         spec_version=row["spec_version"],
         **{name: row[name] for name in _TEXTS},
         **slots,
-        views={view["name"]: of_views[view["table_name"]] for view in views if view["table_name"] in of_views},
+        views=read,
+        pixel_values=_pixel_values(row["dataset_id"], views, read),
     )
+
+
+def _pixel_values(
+    dataset_id: str, views: list[Mapping[str, Any]], read: Mapping[str, type[LanceModel]]
+) -> dict[str, PixelValueSpec]:
+    """The pixel values that the rows of views hold, by view (DATA-62).
+
+    Those that this release does not read, or that sit on a view of neither images nor frames, are left out: the
+    view reads as declaring none, its row keeps them (`_WRITTEN_ONCE`), and the rest of the dataset stays usable.
+    """
+    pixel_values: dict[str, PixelValueSpec] = {}
+    for view in views:
+        name, declared = view["name"], view["pixel_values"]
+        if declared is None or name not in read:
+            continue
+        try:
+            if not (is_image(read[name]) or is_sequence_frame(read[name])):
+                raise ValueError("the view holds neither images nor frames")
+            pixel_values[name] = PixelValueSpec.model_validate(declared)
+        except (ValidationError, ValueError, TypeError) as error:
+            message = "Leaving out the pixel values of the view, which this release does not read"
+            _log_unreadable((dataset_id, f"view '{name}'"), message, error)
+    return pixel_values
 
 
 def _log_unreadable(what: tuple[str, str], message: str, error: Exception) -> None:
@@ -242,10 +274,28 @@ def write_rows(
         after: The one that they are to hold.
     """
     held = _rows_of(before) if before is not None else {}
-    for table, rows in _rows_of(after).items():
+    written = _rows_of(after)
+    if before is not None:
+        _refuse_other_pixel_values(held[ViewRow], written[ViewRow])
+    for table, rows in written.items():
         was = held.get(table, {})
         if list(rows.items()) != list(was.items()):
             _write_table(connection, incarnation, table, was, rows)
+
+
+def _refuse_other_pixel_values(was: _Rows, rows: _Rows) -> None:
+    """Refuse a change of a dataset that gives, changes or takes away the pixel values of a view (DATA-62).
+
+    Raises:
+        ValueError: The pixel values of a view would be other than its row holds. Nothing is written.
+    """
+    for key, row in rows.items():
+        if row["pixel_values"] != was.get(key, {}).get("pixel_values"):
+            raise ValueError(
+                f"The pixel values of the view '{row['name']}' are those that the import which made the dataset "
+                "declared: nothing gives, changes or takes them away afterwards (DATA-62). Import the dataset "
+                "again to declare others."
+            )
 
 
 def _write_table(connection: Connection, incarnation: Incarnation, table: type[Base], was: _Rows, rows: _Rows) -> None:
@@ -253,6 +303,7 @@ def _write_table(connection: Connection, incarnation: Incarnation, table: type[B
     columns = table.__table__.columns
     keys = [columns[name] for name in _KEYS[table]]
     ordered = "position" in columns
+    kept = _WRITTEN_ONCE.get(table, frozenset())
     there = {
         tuple(row[: len(keys)]): row[-1]
         for row in connection.execute(
@@ -275,7 +326,11 @@ def _write_table(connection: Connection, incarnation: Incarnation, table: type[B
         if key not in there:
             added.append({"dataset_id": incarnation.dataset_id, "created_at": incarnation.created_at, **values})
         elif row != was.get(key) or (ordered and there[key] != last):
-            connection.execute(update(table).where(this(key)).values(values))
+            connection.execute(
+                update(table)
+                .where(this(key))
+                .values({name: value for name, value in values.items() if name not in kept})
+            )
     if added:
         connection.execute(insert(table), added)
 
@@ -291,7 +346,11 @@ def _rows_of(description: Description) -> dict[type[Base], _Rows]:
     views: list[dict[str, Any]] = []
     for name, schema in info.views.items():
         table_name = canonical_table_name_for_schema(schema)
-        views.append({"name": name, "table_name": table_name})
+        # Every field, as JSON writes them: exact, a whole number beyond ±(2⁵³ − 1) as its digits (DATA-66).
+        declared = info.pixel_values.get(name)
+        views.append(
+            {"name": name, "table_name": table_name, "pixel_values": None if declared is None else declared.to_json()}
+        )
         if all(table["name"] != table_name for table in tables):
             tables.append({"name": table_name, "slot": None, "schema": _serialize_table_schema(schema)})
     rows: dict[type[Base], list[dict[str, Any]]] = {

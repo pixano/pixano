@@ -8,8 +8,15 @@
 
 This module provides a base class for OpenAI-compatible APIs and concrete
 implementations for OpenAI, vLLM, and LM Studio.
+
+A value image goes as a gray picture of it on its effective range, in the images of
+a call and in the messages of its prompt, and one of another type than its pixel
+values declare is refused before anything is sent (`gray_pictures`, INF-40, INF-41).
+The pictures are painted in a worker thread: the event loop of the app goes on
+answering meanwhile (API-89).
 """
 
+import asyncio
 import base64
 import logging
 import mimetypes
@@ -32,6 +39,7 @@ from ..types import (
     VLMResult,
 )
 from .base import HTTPProvider
+from .gray_pictures import provider_images, provider_messages
 
 
 logger = logging.getLogger(__name__)
@@ -82,8 +90,12 @@ class OpenAICompatibleProvider(HTTPProvider):
         )
 
     async def vlm(self, input_data: VLMInput, timeout: float = 120.0) -> VLMResult:
-        """Run VLM inference."""
-        messages = self._build_chat_messages(input_data)
+        """Run VLM inference.
+
+        The messages are built in a worker thread, since painting a value image takes time that the event loop of
+        the app must not wait for (API-89). A refusal of `_build_chat_messages` comes before any request.
+        """
+        messages = await asyncio.to_thread(self._build_chat_messages, input_data)
         request_body: dict[str, Any] = {
             "model": input_data.model,
             "messages": messages,
@@ -120,24 +132,35 @@ class OpenAICompatibleProvider(HTTPProvider):
 
         When images are provided, they are injected into the last user message
         as multimodal content blocks alongside the text.
+
+        A value image goes as a gray picture of it on its effective range, an image of the call
+        with the pixel values and the range of its view (`provider_images`), an image of a message
+        with those of its content part, whose keys an external provider does not know and does not
+        get (`provider_messages`). Any other image goes as it is given (INF-40).
+
+        Raises:
+            InferenceRequestError: 422, before anything is sent, for a value image whose file holds
+                another type than its pixel values declare or that cannot be decoded (INF-41), and for
+                pixel values or ranges that cannot be valid (INF-30).
         """
+        images = provider_images(input_data)
         if isinstance(input_data.prompt, list):
-            messages = [dict(m) for m in input_data.prompt]
-            if input_data.images:
+            messages = provider_messages(input_data.prompt)
+            if images:
                 for msg in reversed(messages):
                     if msg["role"] == "user":
                         text = msg["content"]
                         msg["content"] = [
                             {"type": "text", "text": text},
-                            *[self._format_image(img) for img in input_data.images],
+                            *[self._format_image(img) for img in images],
                         ]
                         break
             return messages
 
         content: list[dict[str, Any]] = [{"type": "text", "text": input_data.prompt}]
 
-        if input_data.images:
-            for image in input_data.images:
+        if images:
+            for image in images:
                 content.append(self._format_image(image))
 
         return [{"role": "user", "content": content}]
@@ -237,8 +260,11 @@ class LiteLLMProvider(OpenAICompatibleProvider):
         return "litellm"
 
     async def vlm(self, input_data: VLMInput, timeout: float = 120.0) -> VLMResult:
-        """Override to add think=False for Ollama reasoning models behind LiteLLM."""
-        messages = self._build_chat_messages(input_data)
+        """Override to add think=False for Ollama reasoning models behind LiteLLM.
+
+        The messages are built in a worker thread, as the base class builds them (API-89).
+        """
+        messages = await asyncio.to_thread(self._build_chat_messages, input_data)
         request_body: dict[str, Any] = {
             "model": input_data.model,
             "messages": messages,

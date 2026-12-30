@@ -59,6 +59,38 @@ def test_build_request_and_parse_response_without_masks():
     np.testing.assert_array_equal(response.data.embeddings.to_numpy(), vectors)
 
 
+def test_value_image_fields_keep_whole_numbers_exact_without_the_server_stack():
+    """The pixel values and the range of a call, and the range of its answer, stay exact (DATA-66)."""
+    from pixano_inference.schemas import DetectionRequest, DetectionResponse
+
+    big = 2**64 - 1
+    request = DetectionRequest(
+        model="det",
+        image="https://example.com/depth.npy",
+        pixel_values={"modality": "count", "dtype": "uint64", "invalid_values": [big]},
+        range=(big - 1, big),
+    )
+    body = request.model_dump(mode="json", by_alias=True)
+    assert body["range"] == [str(big - 1), str(big)]
+    assert body["pixelValues"]["invalidValues"] == [str(big)]
+
+    response = DetectionResponse.model_validate(
+        {
+            "id": "1",
+            "status": "success",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "metadata": {},
+            "data": {
+                "boxes": [],
+                "scores": [],
+                "classes": [],
+                "media": [{"range": [str(big - 1), str(big)], "width": 2, "height": 1}],
+            },
+        }
+    )
+    assert response.data.media[0].range == (big - 1, big)
+
+
 def test_client_construction_and_url_validation():
     from pixano_inference.client import PixanoInferenceError, SyncPixanoInferenceClient
 

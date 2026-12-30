@@ -7,6 +7,7 @@ License: CECILL-C
 <script lang="ts">
   // Imports
   import { Canvas2D } from "$components/workspace/canvas2d";
+  import ValueImageNotices from "$components/workspace/ValueImageNotices.svelte";
   import { nanoid } from "nanoid";
   import { untrack } from "svelte";
 
@@ -32,6 +33,11 @@ License: CECILL-C
     selectedStaticSegmentationModel,
     vqaModels,
   } from "$lib/stores/inferenceStores.svelte";
+  import {
+    clearRecordImages,
+    modelCallRangeOf,
+    showRecordImages,
+  } from "$lib/stores/valueImageStores.svelte";
   import {
     completionModelsStore,
     type PixanoInferenceCompletionModel,
@@ -62,7 +68,7 @@ License: CECILL-C
     smartSegmentationUiState,
   } from "$lib/stores/workspaceStores.svelte";
   import { ToolType, type InteractiveSegmenterAIInput, type SelectionTool } from "$lib/tools";
-  import type { InferenceModelSelection } from "$lib/types/inference";
+  import type { InferenceModelSelection, WireRange } from "$lib/types/inference";
   import {
     ShapeType,
     type ImageFilters,
@@ -82,6 +88,7 @@ License: CECILL-C
   import { applyNewShapeEditing } from "$lib/utils/entityAnnotationEditing";
   import { loadImagesFromViews } from "$lib/utils/imageLoadUtils";
   import { clickBesideShapesKeepsFocus, clickEditsBoxes } from "$lib/utils/reviewKeyboard";
+  import { rangeToWire } from "$lib/valueImages/exactNumbers";
 
   interface Props {
     // Attributes
@@ -210,6 +217,8 @@ License: CECILL-C
         image,
         model: modelSelection.name,
         providerName: modelSelection.provider_name,
+        // The model reads a value image on the range on which it shows (UI-105).
+        range: modelCallRangeOf(request.viewRef.name),
         prompt: {
           points: request.prompt.points.map((point) => ({
             x: point.x,
@@ -255,6 +264,7 @@ License: CECILL-C
   const updateImages = async (clearExistingViews = false): Promise<void> => {
     const requestId = ++imageLoadRequestId;
     loaded = false;
+    clearRecordImages();
     if (clearExistingViews) {
       imagesPerView = {};
     }
@@ -267,36 +277,37 @@ License: CECILL-C
 
     embeddings.value = {};
     modelsUiStore.update((store) => ({ ...store, yetToLoadEmbedding: true }));
-    const nextImages = await loadImagesFromViews(selectedItem.views as Record<string, Image>, {
+    const recordImages = await loadImagesFromViews(selectedItem.views as Record<string, Image>, {
       unwrapArrays: true,
       filterImages: true,
       sortKeys: true,
+      pixelValues: selectedItem.ui.pixelValues,
     });
 
     if (requestId !== imageLoadRequestId) return;
-    imagesPerView = nextImages;
+    imagesPerView = showRecordImages(selectedItem.ui.datasetId, recordImages);
     loaded = true;
   };
 
-  // Reactive statement to update images when selectedItem changes or the 16 bit filters change
-  let prev16BitRange = $state<number[]>([0, 0]);
+  // Reactive statement to update images when selectedItem changes. A change of the range or of
+  // the palette of a value image paints it again from the numbers already loaded (UI-99).
   $effect(() => {
     const selectedItemId = selectedItem?.item?.id ?? "";
-    const next16BitRange = filters.value.u16BitRange;
-    const itemChanged = selectedItemId !== prevSelectedItemId;
-    const rangeChanged =
-      prev16BitRange[0] !== next16BitRange[0] || prev16BitRange[1] !== next16BitRange[1];
-
-    if (itemChanged || rangeChanged) {
+    if (selectedItemId !== prevSelectedItemId) {
       prevSelectedItemId = selectedItemId;
-      prev16BitRange = [...next16BitRange];
       clearSmartPreview();
       interactiveSegmenter.clear();
       resetSmartSegmentationFeedback();
-      void updateImages(itemChanged).catch(() => {
+      void updateImages(true).catch(() => {
         console.error("Error loading the images.");
       });
     }
+  });
+
+  // The value images of the record go with the viewer, and so does a record still loading.
+  $effect(() => () => {
+    imageLoadRequestId += 1;
+    clearRecordImages();
   });
 
   // Reactive statement to update item objects when new shape is being edited and pre-annotation is not active
@@ -324,16 +335,20 @@ License: CECILL-C
 
   const getImageViewContext = (): Pick<
     VqaMessageContext,
-    "recordId" | "viewId" | "entityIds" | "datasetId" | "imageIds"
+    "recordId" | "viewId" | "entityIds" | "datasetId" | "imageIds" | "imageRanges"
   > | null => {
     const recordId = selectedItem.item.id;
     const datasetId = selectedItem.ui.datasetId;
     const imageIds: string[] = [];
+    // The range on which each image shows, which the model reads it on (UI-105).
+    const imageRanges: Array<WireRange | null> = [];
     let firstViewId = "";
 
-    for (const view of Object.values(selectedItem.views)) {
+    for (const [viewName, view] of Object.entries(selectedItem.views)) {
       if (!Array.isArray(view) && typeof view.data.url === "string" && view.data.url !== "") {
         imageIds.push(view.id);
+        const range = modelCallRangeOf(viewName);
+        imageRanges.push(range === null ? null : rangeToWire(range));
         if (!firstViewId) firstViewId = view.id;
       }
     }
@@ -346,6 +361,7 @@ License: CECILL-C
       entityIds: [],
       datasetId,
       imageIds,
+      imageRanges,
     };
   };
 
@@ -387,6 +403,7 @@ License: CECILL-C
       question,
       imageContext?.datasetId ?? "",
       imageContext?.imageIds ?? [],
+      imageContext?.imageRanges,
     );
   };
 
@@ -483,6 +500,7 @@ License: CECILL-C
     }}
   />
   <div class="overflow-hidden grow relative">
+    <ValueImageNotices />
     {#if loaded && hasImages}
       <Canvas2D
         {imagesPerView}

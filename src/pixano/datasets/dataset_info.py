@@ -13,6 +13,7 @@ from lancedb.pydantic import LanceModel
 from pydantic import BaseModel, Field, field_serializer, field_validator, model_validator
 from typing_extensions import Self
 
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import (
     BBox,
@@ -35,6 +36,8 @@ from pixano.schemas import (
     View,
     canonical_table_name_for_schema,
     canonical_table_name_for_slot,
+    is_image,
+    is_sequence_frame,
     is_supported_view_schema,
     supported_dataset_info_slots,
     validate_canonical_table_map,
@@ -46,8 +49,12 @@ from pixano.statistics.computed import ComputedStatistic
 
 BOOKMARK_TYPES: tuple[str, ...] = ("TODO", "NEW", "FAVORITE")
 
-LAYOUT_VERSION = 6
-"""The version of the layout that this release makes, and the only one that it opens (DATA-51, DATA-65)."""
+LAYOUT_VERSION = 7
+"""The version of the layout that this release makes, and the only one that it opens (DATA-51, DATA-65).
+
+Version 7 keeps the pixel values of the views in the rows of the views (DATA-62), whether a view declares them
+or not.
+"""
 
 
 _DATASET_INFO_SLOT_TYPES: dict[str, type[LanceModel]] = {
@@ -106,6 +113,9 @@ class DatasetInfo(BaseModel):
         statistics: The statistics the dataset holds the values of, with the job that computed
             them last (backend-processing §22).
         views: Mapping of logical view names to view schema classes.
+        pixel_values: The pixel values that a logical view of images or frames declares, by the view's
+            logical name (DATA-62). The catalogue keeps them in the row of their view. Only the import that
+            makes the dataset gives them: no change of the description changes them afterwards.
     """
 
     id: str = ""
@@ -134,6 +144,7 @@ class DatasetInfo(BaseModel):
     entity_statistics: type[EntityStatistics] | None = None
     statistics: list[ComputedStatistic] = Field(default_factory=list)
     views: dict[str, type[View]] = Field(default_factory=dict)
+    pixel_values: dict[str, PixelValueSpec] = Field(default_factory=dict)
     tables: dict[str, type[LanceModel]] = Field(default_factory=dict, exclude=True)
 
     model_config = {"arbitrary_types_allowed": True}
@@ -212,6 +223,15 @@ class DatasetInfo(BaseModel):
                 )
             derived_tables[table_name] = schema_cls
 
+        for logical_name in self.pixel_values:
+            view_cls = self.views.get(logical_name)
+            if view_cls is None:
+                raise ValueError(f"Pixel values are declared for '{logical_name}', which is no view of the dataset.")
+            if not (is_image(view_cls) or is_sequence_frame(view_cls)):
+                raise ValueError(
+                    f"View '{logical_name}' declares pixel values, but it holds neither images nor frames (DATA-62)."
+                )
+
         if derived_tables:
             if "records" not in derived_tables:
                 raise ValueError("A record schema is required when defining dataset tables.")
@@ -267,14 +287,15 @@ class DatasetInfo(BaseModel):
     # Serialization
     # ------------------------------------------------------------------
 
-    _SCHEMA_FIELDS: set[str] = {"tables", "views", *_DATASET_INFO_SLOT_TYPES.keys()}
+    _SCHEMA_FIELDS: set[str] = {"tables", "views", "pixel_values", *_DATASET_INFO_SLOT_TYPES.keys()}
 
     def json_info_dump(self) -> dict:
         """Return a JSON-serializable dict of the dataset metadata, as an export carries it.
 
         This excludes all schema-type fields (``tables``, ``views``, and schema
         slot fields like ``record``, ``entity``, etc.) that contain Python class
-        objects which cannot be serialized to JSON, and the statistics the dataset
-        computed: no export carries them (backend-processing §22.3).
+        objects which cannot be serialized to JSON, the ``pixel_values`` that belong
+        to the views, and the statistics the dataset computed: no export carries them
+        (backend-processing §22.3).
         """
         return self.model_dump(exclude={*self._SCHEMA_FIELDS, "statistics"})

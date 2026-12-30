@@ -26,7 +26,6 @@ Responsibilities the format importers never carry:
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
@@ -40,7 +39,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, Sequence
 
-import PIL.Image
 import pyarrow as pa
 import pyarrow.compute as pc
 import shortuuid
@@ -54,6 +52,7 @@ from pixano.datasets.dataset_info import LAYOUT_VERSION, DatasetInfo
 from pixano.datasets.description import Description
 from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.locking import dataset_mutation_lock
+from pixano.datasets.pixel_values import PixelValueSpec, describe_mismatch, mismatched_pixel_values
 from pixano.datasets.utils.errors import (
     DatasetNotFoundError,
     DatasetSpecVersionError,
@@ -479,7 +478,16 @@ class ImportEngine:
 
         if spec.mode == "add":
             return self._run_add(
-                importer, source, spec, plan, job_id, name, sinks, started_at, resume_cursor=resume_cursor
+                importer,
+                source,
+                spec,
+                plan,
+                job_id,
+                name,
+                sinks,
+                started_at,
+                resume_cursor=resume_cursor,
+                declared_pixel_values=info.pixel_values,
             )
         return self._run_build(
             importer,
@@ -672,12 +680,21 @@ class ImportEngine:
         sinks: Sequence[ProgressSink],
         started_at: float,
         resume_cursor: Cursor | None = None,
+        declared_pixel_values: Mapping[str, PixelValueSpec] | None = None,
     ) -> ImportResult:
         entry = find_target(self.catalogue, name, "add")
         assert entry is not None
         require_library(self.library_dir)  # it holds the dataset: there is none to make
         with dataset_mutation_lock(self.catalogue.folder_of(entry)):
             dataset = self.catalogue.open(entry)
+            # Analyze reports it (IO-126); this also holds for a plan analyzed without the catalogue. Refused before
+            # the import writes anything, its record included: the dataset keeps its pixel values (DATA-62).
+            declared = declared_pixel_values or {}
+            if mismatched_pixel_values(dataset.info.pixel_values, declared):
+                raise SpecValidationError(describe_mismatch(dataset.info.pixel_values, declared))
+            # The importer checks the images of a view that the import declares nothing for against the dataset's
+            # pixel values, which it does not see (IO-126, IO-145).
+            spec = spec.adding_to(dataset.info.pixel_values)
             return self._run_add_locked(
                 importer, source, spec, plan, job_id, dataset, sinks, started_at, resume_cursor
             )
@@ -1077,15 +1094,19 @@ def _approx_row_bytes(row: LanceModel) -> int:
 def _stamp_image_previews(dataset: Dataset, table_name: str, rows: list[LanceModel]) -> None:
     """Stamp 64x64 PNG grid thumbnails on embedded image rows (spec finalize step).
 
-    Runs at flush time so every importer inherits it. A corrupt image skips its
-    thumbnail — the grid shows no preview, the import never fails. Video posters
-    are the P3.5 ffmpeg work; the Arrow flush path (first used by LeRobot) is
-    covered there too.
+    Runs at flush time so every importer inherits it. A value image is painted
+    in gray on the default display range of its view, else on its automatic
+    range, its view's pixel values applying only to a file of the declared type
+    (DATA-61, DATA-63, DATA-64). A corrupt image, or a value image that cannot
+    be decoded, skips its thumbnail — the grid shows no preview, the import
+    never fails. Video posters are the P3.5 ffmpeg work; the Arrow flush path
+    (first used by LeRobot) is covered there too.
     """
     schema = dataset.info.tables.get(table_name)
     if schema is None or not (is_image(schema) or is_sequence_frame(schema)):
         return
     sequence = is_sequence_frame(schema)
+    pixel_values = dataset.info.pixel_values
     for row in rows:
         # The browse grid shows ONE preview per record/view (the first frame);
         # stamping all 400+ frames of an episode is pure GIL burn in the import
@@ -1096,8 +1117,7 @@ def _stamp_image_previews(dataset: Dataset, table_name: str, rows: list[LanceMod
         if not raw_bytes or row.preview:
             continue
         try:
-            with PIL.Image.open(io.BytesIO(raw_bytes)) as pil_image:
-                row.preview = _generate_preview(pil_image)
+            row.preview = _generate_preview(raw_bytes, pixel_values.get(getattr(row, "logical_name", "")))
             row.preview_format = "png"
         except Exception:  # noqa: BLE001 - a bad image must never fail the import
             continue

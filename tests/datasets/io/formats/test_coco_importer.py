@@ -5,15 +5,19 @@
 # =====================================
 
 import json
+import re
 import shutil
 from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
+import PIL.Image
 import pytest
 
 import pixano.datasets.io.formats.coco.importer as coco_importer
 from pixano.datasets.io import (
     FORMATS,
+    AnalyzeLimits,
     ImportSpec,
     MetadataError,
     PlanMismatchError,
@@ -23,10 +27,18 @@ from pixano.datasets.io import (
     analyze,
 )
 from pixano.datasets.io.engine import state_dir
+from pixano.datasets.io.errors import MediaResolutionError
 from pixano.datasets.io.formats.coco import CocoImporter
 from pixano.datasets.io.ids import namespace_prefix
-from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset, import_engine, open_dataset
+from pixano.datasets.io.testing import (
+    DatasetImporterTestCase,
+    catalogue_of,
+    import_dataset,
+    import_engine,
+    open_dataset,
+)
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
+from tests.datasets._value_image_files import pixels_of, rewrite_png, save_npy, write_tiff, write_turned_tiff
 
 
 FIXTURE = Path(__file__).parents[3] / "assets" / "coco_dataset"
@@ -382,3 +394,219 @@ class TestCocoResume:
 
         result = import_dataset(FIXTURE, data_dir, _spec(), job_id="cocojob", resume_cursor=cursor)
         assert open_dataset(result.dataset_path).open_table("records").count_rows() == 3
+
+
+DEPTH = {"modality": "depth", "dtype": "uint16"}
+
+
+def _value_source(root: Path, images: list[dict], files: dict[str, np.ndarray]) -> Path:
+    """A COCO source of the images given, without annotations, its files written as `.npy`."""
+    source = root / "value_src"
+    (source / "train").mkdir(parents=True)
+    for name, pixels in files.items():
+        save_npy(source / "train" / name, pixels)
+    payload = {"images": images, "categories": [], "annotations": []}
+    (source / "instances_train.json").write_text(json.dumps(payload))
+    return source
+
+
+def _value_spec(pixel_values: dict | None = DEPTH, media: str = "embed", mode: str = "create") -> ImportSpec:
+    view: dict = {"kind": "image"}
+    if pixel_values is not None:
+        view["pixel_values"] = pixel_values
+    schema = {**coco_importer._DEFAULT_SCHEMA, "views": {"image": view}}
+    return ImportSpec.model_validate(
+        {
+            "dataset": {"name": "values", "workspace": "image"},
+            "format": "coco",
+            "schema": schema,
+            "media": {"mode": media},
+            "mode": mode,
+        }
+    )
+
+
+class TestCocoValueImages:
+    """A `.npy` is the image of a COCO file (IO-141), read and checked as its view declares (IO-145, IO-146)."""
+
+    @pytest.mark.parametrize(("width", "height"), [(7, 5), (0, 0)], ids=["given", "unknown"])
+    def test_a_npy_imports_as_its_file(self, tmp_path: Path, width: int, height: int):
+        source = _value_source(
+            tmp_path,
+            [{"id": 1, "file_name": "a.npy", "width": width, "height": height}],
+            {"a.npy": pixels_of("uint16")},
+        )
+        plan = analyze(source, _value_spec(), importer=CocoImporter())
+        assert plan.report.is_valid, plan.report.findings
+        assert {finding.code for finding in plan.report.warnings} <= {"coco_in_memory"}  # without ijson
+
+        result = import_dataset(source, tmp_path / "data", _value_spec(), importer=CocoImporter())
+        row = open_dataset(result.dataset_path).open_table("images").search().limit(1).to_list()[0]
+        assert (row["width"], row["height"], row["format"]) == (7, 5, "NPY")
+        assert row["raw_bytes"] == (source / "train" / "a.npy").read_bytes()
+
+    @pytest.mark.parametrize(
+        ("size", "given"),
+        [
+            ({"width": 640, "height": 480}, "640 × 480"),
+            ({"width": 640}, "a width of 640"),
+            ({"width": 0, "height": 480}, "a height of 480"),
+        ],
+        ids=["both", "width", "height"],
+    )
+    def test_another_size_than_coco_gives_is_refused_at_analyze_and_at_ingest(
+        self, tmp_path: Path, size: dict, given: str
+    ):
+        """A width or a height that COCO gives alone is compared alone; 0 is no size (IO-145)."""
+        images = [{"id": 1, "file_name": "1.npy", "width": 7, "height": 5}, {"id": 2, "file_name": "2.npy", **size}]
+        source = _value_source(tmp_path, images, {"1.npy": pixels_of("uint16"), "2.npy": pixels_of("uint16")})
+        plan = analyze(source, _value_spec(None), importer=CocoImporter())
+
+        finding = plan.report.findings["image_size_mismatch"]
+        assert finding.severity == "error"
+        assert finding.suggestion == (
+            f"'2.npy' is 7 × 5, and its source gives {given}: the import refuses it. Save it at the size that its "
+            "source gives, or give the file's size in its source."
+        )
+
+        plan = analyze(source, _value_spec(None), limits=AnalyzeLimits(max_media_probes=1), importer=CocoImporter())
+        assert plan.report.is_valid, plan.report.findings
+        with pytest.raises(
+            MediaResolutionError,
+            match=rf"^'2\.npy' is 7 × 5, and its source gives {given}: save it at the size that its source gives, "
+            r"or give the file's size in its source\.$",
+        ):
+            import_dataset(source, tmp_path / "data", _value_spec(None), plan=plan, importer=CocoImporter())
+
+    def test_a_tiff_that_nothing_decodes_is_refused_at_analyze_and_at_ingest(self, tmp_path: Path):
+        """A TIFF of uint32 numbers compressed with WebP, in a view that declares them, which no reader of value
+        images decodes: its pixels never show (DATA-61)."""
+        images = [{"id": index, "file_name": f"{index}.tif", "width": 7, "height": 5} for index in (1, 2)]
+        source = _value_source(tmp_path, images, {})
+        write_tiff(source / "train" / "1.tif", pixels_of("uint32"))
+        write_tiff(source / "train" / "2.tif", pixels_of("uint32"), compression=50001)
+        spec = _value_spec({"modality": "depth", "dtype": "uint32"})
+        why = (
+            "'2.tif' is a TIFF compressed with WebP, which cannot be decoded: save it without compression, or with "
+            "LZW, Deflate or PackBits."
+        )
+
+        finding = analyze(source, spec, importer=CocoImporter()).report.findings["unreadable_image"]
+        assert (finding.severity, finding.suggestion) == ("error", why)
+
+        plan = analyze(source, spec, limits=AnalyzeLimits(max_media_probes=1), importer=CocoImporter())
+        assert plan.report.is_valid, plan.report.findings
+        with pytest.raises(MediaResolutionError, match=f"^{re.escape(why)}$"):
+            import_dataset(source, tmp_path / "data", spec, plan=plan, importer=CocoImporter())
+
+    def test_a_compressed_tiff_of_any_orientation_imports_with_its_rows_and_its_columns(self, tmp_path: Path):
+        """Of the orientation 8, OpenCV would swap its rows and its columns: every reader of value images keeps the
+        order that the file stores its numbers in, and the size of its tags, which COCO gives (DATA-64)."""
+        images = [{"id": index, "file_name": f"{index}.tif", "width": 7, "height": 5} for index in (1, 2)]
+        source = _value_source(tmp_path, images, {})
+        write_tiff(source / "train" / "1.tif", pixels_of("uint16"))
+        write_turned_tiff(source / "train" / "2.tif", pixels_of("uint16"), 8, "tiff_adobe_deflate")
+        spec = _value_spec({"modality": "depth", "dtype": "uint16"})
+
+        plan = analyze(source, spec, importer=CocoImporter())
+        assert plan.report.is_valid, plan.report.findings
+
+        import_dataset(source, tmp_path / "data", spec, plan=plan, importer=CocoImporter())
+
+    def test_a_png_cut_short_is_refused_at_analyze_and_at_ingest(self, tmp_path: Path):
+        """A header of 3 rows over the data of 2, of the size that COCO gives: its data is read too (DATA-64)."""
+        images = [{"id": index, "file_name": f"{index}.png", "width": 3, "height": 3} for index in (1, 2)]
+        source = _value_source(tmp_path, images, {})
+        PIL.Image.fromarray(pixels_of("uint16", 3, 3)).save(source / "train" / "1.png")
+        PIL.Image.fromarray(pixels_of("uint16", 2, 3)).save(source / "train" / "2.png")
+        rewrite_png(source / "train" / "2.png", rows=3)
+        spec = _value_spec()
+        why = "'2.png' is a PNG cut short, whose image data gives 2 of its 3 rows: save it again."
+
+        finding = analyze(source, spec, importer=CocoImporter()).report.findings["unreadable_image"]
+        assert (finding.severity, finding.suggestion) == ("error", why)
+
+        plan = analyze(source, spec, limits=AnalyzeLimits(max_media_probes=1), importer=CocoImporter())
+        assert plan.report.is_valid, plan.report.findings
+        with pytest.raises(MediaResolutionError, match=f"^{re.escape(why)}$"):
+            import_dataset(source, tmp_path / "data", spec, plan=plan, importer=CocoImporter())
+
+    def test_a_file_that_the_import_does_not_read_is_not_refused_at_analyze(self, tmp_path: Path):
+        """A 16-bit PNG whose size COCO gives, in a view that declares no pixel values, is kept unread at that
+        size: analyze refuses it no more than ingest does (IO-145)."""
+        source = _value_source(tmp_path, [{"id": 1, "file_name": "a.png", "width": 7, "height": 9}], {})
+        PIL.Image.fromarray(np.arange(48, dtype=np.uint16).reshape(6, 8)).save(source / "train" / "a.png")
+
+        plan = analyze(source, _value_spec(None), importer=CocoImporter())
+
+        assert plan.report.is_valid, plan.report.findings
+        assert "undeclared_value_image" in plan.report.findings
+        result = import_dataset(source, tmp_path / "data", _value_spec(None), plan=plan, importer=CocoImporter())
+        row = open_dataset(result.dataset_path).open_table("images").search().limit(1).to_list()[0]
+        assert (row["width"], row["height"], row["format"]) == (7, 9, "PNG")
+
+    def test_another_type_is_refused_at_analyze_and_at_ingest(self, tmp_path: Path):
+        images = [{"id": index, "file_name": f"{index}.npy", "width": 7, "height": 5} for index in (1, 2)]
+        source = _value_source(tmp_path, images, {"1.npy": pixels_of("uint16"), "2.npy": pixels_of("float64")})
+        plan = analyze(source, _value_spec(), importer=CocoImporter())
+        assert plan.report.findings["pixel_type_mismatch"].suggestion == (
+            "'2.npy' holds float64 numbers, and its view declares uint16: the import refuses it. Save it as uint16 "
+            "numbers, or declare float64."
+        )
+
+        plan = analyze(source, _value_spec(), limits=AnalyzeLimits(max_media_probes=1), importer=CocoImporter())
+        assert plan.report.is_valid, plan.report.findings
+        with pytest.raises(
+            MediaResolutionError,
+            match=r"^'2\.npy' holds float64 numbers, and its view declares uint16: save it as uint16 numbers, or "
+            r"declare float64\.$",
+        ):
+            import_dataset(source, tmp_path / "data", _value_spec(), plan=plan, importer=CocoImporter())
+
+    def test_another_type_in_an_import_that_adds_is_refused_with_advice_that_it_can_follow(self, tmp_path: Path):
+        """An import that adds to a dataset keeps the pixel values of its views (IO-126): it cannot declare others."""
+        first = _value_source(
+            tmp_path / "first",
+            [{"id": 1, "file_name": "1.npy", "width": 7, "height": 5}],
+            {"1.npy": pixels_of("uint16")},
+        )
+        import_dataset(first, tmp_path / "data", _value_spec(), importer=CocoImporter())
+        source = _value_source(
+            tmp_path / "second",
+            [{"id": 2, "file_name": "2.npy", "width": 7, "height": 5}],
+            {"2.npy": pixels_of("float64")},
+        )
+        adding = _value_spec(None, mode="add")
+
+        plan = analyze(source, adding, importer=CocoImporter(), catalogue=catalogue_of(tmp_path / "data" / "library"))
+        assert plan.report.findings["pixel_type_mismatch"].suggestion == (
+            "'2.npy' holds float64 numbers, and its view declares uint16: the import refuses it. Save it as uint16 "
+            "numbers, since a dataset keeps the pixel values of its views."
+        )
+
+        plan = analyze(source, adding, importer=CocoImporter())  # without the catalogue, it knows no dataset
+        assert plan.report.is_valid, plan.report.findings
+        with pytest.raises(
+            MediaResolutionError,
+            match=r"^'2\.npy' holds float64 numbers, and its view declares uint16: save it as uint16 numbers, since a "
+            r"dataset keeps the pixel values of its views\.$",
+        ):
+            import_dataset(source, tmp_path / "data", adding, plan=plan, importer=CocoImporter())
+
+    def test_a_npy_at_a_remote_url_is_not_read(self, tmp_path: Path):
+        images = [
+            {"id": 1, "file_name": "a.npy", "width": 7, "height": 5, "coco_url": "https://cdn.example.com/a.npy"},
+            {"id": 2, "file_name": "b.npy", "coco_url": "https://cdn.example.com/b.npy"},
+        ]
+        source = _value_source(tmp_path, images, {})
+        plan = analyze(source, _value_spec(None, media="uri"), importer=CocoImporter())
+
+        assert plan.report.is_valid, plan.report.findings
+        assert plan.report.findings["undeclared_remote_array"].severity == "warning"
+        result = import_dataset(source, tmp_path / "data", _value_spec(None, media="uri"), importer=CocoImporter())
+        table = open_dataset(result.dataset_path).open_table("images")
+        rows = table.search().select(["uri", "width", "height"]).to_list()
+        assert sorted((row["uri"], row["width"], row["height"]) for row in rows) == [
+            ("https://cdn.example.com/a.npy", 7, 5),
+            ("https://cdn.example.com/b.npy", 0, 0),
+        ]

@@ -30,7 +30,9 @@ from pixano_inference.schemas import (
     UsageInfo,
     VLMOutput,
 )
-from tests.fakes import FakeHandle
+from pixano_inference.utils.media_security import MediaPolicy
+from tests.fakes import FakeHandle, ReadingHandle
+from tests.value_image_files import npy_bytes
 
 
 RAW = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\x80"
@@ -115,3 +117,35 @@ def test_binary_route_reports_a_validation_error_as_422(client, monkeypatch):
 
     assert resp.status_code == 422, resp.text
     assert resp.json()["error"]["code"]
+
+
+BIG = 2**64 - 1
+COUNT = {"modality": "count", "dtype": "uint64"}
+
+
+@pytest.mark.parametrize("capability", _BINARY_CAPABILITIES)
+def test_a_value_image_uploaded_to_a_binary_route_is_read_with_its_numbers(client, monkeypatch, capability):
+    """The pixel values and the range ride in the metadata part; the answer writes its whole numbers exactly."""
+    monkeypatch.setattr("pixano_inference.utils.media.get_media_policy", lambda: MediaPolicy())
+    spec = get_capability(capability)
+    metadata, result = _CASES[capability]
+    handle = ReadingHandle(result)
+    _install(client, monkeypatch, handle=handle, capability=capability)
+
+    single_file = spec.binary.file_field == "image"
+    uploads = [npy_bytes(np.array([[BIG - 1, BIG]], dtype=np.uint64))] * (1 if single_file else 2)
+    bounds = [str(BIG - 1), str(BIG)]
+    if capability == "vlm":
+        metadata = {**metadata, "pixelValues": [COUNT] * len(uploads), "range": [bounds] * len(uploads)}
+    else:
+        metadata = {**metadata, "pixelValues": COUNT, "range": bounds}
+    files = [("metadata", ("metadata.json", json.dumps(metadata), "application/json"))]
+    files += [(spec.binary.file_field, (f"part{i}.npy", data, "application/x-npy")) for i, data in enumerate(uploads)]
+
+    resp = client.post(f"/v1/inference/{capability}/binary", files=files)
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["media"] == [{"range": bounds, "width": 2, "height": 1}] * len(uploads)
+    if capability == "tracking":
+        assert data["range"] == bounds

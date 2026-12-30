@@ -56,6 +56,8 @@ License: CECILL-C
   } from "./shapeSaveOps";
   import ShowKeypoints from "./ShowKeypoint.svelte";
   import SmartPromptCursor from "./SmartPromptCursor.svelte";
+  import { drawValueImage } from "./valueImageDrawing";
+  import { createValueReadout, shownValueOf, type ValueReadout } from "./valueReadout";
   import { ViewRefManager } from "./viewRefs";
   import type { AnnotationColorFn } from "$lib/coloring/colorResolver";
   import { createIdleSmartSegmentationUiState } from "$lib/segmentation/smartInferenceStatus";
@@ -63,6 +65,7 @@ License: CECILL-C
     currentSegmentationModels,
     inferenceServerStore,
   } from "$lib/stores/inferenceStores.svelte";
+  import { valuePaintRevision } from "$lib/stores/valueImageStores.svelte";
   import {
     ToolType,
     type InteractiveSegmenterAIInput,
@@ -92,6 +95,7 @@ License: CECILL-C
     BBox,
     Mask as DatasetMask,
     MultiPath as DatasetMultiPath,
+    LoadedImageElement,
     LoadedImagesPerView,
     Reference,
   } from "$lib/types/dataset";
@@ -108,6 +112,7 @@ License: CECILL-C
   import type { SmartSegmentationUiState } from "$lib/types/workspace";
   import { AiProcessingBadge } from "$lib/ui";
   import { clearHighlighting } from "$lib/utils/highlightOperations";
+  import type { ShownValueImage } from "$lib/valueImages/shownValueImage";
 
   interface BrushSettings {
     brushRadius: number;
@@ -128,7 +133,6 @@ License: CECILL-C
     redRange: [0, 255],
     greenRange: [0, 255],
     blueRange: [0, 255],
-    u16BitRange: [0, 65535],
   };
 
   const DRAWING_TOOL_TYPES: ReadonlySet<ToolType> = new Set([
@@ -258,6 +262,16 @@ License: CECILL-C
   let queuedHoverTarget: Konva.Node | null = null;
   // Pointer over a box, in that view's image coordinates (see updateHoverPointer).
   let hoverPointer = $state.raw<{ view: string; x: number; y: number } | null>(null);
+  // The number of the pixel of a value image under the pointer (UI-101), with its place. It
+  // follows the pointer, and the frames of a video that change under it at rest (UI-102).
+  let valueReadout = $state.raw<ValueReadout | null>(null);
+  const valueReadoutTracker = createValueReadout(
+    () => imagesPerView,
+    (view_name) => getViewLayer(view_name)?.getRelativePointerPosition(),
+    (readout) => {
+      valueReadout = readout;
+    },
+  );
   let lastPointerView: string | undefined = undefined;
 
   // Centralized view-group and image ref management
@@ -598,16 +612,27 @@ License: CECILL-C
     return viewRefs.getImageNode(view_name);
   }
 
-  function isHtmlImageElement(image: HTMLImageElement | ImageBitmap): image is HTMLImageElement {
+  function isHtmlImageElement(image: LoadedImageElement): image is HTMLImageElement {
     return typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement;
   }
 
-  function getCurrentImage(view_name: string): HTMLImageElement | ImageBitmap | undefined {
+  function getCurrentImage(view_name: string): LoadedImageElement | undefined {
     const viewImages = imagesPerView[view_name];
     if (!Array.isArray(viewImages) || viewImages.length === 0) return undefined;
     const latestViewImage = viewImages[viewImages.length - 1];
     return latestViewImage?.element;
   }
+
+  /** The numbers of the value image of a view, or undefined for a view of an ordinary image. */
+  function getValueImage(view_name: string): ShownValueImage | undefined {
+    return shownValueOf(imagesPerView, view_name);
+  }
+
+  // The views of ordinary images: the filters and the render cache apply to them alone. A value
+  // image is painted on its range and its palette, and drawn as it is painted (UI-93).
+  const ordinaryViewNames = $derived(
+    Object.keys(imagesPerView).filter((view_name) => getValueImage(view_name) === undefined),
+  );
 
   function getSmartMaskHydrationSignature(
     previewMasks: Record<string, SaveMaskShape | null>,
@@ -795,7 +820,8 @@ License: CECILL-C
   function cacheImage(): void {
     if (!stage) return;
 
-    for (const view_name of Object.keys(imagesPerView)) {
+    // A value image is never cached: the canvas that it draws is painted again in place (UI-99).
+    for (const view_name of ordinaryViewNames) {
       const image = getImageNode(view_name);
       if (!image || image.width() === 0 || image.height() === 0) continue;
       image.cache();
@@ -954,6 +980,9 @@ License: CECILL-C
     const position = queuedCursorPosition;
     if (!position) return;
     updateHoverPointer(queuedHoverTarget);
+    // The number under the pointer, read from the value image that it is on, in that view's image
+    // coordinates, as the tools read the pointer (UI-101).
+    valueReadoutTracker.pointerMoved();
 
     const flush = computeCursorFlushAction(selectedTool);
     if (flush.showCrosshair) {
@@ -993,6 +1022,7 @@ License: CECILL-C
     }
     isViewportInteracting = false;
     crosshairPosition = null;
+    valueReadoutTracker.clear();
     queuedCursorPosition = null;
     cursorFrameRequested = false;
     cleanupBrushCursor();
@@ -1028,6 +1058,7 @@ License: CECILL-C
 
   function handleMouseLeaveStage() {
     hoverPointer = null;
+    valueReadoutTracker.pointerLeft();
     queuedHoverTarget = null;
     // Hide crosshair and brush cursor when mouse leaves stage
     crosshairPosition = null;
@@ -2006,8 +2037,23 @@ License: CECILL-C
   // Transformer is now declarative inside BBox2D.svelte — no manual attachment needed
   $effect(() => {
     if (enableRenderCache && stage && filters) {
-      filterPipeline.scheduleFilters(filters, Object.keys(imagesPerView));
+      filterPipeline.scheduleFilters(filters, ordinaryViewNames);
     }
+  });
+
+  // A value image painted again on another range or palette (UI-99): draw its canvas again.
+  $effect(() => {
+    const revision = valuePaintRevision.value;
+    const s = stage;
+    if (!s || revision === 0) return;
+    untrack(() => s.findOne<Konva.Layer>("#background")?.batchDraw());
+  });
+
+  // The frames of a video change under a pointer at rest: the number under it follows them, and
+  // never shows the number of the frame shown before (UI-101, UI-102).
+  $effect(() => {
+    for (const view_name of Object.keys(imagesPerView)) getValueImage(view_name);
+    untrack(() => valueReadoutTracker.imagesChanged());
   });
   // Brush cursor is now declarative — BrushCursor.svelte renders from brushCursorState
 </script>
@@ -2031,12 +2077,23 @@ License: CECILL-C
       {#each Object.entries(imagesPerView) as [view_name, images]}
         <Group id={`bg-${view_name}`} bind:this={viewRefs.backgroundViewRefs[view_name]}>
           {#each images as image, i}
-            <KonvaImage
-              image={image.element}
-              name={image.id}
-              id={i === images.length - 1 ? `image-${view_name}` : `image-prev-${view_name}-${i}`}
-              listening={false}
-            />
+            {#if image.value}
+              <!-- A value image: never smoothed, over the pattern of the pixels that hold no value (UI-102). -->
+              <KonvaImage
+                image={image.element}
+                name={image.id}
+                id={i === images.length - 1 ? `image-${view_name}` : `image-prev-${view_name}-${i}`}
+                listening={false}
+                sceneFunc={drawValueImage}
+              />
+            {:else}
+              <KonvaImage
+                image={image.element}
+                name={image.id}
+                id={i === images.length - 1 ? `image-${view_name}` : `image-prev-${view_name}-${i}`}
+                listening={false}
+              />
+            {/if}
           {/each}
         </Group>
       {/each}
@@ -2406,6 +2463,17 @@ License: CECILL-C
         chipHoverIntent.leaveChip();
       }}
     />
+  {/if}
+
+  {#if valueReadout}
+    <div
+      class="pointer-events-none absolute bottom-3 left-3 z-20 max-w-[calc(100%-1.5rem)] truncate rounded-lg border border-border/40 bg-card/90 px-2.5 py-1 text-xs tabular-nums text-foreground shadow-sm backdrop-blur-sm"
+      data-testid="value-readout"
+    >
+      <span class="font-semibold">{valueReadout.view}</span>
+      <span class="text-muted-foreground">· x {valueReadout.x}, y {valueReadout.y} ·</span>
+      {valueReadout.text}
+    </div>
   {/if}
 
   {#if isSmartInferencePending}

@@ -24,3 +24,14 @@ export const INTERACTION_COOLDOWN_MS = 120;
 // travel stays a click, so a slightly shaky click still selects or deselects.
 export const PAN_DRAG_DISTANCE_PX = 3;
 export const FILTER_DEBOUNCE_MS = 50;
+
+// Value images (UI-102): the checkerboard behind a pixel that holds no value, in squares of a few
+// screen pixels at every zoom. Its two colors are magentas, which no palette paints and none comes
+// near: an image pixel smaller on the screen than a square shows one of them alone, which must
+// not read as a measured value, as a gray would in the gray palette.
+export const NO_VALUE_SQUARE_PX = 6;
+export const NO_VALUE_DARK_COLOR = "#ff00ff";
+export const NO_VALUE_LIGHT_COLOR = "#ff66ff";
+// The same two colors as their red, green and blue bytes, for the crops painted pixel by pixel.
+export const NO_VALUE_DARK_RGB: readonly [number, number, number] = [0xff, 0x00, 0xff];
+export const NO_VALUE_LIGHT_RGB: readonly [number, number, number] = [0xff, 0x66, 0xff];

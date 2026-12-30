@@ -6,21 +6,28 @@
 
 """Tests for the inference API router."""
 
+import base64
 import io
 import json
+import re
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
+from pixano_inference.client import PixanoInferenceClient
 
 from pixano.api.routers.inference import MAX_TRACKING_FRAMES, ConnectInferenceServerRequest
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.testing import create_dataset
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.inference.exceptions import InferenceRequestError
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
@@ -28,6 +35,8 @@ from pixano.inference.types import (
     CompressedRLEData,
     DetectionOutput,
     DetectionResult,
+    EmbeddingOutput,
+    EmbeddingResult,
     ImageMaskGenerationOutput,
     ImageMaskGenerationResult,
     ModelInfo,
@@ -43,6 +52,7 @@ from pixano.inference.types import (
     VLMResult,
 )
 from pixano.schemas import Image, Record, SequenceFrame
+from tests.datasets._value_image_files import pixels_of, save_npy, write_tiff
 from tests.fixtures.deployment import deploy
 
 
@@ -163,6 +173,168 @@ def _create_dataset_with_embedded_views(client: TestClient) -> tuple[str, str, s
     ]
     dataset.add_records({"records": record, "images": image, "sequence_frames": frames})
     return dataset.info.id, record.id, image.id, image.raw_bytes
+
+
+# A whole number beyond ±(2⁵³ − 1) goes in JSON as the string of its digits (DATA-66): 2⁵³ − 1 is the last that
+# stays a JSON number, 2⁵³ the first that does not, and 2⁶⁴ − 1 the largest uint64.
+_LAST_EXACT = 2**53 - 1
+_FIRST_ROUNDED = 2**53
+_UINT64_MAX = 2**64 - 1
+
+_DEPTH_PNG = Path(__file__).resolve().parents[1] / "assets" / "depth_images" / "000934.png"
+_DEPTH = PixelValueSpec(modality="depth", dtype="uint16", unit="m", scale=0.001)
+_HEAT = PixelValueSpec(modality="thermal", dtype="uint16", default_display_range=(10, 30))
+_WIDE = PixelValueSpec(modality="intensity", dtype="uint64", invalid_values=(_UINT64_MAX,))
+_MIXED = PixelValueSpec(modality="depth", dtype="uint16")
+
+
+@dataclass(frozen=True)
+class _ValueViews:
+    """The dataset of `_create_dataset_with_value_views`.
+
+    Attributes:
+        dataset_id: Its ID.
+        record_id: The ID of its one record.
+        files: The file that each image view of the record stores, by view. The ID of the image of a view
+            `<view>` is `<view>-view`; the frames are `depth-frame-0` to `depth-frame-2`.
+    """
+
+    dataset_id: str
+    record_id: str
+    files: dict[str, bytes]
+
+
+def _create_dataset_with_value_views(client: TestClient) -> _ValueViews:
+    """A record whose views hold value images of each kind, an ordinary image, and frames of a value view.
+
+    `depth` holds a 16-bit PNG of 3x2 declared uint16, `camera` an ordinary RGB PNG, `cloud` a float32 `.npy`
+    that its view does not declare, `heat` a uint16 TIFF declared with a default display range, `wide` a uint64
+    `.npy` declared with the invalid value 2⁶⁴ − 1, and `mixed` a float32 `.npy` in a view declared uint16
+    (DATA-64). The frame view `depth_frames` holds three frames of the 16-bit PNG, declared as `depth` is.
+    """
+    work = Path(tempfile.mkdtemp())
+    files = {
+        "depth": _DEPTH_PNG.read_bytes(),
+        "camera": _png_bytes((255, 0, 0)),
+        "cloud": save_npy(work / "cloud.npy", pixels_of("float32")).read_bytes(),
+        "heat": write_tiff(work / "heat.tif", pixels_of("uint16")).read_bytes(),
+        "wide": save_npy(work / "wide.npy", pixels_of("uint64")).read_bytes(),
+        "mixed": save_npy(work / "mixed.npy", pixels_of("float32")).read_bytes(),
+    }
+    dataset = create_dataset(
+        client.app.state.catalogue.library_dir / "value-images-fixture",
+        DatasetInfo(
+            name="value-images-fixture",
+            description="Value images for inference router tests.",
+            record=Record,
+            views={**dict.fromkeys(files, Image), "depth_frames": SequenceFrame},
+            pixel_values={"depth": _DEPTH, "heat": _HEAT, "wide": _WIDE, "mixed": _MIXED, "depth_frames": _DEPTH},
+        ),
+    )
+    record = Record(id="record-1")
+    images = [
+        Image.from_bytes(record_id=record.id, logical_name=view, raw_bytes=data, id=f"{view}-view")
+        for view, data in files.items()
+    ]
+    frames = [
+        SequenceFrame.from_bytes(
+            record_id=record.id,
+            logical_name="depth_frames",
+            raw_bytes=files["depth"],
+            timestamp=float(index),
+            frame_index=index,
+            id=f"depth-frame-{index}",
+        )
+        for index in range(3)
+    ]
+    dataset.add_records({"records": record, "images": images, "sequence_frames": frames})
+    return _ValueViews(dataset_id=dataset.info.id, record_id=record.id, files=files)
+
+
+def _data_uri(mime: str, data: bytes) -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _segmentation_result() -> ImageMaskGenerationResult:
+    return ImageMaskGenerationResult(
+        data=ImageMaskGenerationOutput(
+            masks=[[CompressedRLEData(size=[2, 3], counts=b"abc")]], scores=NDArrayData(values=[0.9], shape=[1, 1])
+        ),
+        timestamp=datetime.fromisoformat("2026-03-20T10:00:00"),
+        processing_time=0.1,
+        metadata={},
+        id="seg-1",
+        status="SUCCESS",
+    )
+
+
+def _vlm_result() -> VLMResult:
+    return VLMResult(
+        data=VLMOutput(
+            generated_text="A wall, one meter away.",
+            usage=UsageInfo(prompt_tokens=12, completion_tokens=7, total_tokens=19),
+        ),
+        timestamp=datetime.fromisoformat("2026-03-20T10:10:00"),
+        processing_time=0.2,
+        metadata={},
+        id="vlm-1",
+        status="SUCCESS",
+    )
+
+
+def _embedding_result(count: int) -> EmbeddingResult:
+    return EmbeddingResult(
+        data=EmbeddingOutput(embedding=NDArrayData(values=[0.0] * (2 * count), shape=[count, 2]), dim=2),
+        timestamp=datetime.fromisoformat("2026-03-20T10:20:00"),
+        processing_time=0.05,
+        metadata={},
+        id="emb-1",
+        status="SUCCESS",
+    )
+
+
+def _pixano_inference_on_a_mock_server() -> tuple[PixanoInferenceProvider, list[str]]:
+    """A real `PixanoInferenceProvider` whose server is an `httpx.MockTransport`, and the bodies that it sends.
+
+    The server serves the segmentation model `sam2` and answers each call with one mask.
+    """
+    bodies: list[str] = []
+    scores = np.array([0.9], dtype=np.float32)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json=[{"name": "sam2", "capability": "segmentation", "status": "RUNNING"}])
+        bodies.append(request.content.decode())
+        answer = {
+            "masks": [[{"size": [2, 3], "counts": "abc"}]],
+            "scores": {"shape": [1], "dtype": "float32", "data": base64.b64encode(scores.tobytes()).decode("ascii")},
+        }
+        return httpx.Response(
+            200,
+            json={
+                "id": "seg-1",
+                "status": "success",
+                "timestamp": "2026-03-20T10:00:00",
+                "processingTime": 0.1,
+                "metadata": {},
+                "data": answer,
+            },
+        )
+
+    provider = PixanoInferenceProvider("http://pixano-inference.test")
+    provider._client = PixanoInferenceClient("http://pixano-inference.test", transport=httpx.MockTransport(handler))
+    return provider, bodies
+
+
+def _segmentation_body(views: _ValueViews, view: str, **fields) -> dict:
+    return {
+        "model": "sam2",
+        "dataset_id": views.dataset_id,
+        "view_id": f"{view}-view",
+        "points": [[[1, 1]]],
+        "labels": [[1]],
+        **fields,
+    }
 
 
 class TestInferenceRegistry:
@@ -1094,3 +1266,486 @@ class TestDetection:
             "classes": ["cat"],
         }
         provider.detection.assert_called_once()
+
+
+class TestValueImages:
+    """The routes send each value image with the pixel values of its view and its range (INF-36, INF-37, DATA-66)."""
+
+    def test_segment_image_sends_the_views_pixel_values_and_the_callers_range(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.image_mask_generation = AsyncMock(return_value=_segmentation_result())
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        views = _create_dataset_with_value_views(client)
+
+        response = client.post(
+            "/inference/image_mask_generation", json=_segmentation_body(views, "depth", range=[2, 5])
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.image_mask_generation.await_args.kwargs["input_data"]
+        assert input_data.image == views.files["depth"]
+        assert input_data.pixel_values == _DEPTH
+        assert input_data.range == (2, 5)
+
+    def test_an_ordinary_view_is_sent_as_before(self):
+        """Guard: an ordinary image goes as the same file and data URI as before, with no pixel values nor range."""
+        server, bodies = _pixano_inference_on_a_mock_server()
+        provider = _make_mock_provider("mock", "http://127.0.0.1:7464")
+        provider.image_mask_generation = AsyncMock(return_value=_segmentation_result())
+        provider.vlm = AsyncMock(return_value=_vlm_result())
+        provider.video_mask_generation = AsyncMock(
+            return_value=VideoMaskGenerationResult(
+                data=_tracked_output([(0, b"abc")]),
+                timestamp=datetime.fromisoformat("2026-03-20T10:05:00"),
+                processing_time=0.1,
+                metadata={},
+                id="track-1",
+                status="SUCCESS",
+            )
+        )
+        client, _ = _make_client(
+            inference_providers={"pixano-inference": server, provider.name: provider},
+            default_inference_provider="pixano-inference",
+        )
+        views = _create_dataset_with_value_views(client)
+        video_dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
+        camera = views.files["camera"]
+
+        response = client.post("/inference/image_mask_generation", json=_segmentation_body(views, "camera"))
+
+        assert response.status_code == 200, response.text
+        (body,) = [json.loads(text) for text in bodies]
+        assert body["image"] == _data_uri("image/png", camera)
+        assert body.get("pixelValues") is None
+        assert body.get("range") is None
+
+        response = client.post(
+            "/inference/image_mask_generation", json=_segmentation_body(views, "camera", provider_name=provider.name)
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.image_mask_generation.await_args.kwargs["input_data"]
+        assert input_data.image == camera
+        assert getattr(input_data, "pixel_values", None) is None
+        assert getattr(input_data, "range", None) is None
+
+        response = client.post(
+            "/inference/vlm",
+            json={
+                "model": "qwen-vl",
+                "provider_name": provider.name,
+                "prompt": "Describe the image.",
+                "dataset_id": views.dataset_id,
+                "image_ids": ["camera-view"],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.vlm.await_args.kwargs["input_data"]
+        assert input_data.images == [_data_uri("image/png", camera)]
+        assert getattr(input_data, "pixel_values", None) is None
+        assert getattr(input_data, "range", None) is None
+
+        response = client.post(
+            "/inference/video_mask_generation",
+            json={
+                "model": "sam2-video",
+                "provider_name": provider.name,
+                "dataset_id": video_dataset_id,
+                "record_id": record_id,
+                "view_name": "camera",
+                "start_frame_index": 0,
+                "frame_count": 1,
+                "objects_ids": [7],
+                "prompt_frame_indexes": [0],
+                "points": [[[4, 4]]],
+                "labels": [[1]],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.video_mask_generation.await_args.kwargs["input_data"]
+        assert input_data.video == [_png_bytes((0, 255, 0))]
+        assert getattr(input_data, "pixel_values", None) is None
+        assert getattr(input_data, "range", None) is None
+
+    def test_value_images_reach_the_server_as_their_files_their_numbers_exact(self):
+        server, bodies = _pixano_inference_on_a_mock_server()
+        client, _ = _make_client(
+            inference_providers={"pixano-inference": server}, default_inference_provider="pixano-inference"
+        )
+        views = _create_dataset_with_value_views(client)
+
+        for body in (
+            _segmentation_body(views, "cloud"),
+            _segmentation_body(views, "heat"),
+            _segmentation_body(views, "wide", range=[_LAST_EXACT, str(_FIRST_ROUNDED)]),
+        ):
+            response = client.post("/inference/image_mask_generation", json=body)
+            assert response.status_code == 200, response.text
+
+        cloud, heat, wide = bodies
+        # The files that the dataset holds, each named by its own type (INF-36).
+        assert json.loads(cloud)["image"] == _data_uri("application/x-npy", views.files["cloud"])
+        assert json.loads(heat)["image"] == _data_uri("image/tiff", views.files["heat"])
+        assert json.loads(wide)["image"] == _data_uri("application/x-npy", views.files["wide"])
+        # A view that declares nothing sends neither: the server reads its image on its automatic range (INF-39).
+        assert json.loads(cloud).get("pixelValues") is None
+        assert json.loads(cloud).get("range") is None
+        # Without a range from the caller, the default display range of the view (INF-37, DATA-63).
+        assert json.loads(heat)["pixelValues"]["dtype"] == "uint16"
+        assert json.loads(heat)["range"] == [10, 30]
+        # 2⁵³ − 1 stays a number, 2⁵³ and 2⁶⁴ − 1 go as the strings of their digits (DATA-66).
+        assert re.search(r'"range":\s*\[9007199254740991,\s*"9007199254740992"\]', wide)
+        assert re.search(r'"invalidValues":\s*\["18446744073709551615"\]', wide)
+
+    def test_a_range_reads_whole_numbers_given_as_digits(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.image_mask_generation = AsyncMock(return_value=_segmentation_result())
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        views = _create_dataset_with_value_views(client)
+
+        for given, read in (
+            ([_LAST_EXACT, str(_FIRST_ROUNDED)], (_LAST_EXACT, _FIRST_ROUNDED)),
+            ([str(-_FIRST_ROUNDED - 1), str(_UINT64_MAX)], (-_FIRST_ROUNDED - 1, _UINT64_MAX)),
+            ([0.5, 1.5], (0.5, 1.5)),
+        ):
+            response = client.post(
+                "/inference/image_mask_generation", json=_segmentation_body(views, "wide", range=given)
+            )
+
+            assert response.status_code == 200, response.text
+            input_data = provider.image_mask_generation.await_args.kwargs["input_data"]
+            assert input_data.range == read
+            assert [type(end) for end in input_data.range] == [type(end) for end in read]
+
+    def test_a_range_that_is_not_two_ordered_numbers_is_refused_with_422(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.image_mask_generation = AsyncMock(return_value=_segmentation_result())
+        provider.video_mask_generation = AsyncMock()
+        provider.detection = AsyncMock()
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        views = _create_dataset_with_value_views(client)
+
+        for value_range in (["1e3", 5], [5, 5], [6, 5], [1, 2, 3], [1], [True, 5], ["ten", 20], "1,5"):
+            response = client.post(
+                "/inference/image_mask_generation", json=_segmentation_body(views, "depth", range=value_range)
+            )
+
+            assert response.status_code == 422, (value_range, response.text)
+            assert any("range" in error["loc"] for error in response.json()["detail"]), response.text
+        response = client.post(
+            "/inference/video_mask_generation",
+            json={
+                "model": "sam2-video",
+                "dataset_id": views.dataset_id,
+                "record_id": views.record_id,
+                "view_name": "depth_frames",
+                "start_frame_index": 0,
+                "frame_count": 2,
+                "objects_ids": [7],
+                "prompt_frame_indexes": [0],
+                "points": [[[1, 1]]],
+                "labels": [[1]],
+                "range": ["1e3", 5],
+            },
+        )
+        assert response.status_code == 422, response.text
+        response = client.post(
+            "/inference/detection",
+            json={
+                "model": "grounding-dino",
+                "image": "http://example.com/image.png",
+                "classes": ["car"],
+                "range": [5, 5],
+            },
+        )
+        assert response.status_code == 422, response.text
+        provider.image_mask_generation.assert_not_called()
+        provider.video_mask_generation.assert_not_called()
+        provider.detection.assert_not_called()
+
+    def test_track_video_and_its_job_send_the_views_pixel_values_and_range(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.video_mask_generation = AsyncMock(
+            return_value=VideoMaskGenerationResult(
+                data=_tracked_output([(0, b"abc"), (1, b"xyz")]),
+                timestamp=datetime.fromisoformat("2026-03-20T10:05:00"),
+                processing_time=0.1,
+                metadata={},
+                id="track-1",
+                status="SUCCESS",
+            )
+        )
+        provider.submit_video_mask_generation_job = AsyncMock(
+            return_value=VideoMaskGenerationJobStatus(job_id="provider-job-1", status="running")
+        )
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        views = _create_dataset_with_value_views(client)
+        body = {
+            "model": "sam2-video",
+            "dataset_id": views.dataset_id,
+            "record_id": views.record_id,
+            "view_name": "depth_frames",
+            "start_frame_index": 0,
+            "frame_count": 2,
+            "objects_ids": [7],
+            "prompt_frame_indexes": [0],
+            "points": [[[1, 1]]],
+            "labels": [[1]],
+        }
+
+        response = client.post("/inference/video_mask_generation", json={**body, "range": [2, 5]})
+
+        assert response.status_code == 200, response.text
+        input_data = provider.video_mask_generation.await_args.kwargs["input_data"]
+        assert input_data.video == [views.files["depth"]] * 2
+        assert input_data.pixel_values == _DEPTH
+        assert input_data.range == (2, 5)
+
+        response = client.post(
+            "/inference/video_mask_generation/jobs", json={**body, "range": ["1", str(_UINT64_MAX)]}
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.submit_video_mask_generation_job.await_args.kwargs["input_data"]
+        assert input_data.pixel_values == _DEPTH
+        assert input_data.range == (1, _UINT64_MAX)
+
+        # Without a range, the call carries the view's pixel values alone.
+        response = client.post("/inference/video_mask_generation/jobs", json=body)
+
+        assert response.status_code == 200, response.text
+        input_data = provider.submit_video_mask_generation_job.await_args.kwargs["input_data"]
+        assert input_data.pixel_values == _DEPTH
+        assert input_data.range is None
+
+    def test_vlm_gives_each_image_the_pixel_values_and_range_of_its_view(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.vlm = AsyncMock(return_value=_vlm_result())
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        views = _create_dataset_with_value_views(client)
+
+        response = client.post(
+            "/inference/vlm",
+            json={
+                "model": "qwen-vl",
+                "prompt": "How far is the wall?",
+                "dataset_id": views.dataset_id,
+                "image_ids": ["depth-view", "camera-view", "cloud-view", "wide-view"],
+                "range": [[1, 6], None, None, [_LAST_EXACT, str(_FIRST_ROUNDED)]],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.vlm.await_args.kwargs["input_data"]
+        assert input_data.images == [
+            _data_uri("image/png", views.files["depth"]),
+            _data_uri("image/png", views.files["camera"]),
+            _data_uri("application/x-npy", views.files["cloud"]),
+            _data_uri("application/x-npy", views.files["wide"]),
+        ]
+        assert input_data.pixel_values == [_DEPTH, None, None, _WIDE]
+        assert input_data.range == [(1, 6), None, None, (_LAST_EXACT, _FIRST_ROUNDED)]
+
+    def test_vlm_refuses_a_range_without_the_images_it_goes_with(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.vlm = AsyncMock(return_value=_vlm_result())
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        call = {"model": "qwen-vl", "prompt": "How far is the wall?"}
+
+        for body in (
+            {**call, "range": [[1, 6]]},
+            {**call, "image_ids": ["depth-view"], "range": [[1, 6]]},
+            {**call, "dataset_id": "value-images-fixture", "image_ids": [], "range": [[1, 6]]},
+            {
+                **call,
+                "dataset_id": "value-images-fixture",
+                "image_ids": ["depth-view", "camera-view"],
+                "range": [[1, 6]],
+            },
+        ):
+            response = client.post("/inference/vlm", json=body)
+
+            assert response.status_code == 422, (body, response.text)
+            assert "'range'" in response.json()["detail"][0]["msg"], response.text
+        provider.vlm.assert_not_called()
+
+    def test_detection_and_embedding_take_pixel_values_and_range_from_the_body(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.detection = AsyncMock(
+            return_value=DetectionResult(
+                data=DetectionOutput(boxes=[[0, 0, 2, 2]], scores=[0.9], classes=["car"]),
+                timestamp=datetime.fromisoformat("2026-03-20T10:15:00"),
+                processing_time=0.1,
+                metadata={},
+                id="det-1",
+                status="SUCCESS",
+            )
+        )
+        provider.embedding = AsyncMock(side_effect=lambda input_data: _embedding_result(len(input_data.image)))
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        image = "data:application/x-npy;base64,AAAA"
+        photo = "http://example.com/photo.jpg"
+
+        response = client.post(
+            "/inference/detection",
+            json={
+                "model": "grounding-dino",
+                "image": image,
+                "classes": ["car"],
+                "pixel_values": _WIDE.to_json(),
+                "range": [_LAST_EXACT, str(_FIRST_ROUNDED)],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.detection.await_args.kwargs["input_data"]
+        assert input_data.pixel_values == _WIDE
+        assert input_data.pixel_values.invalid_values == (_UINT64_MAX,)
+        assert input_data.range == (_LAST_EXACT, _FIRST_ROUNDED)
+
+        response = client.post(
+            "/inference/embedding",
+            json={
+                "model": "clip",
+                "image": [image, photo],
+                "pixel_values": [_DEPTH.to_json(), None],
+                "range": [[1000, 1200], None],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.embedding.await_args.kwargs["input_data"]
+        assert input_data.pixel_values == [_DEPTH, None]
+        assert input_data.range == [(1000, 1200), None]
+
+        # One image goes with one value of each.
+        response = client.post(
+            "/inference/embedding",
+            json={"model": "clip", "image": image, "pixel_values": _WIDE.to_json(), "range": [1, str(_UINT64_MAX)]},
+        )
+
+        assert response.status_code == 200, response.text
+        input_data = provider.embedding.await_args.kwargs["input_data"]
+        assert input_data.pixel_values == _WIDE
+        assert input_data.range == (1, _UINT64_MAX)
+
+    def test_embedding_refuses_pixel_values_and_ranges_not_aligned_with_its_images(self):
+        provider = _make_mock_provider("pixano-inference", "http://127.0.0.1:7463")
+        provider.embedding = AsyncMock(side_effect=lambda input_data: _embedding_result(2))
+        client, _ = _make_client(
+            inference_providers={provider.name: provider}, default_inference_provider=provider.name
+        )
+        images = ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"]
+
+        for body, message in (
+            ({"image": images, "pixel_values": [_DEPTH.to_json()]}, "'pixel_values' has 1 values for 2 images"),
+            ({"image": images, "range": [[1, 2], [3, 4], None]}, "'range' has 3 values for 2 images"),
+            ({"image": images, "range": [1, 2]}, "'range' must be a list, one per image"),
+            ({"image": images[0], "range": [[1, 2]]}, "'range' must be one value, as the call has one image"),
+            ({"text": "a wall", "pixel_values": _DEPTH.to_json()}, "'pixel_values' goes with the images of the call"),
+        ):
+            response = client.post("/inference/embedding", json={"model": "clip", **body})
+
+            assert response.status_code == 422, (body, response.text)
+            assert message in response.json()["detail"][0]["msg"], response.text
+        provider.embedding.assert_not_called()
+
+    @staticmethod
+    def _external_provider() -> tuple:
+        """A vLLM server reached as an external provider, OpenAI-compatible, and the requests that it gets."""
+        from pixano.inference.providers.openai import VLLMProvider
+
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "A wall."}}]})
+
+        provider = VLLMProvider(url="http://external.test", api_key="made-up-key")
+        provider._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return provider, requests
+
+    def test_vlm_with_an_external_provider_sends_its_value_images_in_gray(self):
+        """INF-40: each value image goes as an 8-bit gray PNG of its file, on the range of the call, else on the
+        default display range of its view, else on its automatic range; the ordinary image as it is stored."""
+        from pixano.datasets.value_images import decode
+        from pixano.datasets.value_ranges import automatic_range, holds_value, paint_gray
+
+        provider, requests = self._external_provider()
+        client, _ = _make_client(inference_providers={"vllm": provider}, default_inference_provider="vllm")
+        views = _create_dataset_with_value_views(client)
+
+        response = client.post(
+            "/inference/vlm",
+            json={
+                "model": "a-vlm",
+                "prompt": "How far is the wall?",
+                "dataset_id": views.dataset_id,
+                "image_ids": ["depth-view", "camera-view", "cloud-view", "heat-view", "wide-view"],
+                "range": [[2, 5], None, None, None, None],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["generated_text"] == "A wall."
+        (request,) = requests
+        [message] = json.loads(request.content)["messages"]
+        depth, camera, cloud, heat, wide = (part["image_url"]["url"] for part in message["content"][1:])
+
+        def grays(sent: str) -> list[list[int]]:
+            assert sent.startswith("data:image/png;base64,"), sent[:60]
+            with PILImage.open(io.BytesIO(base64.b64decode(sent.split(",", 1)[1]))) as picture:
+                assert picture.mode == "L"
+                return np.asarray(picture).tolist()
+
+        def painted(view: str, spec: PixelValueSpec | None, value_range=None) -> list[list[int]]:
+            pixels = decode(views.files[view])
+            on = value_range if value_range is not None else automatic_range(pixels, spec)
+            return paint_gray(pixels, on, holds_value(pixels, spec)).tolist()
+
+        # The numbers 1 to 6 of the depth map, on 2 to 5.
+        assert grays(depth) == [[0, 0, 85], [170, 255, 255]]
+        assert camera == _data_uri("image/png", views.files["camera"])
+        assert grays(cloud) == painted("cloud", None)
+        assert grays(heat) == painted("heat", _HEAT, (10, 30))
+        assert grays(wide) == painted("wide", _WIDE)
+
+    def test_vlm_with_an_external_provider_refuses_a_value_image_of_another_type_with_422(self):
+        """INF-41: the `.npy` of float32 numbers of a view declared uint16 is refused with 422, the message naming both
+        types, and the provider gets nothing, not even the other images of the call."""
+        provider, requests = self._external_provider()
+        client, _ = _make_client(inference_providers={"vllm": provider}, default_inference_provider="vllm")
+        views = _create_dataset_with_value_views(client)
+
+        response = client.post(
+            "/inference/vlm",
+            json={
+                "model": "a-vlm",
+                "prompt": "How far is the wall?",
+                "dataset_id": views.dataset_id,
+                "image_ids": ["depth-view", "mixed-view"],
+            },
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == (
+            "'images[1]' holds float32 numbers, and its pixel values declare uint16: it is not sent with them. "
+            "Save it as uint16 numbers, or declare float32."
+        )
+        assert requests == []

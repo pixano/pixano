@@ -34,3 +34,12 @@ export const NEUTRAL_ENTITY_COLOR = "rgba(148, 163, 184, 0.55)";
 export const PEEK_NEUTRAL_ENTITY_COLOR = "rgba(148, 163, 184, 0.95)";
 export const PEEK_NEUTRAL_ANNOTATION_OPACITY = 0.65;
 export const PEEK_NEUTRAL_MASK_OVERLAY_ALPHA = 0.4;
+
+// CROPS: the crops of an image around a shape, in the inspector's preview (UI-93)
+/** The margin of the preview's crop on each side of the shape, as a fraction of the shape's size. */
+export const PREVIEW_CROP_MARGIN = 0.2;
+/** The preview grows a smaller crop until its longer side is this long, in CSS pixels. */
+export const PREVIEW_MIN_SIDE = 180;
+/** The preview shrinks a larger crop until it fits in this height and this width, in CSS pixels. */
+export const PREVIEW_MAX_HEIGHT = 200;
+export const PREVIEW_MAX_WIDTH = 300;

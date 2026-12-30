@@ -32,6 +32,7 @@ import {
   type TrackingByDetectionTarget,
 } from "./trackingByDetectionSession";
 import { cancelTrackingSession, createPreviewBBox, resetVosSession } from "./trackingStore.svelte";
+import { viewCallRangeOf } from "./valueImageStores.svelte";
 import { currentFrameIndex } from "./videoStores.svelte";
 import { selectedTool, views } from "./workspaceBaseStores.svelte";
 import { ApiError } from "$lib/api/apiClient";
@@ -231,6 +232,8 @@ export async function startTrackingByDetectionRun(
     window,
     classes: params.classes,
     boxThreshold: params.boxThreshold,
+    // The model reads the value frames of the view on the view's range (UI-105).
+    range: viewCallRangeOf(context.viewName),
   });
 
   try {

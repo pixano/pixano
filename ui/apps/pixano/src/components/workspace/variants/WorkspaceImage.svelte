@@ -10,6 +10,7 @@ License: CECILL-C
   // Import stores and API functions
 
   import { Canvas2D } from "$components/workspace/canvas2d";
+  import ValueImageNotices from "$components/workspace/ValueImageNotices.svelte";
   import { CircleNotch } from "phosphor-svelte";
   import { untrack } from "svelte";
 
@@ -20,6 +21,11 @@ License: CECILL-C
     createPendingSmartSegmentationUiState,
   } from "$lib/segmentation/smartInferenceStatus";
   import { selectedStaticSegmentationModel } from "$lib/stores/inferenceStores.svelte";
+  import {
+    clearRecordImages,
+    modelCallRangeOf,
+    showRecordImages,
+  } from "$lib/stores/valueImageStores.svelte";
   import {
     annotationColors,
     brushSettings,
@@ -173,6 +179,8 @@ License: CECILL-C
         image,
         model: modelSelection.name,
         providerName: modelSelection.provider_name,
+        // The model reads a value image on the range on which it shows (UI-105).
+        range: modelCallRangeOf(request.viewRef.name),
         prompt: {
           points: request.prompt.points.map((point) => ({
             x: point.x,
@@ -218,6 +226,7 @@ License: CECILL-C
   const updateImages = async (clearExistingViews = false): Promise<void> => {
     const requestId = ++imageLoadRequestId;
     loaded = false;
+    clearRecordImages();
     if (clearExistingViews) {
       imagesPerView = {};
     }
@@ -230,37 +239,38 @@ License: CECILL-C
 
     embeddings.value = {};
     modelsUiStore.update((store) => ({ ...store, yetToLoadEmbedding: true }));
-    const nextImages = await loadImagesFromViews(selectedItem.views as Record<string, Image>, {
+    const recordImages = await loadImagesFromViews(selectedItem.views as Record<string, Image>, {
       sortKeys: true,
       filterImages: true,
+      pixelValues: selectedItem.ui.pixelValues,
     });
 
     if (requestId !== imageLoadRequestId) return;
-    imagesPerView = nextImages;
+    imagesPerView = showRecordImages(selectedItem.ui.datasetId, recordImages);
     loaded = true;
   };
 
-  // Reactive statement to update images when selectedItem changes or the 16 bit filters change
-  let prev16BitRange = $state<number[]>([0, 0]);
+  // Reactive statement to update images when selectedItem changes. A change of the range or of
+  // the palette of a value image paints it again from the numbers already loaded (UI-99).
   $effect(() => {
     const selectedItemId = selectedItem?.item?.id ?? "";
-    const next16BitRange = filters.value.u16BitRange;
-    const itemChanged = selectedItemId !== prevSelectedItemId;
-    const rangeChanged =
-      prev16BitRange[0] !== next16BitRange[0] || prev16BitRange[1] !== next16BitRange[1];
-
-    if (itemChanged || rangeChanged) {
+    if (selectedItemId !== prevSelectedItemId) {
       prevSelectedItemId = selectedItemId;
-      prev16BitRange = [...next16BitRange];
       clearSmartPreview();
       interactiveSegmenter.clear();
       resetSmartSegmentationFeedback();
       loadError = false;
-      void updateImages(itemChanged).catch(() => {
+      void updateImages(true).catch(() => {
         console.error("Error loading the images.");
         loadError = true;
       });
     }
+  });
+
+  // The value images of the record go with the viewer, and so does a record still loading.
+  $effect(() => () => {
+    imageLoadRequestId += 1;
+    clearRecordImages();
   });
 
   // Reactive statement to update item objects when new shape is being edited and pre-annotation is not active
@@ -312,6 +322,7 @@ License: CECILL-C
 </script>
 
 <div class="w-full h-full relative">
+  <ValueImageNotices />
   {#if loaded && hasImages}
     <Canvas2D
       {imagesPerView}

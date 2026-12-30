@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as maskNormalization from "$lib/segmentation/maskNormalization";
 import { Sam2VideoTracker } from "$lib/trackers";
 import { ShapeType, type SaveMaskShape } from "$lib/types/shapeTypes";
+import type { ValueRange } from "$lib/valueImages/exactNumbers";
 
 function makeMask(frameIndex: number): SaveMaskShape {
   return {
@@ -405,5 +406,75 @@ describe("Sam2VideoTracker", () => {
     expect(masks).toHaveLength(0);
     expect(normalize).not.toHaveBeenCalled();
     expect(tracker.getPropagatedMask(5)).toBeFalsy();
+  });
+});
+
+// The value frames of a view are read on the range of the view (UI-105), exact (DATA-66).
+describe("Sam2VideoTracker on a view of value frames", () => {
+  const keyframe = {
+    frameIndex: 0,
+    viewRef: { id: "frame-0", name: "depth" },
+    objectId: 1,
+    model: "sam2",
+    providerName: "pixano-inference@127.0.0.1:7463",
+    itemId: "item-1",
+    prompt: { points: [{ x: 4, y: 4, label: 1 as const }], box: null },
+  };
+
+  function trackerOf(range: () => ValueRange | null) {
+    const trackingClient = vi.fn().mockResolvedValue({ data: { frames: [] } });
+    const submitTrackingJobClient = vi.fn().mockResolvedValue({
+      job_id: "tracking-job-1",
+      status: "running",
+      detail: null,
+      data: null,
+    });
+    const tracker = new Sam2VideoTracker(
+      "dataset-1",
+      "record-1",
+      "depth",
+      trackingClient,
+      { submitTrackingJobClient },
+      range,
+    );
+    tracker.setFrameSources(
+      [0, 1].map((frameIndex) => ({
+        frameIndex,
+        viewRef: { id: `frame-${frameIndex}`, name: "depth" },
+        width: 8,
+        height: 8,
+      })),
+    );
+    return { tracker, trackingClient, submitTrackingJobClient };
+  }
+
+  it("sends the range of its view as it is when a call starts, whole numbers beyond 2^53 as their digits", async () => {
+    let range: ValueRange | null = { min: 9007199254740991, max: 18446744073709551615n };
+    const { tracker, trackingClient, submitTrackingJobClient } = trackerOf(() => range);
+
+    await tracker.predictKeyframe(keyframe);
+    await tracker.submitPredictKeyframeJob(keyframe);
+    range = { min: 100, max: 900 };
+    await tracker.submitPropagateIntervalJob(0, 1, { ...keyframe, mask: makeMask(0) });
+
+    expect(trackingClient.mock.calls[0][0].range).toEqual([
+      9007199254740991,
+      "18446744073709551615",
+    ]);
+    expect(submitTrackingJobClient.mock.calls[0][0].range).toEqual([
+      9007199254740991,
+      "18446744073709551615",
+    ]);
+    expect(submitTrackingJobClient.mock.calls[1][0].range).toEqual([100, 900]);
+  });
+
+  it("sends no range while its view has none", async () => {
+    const { tracker, trackingClient, submitTrackingJobClient } = trackerOf(() => null);
+
+    await tracker.predictKeyframe(keyframe);
+    await tracker.submitPredictKeyframeJob(keyframe);
+
+    expect(trackingClient.mock.calls[0][0]).not.toHaveProperty("range");
+    expect(submitTrackingJobClient.mock.calls[0][0]).not.toHaveProperty("range");
   });
 });
