@@ -223,6 +223,14 @@ class TestAnArrayWithoutAValue:
             ("(embedding.shape) IS NULL", ["0"]),
             ("embedding['values'] IS NOT NULL", ["1"]),
             ("NOT ((EMBEDDING).values) IS NULL", ["1"]),
+            ('embedding["shape"] IS NULL', ["0"]),
+            ("embedding.`shape` IS NULL", ["0"]),
+            ("array_length(embedding.values) IS NULL", ["0"]),
+            ("array_length( embedding . values ) = 2", ["1"]),
+            ("array_length(`embedding`['values']) = 0 OR id LIKE '%1'", ["1"]),
+            ("coalesce(embedding, embedding) IS NULL", ["0"]),
+            ("embedding.shape[1] IS NULL", ["0"]),
+            ("embedding.shape[1] = 2 AND embedding.values[2] > 1.5", ["1"]),
             ("id != 'embedding IS NULL'", ["0", "1"]),
             ("id = 'it''s' OR embedding IS NULL", ["0"]),
         ],
@@ -256,10 +264,11 @@ class TestAnArrayWithoutAValue:
         for where in ("vec IS NULL", "VEC IS NULL", "`Vec` IS NULL"):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ["none"]
 
-    def test_a_condition_does_not_take_values_without_a_shape_as_null(self, dataset: Dataset) -> None:
+    @pytest.mark.parametrize("half", [{"values": [3.0], "shape": []}, {"values": [], "shape": [0]}])
+    def test_a_condition_does_not_take_half_an_array_as_null(self, dataset: Dataset, half: dict[str, list]) -> None:
         held = dataset.open_table("entities")
         row = held.search(None).limit(1).to_arrow()
-        broken = pa.array([{"values": [3.0], "shape": []}], held.schema.field("embedding").type)
+        broken = pa.array([half], held.schema.field("embedding").type)
         row = row.set_column(row.schema.get_field_index("id"), held.schema.field("id"), [["broken"]])
         held.add(row.set_column(row.schema.get_field_index("embedding"), held.schema.field("embedding"), broken))
 
@@ -270,11 +279,9 @@ class TestAnArrayWithoutAValue:
         "where",
         [
             "id IS NULL",
-            "coalesce(embedding, embedding) IS NULL",
-            "array_length(embedding.values) IS NULL",
-            "embedding.shape[1] IS NULL",
+            "id = 'embedding' OR id = \"embedding\" -- embedding",
             "other.embedding IS NULL",
-            "embedding) IS NULL",
+            "embedding(id) IS NULL",
             "shape IS NULL",
             "`Embedding` IS NULL",
             "IS NULL",

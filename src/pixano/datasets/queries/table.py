@@ -62,8 +62,8 @@ _WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"
 def where_as_read(where: str, schema: pa.Schema) -> str:
     """A condition on the rows of a table, where an array that has no value is null, as in the rows read (`as_read`).
 
-    LanceDB tests what is stored. So `embedding IS NULL`, and the same of a part of the array, becomes a test of what
-    stands for no value, which holds for a column that the files lack too. Nothing else is changed.
+    LanceDB tests what is stored. So the name of an array becomes an expression that is null for what stands for no
+    value, wherever the condition has it. Nothing else is changed.
 
     Args:
         where: The condition, as LanceDB reads it.
@@ -75,58 +75,26 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
     # LanceDB takes the name of a column in any case, unless it is in backticks.
     names = {field.name.lower(): field for field in schema}
     names |= {written: field for field in schema for written in (field.name, f"`{field.name}`")}
-    if not any(_is_array(field.type) for field in schema) or not re.search(r"\bNULL\b", where, re.IGNORECASE):
+    if not any(_is_array(field.type) for field in schema):
         return where
     words = [match for match in _WORD.finditer(where) if match["gap"] is None]
-    said = [match[0] if match[0][0] in "'\"`" else match[0].lower() for match in words]
+    said = [match[0] for match in words]
     rewritten, done = [], 0
     for at, word in enumerate(said):
-        is_not = said[at + 1 : at + 3] == ["not", "null"]
-        if word != "is" or not (is_not or said[at + 1 : at + 2] == ["null"]):
-            continue
-        first, name = _operand(words, said, at)
-        column = names.get(name) or names.get(name.lower() if name[:1] != "`" else "")
-        if column is None or not _is_array(column.type):
+        column = names.get(word) or names.get(word.lower() if word[0] != "`" else "")
+        before, after = said[at - 1 : at], said[at + 1 : at + 2]
+        if column is None or not _is_array(column.type) or before == ["."] or after == ["("]:
             continue
         array = f"`{column.name}`"
-        test, both = ("IS NOT NULL", "OR") if is_not else ("IS NULL", "AND")
-        rewritten += [
-            where[done : words[first].start()],
-            f"({array}.shape[1] {test} {both} {array}.values[1] {test})",
-        ]
-        done = words[at + (2 if is_not else 1)].end()
+        # LanceDB takes a CASE in a function only.
+        value = f"CASE WHEN {array}.shape[1] IS NULL AND {array}.values[1] IS NULL THEN NULL ELSE {array} END"
+        rewritten += [where[done : words[at].start()], f"coalesce({value})"]
+        done = words[at].end()
+        if after == ["."] and at + 2 < len(said):
+            # In a function, it takes a part of an expression in brackets only.
+            rewritten.append(f"['{said[at + 2].strip('`')}']")
+            done = words[at + 2].end()
     return "".join([*rewritten, where[done:]])
-
-
-def _operand(words: list[re.Match], said: list[str], end: int) -> tuple[int, str]:
-    """Where the column, or the part of an array, that ends before a word starts, its parentheses included; its name.
-
-    The name is empty for anything else, such as the call of a function.
-    """
-    at, closed = end - 1, 0
-    part_is_read = False
-    while at >= 0:
-        if said[at] == ")":
-            closed += 1
-            at -= 1
-        elif not part_is_read and at >= 2 and said[at - 1] == "." and said[at].strip("`") in ("values", "shape"):
-            part_is_read = True
-            at -= 2
-        elif not part_is_read and at >= 3 and said[at - 2 : at + 1] in (["[", "'values'", "]"], ["[", "'shape'", "]"]):
-            part_is_read = True
-            at -= 3
-        else:
-            break
-    first = at - closed
-    if first < 0 or (at and said[at - 1] == ".") or said[first:at] != ["("] * closed:
-        return 0, ""
-    if closed and first and re.fullmatch(r"\w+", said[first - 1]) and said[first - 1] not in _BEFORE_A_TEST:
-        return 0, ""
-    return first, words[at][0]
-
-
-# The words that a parenthesis can follow without being a function.
-_BEFORE_A_TEST = ("not", "and", "or")
 
 
 class _PixanoEmptyQueryBuilder(LanceEmptyQueryBuilder):
