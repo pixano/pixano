@@ -1851,6 +1851,8 @@ class Dataset:
         if not isinstance(data, pa.Table):
             data = self._as_arrow(data, list(type(data[0]).model_fields))
         ids = data.column("id").to_pylist()
+        if len(set(ids)) < len(ids):
+            raise ValueError(f"Two rows to write in '{table_name}' have the same id.")  # one merge refuses them too
         stored = self._existing_ids(table_name, ids)
         if new := [index for index, id in enumerate(ids) if id not in stored]:
             table.add(data.take(new))

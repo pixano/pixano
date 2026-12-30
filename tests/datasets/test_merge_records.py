@@ -118,6 +118,28 @@ class TestMergeRecords:
         assert stored == {name: (b"3" if name == "a" else b"2") * size for name, size in sizes.items()}
         assert len(rows) == len(sizes)
 
+    def test_two_rows_of_one_id_are_refused_in_parts_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(Dataset, "_MERGED_AT_ONCE", 100)
+        dataset = _make_dataset(tmp_path / "ds")
+        image = Image(id="img1", record_id="rec1", logical_name="image", raw_bytes=bytes(400))
+
+        with pytest.raises(ValueError, match="have the same id"):
+            dataset.merge_records({"images": [image, image]}, check_integrity="none")
+
+        assert dataset.count_rows_where("images") == 0
+
+    def test_a_row_larger_than_a_merge_can_be_is_added(self, tmp_path: Path) -> None:
+        dataset = _make_dataset(tmp_path / "ds")
+        dataset.merge_records(_payload())
+        dataset.create_scalar_indexes()  # as an import does at its end: LanceDB merges otherwise without them
+        image = Image(id="img2", record_id="rec1", logical_name="image", raw_bytes=bytes(110_000_000))
+
+        dataset.merge_records({"images": image}, check_integrity="none")
+
+        assert sorted(dataset.get_all_ids("images")) == ["img1", "img2"]
+
     def test_dangling_fk_raises(self, tmp_path: Path):
         dataset = _make_dataset(tmp_path / "ds")
         payload = _payload()
