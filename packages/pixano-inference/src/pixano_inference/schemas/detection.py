@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .base import _BaseModel
 from .rle import CompressedRLE
+from .value_images import ImageRead, PixelValues, ValueRange
 
 
 class DetectionInput(_BaseModel):
@@ -27,12 +28,16 @@ class DetectionInput(_BaseModel):
         classes: Class names to detect.  ``None`` means closed-vocabulary.
         box_threshold: Confidence threshold for boxes.
         text_threshold: Confidence threshold for text matching (open-vocab only).
+        pixel_values: The pixel values that the view of the image declares, for a value image.
+        range: The range to read a value image on. Without it, the server takes its automatic range.
     """
 
     image: str | Path | bytes
     classes: list[str] | str | None = None
     box_threshold: float = 0.5
     text_threshold: float = 0.5
+    pixel_values: PixelValues | None = None
+    range: ValueRange | None = None
 
 
 class DetectionOutput(_BaseModel):
@@ -46,9 +51,12 @@ class DetectionOutput(_BaseModel):
         scores: List of confidence scores.
         classes: List of class names associated with each box.
         masks: Optional instance masks in compressed-RLE format.
+        media: What the server read of the image: the range taken and the size read of a value image.
+            ``None`` from a model that does not say it.
     """
 
     boxes: list[list[int]]
     scores: list[float]
     classes: list[str]
     masks: list[CompressedRLE] | None = None
+    media: list[ImageRead] | None = None

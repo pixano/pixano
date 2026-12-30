@@ -45,6 +45,12 @@ models = [
 ]
 ```
 
+The models are trained on photos: a value image (a depth map as a `.npy` file or a 16-bit PNG,
+say) reaches them as a gray image, on its `range`, else on the image's automatic range. An image
+of `images` takes the `pixelValues` and the `range` of the same place in their lists, and the
+image of a message those of its content part, as the keys `pixel_values` and `range` beside its
+`image_url`.
+
 ## Development
 
 The package is self-contained, with its own lock file:

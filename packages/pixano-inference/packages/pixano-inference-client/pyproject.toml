@@ -1,18 +1,18 @@
 [project]
 name = "pixano-inference-client"
-version = "0.2.0"
+version = "0.2.1"
 description = "Deprecated alias: the Pixano Inference client and wire schemas ship in the base install of pixano-inference."
 requires-python = ">=3.10,<3.14"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
   # The base install of the core is the client: pydantic, numpy and httpx, no server stack.
-  "pixano-inference >= 0.7.0, < 0.8.0",
+  "pixano-inference >= 0.7.0, < 0.9.0",
 ]
 
 [project.optional-dependencies]
 masks = [
-  "pixano-inference[masks] >= 0.7.0, < 0.8.0",
+  "pixano-inference[masks] >= 0.7.0, < 0.9.0",
 ]
 
 [dependency-groups]

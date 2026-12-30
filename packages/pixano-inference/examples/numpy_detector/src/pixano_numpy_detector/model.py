@@ -14,6 +14,10 @@ a real, deterministic detection from an image.
 It is exposed to Pixano Inference through the ``pixano_inference.models`` entry point declared
 in this package's ``pyproject.toml``; once the package is installed, the server discovers and
 registers it automatically.
+
+Its threshold is a difference of colours, so it is made for images to look at: it reads a value
+image in gray, on the range of the call, else on the image's automatic range, as ``read_image``
+paints it.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from pixano_inference.models import (
     DetectionOutput,
     register_model,
 )
-from pixano_inference.utils.media import convert_string_to_image
+from pixano_inference.utils.media import read_image
 
 
 @register_model_params("NumpyDetector")
@@ -60,14 +64,15 @@ class NumpyDetector(DetectionModel):
 
     def predict(self, input: DetectionInput) -> DetectionOutput:
         """Return one box around pixels that differ from the top-left background colour."""
-        image = np.asarray(convert_string_to_image(input.image), dtype=np.int16)  # (H, W, 3) RGB
+        read = read_image(input.image, pixel_values=input.pixel_values, range=input.range)
+        image = np.asarray(read.image, dtype=np.int16)  # (H, W, 3) RGB, a value image in gray
         background = image[0, 0]
         foreground = np.abs(image - background).sum(axis=-1) > self._threshold
 
         ys, xs = np.where(foreground)
         if xs.size == 0:
-            return DetectionOutput(boxes=[], scores=[], classes=[], masks=None)
+            return DetectionOutput(boxes=[], scores=[], classes=[], masks=None, media=[read.read])
 
         box = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
         score = round(float(foreground.mean()), 4)
-        return DetectionOutput(boxes=[box], scores=[score], classes=["object"], masks=None)
+        return DetectionOutput(boxes=[box], scores=[score], classes=["object"], masks=None, media=[read.read])

@@ -29,12 +29,49 @@ from pixano_inference.models.tracking import (
     TrackingModel,
     TrackingOutput,
 )
+from pixano_inference.schemas import PixelValues
+from pixano_inference.utils.media import FRAME_VALUE_SUFFIXES, VideoReader, list_frames
+from pixano_inference.utils.media_security import resolve_local_path
+from pixano_inference.utils.value_images import probe_value_image
 
 from ._deps import assert_sam2_installed
 from ._prompts import validate_prompts
 
 
 logger = logging.getLogger(__name__)
+
+
+def _frames_of(folder: Path, pixel_values: PixelValues | None = None) -> list[Path]:
+    """The frames of a folder given as a video, sorted by path.
+
+    Its ``.jpg`` files, at any depth, as SAM2 reads them and as ``**/*.jpg`` took them before value
+    images. A folder that holds none has as frames its ``.png`` files, at any depth, that are value
+    images: of more than 8 bits, or gray ones of 8 bits where the pixel values of the call declare
+    ``uint8``. Its ordinary PNGs are no frames, as before value images, and its ``.npy``, ``.tif`` and
+    ``.tiff`` files are left out beside them. A folder that holds no ordinary image has those files as
+    its frames (:func:`~pixano_inference.utils.media.list_frames`).
+
+    Args:
+        folder: The folder, resolved under the media policy.
+        pixel_values: The pixel values of the call, which say whether a gray 8-bit PNG is a value image.
+
+    Returns:
+        The paths of the frames.
+    """
+    frames = list_frames(folder, image_suffixes=(".jpg",), recursive=True)
+    # ``list_frames`` compares suffixes without their case, and ``**/*.jpg`` took only ``.jpg``.
+    frames = [frame for frame in frames if frame.suffix == ".jpg" or frame.suffix.lower() in FRAME_VALUE_SUFFIXES]
+    if frames:
+        return frames
+    declared = None if pixel_values is None else pixel_values.dtype
+    pngs = sorted(path for path in folder.rglob("*") if path.suffix.lower() == ".png" and path.is_file())
+    return [png for png in pngs if _is_value_image(png, declared)]
+
+
+def _is_value_image(path: Path, declared: str | None) -> bool:
+    """Whether a file is a value image, as its header says, opened under the media policy."""
+    with resolve_local_path(path).open("rb") as stream:
+        return probe_value_image(stream, declared) is not None
 
 
 @register_model("Sam2VideoModel")
@@ -51,6 +88,12 @@ class Sam2VideoModel(TrackingModel):
       the full video after adding prompts.
 
     Any remaining keys are forwarded to the SAM2 predictor builder.
+
+    SAM2 is trained on photos: it reads frames of value images in gray, on the range of the call,
+    else from the first frame of two different values on that frame's automatic range, as a
+    ``VideoReader`` paints them. A folder given as a video has its ``.jpg`` files as frames; if it
+    holds none, its PNGs that are value images; and its ``.npy``, ``.tif`` and ``.tiff`` files when
+    it holds no ordinary image (``_frames_of``).
     """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
@@ -126,7 +169,8 @@ class Sam2VideoModel(TrackingModel):
             input: Tracking input with video, prompts, and object IDs.
 
         Returns:
-            Tracking output: for each frame, the mask of each prompted object.
+            Tracking output: for each frame, the mask of each prompted object; and, for a video
+            given as frames, the range of the video and what the server read of each frame.
 
         Raises:
             ValueError: If the request names no object. SAM2 tracks prompted objects; it does not
@@ -163,11 +207,12 @@ class Sam2VideoModel(TrackingModel):
             input_boxes = [None] * num_objects  # type: ignore[list-item]
 
         video_segments: dict[int, dict[int, np.ndarray]] = {}
+        reader = VideoReader(pixel_values=input.pixel_values, range=input.range)
 
         with torch.inference_mode():
             torch.compiler.cudagraph_mark_step_begin()
             with torch.autocast(self._predictor.device.type, dtype=self._torch_dtype):
-                inference_state = self._init_video_state(input.video)
+                inference_state = self._init_video_state(input.video, reader, input.pixel_values)
 
                 if input.keyframes is not None:
                     for obj_id, keyframe in zip(objects_ids, input.keyframes, strict=False):
@@ -207,35 +252,40 @@ class Sam2VideoModel(TrackingModel):
                     ):
                         self._merge_video_segments(video_segments, out_frame_idx, out_obj_ids, out_mask_logits)
 
-        return self._build_output(video_segments)
+        return self._build_output(video_segments, reader)
 
     @staticmethod
-    def _build_output(video_segments: dict[int, dict[int, np.ndarray]]) -> TrackingOutput:
+    def _build_output(
+        video_segments: dict[int, dict[int, np.ndarray]], reader: VideoReader | None = None
+    ) -> TrackingOutput:
         """Turn the masks of each frame into a tracking output.
 
         Args:
             video_segments: For each frame index, the ``(1, H, W)`` binary mask of each object ID.
+            reader: The reader of the frames, for the range of the video and what the server read of
+                each frame. A video file, which SAM2 decodes itself, reads none.
 
         Returns:
             One tracked frame per frame index, in the order the frames were processed.
         """
         from pixano_inference.schemas.rle import CompressedRLE
 
-        return TrackingOutput(
-            frames=[
-                TrackedFrame(
-                    frame_index=int(frame_index),
-                    objects=[
-                        TrackedObject(
-                            track_id=int(object_id),
-                            mask=CompressedRLE.from_mask(mask[0].astype(np.uint8)),
-                        )
-                        for object_id, mask in object_masks.items()
-                    ],
-                )
-                for frame_index, object_masks in video_segments.items()
-            ]
-        )
+        frames = [
+            TrackedFrame(
+                frame_index=int(frame_index),
+                objects=[
+                    TrackedObject(
+                        track_id=int(object_id),
+                        mask=CompressedRLE.from_mask(mask[0].astype(np.uint8)),
+                    )
+                    for object_id, mask in object_masks.items()
+                ],
+            )
+            for frame_index, object_masks in video_segments.items()
+        ]
+        if reader is None or not reader.media:
+            return TrackingOutput(frames=frames)
+        return TrackingOutput(frames=frames, range=reader.range, media=list(reader.media))
 
     def _apply_legacy_prompt(
         self,
@@ -317,19 +367,20 @@ class Sam2VideoModel(TrackingModel):
             "reverse": input.interval.direction == "backward",
         }
 
-    def _init_video_state(self, video: Any) -> dict[str, Any]:
+    def _init_video_state(
+        self, video: Any, reader: VideoReader | None = None, pixel_values: PixelValues | None = None
+    ) -> dict[str, Any]:
         """Initialize a SAM2 video inference state.
 
         Args:
             video: A list of frame path strings or a single video/directory path string.
+            reader: The reader of the frames, with the pixel values and the range of the call. A new
+                one by default.
+            pixel_values: The pixel values of the call, for the frames of a folder (``_frames_of``).
 
         Returns:
             The SAM2 inference state dict.
         """
-        from sam2.sam2_video_predictor import load_video_frames
-
-        from pixano_inference.utils.media_security import resolve_local_path
-
         compute_device = self._predictor.device
 
         if isinstance(video, (str, Path)):
@@ -337,6 +388,8 @@ class Sam2VideoModel(TrackingModel):
             # path could otherwise read or glob arbitrary directories on the host).
             path = resolve_local_path(video)
             if path.is_file():
+                from sam2.sam2_video_predictor import load_video_frames
+
                 images, video_height, video_width = load_video_frames(
                     video_path=path,
                     image_size=self._predictor.image_size,
@@ -345,11 +398,11 @@ class Sam2VideoModel(TrackingModel):
                     compute_device=compute_device,
                 )
             elif path.is_dir():
-                frames = sorted([f for f in path.glob("**/*.jpg") if f.is_file()])
                 images, video_height, video_width = self._load_video_frames_from_images(
-                    frames=frames,
+                    frames=_frames_of(path, pixel_values),
                     image_size=self._predictor.image_size,
                     compute_device=compute_device,
+                    reader=reader,
                 )
             else:
                 raise ValueError(f"Path '{video}' is neither a file nor a directory.")
@@ -358,6 +411,7 @@ class Sam2VideoModel(TrackingModel):
                 frames=video,
                 image_size=self._predictor.image_size,
                 compute_device=compute_device,
+                reader=reader,
             )
         else:
             raise ValueError(f"Unsupported video type: {type(video)}")
@@ -388,20 +442,23 @@ class Sam2VideoModel(TrackingModel):
 
     def _load_video_frames_from_images(
         self,
-        frames: Sequence[str | Path],
+        frames: Sequence[str | Path | bytes],
         image_size: int,
         compute_device: Any,
         images_mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
         images_std: tuple[float, float, float] = (0.229, 0.224, 0.225),
+        reader: VideoReader | None = None,
     ) -> tuple[Any, int, int]:
         """Load and preprocess video frames from image paths.
 
         Args:
-            frames: List of image paths or base64 strings.
+            frames: List of image paths, base64 strings or bytes, in the order of the video.
             image_size: Target image size for the model.
             compute_device: Torch device for the tensors.
             images_mean: Normalisation mean per channel.
             images_std: Normalisation std per channel.
+            reader: The reader of the frames, which reads each one in turn: a value image in gray. A
+                new one by default.
 
         Returns:
             Tuple of ``(tensor, video_height, video_width)``.
@@ -412,11 +469,11 @@ class Sam2VideoModel(TrackingModel):
         import torch
         from pixano_inference_torch import convert_image_pil_to_tensor
 
-        from pixano_inference.utils.media import convert_string_to_image
-
         num_frames = len(frames)
         if num_frames == 0:
             raise RuntimeError("No video frames provided.")
+        if reader is None:
+            reader = VideoReader()
 
         mean = torch.tensor(images_mean, dtype=torch.float32, device=compute_device)[:, None, None]
         std = torch.tensor(images_std, dtype=torch.float32, device=compute_device)[:, None, None]
@@ -425,7 +482,8 @@ class Sam2VideoModel(TrackingModel):
         video_height = 0
         video_width = 0
         for n, frame in enumerate(frames):
-            pil_image = convert_string_to_image(frame)
+            pil_image = reader.read(frame).image
+            assert pil_image is not None  # read for a model made for photos, never as numbers
             video_height = pil_image.height
             video_width = pil_image.width
             torch_images[n] = convert_image_pil_to_tensor(image=pil_image, size=image_size, device=compute_device)

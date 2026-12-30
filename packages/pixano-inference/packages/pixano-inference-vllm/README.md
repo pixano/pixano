@@ -46,6 +46,18 @@ models = [
 `config` is forwarded to `vllm.LLM`. Prompts must use the chat format, with images embedded
 as `image_url` content parts.
 
+The server reads the image of each part first, once, under its media policy, as it reads the
+images of the other capabilities: it fetches an http(s) URL itself, and reads a `file:` URL whose
+path is under its media roots (`PIXANO_INFERENCE_MEDIA_ROOTS`). vLLM then gets the image as a
+`data:` URI, and fetches nothing. A value image (a depth map as a `.npy` file or a 16-bit PNG,
+say) comes as the PNG of its gray image, on the range that its part carries as the key `range`
+beside its `image_url` (with its `pixel_values`), else on the image's automatic range. An ordinary
+image comes as the bytes that the server read, which vLLM decodes as it decodes those that it
+fetches, and a `data:` URI as the part gave it. A host that the media policy refuses, a format
+outside `PIXANO_INFERENCE_MEDIA_ALLOWED_IMAGE_FORMATS`, or an image over the byte or the pixel cap
+of the policy fails the call, where 0.7.1 left the image to vLLM. Any other `file:` URL goes to
+vLLM unread, for its own `allowed_local_media_path`.
+
 ## Development
 
 The package is self-contained, with its own lock file:

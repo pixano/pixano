@@ -40,7 +40,9 @@ def test_a_completed_job_parses_its_payload_as_tracking_output():
                 "frameIndex": 2,
                 "objects": [{"trackId": 7, "box": [1.0, 2.0, 3.0, 4.0], "score": 0.5, "class": None, "mask": None}],
             }
-        ]
+        ],
+        "range": None,
+        "media": None,
     }
 
 

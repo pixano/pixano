@@ -17,7 +17,7 @@ from __future__ import annotations
 import gc
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pixano_inference_torch import resolve_device
 
@@ -27,11 +27,21 @@ from pixano_inference.models.registry import register_model
 from pixano_inference.schemas.nd_array import NDArrayFloat
 
 
+if TYPE_CHECKING:
+    from pixano_inference.schemas import ImageRead
+    from pixano_inference.utils.media import ReadImage
+
+
 logger = logging.getLogger(__name__)
 
 
 def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
+
+
+def _per_image(values: Any, count: int) -> list[Any]:
+    """The value of a per-image field for each image: given once for one image, or as a list."""
+    return [None] * count if values is None else _as_list(values)
 
 
 @register_model("OpenClipEmbeddingModel")
@@ -45,6 +55,9 @@ class OpenClipEmbeddingModel(EmbeddingModel):
     - ``pretrained`` (str, optional): open_clip pretrained tag for architecture-name specs
       (default ``dfndr2b``, the released MobileCLIP2-S2 weights).
     - ``compile`` (bool, default False): whether to ``torch.compile`` the model.
+
+    CLIP is trained on photos: it reads a value image in gray, on the range of the call, else on the
+    image's automatic range, as ``read_image`` paints it.
     """
 
     def __init__(self, config: ModelDeploymentConfig) -> None:
@@ -117,33 +130,50 @@ class OpenClipEmbeddingModel(EmbeddingModel):
             input: Embedding input with exactly one of image/text (single or list).
 
         Returns:
-            Embedding output with a ``[num_inputs, dim]`` vector array.
+            Embedding output with a ``[num_inputs, dim]`` vector array, and for images what the server
+            read of each one.
         """
         import torch
 
+        media: list[ImageRead] | None = None
         with torch.inference_mode():
             if input.text is not None:
                 features = self._encode_text(_as_list(input.text))
             else:
-                features = self._encode_image(_as_list(input.image))
+                images = _as_list(input.image)
+                reads = self._read_images(
+                    images,
+                    _per_image(input.pixel_values, len(images)),
+                    _per_image(input.range, len(images)),
+                )
+                media = [read.read for read in reads]
+                features = self._encode_image([read.image for read in reads])
 
             if input.normalize:
                 features = features / features.norm(dim=-1, keepdim=True)
 
             array = features.detach().to(torch.float32).cpu().numpy()
 
-        return EmbeddingOutput(embeddings=NDArrayFloat.from_numpy(array), dim=int(array.shape[-1]))
+        return EmbeddingOutput(embeddings=NDArrayFloat.from_numpy(array), dim=int(array.shape[-1]), media=media)
 
     def _encode_text(self, texts: list[str]) -> Any:
         tokens = self._tokenizer(texts).to(self._device)
         return self._model.encode_text(tokens)
 
-    def _encode_image(self, images: list[str | Path | bytes]) -> Any:
+    @staticmethod
+    def _read_images(images: list[str | Path | bytes], pixel_values: list[Any], ranges: list[Any]) -> list[ReadImage]:
+        """Read each image with the pixel values and the range of the call that go with it."""
+        from pixano_inference.utils.media import read_image
+
+        return [
+            read_image(image, pixel_values=values, range=bounds)
+            for image, values, bounds in zip(images, pixel_values, ranges, strict=True)
+        ]
+
+    def _encode_image(self, images: list[Any]) -> Any:
         import torch
 
-        from pixano_inference.utils.media import convert_string_to_image
-
-        tensors = [self._preprocess(convert_string_to_image(image)) for image in images]
+        tensors = [self._preprocess(image) for image in images]
         batch = torch.stack(tensors).to(self._device)
         return self._model.encode_image(batch)
 
