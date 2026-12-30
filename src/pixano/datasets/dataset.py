@@ -1934,7 +1934,9 @@ class Dataset:
         rows = pa.array([position.get(id) for id in ids], pa.int64())
         whole = data
         for field in (table.schema.field(name) for name in columns):
-            values = as_stored(stored.column(field.name).take(rows))
+            values = stored.column(field.name).take(rows)
+            if field.nullable:  # a required one is not given what stands for no value
+                values = as_stored(values)
             if values.null_count and (not field.nullable or pa.types.is_struct(field.type)):
                 return data
             whole = whole.append_column(field, values)

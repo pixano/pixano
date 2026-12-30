@@ -144,17 +144,21 @@ class TestUpsertsOfRowsThatLackAColumn:
             }
             assert [row.id for row in dataset.get_data("entities", ids=["e1"])] == ["e1"]
 
-    def test_a_new_row_without_a_required_column_is_refused(self, tmp_path: Path) -> None:
-        pet = create_model("Pet", __base__=Entity, category=(str, ...))
+    @pytest.mark.parametrize(
+        ("type_", "value"),
+        [(str, "cat"), (NDArrayFloat, NDArrayFloat(values=[1.0], shape=[1]))],
+        ids=["text", "array"],
+    )
+    def test_a_new_row_without_a_required_column_is_refused(self, tmp_path: Path, type_: type, value: object) -> None:
+        pet = create_model("Pet", __base__=Entity, trait=(type_, ...))
         dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
-        dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", category="cat")})
+        dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", trait=value)})
 
         dataset.merge_records({"entities": [Entity(id="e0", record_id="r", parent_id="p")]}, check_integrity="none")
-        with pytest.raises(Exception, match="missing=.category"):
+        with pytest.raises(Exception, match="missing=.trait"):
             dataset.merge_records({"entities": [Entity(id="e1", record_id="r")]}, check_integrity="none")
 
-        stored = dataset.open_table("entities").to_arrow().to_pylist()
-        assert [(row["id"], row["parent_id"], row["category"]) for row in stored] == [("e0", "p", "cat")]
+        assert [(row.id, row.parent_id, row.trait) for row in dataset.get_data("entities")] == [("e0", "p", value)]
 
     def test_an_array_that_the_rows_lack_has_no_value(self, tmp_path: Path) -> None:
         pet = create_model("Pet", __base__=Entity, embedding=(NDArrayFloat | None, None))
