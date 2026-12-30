@@ -778,6 +778,8 @@ class TestARepeatedImport:
         assert _import(catalogue, source, _spec(**spec)).open_table("sequence_frames").count_rows() == 2
         _pictures(source, clip__3=13)  # after the others, it replaces none
         assert _import(catalogue, source, _spec(**spec)).open_table("sequence_frames").count_rows() == 3
+        (source / "clip" / "3.png").unlink()  # the import leaves the frame that no file gives any more
+        assert _analyze(catalogue, source, _spec(**spec)).report.is_valid
         (source / "clip" / "2.png").rename(source / "clip" / "20.png")
 
         assert _analyze(catalogue, source, _spec(**spec)).report.is_valid != (media["mode"] == "uri")
@@ -864,7 +866,7 @@ class TestARepeatedImport:
         before = _widths(_import(catalogue, source))
         shutil.rmtree(source / "train" / "image")
         _pictures(source, train__cats__a=640, train__cats__b=586)
-        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", 1)
+        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", 0)
         plan = _analyze(catalogue, source)
         assert plan.report.is_valid
 
