@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-28
+**Last agreed change:** 2026-12-29
 **Covers:** `packages/pixano-worker/`, `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py`, `src/pixano/statistics/`, and the table of the composed statistics in `src/pixano/db/`
 
 ## Purpose and concepts
@@ -33,7 +33,7 @@ The words this spec uses:
 - The **quarantine** is the list of the items a job could not process, each with its reason.
 - A chunk's **outcome** says what each of its tasks became: **produced**, **skipped** (the computation does not apply to it, which is not a failure) or **quarantined**.
 - A chunk's **weight** says how many times the worker's time limit it may run.
-- A **follow-up** is a job an import queues once its data is in: the embeddings job, the statistics job.
+- A **follow-up** is a job an import queues once its data is in: the embeddings job, the statistics job, the playback job ([IO-154](./import-export.md#follow-ups-after-an-import), target).
 - A **medium** is one view of a record: an image, a video, a point cloud, a text. Its **designation** is how a medium is named to the inference: a path, a URL, or its bytes.
 - A kind's **key** is the item its output is about: an image for detection and segmentation, a video and an entity for tracking. The identifiers of its rows derive from it (JOB-83), and a rerun is decided key by key, box by box for segmentation (JOB-161).
 - A kind's **prompt** is what it sends the inference about a key, beside the medium and the parameters: nothing for detection, the boxes of the image for segmentation, the entity's annotation on its keyframe for tracking.
@@ -206,7 +206,7 @@ _Why:_ a planner that dies lets its lease expire. Two planners that overlap cann
 
 _Why:_ saying it at once is better than leaving the job waiting with no explanation. Today a worker claims any job in `planning` and any pending chunk, whatever its kind, so in a fleet whose workers run different kinds this fails a job another live worker could run ([Known limits](#known-limits)). Restricting the claim to the kinds a worker runs would leave waiting, without a word, a job no live worker runs: ARCH-26 gives a piece of work only to a live worker that can do it, and settles both.
 
-**JOB-34.** Planning MUST run the kind's `plan` first, then its `prepare`, and only when `plan` produced work. For a job over an existing dataset, planning MUST read the dataset opened again outside the worker's cache. A plan that raises, a plan with no chunk and chunks the constraints of the queue tables refuse (JOB-9) MUST fail the job with their reason, and the worker MUST go on.
+**JOB-34.** Planning MUST run the kind's `plan` first, then its `prepare`, and only when `plan` produced work. For a job over an existing dataset, planning MUST read the dataset opened again outside the worker's cache. A plan that raises, a plan with no chunk and chunks the constraints of the queue tables refuse (JOB-9) MUST fail the job with their reason, and the worker MUST go on. A kind MAY declare that to find nothing to do is a success, as `playback` does (JOB-193, target): a plan with no chunk then MUST settle its job in `done`, with a total of 0 tasks, no error and its state event, and neither `prepare` nor `finalize` runs.
 
 _Why:_ everything that can refuse a job refuses it before `prepare` changes the dataset. A dataset recreated under the worker is seen as it is now. A refused plan used to kill the worker and leave the job in planning.
 
@@ -479,7 +479,7 @@ _Why:_ the lock lives at module level, so renewing the pool cannot release it, a
 
 _Why:_ the result is in memory, and its inference is the costly part, while a person's save lasts a fraction of a second. Past that wait, something longer holds the dataset, such as an `add` import until [IO-55](./import-export.md#add-and-replace) (target) is reached, and the chunk waits its turn in the queue rather than in a slot. On S3 nothing refuses a write ([Known limits](#known-limits)); [ARCH-14](./overview.md#data-plane) and [DATA-39](./data-model.md) (targets) give every writer a lease.
 
-**JOB-92.** Until compaction is a maintenance job ([DATA-49](./data-model.md), target), the writer MUST compact a Lance table after every `COMPACT_EVERY_WRITES` writes to it in a dataset, counted within a worker since it started, in the chunk that triggers it and under the write lock, and clean the versions older than `KEEP_OLD_VERSIONS_FOR`. A compaction that fails MUST be logged, and MUST NOT fail the chunk.
+**JOB-92.** Until compaction is a maintenance job ([DATA-49](./data-model.md), target), the writer MUST compact a Lance table after every `COMPACT_EVERY_WRITES` writes to it in a dataset, counted within a worker since it started, in the chunk that triggers it and under the write lock, and clean the versions older than `KEEP_OLD_VERSIONS_FOR`. It MUST NOT compact `videos` ([DATA-83](./data-model.md#embeddings-statistics-queries-and-lifecycle-hygiene), target): there, it MUST only clean the old versions. A compaction that fails MUST be logged, and MUST NOT fail the chunk.
 
 _Why:_ each write makes a Lance version, 6 250 of them for a job of 50 000 images, and a fragmented table slows every read. The delay protects a reader that holds an older version. DATA-49 takes the compaction out of the chunks' write lock.
 
@@ -702,6 +702,20 @@ _Why:_ the other statistics of a row keep their values, and a replay writes the 
 **JOB-137.** The default statistics MUST be the four of `pixano.statistics.defaults`: per record, how many entities, boxes and masks it holds; per entity, the mean share of its image its boxes cover. They MUST be composed as any statistic.
 
 _Why:_ they are what a dataset's overview counts and cannot read from a Lance table as it is. A person composing the same choices gets the same column.
+
+### The playback kind
+
+**JOB-193 (target).** The kind `playback` MUST give a playback copy to each video that is slow to seek, may have one, and has none ([DATA-81](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), [DATA-82](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), targets), and MUST leave every other video alone. A video MUST be one task. A chunk MUST hold the videos to copy of one fragment of the `videos` table, and its weight MUST grow with their images (JOB-65). A job that finds no video to copy MUST end in `done` (JOB-34). The kind runs no model: it encodes with ffmpeg, and planning MUST refuse a job that has videos to copy when the worker has none.
+
+_Why:_ encoding is heavy work, which neither an import nor the server does ([ARCH-23](./overview.md#execution-plane), target). A job that runs again finds only what is left to do, and two imports that end together queue two jobs: the second may find that the first did everything, which is what both were for. Lance writes a column of a fragment whole: added one at a time, each copy would write again those that its fragment already holds.
+
+_Today:_ no kind encodes a video.
+
+**JOB-194 (target).** Before it writes a copy, the kind MUST check that it shows the images of the original, in the same number and at the same times ([DATA-82](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target). A video whose copy does not, or that ffmpeg cannot read, MUST go to the quarantine, with nothing written. The kind MUST write the copies of a chunk in one commit, each one whole, and only for the videos that are still those it read (JOB-85). A video that got its copy since the planning MUST be counted as skipped (JOB-48): the kind MUST look before it encodes, and again in the commit, and MUST leave that copy as it is. A job that stops, fails or is cancelled MUST leave each video as it was, or with its whole copy.
+
+_Why:_ an image lost or moved by the encoding would put every annotation after it on the wrong image. People work in the dataset meanwhile, and wait for no copy.
+
+_Today:_ no kind encodes a video.
 
 ### Follow-ups after an import
 
@@ -996,3 +1010,4 @@ How to add a kind, in the order of the work. The rules of [The job-kind contract
 - 2026-12-27: a job names an image of a video by its view and its time, and writes that time on its rows (JOB-192, target), as decided by @jrabary for every annotation ([DATA-75](./data-model.md#annotations-provenance-and-review), target). Proposed here, for @jrabary to approve: a parameter takes the time, the number or both, with the view when both are given, and planning refuses two that disagree. What a track writes on a `Video` row follows DATA-75 (JOB-123 amended) ([#939](https://github.com/pixano/pixano/pull/939)).
 - 2026-12-27: the history of the runs names a dataset by its identifier alone, where it added the creation date: Pixano never gives an identifier twice, and no import replaces a dataset any more (JOB-163 and JOB-165 amended; [DATA-67](./data-model.md#storage-roots-platform-and-catalogue), target). Proposed here, for @jrabary to approve ([#941](https://github.com/pixano/pixano/pull/941)).
 - 2026-12-28: decided by @jrabary: a job that a person submits during an import does not wait for the end of that import, which holds the dataset for each of its commits only (JOB-35 amended; JOB-145 amended to say which planning counts when the dataset changed between two; JOB-85 amended: a job writes nothing for a record, an entity or an image deleted or replaced since it read it, and JOB-148 follows; [IO-55](./import-export.md#add-and-replace), target; the `_Why:_` of JOB-91 follows) ([#944](https://github.com/pixano/pixano/pull/944)).
+- 2026-12-29: decided by @jrabary: a job of the worker encodes again the videos that are slow to seek, and only those. Nobody waits for it, and the images keep their number and their times (JOB-193 and JOB-194, new). Proposed here, for @jrabary to approve: a copy is checked against its original before it is written, and a video whose copy differs stays as it was (JOB-194); the copies of one fragment are written together (JOB-193), and the writer never compacts `videos` (JOB-92 amended). Asked by the second review: a playback job that finds nothing left to do ends in `done` (JOB-34 amended, JOB-193), and a video that another job copied meanwhile is skipped (JOB-194) ([#951](https://github.com/pixano/pixano/pull/951)).

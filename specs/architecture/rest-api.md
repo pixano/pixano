@@ -2,7 +2,7 @@
 
 **Status:** Draft
 **Owner:** @vmulet-benzo
-**Last agreed change:** 2026-12-28
+**Last agreed change:** 2026-12-29
 **Covers:** `src/pixano/api/`, except `src/pixano/api/jobs/`, `src/pixano/api/routers/jobs.py` (`JOB`), `src/pixano/api/routers/data_io.py` (`IO`), `src/pixano/api/routers/ingest.py` (`ING`) and `src/pixano/api/routers/inference.py` (`INF`)
 
 ## Purpose and concepts
@@ -35,7 +35,7 @@ The words this spec uses:
 - A **dataset-scoped route** is a route under `/datasets/{dataset_id}/`.
 - A **resource** is one kind of row a client reads, and for most kinds writes, through the generic routes: a record, an entity, an entity dynamic state, one kind of annotation, the time series or the embeddings. Each is declared once, as a `ResourceSpec` (`src/pixano/api/resources.py`).
 - The **service** is `BaseService` (`src/pixano/api/service.py`): the checks and writes that every resource shares.
-- A **view route** reads the views of a dataset and their bytes (`src/pixano/api/routers/views.py`). Views are written by an import only.
+- A **view route** reads the views of a dataset and their bytes (`src/pixano/api/routers/views.py`). Views are written by an import, and a job adds to a video its playback copy ([DATA-82](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target).
 - A **page** is the answer of a list route: `{items, total, limit, offset}`.
 - A **model's row** is an annotation whose `source_type` is `model`. A **person's row** is any other.
 - A **decision** is a review status a person asks for on a model's row. There is one: `accepted`.
@@ -78,7 +78,7 @@ _Why:_ both store nothing (API-33), and the split tells a malformed request from
 
 _Why:_ clients page until they hold `total` rows, stepping by the `limit` the server answered.
 
-**API-7.** The media routes (`/blob`, `/preview` and `/sframes/batch`) and the event streams MUST NOT be compressed. Other answers of 500 bytes or more are compressed with gzip when the client accepts it.
+**API-7.** The media routes (`/blob`, `/preview`, `/sframes/batch`, and `/playback` of API-104, target) and the event streams MUST NOT be compressed. Other answers of 500 bytes or more are compressed with gzip when the client accepts it.
 
 _Why:_ media are compressed already. And gzip buffers: a compressed stream reaches the browser only when it ends.
 
@@ -348,6 +348,24 @@ _Why:_ the legacy video player streams the frames batch by batch, and parses eac
 **API-53.** With `view_name`, or on a record of one sequence view, the frame batch MUST cover every frame of `[start_frame, start_frame + batch_size)` that holds embedded bytes.
 
 _Why:_ a client that asks for a window must get all of it. What the batch answers without `view_name` on a record of several sequence views is an open question.
+
+**API-104 (target).** `GET /datasets/{dataset_id}/videos/{id}/blob` MUST answer the embedded bytes of a video (API-50), and `GET /datasets/{dataset_id}/videos/{id}/playback` those of its playback copy ([DATA-82](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target), or 404 when it has none. The copy MUST be answered as `video/mp4`, whatever the container of the original, whose media type is that of its `format` (API-50). Both MUST send `Accept-Ranges: bytes`, and a strong `ETag` that changes when the bytes do. A `Range` of one range of bytes MUST be answered 206, with its `Content-Range` and exactly these bytes, or 416 when it starts after the last one. Any other `Range`, or one whose `If-Range` names another `ETag`, MUST be ignored: the answer is 200, with the whole video. The server MUST read from Lance only the bytes that it sends, block by block, and MUST stop when the client leaves. The `src` of a video that holds no `uri` MUST be the route of its copy when it has one, else that of its bytes.
+
+_Why:_ a `<video>` element, or a decoder in the page, reads a video by parts and jumps from one to another. With an address for each file, a person who has a video open when its copy arrives goes on with the file that they opened: the bytes of two files never mix.
+
+_Today:_ no route serves a video, and none answers a `Range` request (`src/pixano/api/routers/views.py`).
+
+**API-105 (target).** The videos MUST have the routes that the point clouds have: `/videos` and `/videos/{id}` of a dataset, `/videos` of a record, and `/videos/{id}/preview`, which answers the poster of the row ([DATA-24](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target) and takes no size. With `include=view_previews` (API-55), a video MUST get the kind `image` and that preview route, and `videos` comes after `sequence_frames` in the order of the tables. These routes MUST NOT read the bytes of a video.
+
+_Why:_ a person browses a dataset of videos as one of images, and no list opens a video.
+
+_Today:_ there is no `/videos` route, and a video has no preview.
+
+**API-106 (target).** The answer of a video MUST carry, beside what every view carries (`id`, `record_id`, `logical_name`, `created_at`, `updated_at`, `src`) and the fields of the dataset's own schema (API-22), none of which can have the name of another field of the answer ([DATA-84](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target): `format`, `codec`, `width`, `height`, `fps`, `num_frames`, `duration`, `clock_domain`, `from_timestamp_ns`, `to_timestamp_ns` and `timestamps_ns`, as the row holds them ([DATA-23](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), [DATA-76](./data-model.md#schemas-types-timestamps-and-serialization), targets). `timestamps_ns` MUST be `null` when number ÷ `fps` gives the times. The list of the videos of a dataset, `/datasets/{dataset_id}/videos`, MUST leave the key `timestamps_ns` out of every item, and `/videos/{id}` and the videos of a record MUST carry it. `format` and `codec` describe the original, also when `src` names the copy. Every other field MUST hold for both.
+
+_Why:_ the file that `src` gives can start before the window ([IO-49](./import-export.md#lerobot), target), and nothing but the row says where the episode starts in it. In the file, the image `n` is at `from_timestamp_ns` + `timestamps_ns[n]` or, when that is `null`, at `from_timestamp_ns` + round(`n` × 1,000,000,000 ÷ `fps`), all in nanoseconds ([DATA-11](./data-model.md#schemas-types-timestamps-and-serialization), [DATA-73](./data-model.md#schemas-types-timestamps-and-serialization), targets). At 25 images per second, the image 25 of a window that starts at 500 ms is at 1,500,000,000 ns. So a client can play the episode, and put an annotation on its image, without reading the times in the file. A video of 10 minutes at irregular times holds 18,000 of them, 0.23 MB of JSON: a page of 100 would weigh 23 MB, for a list that shows none. A key left out cannot be read as `null`, which says that the times are regular.
+
+_Today:_ there is no `/videos` route. The row of a video holds its window in seconds, and no times of its images (`src/pixano/schemas/views/video.py`).
 
 ### The records list and the explorer
 
@@ -673,7 +691,7 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - **Does a computation of embeddings embed records or media?** The computation in the app embeds one image per record (see the bullet on ARCH-23), while the health of a space counts the still images embedded (API-80). On a dataset of several images per record, the space stays `partial` after every computation, forced or not, and the interface keeps offering one. The embeddings job of the worker embeds each medium. What a computation covers, and what resuming it skips, waits for the move to the queue ([ARCH-23](./overview.md#execution-plane), `JOB`).
 - **What does the frame batch answer without `view_name` on a record of several sequence views?** A 400, the frames of one view, or the frames of every view, each part naming its view: a part names no view today (API-52), so two parts of two cameras can carry the same frame index. Today the query keeps `batch_size` rows before it sorts them (`Dataset.get_temporal_view_batch`, `src/pixano/datasets/dataset.py`), so the parts are at most `batch_size` frames of the window, and which ones depends on the order in which the table is scanned. The legacy player always sends `view_name` (`streamViewFrameBatch`, `ui/apps/pixano/src/lib/api/viewsApi.ts`).
 - **Does `/app_models` stay?** It serves every file of the models folder to whoever reaches the app, and no client calls it.
-- **When does `POST /datasets` take videos?** API-96 (target) takes images and episodes. An empty dataset of videos would have to declare, before its first video, whether its view holds MP4s or frames, and nothing changes that afterwards, while the [import and export spec](./import-export.md#open-questions) has not settled whether an import still extracts frames. Proposal: a value `videos` of `holds`, under the same rule, once it has. Until then, an import makes a dataset of videos.
+- **When does `POST /datasets` take videos?** API-96 (target) takes images and episodes. A video file is to be kept as a video, whoever imports it ([IO-27](./import-export.md#media-embed-or-uri), target), so an empty dataset of videos has nothing to declare about its frames. Proposal: a value `videos` of `holds`, under the same rule, once the code follows IO-27. Until then, an import makes a dataset of videos.
 
 ## Decision log
 
@@ -693,3 +711,4 @@ The app reads these variables of the environment (`src/pixano/api/settings.py`).
 - 2026-12-27: a request names an image of a video by its view, with its number or its time, and Pixano fills in the other (API-101, target), as decided by @jrabary for every annotation ([DATA-75](./data-model.md#annotations-provenance-and-review), target). Proposed here, for @jrabary to approve: a time and a number that disagree are refused, and store nothing (API-101; API-27 amended); a search says which image it found (API-102, target; API-75 amended); a list can keep the rows between two times (API-20 amended) ([#939](https://github.com/pixano/pixano/pull/939)).
 - 2026-12-27: decided by @jrabary: a dataset is created, filled or deleted, and no import replaces one ([IO-53](./import-export.md#add-and-replace), target). Proposed here, for @jrabary to approve: a dataset has no incarnations, so a request whose dataset left the library is answered 404, and `dataset_replaced` goes with the `overwrite` import (API-2, API-34, API-97 and API-99 amended) ([#941](https://github.com/pixano/pixano/pull/941)).
 - 2026-12-28: decided by @jrabary: a person makes an empty dataset, says that it holds images, then fills it, and is never asked for a kind of annotation. They may declare attributes of an object then, or add one at any time after. Ingestion is for datasets of episodes. Proposed here, for @jrabary to approve: `holds` says `images` or `episodes` (API-96 amended); a dataset of episodes takes deliveries only once a person opens it, where making it opened it, and one of images can never be opened (API-96 to API-98 amended); one route adds an attribute, of four types, with neither `required` nor `default` (API-103, new). A new open question asks when `holds` takes videos ([#943](https://github.com/pixano/pixano/pull/943)).
+- 2026-12-29: a client reads any part of a stored video (API-104, new), finds and previews videos as it does point clouds (API-105, new), and gets with each what it needs to play its window and to name its images (API-106, new), for [DATA-23](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media) (target). Proposed here, for @jrabary to approve: the original and its playback copy each have their address, and the `src` of a video names the copy once there is one (API-104). Asked by the second review: the copy is always answered as `video/mp4` (API-104), and the list of the videos of a dataset leaves the times of their images out (API-106). Asked by the third review: no attribute of the dataset's own can hide a field of that answer (API-106, with [DATA-84](./data-model.md#physical-ai-multimodal-data-calibration-maps-and-media), target) ([#951](https://github.com/pixano/pixano/pull/951)).
