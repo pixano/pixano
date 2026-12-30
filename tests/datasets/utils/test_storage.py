@@ -6,8 +6,13 @@
 
 from pathlib import Path
 
+import lancedb
+import pytest
+from s3path import S3Path
+
 from pixano.datasets import DatasetInfo
 from pixano.datasets.io.testing import create_dataset
+from pixano.datasets.utils.storage import connect
 from pixano.schemas import BBox, Record
 from pixano.statistics.definitions import StatisticChoices, StatisticLevel, StatisticMeasure, define_statistic
 from pixano.statistics.registry import StatisticRegistry
@@ -17,6 +22,16 @@ def _format_of(table: Path) -> bytes:
     """The version of the format, which the last manifest of a table says after the name of the format."""
     manifest = sorted((table / "_versions").glob("*.manifest"))[0].read_bytes()
     return manifest.split(b"lance\x12\x03", 1)[1][:3]
+
+
+def test_a_database_on_s3_is_named_by_its_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An `S3Path` is a `Path`: LanceDB would look for a local folder."""
+    named = []
+    monkeypatch.setattr(lancedb, "connect", lambda uri, **_: named.append(uri))
+
+    connect(S3Path("/bucket/library/ds/db"))
+
+    assert named == ["s3://bucket/library/ds/db"]
 
 
 def test_every_new_table_has_the_format_of_the_datasets_there(tmp_path: Path) -> None:
