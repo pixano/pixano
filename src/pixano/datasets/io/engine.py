@@ -315,19 +315,23 @@ def why_added_already(dataset: Dataset, importer: DatasetImporter, source: Sourc
     namespace = importer.effective_namespace(spec, source)
     kinds, of_records = _views_added(dataset, namespace)
     own = set(dataset.info.views)
-    added = (
-        f"A source with the id namespace '{namespace}' was added already, with views that the dataset "
-        f"'{dataset.info.name}' does not have: "
-    )
-    another = "If this is another source of the same name, which was never added, give it another `ids.namespace`."
+
+    def reason(names: set[str], if_the_same: str) -> str:
+        # Another source comes first: with the views of the first one, its files would replace those of the same names.
+        return (
+            f"A source with the id namespace '{namespace}' was added already, with views that the dataset "
+            f"'{dataset.info.name}' does not have: {', '.join(sorted(names - own))}. If this is another source of the "
+            "same name, which was never added, give it another `ids.namespace`, or its files could replace those of "
+            f"the first. If it is the same source, {if_the_same}"
+        )
 
     def added_with(names: set[str]) -> str:
         # All of them, and not the missing ones alone: the views that an import declares decide the ids of its records.
         declared = json.dumps({"views": {name: kinds[name] for name in sorted(names)}}, ensure_ascii=False)
-        return (
-            f"{added}{', '.join(sorted(names - own))}. Read as the dataset is, its records would be added a second "
-            f"time. To import it as before, declare all the views that it was added with: `schema` is {declared}. "
-            f"{another}"
+        return reason(
+            names,
+            "its records would be added a second time, read as the dataset is. To import it as before, declare all "
+            f"the views that it was added with: `schema` is {declared}.",
         )
 
     if not kinds:
@@ -341,19 +345,30 @@ def why_added_already(dataset: Dataset, importer: DatasetImporter, source: Sourc
     otherwise = {id for id, names in of_records.items() if names - own}
     of_folders = importer.view_names(source, spec) & set(kinds)
     of_its_records = {name for id in ids for name in of_records.get(id, set())}
+    is_readable = True
     # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
     # two sources can share the id of one.
     for names, is_former in ((of_folders, any), (of_its_records, all)):
-        if not names <= own:
-            before = importer.record_ids(source, spec.with_views({name: kinds[name] for name in sorted(names)}))
-            if before is None or is_former(id in otherwise for id in before):
-                return added_with(names)
-    missing = (of_folders | of_its_records) - own
-    if as_the_dataset_is or not missing:
+        if names <= own:
+            continue
+        before = importer.record_ids(source, spec.with_views({name: kinds[name] for name in sorted(names)}))
+        if before is None:
+            is_readable = False
+        elif is_former(id in otherwise for id in before):
+            return added_with(names)
+    if as_the_dataset_is and is_readable:
         return ""
-    return (
-        f"{added}{', '.join(sorted(missing))}. This source may be that one, whose files changed since: its records "
-        f"would then be added a second time. {another}"
+    missing = (of_folders | of_its_records) - own
+    if not missing:
+        # Its folders may all have another name now: the ids of its records hold none.
+        renamed = otherwise & (importer.record_ids(source, spec.with_views({})) or set())
+        missing = {name for id in renamed for name in of_records[id]} - own
+    if not missing:
+        return ""
+    return reason(
+        missing,
+        "its files or its folders changed since, and its records would be added a second time. Import what is new "
+        "alone, with another `ids.namespace`.",
     )
 
 

@@ -388,7 +388,8 @@ class TestARepeatedImport:
         findings = _analyze(catalogue, source).report.errors
 
         assert [finding.code for finding in findings] == ["source_added_with_other_views"]
-        assert '{"views": {"cats": "image", "dogs": "image"}}' in findings[0].suggestion
+        can_be_read = new != "train/9.jpg"  # a split beside the folders of the views cannot
+        assert ('`schema` is {"views": {"cats": "image", "dogs": "image"}}.' in findings[0].suggestion) == can_be_read
 
     def test_the_refusal_names_every_view_to_declare(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """One of them is a view of the dataset, and decides the ids of the records as the other does.
@@ -451,8 +452,65 @@ class TestARepeatedImport:
 
         for source in (may, june):
             reason = _analyze(catalogue, source).report.errors[0].suggestion
-            assert "whose files changed since" in reason and "`schema` is" not in reason
+            assert "its files or its folders changed since" in reason and "`schema` is" not in reason
         assert _import(catalogue, june, _spec(ids={"namespace": "june"})).num_rows == 4
+
+    @pytest.mark.parametrize(
+        ("views", "files", "moves"),
+        [
+            (["cats", "dogs"], ["cats/a.jpg", "dogs/b.jpg"], {"cats": "felines", "dogs": "hounds"}),
+            (["cats"], ["cats/a.jpg", "cats/b.jpg"], {"cats": "felines"}),
+            (["front"], ["a.jpg", "b.jpg"], {"a.jpg": "all/a.jpg", "b.jpg": "all/b.jpg"}),
+            (
+                ["cats", "dogs"],
+                ["train/cats/a.jpg", "train/dogs/b.jpg"],
+                {"train/cats": "train/felines", "train/dogs": "train/hounds"},
+            ),
+        ],
+        ids=["all folders", "the only folder", "put in a folder", "in splits"],
+    )
+    def test_a_source_whose_folders_all_have_new_names_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, views: list[str], files: list[str], moves: dict[str, str]
+    ) -> None:
+        """No name tells it any more, and the ids of its records do."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", *files)
+        before = _images(_import(catalogue, source, _spec(schema={"views": dict.fromkeys(views, "image")})))
+        for old, new in moves.items():
+            (source / new).parent.mkdir(exist_ok=True)
+            (source / old).rename(source / new)
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert f"does not have: {', '.join(views)}." in reason and "`schema` is" not in reason
+        with pytest.raises(SpecValidationError):
+            _import(catalogue, source)
+        assert _images(catalogue.open(catalogue.resolve("pets"))) == before
+
+    def test_the_records_of_another_source_do_not_let_one_be_added_twice(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """One id of June is stored for May, and June cannot be read as before: `train/` came beside its views."""
+        create_dataset_of_images(catalogue, "pets")
+        _import(catalogue, _folder(tmp_path / "may" / "photos", "cats/a.jpg"))
+        june = _folder(tmp_path / "june" / "photos", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, june, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+        _folder(june, "train/c.jpg")
+
+        assert "its files or its folders changed since" in _analyze(catalogue, june).report.errors[0].suggestion
+
+    def test_the_refusal_speaks_of_another_source_first(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """With the views of the first one, a second source of its name would replace its images."""
+        create_dataset_of_images(catalogue, "pets")
+        june = _folder(tmp_path / "june" / "photos", "cats/a.jpg", "dogs/b.jpg")
+        _import(catalogue, june, _spec(schema={"views": {"cats": "image", "dogs": "image"}}))
+
+        folders = _analyze(catalogue, _folder(tmp_path / "may" / "photos", "cats/a.jpg")).report.errors[0].suggestion
+        flat = _analyze(catalogue, _folder(tmp_path / "july" / "photos", "a.jpg", "b.jpg")).report.errors[0].suggestion
+
+        assert 0 < folders.index("another `ids.namespace`") < folders.index("`schema` is")
+        assert "another `ids.namespace`" in flat
+        assert "`schema` is" not in flat, "it has no folder for the views of the first one"
 
     def test_a_source_added_in_both_ways_is_repeated(self, catalogue: Catalogue, tmp_path: Path) -> None:
         create_dataset_of_images(catalogue, "pets")

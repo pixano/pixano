@@ -599,8 +599,11 @@ class PixanoJsonlImporter(DatasetImporter):
                 )
 
     def record_ids(self, source: SourceRef, spec: ImportSpec) -> set[str] | None:
-        """Those of the files that no `metadata.jsonl` describes: a line gives its own, whatever the views."""
-        if source.path is None or type(self).iter_batches is not PixanoJsonlImporter.iter_batches:
+        """Those of the files that no `metadata.jsonl` describes: a line gives its own, whatever the views.
+
+        An importer that extends this one may give others: it says its own.
+        """
+        if source.path is None or type(self) is not PixanoJsonlImporter:
             return None
         report = PreflightReport()
         namespace = self.effective_namespace(spec, source)
