@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets import DatasetInfo
 from pixano.datasets.io import export_dataset
+from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, Image, Record
 from tests.datasets.io._review_fixture import build_review_dataset
@@ -28,7 +29,7 @@ from tests.datasets.io._review_fixture import build_review_dataset
 def test_export_bbox_uses_pixel_xywh_without_changing_source(
     tmp_path: Path, box_format: str, is_normalized: bool, coords: list[float]
 ):
-    dataset = Dataset.create(
+    dataset = create_dataset(
         tmp_path / "dataset",
         DatasetInfo(
             name="boxes",
@@ -76,7 +77,7 @@ def test_export_bbox_uses_pixel_xywh_without_changing_source(
     annotation = document["annotations"][0]
     assert annotation["bbox"] == pytest.approx([10.0, 40.0, 30.0, 80.0])
     assert annotation["area"] == pytest.approx(2400.0)
-    assert Dataset(dataset.path).get_data("bboxes")[0].model_dump() == original
+    assert open_dataset(dataset.path).get_data("bboxes")[0].model_dump() == original
 
 
 class TestExportByReviewStatus:

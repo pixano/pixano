@@ -62,14 +62,6 @@ log = logging.getLogger("pixano-worker")
 EMBEDDING_TASK = InferenceTask.EMBEDDING
 EMBEDDING_CAPABILITY = TASK_TO_CAPABILITY[EMBEDDING_TASK]
 
-# Why a job refuses a dataset whose embeddings.json it could not read entirely: rewritten, the
-# description would lose what this build left out, and the vectors it names.
-UNREADABLE_EMBEDDINGS = (
-    "this dataset's description of its embeddings (embeddings.json) cannot be read entirely, so no job may "
-    "change it: submit the job again if it was a passing error; if it stays so, repair the file, or compute "
-    "every model's embeddings again from nothing from the explorer"
-)
-
 
 class EmbeddingsParams(JobParams):
     """Parameters of the embeddings computation.
@@ -225,20 +217,16 @@ class EmbeddingsKind(JobKind[EmbeddingsParams]):
         datasets whose media are embedded.
 
         Everything that can refuse the job is checked here, before any computation: the media
-        types chosen, the model being served, and the dataset's description of its embeddings,
-        which no job may change unless it was read entirely. Another model's vectors are no
-        reason to refuse: each model has a table of its own. Each chunk carries the model's
-        checkpoint as the server tells it now.
+        types chosen, and the model being served. Another model's vectors are no reason to refuse:
+        each model has a table of its own. Each chunk carries the model's checkpoint as the server
+        tells it now.
 
         Raises:
             ValueError: A chosen media type cannot be processed, the inference serves no such
-                model, the dataset's description of its embeddings cannot be read entirely, or the
-                inference tells no checkpoint for a model the dataset holds several of.
+                model, or it tells no checkpoint for a model the dataset holds several of.
         """
         self.refuse_unsupported_media(params.media)
         told = self.server.require_served(params.model, EMBEDDING_CAPABILITY)
-        if not reader.dataset.record_embeddings_fully_read():
-            raise ValueError(UNREADABLE_EMBEDDINGS)
         held = [space for space in reader.dataset.record_embedding_spaces() if space["model_id"] == params.model]
         if told == "" and len(held) > 1:
             # A server that answers without naming the weights never will: no chunk could tell

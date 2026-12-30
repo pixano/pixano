@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.datasets.utils.integrity import validate_arrow_batch
 from pixano.schemas import BBox, Entity, Image, Record
@@ -18,7 +19,7 @@ from pixano.schemas import BBox, Entity, Image, Record
 @pytest.fixture()
 def dataset(tmp_path: Path) -> Dataset:
     info = DatasetInfo(name="arrow_ds", record=Record, entity=Entity, bbox=BBox, views={"image": Image})
-    ds = Dataset.create(tmp_path / "ds", info)
+    ds = create_dataset(tmp_path / "ds", info)
     ds.merge_records({"records": Record(id="rec1")}, check_integrity="none")
     return ds
 

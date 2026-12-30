@@ -281,7 +281,7 @@ License: CECILL-C
     </button>
 
     <a
-      href="https://pixano.github.io/pixano/latest/getting_started/"
+      href="https://pixano.github.io/pixano/getting_started/"
       target="_blank"
       rel="noopener noreferrer"
       class="mt-5 inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-primary hover:underline transition-colors"

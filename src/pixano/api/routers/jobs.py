@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field
 
 from pixano.api import jobs
 from pixano.api.jobs.events import EventBroker, SentWindow, read_since
-from pixano.api.routers._deps import get_dataset_dep
+from pixano.api.routers._deps import catalogue_dep, get_dataset_dep
 from pixano.api.settings import Settings, get_settings
+from pixano.db import Catalogue
 
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
@@ -119,7 +120,7 @@ def _connect(settings: Settings):
     missing component rather than a 500.
     """
     try:
-        return jobs.connect(settings.database_url)
+        return jobs.connect(settings.queue_url)
     except jobs.QueueUnavailableError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
@@ -143,13 +144,14 @@ def list_job_kinds(settings: Annotated[Settings, Depends(get_settings)]) -> list
 def submit_job(
     request: SubmitJobRequest,
     settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> JobResponse:
     """Record a job request. The worker splits it and runs it.
 
     The dataset is resolved here so that a wrong identifier is a 404 now rather than a job
     that fails once queued.
     """
-    get_dataset_dep(request.dataset_id, settings)
+    get_dataset_dep(request.dataset_id, catalogue)
 
     with _connect(settings) as conn:
         try:
@@ -257,10 +259,10 @@ def _events_response(request: Request, settings: Settings, job_id: str | None, t
     if job_id is not None:
         _require_job_id(job_id)
     broker: EventBroker | None = getattr(request.app.state, "job_events", None)
-    if broker is None or not broker.enabled or settings.database_url is None:
+    if broker is None or not broker.enabled or settings.queue_url is None:
         raise HTTPException(status_code=503, detail="no job queue is configured")
     return StreamingResponse(
-        _stream(broker, settings.database_url, job_id, types, _last_event_id(request)),
+        _stream(broker, settings.queue_url, job_id, types, _last_event_id(request)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

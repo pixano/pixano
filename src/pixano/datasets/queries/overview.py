@@ -330,12 +330,12 @@ def dataset_overview(
 
 
 def _statistics_to_compute(dataset: Dataset, registry: StatisticRegistry | None) -> list[StatisticDefinition]:
-    """The default statistics the dataset has no values of; none, logged, when what tells them cannot be
-    read — the library's registry, a table of annotations —: the overview does not fail for them.
+    """The default statistics the dataset has no values of; none, logged, when the library's registry cannot
+    be read: the overview does not fail for it.
     """
     try:
         return default_statistics_to_compute(dataset, registry)
-    except Exception as error:  # noqa: BLE001 - an unreadable registry or table offers nothing to compute
+    except Exception as error:  # noqa: BLE001 - an unreadable registry offers nothing to compute
         logger.warning("Dataset %s: its default statistics to compute cannot be told: %s", dataset.info.id, error)
         return []
 

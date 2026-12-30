@@ -4,6 +4,9 @@
 # License: CECILL-C
 # =====================================
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,3 +58,27 @@ class TestSettings:
 
 def test_get_settings():
     assert get_settings() == Settings()
+
+
+class TestADataDirectoryOnS3:
+    """It holds no SQLite file, so the server needs a PostgreSQL database."""
+
+    SECRET = "wJalrXUtnFEMI-bPxRfiCY"
+
+    def _run(self, code: str) -> subprocess.CompletedProcess[str]:
+        environment = {**os.environ, "DATA_DIR": "s3://bucket/data", "AWS_SECRET_KEY": self.SECRET}
+        environment.pop("PIXANO_DATABASE_URL", None)
+        return subprocess.run([sys.executable, "-c", code], env=environment, capture_output=True, text=True)
+
+    def test_the_module_of_the_server_can_be_imported(self):
+        """By a script that gives it other settings, or by the tests of another project."""
+        done = self._run("import pixano.api.main")
+
+        assert done.returncode == 0, done.stderr
+
+    def test_the_server_says_why_it_does_not_start_and_no_secret(self):
+        done = self._run("from pixano.api.main import create_app; create_app()")
+
+        assert done.returncode == 1
+        assert "PIXANO_DATABASE_URL" in done.stderr
+        assert self.SECRET[-6:] not in done.stderr

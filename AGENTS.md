@@ -8,11 +8,12 @@ Pixano is an open-source data engine for multi-modal AI development. It provides
 
 The specifications in [`specs/`](./specs/README.md) are the only source of truth on what Pixano is and how it is built. They bind every developer and every AI agent. [`specs/README.md`](./specs/README.md) holds the rules about specs, and the index that says which spec covers which code path.
 
-- **Order of precedence:** the specs come first, then this file, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
+- **Order of precedence:** the specs come first, then the user stories, then this file and the `.agents/` files it sends you to, then the existing code. Existing code that contradicts a spec is a bug. It is not an example to follow.
 - **Before planning:** find in the index the specs that cover the code paths the task touches, and read them.
 - **In plans and PR descriptions:** cite the rules that apply, by ID (for example `JOB-12`).
 - **Never edit a spec in a code PR.** A spec changes in its own PR, which changes only `specs/`. If the task cannot be done without breaking a rule, stop and report the conflict to the person who asked. Do not work around the rule, and do not edit the spec to fit the code.
 - **Unclear or missing spec:** when a change needs a design decision that no spec states, ask. Never invent the rule.
+- **User stories:** the stories in [`specs/stories/`](./specs/stories/README.md) say what Pixano must do for the people who use it. The product owner writes them. A story file, `specs/stories/US-<n>-<slug>.feature`, is written in Gherkin, and its scenarios run as its acceptance tests. It is the one file of `specs/` that a code PR may change, and only as the story rules allow. Before you write a story, its acceptance tests or its code, read [`specs/stories/README.md`](./specs/stories/README.md): it says which pull request may change what.
 
 Three specs were written before `specs/` existed and are still in `docs/specs/`: the index names them. Until each one moves, it keeps the weight it has today and is still edited in code PRs. Do not add a new spec under `docs/`.
 
@@ -20,7 +21,7 @@ Three specs were written before `specs/` existed and are still in `docs/specs/`:
 
 Pixano is a web application organized as a monorepo with a backend server and a UI frontend. The backend is a Python application following standard `uv` package conventions under `src/pixano/`. The `ui/` directory is a pnpm + Turbo workspace holding two frontend applications, both bundled into the wheel by `hatch_build.py`:
 
-- `ui/apps/web` (package `@pixano/web`) — the **new workspace UI**, built on a plugin annotation architecture. It is being split into its own codebase (decided 2026-10-16), so it no longer drives frontend work in this repository; `docs/FRONTEND_ARCHITECTURE.md`, `docs/ARCHITECTURE_TOOLING.md`, `docs/CODING_STANDARDS.md` and `docs/ADDING_AN_ANNOTATION_KIND.md` all describe this app and only this app.
+- `ui/apps/web` (package `@pixano/web`) — the **new workspace UI**, built on a plugin annotation architecture. It is being split into its own codebase (decided 2026-10-16), so it no longer drives frontend work in this repository; its docs live with it, in `ui/apps/web/docs/` (`FRONTEND_ARCHITECTURE.md`, `ARCHITECTURE_TOOLING.md`, `CODING_STANDARDS.md`, `ADDING_AN_ANNOTATION_KIND.md`, `OPEN_QUESTIONS.md`), and describe this app only.
 - `ui/apps/pixano` — the **legacy app** (`hatch_build.py` calls it the "legacy frontend") and the UI the server serves. Bug fixes **and new features** land here, for every workspace; nothing is held back waiting for the new UI.
 
 There is no `ui/packages/` directory; the two apps share no code (`restTypes.ts` / `apiClient.ts` are hand-copied between them). The legacy jobs panel is a hand copy too, of the new UI's `lib/components/jobs/`, `lib/api/jobs.ts` and `lib/stores/jobs.svelte.ts`: a change to one copy is made to the other, where it applies. Only the legacy copy asks, outside the panel, which kinds the jobs can run (`probeJobKinds`, the store's `probe()` and `offersEmbeddingsJob`), for its explorer: the new UI computes no embeddings itself. The documentation website is built with Astro and lives in `docs-astro/`.
@@ -29,6 +30,7 @@ Backend modules are organized as follows:
 
 - `src/pixano/api`: REST API module with FastAPI routers.
 - `src/pixano/cli`: Pixano CLI module.
+- `src/pixano/db`: the SQL layer of the production database, on SQLite or PostgreSQL (SQLAlchemy), and its Alembic migrations, which only `pixano init` applies.
 - `src/pixano/datasets`: LanceDB dataset engine and Python API. `datasets/io/` holds the 0.8.0 import/export engine (`formats/{pixano_jsonl,coco,lerobot}`); the v1 folder builders were removed in that redesign.
 - `src/pixano/inference`: adapters for AI model inference services.
 - `src/pixano/features`: annotation feature definitions.
@@ -36,11 +38,18 @@ Backend modules are organized as follows:
 - `src/pixano/utils`: shared utilities.
 - `tests`: unit and e2e test modules.
 
+Two other components live under `packages/`, each with its own `pyproject.toml`, lockfile and tests:
+
+- `packages/pixano-worker`: the job runner, built on `pixano`.
+- `packages/pixano-inference`: the model server, its client and wire schemas, and its model plug-ins (`packages/pixano-inference/packages/`). It never imports `pixano`. `pixano` and `pixano-worker` import only its client and its schemas. Read its [`AGENTS.md`](./packages/pixano-inference/AGENTS.md) before you change it.
+
 ## Tech Stack
 
 The backend uses FastAPI for the server, LanceDB as the dataset engine, Python for implementation, and `uv` for dependency management and builds. The frontend uses SvelteKit, Svelte 5, TypeScript, and `pnpm`. UI libraries differ per app: `ui/apps/web` uses Tailwind CSS, bits-ui, Konva, Three.js with Threlte, Tiptap and lucide-svelte; the legacy `ui/apps/pixano` uses Tailwind CSS, bits-ui, Konva with svelte-konva, D3/Chart.js, ONNX Runtime Web, Tiptap and phosphor-svelte.
 
 ## Build, Test, and Development Commands
+
+Before you run, test or reload a component while developing, read [`.agents/dev-workflow.md`](./.agents/dev-workflow.md): what to keep in containers, and how to reload each component without rebuilding an image.
 
 Pixano is shipped as a pip-installable package that bundles the frontend build artifacts. Installed users can initialize a fresh data directory and run the app through the Pixano CLI:
 
@@ -49,7 +58,7 @@ pixano init /path/to/data
 pixano server run /path/to/data
 ```
 
-When using an existing initialized Pixano data directory, skip the initialization step and run only:
+`pixano init` creates the production database, or applies the migrations it lacks: a SQLite file in the data directory, or the PostgreSQL database that `PIXANO_DATABASE_URL` names. Run it once at the install and once at each upgrade. Otherwise run only:
 
 ```sh
 pixano server run /path/to/data
@@ -63,7 +72,7 @@ uv run pixano init /path/to/data
 uv run pixano server run /path/to/data
 ```
 
-When using an existing initialized Pixano data directory during backend development, skip the initialization step and run only:
+When using an existing initialized Pixano data directory during backend development, run only the server, and `pixano init` again after a new migration (see [`.agents/dev-workflow.md`](./.agents/dev-workflow.md#the-production-database)):
 
 ```sh
 uv run pixano server run /path/to/data
@@ -76,6 +85,10 @@ runs against a remote database or a shared inference server without a code chang
 
 ```sh
 cp .env.example .env
+
+# The containers do not run as root. On Linux they write to this folder as the user of `.env`
+# (`PIXANO_UID`, `PIXANO_GID`), and Docker would create a missing folder as root.
+mkdir -p data/media
 
 # Against an inference server already running somewhere (set PIXANO_INFERENCE_URL).
 docker compose up
@@ -95,6 +108,12 @@ The worker package lives in `packages/pixano-worker/` with its own lockfile and 
 
 ```sh
 uv run --directory packages/pixano-worker pytest
+```
+
+So does the model server, in `packages/pixano-inference/`:
+
+```sh
+uv run --directory packages/pixano-inference pytest -m "not integration" tests/
 ```
 
 ### Tests that need a live PostgreSQL
@@ -133,7 +152,8 @@ bumping `SCHEMA_VERSION` in the same commit; a change to its comments alone does
 no migration engine on purpose: until the database holds something irreplaceable, wiping and
 recreating is the migration strategy, and the version marker is what turns a stale schema into
 a clear refusal at startup instead of a failure far from its cause. See
-[docs/specs/backend-processing.md](./docs/specs/backend-processing.md).
+[docs/specs/backend-processing.md](./docs/specs/backend-processing.md). This holds for the
+schema of the queue only: the application's own tables change through migrations.
 
 For frontend development, start the dev server for the app you are working on:
 
@@ -156,15 +176,15 @@ For release builds, just build the Python wheel:
 uv build
 ```
 
-`hatch_build.py` runs `pnpm install --frozen-lockfile` and then builds **both** frontends (legacy then web) as part of the wheel build, so there is no separate UI step. It is skipped for editable installs — build the app you need by hand there (`pnpm -C ui/apps/web run build`).
+`hatch_build.py` runs `pnpm install --frozen-lockfile` and then builds **both** frontends (legacy then web) as part of the wheel build, so there is no separate UI step. It is skipped for editable installs — build by hand there the app the server serves (`pnpm -C ui/apps/pixano run build`), and the new UI too (`pnpm -C ui/apps/web run build`) only if you turn on `ACTIVATE_UI_V1_0`.
 
 ## Coding Style & Naming Conventions
 
 Python uses Ruff for linting and formatting, with a 119-character line limit, double quotes, and Google-style docstrings. Use `snake_case` for Python modules and functions, and `PascalCase` for classes.
 
-Frontend code uses TypeScript, Svelte 5, ESLint, and Prettier. Name Svelte components `PascalCase.svelte`, helpers `camelCase.ts`, and Vitest files `*.test.ts` under `src/**/__tests__/`. Preserve the repository copyright header in `.py`, `.ts`, and `.svelte` files.
+Preserve the repository copyright header in `.py`, `.ts`, and `.svelte` files.
 
-UI text is written as literal strings. Neither app has an i18n layer and none is planned — there is no translation module, no message catalogue and no key indirection. Write the string where it is displayed.
+Before you write TypeScript or Svelte code, read [`.agents/typescript.md`](./.agents/typescript.md).
 
 ## Testing Guidelines
 
@@ -204,33 +224,7 @@ git push origin <your-branch>
 
 ### Creating Pull Requests
 
-- Follow the instructions at the top of [the PR template](./.github/PULL_REQUEST_TEMPLATE.md) carefully.
-- Fill the "Specs" section of the template: the IDs of the rules the change follows, and the spec PR it relies on, if any.
-- End the title with the issue ID, as in `(PM-<n>)`, and close the issue from the body as [`.agents/issue-tracking.md`](./.agents/issue-tracking.md) says.
-- Inside `gh pr ... --body "$(cat <<'EOF' ... EOF)"`, write backticks plain. The quoted `'EOF'` delimiter already suppresses command substitution, so escaping as `` \` `` is unnecessary and the backslashes get persisted in the PR body, rendering literally instead of as code spans.
-
-  ```bash
-  gh pr create --body "$(cat <<'EOF'
-  Updated \`pyproject.toml\` to bump the version. # BAD
-  Updated `pyproject.toml` to bump the version.   # GOOD
-  EOF
-  )"
-  ```
-
-### Checking CI Status
-
-Use GitHub CLI to check for failing CI:
-
-```bash
-# Check workflow runs for current branch
-gh run list --branch $(git branch --show-current)
-
-# View details of a specific run
-gh run view <run-id>
-
-# Watch a run in progress
-gh run watch
-```
+Before you open a pull request, read [`.agents/pull-requests.md`](./.agents/pull-requests.md): how to fill it, and how to check its CI.
 
 ## Pre-commit Hooks
 

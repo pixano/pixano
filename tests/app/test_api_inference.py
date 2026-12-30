@@ -17,11 +17,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
 
-from pixano.api.main import create_app
 from pixano.api.routers.inference import MAX_TRACKING_FRAMES, ConnectInferenceServerRequest
 from pixano.api.settings import Settings, get_settings
-from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.inference.exceptions import InferenceRequestError
 from pixano.inference.provider import InferenceProvider
 from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
@@ -44,6 +43,7 @@ from pixano.inference.types import (
     VLMResult,
 )
 from pixano.schemas import Image, Record, SequenceFrame
+from tests.fixtures.deployment import deploy
 
 
 # A made-up key: the tests check where it travels, and that it is never sent back.
@@ -98,7 +98,7 @@ def _make_client(inference_providers=None, default_inference_provider=None) -> t
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app), settings
 
@@ -109,9 +109,10 @@ def _png_bytes(color: tuple[int, int, int]) -> bytes:
     return buffer.getvalue()
 
 
-def _create_dataset_with_embedded_views(library_dir: Path) -> tuple[str, str, str, bytes]:
-    dataset = Dataset.create(
-        library_dir / "inference-fixture",
+def _create_dataset_with_embedded_views(client: TestClient) -> tuple[str, str, str, bytes]:
+    catalogue = client.app.state.catalogue
+    dataset = create_dataset(
+        catalogue.library_dir / "inference-fixture",
         DatasetInfo(
             name="inference-fixture",
             description="Dataset for inference router tests.",
@@ -423,14 +424,14 @@ class TestImageSegmentation:
                 status="SUCCESS",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={
                 default_provider.name: default_provider,
                 target_provider.name: target_provider,
             },
             default_inference_provider=default_provider.name,
         )
-        dataset_id, _, view_id, expected_image_bytes = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, _, view_id, expected_image_bytes = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/image_mask_generation",
@@ -466,11 +467,11 @@ class TestImageSegmentation:
 
     def test_segment_image_returns_404_for_unknown_view(self):
         provider = _make_mock_provider("pixano-inference@127.0.0.1:7463", "http://127.0.0.1:7463")
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, _, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, _, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/image_mask_generation",
@@ -491,11 +492,11 @@ class TestImageSegmentation:
                 status_code=400, code="bad_request", message="Part exceeded maximum size of 1024KB."
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, _, view_id, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, _, view_id, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/image_mask_generation",
@@ -521,11 +522,11 @@ class TestImageSegmentation:
                 )
             ]
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, _, view_id, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, _, view_id, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/image_mask_generation",
@@ -569,11 +570,11 @@ class TestVideoTracking:
                 status="SUCCESS",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/video_mask_generation",
@@ -604,11 +605,11 @@ class TestVideoTracking:
 
     def test_track_video_rejects_prompt_index_outside_window(self):
         provider = _make_mock_provider("pixano-inference@127.0.0.1:7463", "http://127.0.0.1:7463")
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/video_mask_generation",
@@ -639,11 +640,11 @@ class TestVideoTracking:
                 status="SUCCESS",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/video_mask_generation",
@@ -700,11 +701,11 @@ class TestVideoTracking:
                 status="SUCCESS",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/video_mask_generation",
@@ -748,11 +749,11 @@ class TestVideoTracking:
                 processing_time=0.45,
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         submit_response = client.post(
             "/inference/video_mask_generation/jobs",
@@ -801,11 +802,11 @@ class TestVideoTracking:
                 detail="Tracking job canceled.",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         submit_response = client.post(
             "/inference/video_mask_generation/jobs",
@@ -840,11 +841,11 @@ class TestVideoTracking:
         provider.video_mask_generation = AsyncMock(
             side_effect=InferenceRequestError(status_code=400, code="bad_request", message="Invalid binary metadata")
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/video_mask_generation",
@@ -865,11 +866,11 @@ class TestVideoTracking:
 
     def test_track_video_rejects_runs_over_the_frame_cap(self):
         provider = _make_mock_provider("pixano-inference@127.0.0.1:7463", "http://127.0.0.1:7463")
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
         request = {
             "model": "yolo-bytetrack",
             "dataset_id": dataset_id,
@@ -925,11 +926,11 @@ class TestVideoTracking:
                 status="SUCCESS",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         response = client.post(
             "/inference/video_mask_generation",
@@ -975,11 +976,11 @@ class TestVideoTracking:
                 message="Tracking job 'provider-job-3' returned a result Pixano cannot read",
             )
         )
-        client, settings = _make_client(
+        client, _ = _make_client(
             inference_providers={provider.name: provider},
             default_inference_provider=provider.name,
         )
-        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(settings.library_dir)
+        dataset_id, record_id, _, _ = _create_dataset_with_embedded_views(client)
 
         submit_response = client.post(
             "/inference/video_mask_generation/jobs",

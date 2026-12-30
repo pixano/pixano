@@ -17,7 +17,7 @@ import type {
 /**
  * Displays one annotation kind on the 2D scene: pure display plus selection.
  * It receives a read-only context, so it physically cannot write to the queue —
- * editing input lives in an `AnnotationEditor2D` (docs/ARCHITECTURE_TOOLING.md,
+ * editing input lives in an `AnnotationEditor2D` (ui/apps/web/docs/ARCHITECTURE_TOOLING.md,
  * decision D4). One instance per widget; lives in the kind's folder under `kinds/`.
  */
 export interface AnnotationRenderer2D {

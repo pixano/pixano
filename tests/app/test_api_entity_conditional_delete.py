@@ -23,11 +23,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.service import BaseService
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.schemas import BBox, Classification, Entity, EntityDynamicState, Image, Message, Record, Relation
+from tests.fixtures.deployment import deploy
 
 
 DATASET_ID = "conditional_delete_ds"
@@ -95,7 +96,7 @@ def library() -> tuple[TestClient, Dataset]:
         relation=Relation,
         views={"image": Image},
     )
-    dataset = Dataset.create(library_dir / DATASET_ID, info)
+    dataset = create_dataset(library_dir / DATASET_ID, info)
     dataset.merge_records(
         {"records": Record(id=RECORD_ID), "entities": Entity(id=ENTITY_ID, record_id=RECORD_ID)},
         check_integrity="none",
@@ -107,7 +108,7 @@ def library() -> tuple[TestClient, Dataset]:
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app), dataset
 

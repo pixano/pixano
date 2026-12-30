@@ -140,6 +140,8 @@ export type ToolEvent =
   | { readonly type: "pointerDown"; readonly position: Point2D; readonly button: number }
   | { readonly type: "pointerMove"; readonly position: Point2D }
   | { readonly type: "pointerUp"; readonly position: Point2D }
+  /** The browser took the pointer away mid-gesture: drop the gesture, keep what came before. */
+  | { readonly type: "pointerCancel" }
   | { readonly type: "setInteractivePromptMode"; readonly promptMode: InteractivePromptMode }
   | {
       readonly type: "polygonMoveVertex";

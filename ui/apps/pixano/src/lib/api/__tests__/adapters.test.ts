@@ -26,9 +26,6 @@ const columnType = (browser: ReturnType<typeof toDatasetBrowser>, name: string) 
 it("preserves required attributes and typed defaults from the API through annotation forms", () => {
   const dto: DatasetResponse = {
     id: "dataset1",
-    path: "/data/library/robot",
-    previews_path: "",
-    thumbnail: "",
     tables: { entities: "CustomEntity", bboxes: "BBox" },
     feature_values: {},
     info: {

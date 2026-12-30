@@ -127,8 +127,8 @@ Reload the Library: the new dataset is listed. No server restart is required.
 
 ### Define the schema with dataset.yaml
 
-Without a configuration file, the CLI creates the `bbox` and `keypoint` annotation tables; the
-wizard's image preset creates `bbox` and `mask`. To control the schema, add a
+Without a configuration file, the CLI declares the `bbox` and `keypoint` annotations; the
+wizard's image preset declares `bbox` and `mask`. To control the schema, add a
 `dataset.yaml` at the root of the source directory.
 
 Create `my_images_dataset/dataset.yaml`:
@@ -147,8 +147,8 @@ schema:
 ```
 
 - `dataset`: the name and the workspace (set by the cards in the wizard).
-- `schema`: adds a `category` string attribute to every entity and restricts the annotation
-  tables to `bbox` and `mask`.
+- `schema`: adds a `category` string attribute to every entity and restricts the annotations
+  imported to `bbox` and `mask`.
 
 Pixano detects the file automatically. No option is needed; the name comes from the file:
 
@@ -166,7 +166,7 @@ Schema (workspace: image):
 ```
 
 See [Key Concepts](/pixano/getting_started/key_concepts/) for workspaces, entities, and
-annotation tables.
+annotations.
 
 */}
 

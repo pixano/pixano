@@ -34,9 +34,6 @@ export interface DatasetInfoResponse {
 
 export interface DatasetResponse {
   id: string;
-  path: string;
-  previews_path: string;
-  thumbnail: string;
   tables: Record<string, string>;
   feature_values: Record<string, unknown>;
   info: DatasetInfoResponse;

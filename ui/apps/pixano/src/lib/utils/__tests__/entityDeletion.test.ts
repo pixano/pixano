@@ -219,9 +219,6 @@ const ACCEPTED_FROM_A_MODEL = { ...PROPOSED_BY_A_MODEL, review_status: "accepted
 function detectionManifest(workspaceType: WorkspaceType) {
   const dataset: DatasetResponse = {
     id: DATASET_ID,
-    path: "",
-    previews_path: "",
-    thumbnail: "",
     tables: { entities: "Entity", bboxes: "BBox", tracklets: "Tracklet" },
     feature_values: {},
     info: {

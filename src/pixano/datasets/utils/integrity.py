@@ -97,7 +97,7 @@ def check_table_integrity(
 
     if schemas is None:
         validating_existing_rows = True
-        schemas = dataset.get_data(table_name, limit=dataset.open_table(table_name).count_rows())
+        schemas = dataset.get_data(table_name)
     else:
         validating_existing_rows = False
 

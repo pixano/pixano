@@ -22,6 +22,7 @@ classifiers = [
   "License :: CeCILL-C Free Software License Agreement (CECILL-C)",
 ]
 dependencies = [
+  "alembic >= 1.13, < 2.0",
   "boto3 >= 1.26.0, < 2.0.0",
   "duckdb >= 1.0.0, < 2.0.0",
   "httpx >= 0.25.0, < 1.0.0",
@@ -44,6 +45,7 @@ dependencies = [
   "pydantic-settings >= 2.14.2, < 3.0.0",
   "s3path >= 0.5.0, < 1.0.0",
   "shortuuid >= 1.0.0, < 2.0.0",
+  "sqlalchemy >= 2.0.30, < 2.2",
   "tqdm >= 4.64.0, < 5.0.0",
   "typer >= 0.9.0, < 1.0.0",
   "uvicorn >= 0.20.0, < 1.0.0",
@@ -65,6 +67,7 @@ test = [
   "pytest_asyncio",
   "pytest-cov",
   "pytest-mock",
+  "pytest-bdd>=9.0.1",
 ]
 
 [project.urls]
@@ -77,6 +80,11 @@ pixano = "pixano.cli:main"
 
 [tool.uv]
 default-groups = ["test"]
+
+[tool.uv.sources]
+# In a checkout, the client and the wire schemas of this repository. The wheel of pixano does not know
+# this path: installed from it, pixano takes them from PyPI, in the version range above.
+pixano-inference = { path = "packages/pixano-inference", editable = true }
 
 [build-system]
 requires = ["hatchling"]
@@ -98,6 +106,11 @@ include = [
   "/hatch_build.py",
   "/pyproject.toml",
   "/uv.lock",
+  # What [tool.uv.sources] names: without it, uv cannot use the unpacked archive.
+  "/packages/pixano-inference/LICENSE",
+  "/packages/pixano-inference/README.md",
+  "/packages/pixano-inference/pyproject.toml",
+  "/packages/pixano-inference/src",
 ]
 exclude = [
   "**/.svelte-kit",
@@ -150,6 +163,11 @@ directory = "fixed"
 name = "Fixed"
 showcontent = true
 
+[tool.alembic]
+# For `uv run alembic revision -m "..."`, which writes a new migration. `pixano init` alone applies them.
+script_location = "src/pixano/db/migrations"
+file_template = "%%(rev)s_%%(slug)s"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
@@ -168,7 +186,6 @@ select = ["C", "E", "F", "I", "W", "D"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["D", "C408", "C901", "F401"]
-"docs/*" = ["D", "F401"]
 
 [tool.ruff.lint.isort]
 lines-after-imports = 2

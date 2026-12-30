@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pixano.datasets.dataset import Dataset
+from pixano.datasets.utils.errors import make_folder
 
 from ...errors import SpecValidationError
 from ...reader import RecordBundleReader
@@ -39,7 +40,7 @@ class CocoExporter:
 
     def export(self, dataset: Dataset, destination: Path) -> Path:
         """Export the dataset; returns the destination directory."""
-        destination.mkdir(parents=True, exist_ok=True)
+        make_folder(destination, never=dataset.path.parent)
         splits: dict[str, dict[str, list[dict]]] = defaultdict(lambda: {"images": [], "annotations": []})
         category_names: dict[str, str] = {}  # name -> supercategory
         image_ordinals: dict[str, int] = defaultdict(int)
@@ -139,7 +140,7 @@ class CocoExporter:
             extension = (getattr(image_row, "format", "") or "bin").lower()
             file_name = f"{image_row.id}.{extension}"
             target = destination / "image" / split / file_name
-            target.parent.mkdir(parents=True, exist_ok=True)
+            make_folder(target.parent, never=destination)
             target.write_bytes(raw_bytes)
             return file_name
         return Path(str(image_row.uri)).name or f"{image_row.id}.bin"

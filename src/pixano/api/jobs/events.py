@@ -117,8 +117,7 @@ class EventBroker:
             database_url: Where the queue lives.
             on_job_ended: Called with the dataset identifier of every job that reaches a
                 terminal state. The default drops this process's cached view of the dataset:
-                the worker writes tables — an embeddings table above all — that a `Dataset`
-                opened before the job would never see, since it reads its sidecar once.
+                what the worker changed is then read from the next request on.
         """
         self._database_url = database_url
         self._on_job_ended = on_job_ended

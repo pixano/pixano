@@ -4,7 +4,9 @@
 # License: CECILL-C
 # =====================================
 
+import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -19,8 +21,18 @@ from starlette.middleware.gzip import GZipMiddleware
 from pixano.__version__ import __version__
 from pixano.api.jobs.events import EventBroker
 from pixano.api.routers import include_api_routers
-from pixano.api.settings import Settings
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.api.settings import Settings, get_settings
+from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
+from pixano.datasets.utils.errors import (
+    DatasetBusyError,
+    DatasetNotFoundError,
+    DatasetSpecVersionError,
+    LibraryMissingError,
+    NameTakenError,
+    TableMissingError,
+    make_folder,
+)
+from pixano.db import DATABASE_FAILED, Catalogue, Database, ProductionDatabaseError
 
 
 # Media blobs are already compressed (JPEG/PNG/MP4); running them through gzip
@@ -49,8 +61,8 @@ class SelectiveGZipMiddleware(GZipMiddleware):
         await super().__call__(scope, receive, send)
 
 
-def _lifespan(settings: Settings):
-    """Build the app lifespan: a wider threadpool, and the job event listener."""
+def _lifespan(settings: Settings, startup: DatabaseStartup):
+    """Build the app lifespan: a wider threadpool, the job event listener, and the wait for the database."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -64,40 +76,28 @@ def _lifespan(settings: Settings):
         stream, instead of one per browser tab.
         """
         anyio.to_thread.current_default_thread_limiter().total_tokens = 100
-        broker = EventBroker(settings.database_url)
+        broker = EventBroker(settings.queue_url)
         broker.start()
         app.state.job_events = broker
+        had_passed = startup.begin()
+        waiting = asyncio.create_task(startup.wait(), name="pixano-database-wait")
         try:
+            if had_passed:
+                # So that the first request finds the server ready.
+                await asyncio.wait([waiting], timeout=FIRST_CHECK_S)
             yield
         finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            startup.close()
             await broker.stop()
+            app.state.database.close()
 
     return lifespan
 
 
-def create_app(settings: Settings = Settings()) -> FastAPI:
-    """Create and configure the Pixano app.
-
-    Args:
-        settings: App settings.
-
-    Returns:
-        The Pixano app.
-    """
-    # Create app
-    app = FastAPI(
-        title="Pixano",
-        version=__version__,
-        default_response_class=JSONResponse,
-        lifespan=_lifespan(settings),
-    )
-
-    @app.exception_handler(DatasetBusyError)
-    async def dataset_busy_handler(_request, error: DatasetBusyError):
-        return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
-
-    # Boot recovery: replay interrupted staging journals and mark orphaned
-    # import jobs as interrupted (spec §8/§9).
+def _recover_imports(settings: Settings, catalogue: Catalogue) -> None:
+    """Replay interrupted staging journals and mark orphaned import jobs as interrupted (spec §8/§9)."""
     if (
         isinstance(settings.library_dir, Path)
         and not isinstance(settings.library_dir, S3Path)
@@ -106,9 +106,109 @@ def create_app(settings: Settings = Settings()) -> FastAPI:
         try:
             from pixano.datasets.io.jobs import boot_recover
 
-            boot_recover(settings.library_dir.parent)
+            boot_recover(settings.library_dir.parent, catalogue)
         except Exception:  # pragma: no cover - recovery must never block boot
             logging.getLogger(__name__).warning("Data IO boot recovery failed", exc_info=True)
+
+
+class _ModelsFiles(StaticFiles):
+    """The files of the models folder, which may be missing: the answer is 404 until it is there."""
+
+    def __init__(self, models_dir: Path) -> None:
+        super().__init__(directory=models_dir, check_dir=False)
+
+    async def check_config(self) -> None:
+        """Ask nothing of the folder: `StaticFiles` would fail each request while it is missing."""
+
+
+def _make_models_dir(settings: Settings) -> None:
+    """Make the models folder. Without it, or the storage that holds it, the server goes on (ARCH-63)."""
+    assert settings.models_dir is not None
+    try:
+        make_folder(settings.models_dir, never=settings.library_dir)
+    except OSError as error:
+        logging.getLogger(__name__).warning("the models folder cannot be made: %s", error)
+
+
+def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop_process) -> FastAPI:
+    """Create and configure the Pixano app.
+
+    Args:
+        settings: App settings, which every route is given. By default, those of the environment.
+        stop: Stops the server, when a production database that answered late is refused.
+
+    Returns:
+        The Pixano app.
+
+    Raises:
+        DatabaseNotReadyError: `pixano init` has not set up the production database, or has not
+            brought it to the version of this release.
+    """
+    # Not as the default of the argument: an environment that is wrong would then fail every import of this module.
+    settings = settings or Settings()
+    # One for all the requests: its connections are pooled (ARCH-10).
+    database = Database(settings.database_url)
+    catalogue = Catalogue(database, settings.library_dir)
+
+    def prepare_storage() -> None:
+        _make_models_dir(settings)
+        _recover_imports(settings, catalogue)
+
+    # Before the storage is touched: a server that is refused changes nothing there.
+    startup = DatabaseStartup(settings, stop, on_passed=prepare_storage)
+    startup.start()
+
+    # Create app
+    app = FastAPI(
+        title="Pixano",
+        version=__version__,
+        default_response_class=JSONResponse,
+        lifespan=_lifespan(settings, startup),
+    )
+    app.state.database_startup = startup
+    app.state.database = database
+    app.state.catalogue = catalogue
+
+    # The routes serve the deployment that was checked, not the one that the environment names.
+    async def settings_of_the_app() -> Settings:
+        """Asynchronous, or it would wait for a thread: the readiness answers while all of them are busy."""
+        return settings
+
+    app.dependency_overrides[get_settings] = settings_of_the_app
+
+    @app.exception_handler(DatasetBusyError)
+    async def dataset_busy_handler(_request, error: DatasetBusyError):
+        return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
+
+    @app.exception_handler(NameTakenError)
+    async def name_taken_handler(_request, error: NameTakenError):
+        return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
+
+    @app.exception_handler(DatasetNotFoundError)
+    async def dataset_not_found_handler(_request, error: DatasetNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    @app.exception_handler(TableMissingError)
+    async def table_missing_handler(_request, error: TableMissingError):
+        # A dataset has its tables from its creation (DATA-54): a part of its storage was lost, which is for the log.
+        logging.getLogger(__name__).error("a request met a table that was lost: %s", error)
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    # Whatever route meets it: the request is not at fault, the dataset is to be imported again (DATA-65, API-4).
+    @app.exception_handler(DatasetSpecVersionError)
+    async def dataset_spec_version_handler(_request, error: DatasetSpecVersionError):
+        return JSONResponse(status_code=409, content={"detail": str(error)})
+
+    @app.exception_handler(ProductionDatabaseError)
+    async def database_handler(_request, error: ProductionDatabaseError):
+        # The error can name a host, or a file of the server: that is for the log.
+        logging.getLogger(__name__).error("the production database failed a request: %s", error)
+        return JSONResponse(status_code=503, content={"detail": DATABASE_FAILED})
+
+    @app.exception_handler(LibraryMissingError)
+    async def library_missing_handler(_request, error: LibraryMissingError):
+        return JSONResponse(status_code=503, content={"detail": str(error)})
+
     app.add_middleware(SelectiveGZipMiddleware, minimum_size=500)
     if settings.cors_origins:
         app.add_middleware(
@@ -122,13 +222,7 @@ def create_app(settings: Settings = Settings()) -> FastAPI:
     # Mount models folder
     if settings.models_dir is None:
         raise FileNotFoundError("Model directory not provided")
-    if not settings.models_dir.exists():
-        settings.models_dir.mkdir(parents=True, exist_ok=True)
-    app.mount(
-        "/app_models",
-        StaticFiles(directory=settings.models_dir),
-        name="models",
-    )
+    app.mount("/app_models", _ModelsFiles(settings.models_dir), name="models")
 
     # Health endpoint
     @app.get("/health", tags=["Health"], operation_id="health_check")

@@ -117,10 +117,6 @@ function makeDataset(): Dataset {
   info.views = { [VIEW_NAME]: { base: "Image" } };
   return {
     id: DATASET_ID,
-    path: "",
-    previews_path: "",
-    media_dir: "",
-    thumbnail: "",
     schema: {} as never,
     featureValues: {},
     info,

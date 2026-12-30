@@ -21,6 +21,7 @@ check_specs_pr = importlib.util.module_from_spec(_module_spec)
 _module_spec.loader.exec_module(check_specs_pr)
 
 LABELLED = ["spec-change"]
+STORY = "US-1-import-a-dataset.feature"
 
 
 @pytest.mark.parametrize(
@@ -46,12 +47,97 @@ LABELLED = ["spec-change"]
         (["specs"], [], ["does not carry"]),
         # A directory that only looks like specs/ escapes its code owner.
         (["Specs/a.md"], LABELLED, ["lower case"]),
+        # A story file is not a specification: it changes without the label, next to tests and code.
+        (["specs/stories/US-1-import-a-dataset.feature"], [], []),
+        (["specs/stories/US-1-import-a-dataset.feature"], LABELLED, []),
+        (["specs/stories/US-12-a.feature", "tests/acceptance/us_12/test_a.py", "src/pixano/api/a.py"], [], []),
+        # A specification never changes next to a story, with or without the label.
+        (["specs/stories/US-1-a.feature", "specs/stories/README.md"], LABELLED, ["no story file"]),
+        (["specs/stories/US-1-a.feature", "specs/architecture/jobs.md"], [], ["no story file", "does not carry"]),
+        (["specs/a.md", "README.md", "specs/stories/US-1-a.feature"], LABELLED, ["files outside", "no story file"]),
+        # The story rules and their template are specifications.
+        (["specs/stories/README.md", "specs/stories/_TEMPLATE.feature"], LABELLED, []),
+        (["specs/stories/README.md"], [], ["does not carry"]),
+        (["specs/stories/_TEMPLATE.feature", "src/a.py"], LABELLED, ["files outside"]),
+        # A name that is almost a story name is a specification. When that breaks a rule, the last message says so.
+        (["specs/stories/US-01-a.feature"], LABELLED, []),
+        (["specs/stories/US-01-a.feature"], [], ["does not carry", "not named like a story file"]),
+        (["specs/stories/US-1-a.txt", "src/a.py"], LABELLED, ["files outside", "not named like a story file"]),
+        # A story written in Markdown, the format that stories had before Gherkin.
+        (["specs/stories/US-1-a.md", "src/a.py"], LABELLED, ["files outside", "not named like a story file"]),
+        (
+            ["specs/stories/US-1-A.feature", "specs/stories/US-2-b.feature"],
+            LABELLED,
+            ["no story file", "not named like a story"],
+        ),
     ],
 )
 def test_violations(paths, labels, fragments):
     messages = check_specs_pr.violations(paths, labels)
     assert len(messages) == len(fragments)
     assert all(fragment in message for fragment, message in zip(fragments, messages))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "specs/stories/US-1-a.feature",
+        "specs/stories/US-10-import-a-dataset.feature",
+        "specs/stories/US-7-export-to-coco-2.feature",
+    ],
+)
+def test_a_story_file_is_not_protected(path):
+    assert check_specs_pr.is_story(path)
+    assert not check_specs_pr.is_spec(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # The number: none, a leading zero, zero, a digit that is not ASCII.
+        "specs/stories/US-a.feature",
+        "specs/stories/US-01-a.feature",
+        "specs/stories/US-0-a.feature",
+        "specs/stories/US-\u0661-a.feature",
+        # The slug: none, upper case, an underscore, a hyphen that joins nothing, a letter that is not ASCII.
+        "specs/stories/US-1.feature",
+        "specs/stories/US-1-.feature",
+        "specs/stories/US-1-A.feature",
+        "specs/stories/US-1-a_b.feature",
+        "specs/stories/US-1-a--b.feature",
+        "specs/stories/US-1--a.feature",
+        "specs/stories/US-1-a-.feature",
+        "specs/stories/US-1-\u00e9.feature",
+        # The prefix, the extension, and what follows the name.
+        "specs/stories/us-1-a.md",
+        "specs/stories/US-1-a.FEATURE",
+        "specs/stories/US-1-a.md",
+        "specs/stories/US-1-a.feature.md",
+        "specs/stories/US-1-a.feature.txt",
+        "specs/stories/US-1-a.feature\n",
+        "specs/stories/US-1-a.feature/b.md",
+        # The folder: deeper, elsewhere in specs/, in another case, not written plainly.
+        "specs/stories/drafts/US-1-a.feature",
+        "specs/US-1-a.feature",
+        "specs/architecture/US-1-a.feature",
+        "specs/Stories/US-1-a.feature",
+        "specs/stories/../stories/US-1-a.feature",
+        "specs//stories/US-1-a.feature",
+        # What the folder holds besides stories, and the folder itself.
+        "specs/stories/README.md",
+        "specs/stories/_TEMPLATE.feature",
+        "specs/stories",
+    ],
+)
+def test_a_name_that_is_almost_a_story_name_stays_protected(path):
+    assert not check_specs_pr.is_story(path)
+    assert check_specs_pr.is_spec(path)
+
+
+def test_a_story_outside_specs_is_neither_a_story_nor_a_specification():
+    path = "docs/specs/stories/US-1-a.feature"
+    assert not check_specs_pr.is_story(path)
+    assert not check_specs_pr.is_spec(path)
 
 
 def test_a_message_names_the_paths_on_both_sides():
@@ -91,10 +177,13 @@ def _commit(repository: Path, message: str) -> None:
 
 @pytest.fixture
 def repository(tmp_path, monkeypatch):
-    """A repository with one spec and one source file on main, and the tests running inside it."""
+    """A repository with one spec, one story and one source file on main, and the tests running inside it."""
     repository = tmp_path / "repository"
-    (repository / "specs").mkdir(parents=True)
+    (repository / "specs" / "stories").mkdir(parents=True)
     (repository / "specs" / "jobs.md").write_text("# Jobs\n\nA job runs in the worker.\n" * 10)
+    (repository / "specs" / "stories" / STORY).write_text(
+        "# status: ready\n# card: PM-1\n@US-1\nFeature: Import a dataset\n" + "\n  # A line.\n" * 10
+    )
     (repository / "src.py").write_text("print('pixano')\n")
     _git(repository, "init", "--initial-branch=main")
     _commit(repository, "base")
@@ -128,6 +217,26 @@ def _edit_the_spec(repository: Path) -> None:
 
 def _edit_the_code(repository: Path) -> None:
     (repository / "src.py").write_text("print('pixano 2')\n")
+
+
+def _lock_the_tests_of_the_story(repository: Path) -> None:
+    """What a tests PR does: it adds the acceptance tests of the story, and changes its status."""
+    story = repository / "specs" / "stories" / STORY
+    story.write_text(story.read_text().replace("status: ready", "status: tests_locked"))
+    tests = repository / "tests" / "acceptance" / "us_1"
+    tests.mkdir(parents=True)
+    (tests / "test_import.py").write_text("def test_import():\n    assert False\n")
+
+
+def _edit_the_spec_and_the_story(repository: Path) -> None:
+    _edit_the_spec(repository)
+    story = repository / "specs" / "stories" / STORY
+    story.write_text(story.read_text().replace("status: ready", "status: tests_locked"))
+
+
+def _rename_the_story_and_edit_the_code(repository: Path) -> None:
+    _git(repository, "mv", f"specs/stories/{STORY}", "specs/stories/US-1-Import.feature")
+    _edit_the_code(repository)
 
 
 def test_changed_paths_lists_what_the_pull_request_changes(repository):
@@ -187,6 +296,33 @@ def test_a_spec_moved_out_of_specs_fails_even_with_the_label(repository, pull_re
     _merge_a_pull_request(repository, _move_the_spec_out)
     assert check_specs_pr.main() == 1
     assert "files outside" in capsys.readouterr().out
+
+
+def test_a_story_changes_with_its_tests_without_the_label(repository, pull_request_event, capsys):
+    _merge_a_pull_request(repository, _lock_the_tests_of_the_story)
+    assert check_specs_pr.changed_paths() == [f"specs/stories/{STORY}", "tests/acceptance/us_1/test_import.py"]
+    assert check_specs_pr.main() == 0
+    assert pull_request_event["calls"] == 0
+    out = capsys.readouterr().out
+    assert "::error" not in out
+    assert "1 are story files" in out
+
+
+def test_a_story_changed_next_to_a_spec_fails_even_with_the_label(repository, pull_request_event, capsys):
+    pull_request_event["labels"] = ["spec-change"]
+    _merge_a_pull_request(repository, _edit_the_spec_and_the_story)
+    assert check_specs_pr.main() == 1
+    assert "no story file" in capsys.readouterr().out
+
+
+def test_a_story_renamed_to_a_name_that_is_not_one_is_a_spec_again(repository, pull_request_event, capsys):
+    pull_request_event["labels"] = ["spec-change"]
+    _merge_a_pull_request(repository, _rename_the_story_and_edit_the_code)
+    assert check_specs_pr.main() == 1
+    out = capsys.readouterr().out
+    assert "files outside" in out
+    assert "not named like a story file" in out
+    assert '"specs/stories/US-1-Import.feature"' in out
 
 
 def test_a_commit_that_is_not_a_merge_fails(repository, pull_request_event, capsys):

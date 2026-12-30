@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from pixano.datasets import Dataset
-from pixano.datasets.io import ImportSpec, PlanMismatchError, SpecValidationError, analyze, import_dataset
-from pixano.datasets.io.engine import ImportEngine, state_dir
+from pixano.datasets.io import ImportSpec, PlanMismatchError, SpecValidationError, analyze
+from pixano.datasets.io.engine import state_dir
 from pixano.datasets.io.formats.lerobot import LeRobotImporter
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.source_fingerprint import local_source_fingerprint
+from pixano.datasets.io.testing import catalogue_of, import_dataset, import_engine, open_dataset
 from pixano.schemas import Video
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset
 
@@ -53,7 +53,7 @@ def _interrupt(source: str | Path, data_dir: Path, spec: ImportSpec, importer=No
             spec,
             importer=importer or _InterruptedJsonl(),
             job_id="sourcejob",
-            engine=ImportEngine(
+            engine=import_engine(
                 data_dir, flush_rows=1, checkpoint=lambda cursor, counts: cursors.append(dict(cursor))
             ),
         )
@@ -80,7 +80,7 @@ def test_insert_before_checkpoint_is_rejected_before_any_dataset_write(tmp_path:
         import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
 
     assert _files(staging) == before
-    assert not (data_dir / "library" / "ds").exists()
+    assert not (data_dir / "library").exists() or catalogue_of(data_dir / "library").list_datasets() == []
 
 
 def test_unchanged_source_resumes_without_gaps_or_duplicates(tmp_path: Path):
@@ -89,7 +89,7 @@ def test_unchanged_source_resumes_without_gaps_or_duplicates(tmp_path: Path):
     cursor = _interrupt(source, data_dir, _spec())
     result = import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
 
-    dataset = Dataset(result.dataset_path)
+    dataset = open_dataset(result.dataset_path)
     assert sorted(row.id for row in dataset.get_data("records")) == ["one", "three", "two"]
     assert dataset.open_table("images").count_rows() == 3
 
@@ -125,7 +125,7 @@ def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path)
 
     with pytest.raises(PlanMismatchError, match="source changed after analysis"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
-    assert not (tmp_path / "data").exists()
+    assert not (tmp_path / "data" / "library").exists()
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -146,7 +146,7 @@ def test_media_edits_invalidate_the_plan_even_when_size_and_mtime_are_preserved(
 
     with pytest.raises(PlanMismatchError, match="source changed after analysis"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
-    assert not (tmp_path / "data").exists()
+    assert not (tmp_path / "data" / "library").exists()
 
 
 def test_reading_files_does_not_change_local_fingerprint(tmp_path: Path):
@@ -161,9 +161,11 @@ def test_output_inside_source_is_refused_before_self_invalidating_the_inventory(
     source = tmp_path / "source"
     _write_records(source, ["one"])
     output = source / "pixano-data"
+    catalogue_of(output / "library")
+    before = _files(source)
     with pytest.raises(SpecValidationError, match="outside the import source"):
         import_dataset(source, output, _spec())
-    assert not output.exists()
+    assert _files(source) == before
 
 
 @pytest.mark.parametrize("changed_revision", [False, True])
@@ -221,5 +223,5 @@ def test_hub_resume_uses_verified_snapshot_revision(tmp_path: Path, monkeypatch,
         assert downloaded == [commit_a]  # rejected before downloading media or opening the staging dataset
     else:
         result = import_dataset("hub://acme/robot", data_dir, spec, job_id="sourcejob", resume_cursor=cursor)
-        assert Dataset(result.dataset_path).open_table("records").count_rows() == 2
+        assert open_dataset(result.dataset_path).open_table("records").count_rows() == 2
         assert downloaded == [commit_a, commit_a]

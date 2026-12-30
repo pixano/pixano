@@ -7,8 +7,8 @@
 # Overlay: an inference built and run on this machine.
 #
 # For local mode only. In the lab and in the cloud, pixano-inference is a separate
-# deployment with its own GPU capacity: drop this overlay and simply point
-# PIXANO_INFERENCE_URL at it.
+# deployment with its own GPU capacity (packages/pixano-inference/docker-compose.yml starts one):
+# drop this overlay and simply point PIXANO_INFERENCE_URL at it.
 #
 #   docker compose -f docker-compose.yml -f docker-compose.inference.yml up
 #
@@ -17,10 +17,10 @@
 # without a GPU, fast enough for a demonstration. For real capacity, switch the build args to
 # GPU (see below) and mount your own model list in place of docker/inference/models.cpu.py.
 #
-# The image is the one pixano-inference's own Dockerfile produces, from an UNMODIFIED
-# checkout of it (PIXANO_INFERENCE_REPO) at v0.7.1, the release Pixano's client requires. Its
-# build args choose the plugins: MODEL_PACKAGES installs the SAM 2.1 and CLIP packages of
-# that tree, EXTRA_PACKAGES its YOLO example. Nothing of ours is added to the image.
+# The image is the one pixano-inference's own Dockerfile produces, from its source in this
+# repository, packages/pixano-inference. Its build args choose the plugins: MODEL_PACKAGES installs
+# the SAM 2.1 and CLIP packages of that tree, EXTRA_PACKAGES its YOLO example. Nothing else is
+# added to the image.
 #
 # The build fetches sam-2 from GitHub, and the first start fetches the SAM weights from
 # huggingface.co into the weights volume (HF_HOME, /data/hf): both need the network once.
@@ -35,7 +35,7 @@
 services:
   pixano-inference:
     build:
-      context: ${PIXANO_INFERENCE_REPO:-../pixano-inference}
+      context: ./packages/pixano-inference
       dockerfile: Dockerfile
       args:
         # CPU variant: torch CPU. GPU variant: remove this line (the Dockerfile's default is a
@@ -92,15 +92,25 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
+  # The application and the worker start after the inference but do not wait for its health:
+  # browsing, importing and annotating by hand need no model (ARCH-59). The app needs no answer from
+  # the inference to start; its pages offer no model until the inference answers, and its readiness
+  # route names the inference under `degraded`, not `missing`, in /health/ready, staying ready. The
+  # worker installs the job schema, then waits for the inference itself and declares its kinds once
+  # it answers (pixano_worker/__main__.py), as with the inference of another deployment. So an
+  # inference that exits (strict startup refuses too few CPUs) or is not healthy yet (a first start
+  # still downloading weights) no longer keeps the app down, and the worker takes up its jobs when
+  # the inference answers, without another `up`. A container compose cannot start at all, a port
+  # already taken for one, still stops the whole `up`.
   pixano:
     depends_on:
       pixano-inference:
-        condition: service_healthy
+        condition: service_started
 
   pixano-worker:
     depends_on:
       pixano-inference:
-        condition: service_healthy
+        condition: service_started
 
 volumes:
   pixano-inference-weights:

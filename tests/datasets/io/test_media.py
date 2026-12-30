@@ -98,4 +98,4 @@ class TestCreateVideoUsesProbe:
         assert video.width == VIDEO_MP4_METADATA["width"]
         assert video.num_frames == VIDEO_MP4_METADATA["num_frames"]
         assert video.from_timestamp == 0.0
-        assert video.to_timestamp == -1.0
+        assert video.to_timestamp == pytest.approx(VIDEO_MP4_METADATA["duration"], abs=0.01)

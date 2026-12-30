@@ -196,10 +196,7 @@ License: CECILL-C
     if (embeddingModels.length === 0) return false;
     const computedFor = datasetId;
     computeFailure = null;
-    // Forced on a description read in part, the computation deletes every model's embeddings and
-    // starts again: whichever model is served then, the searched one first.
-    const startAgain = force && !embeddings.descriptionReadable;
-    const computed = modelToCompute(searchedSpace, spaces, embeddingModels, startAgain);
+    const computed = modelToCompute(searchedSpace, spaces, embeddingModels);
     if ("refusal" in computed) {
       computeFailure = { datasetId: computedFor, message: computed.refusal };
       return true;

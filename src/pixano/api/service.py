@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from pixano.datasets import Dataset
 from pixano.datasets.utils import DatasetAccessError, DatasetPaginationError
-from pixano.datasets.utils.errors import DatasetIntegrityError
+from pixano.datasets.utils.errors import DatasetIntegrityError, TableMissingError
 from pixano.schemas import (
     ReviewStatus,
     SchemaGroup,
@@ -34,6 +34,7 @@ from pixano.utils.python import quote_sql_string
 from . import review
 from .models import PaginatedResponse, merge_update_payload, serialize_row
 from .resources import ResourceSpec
+from .storage_errors import said_to_a_client
 
 
 logger = logging.getLogger(__name__)
@@ -86,41 +87,20 @@ class BaseService:
         self.resource = resource
 
     def resolve_table(self) -> str:
-        """Resolve the backing table for this resource.
+        """The table of this resource. No request creates one: a dataset has its tables from its creation (DATA-54).
 
-        For annotation and entity resources, if the canonical table does not
-        exist yet it is created on the fly with the base schema.  This lets
-        users start annotating immediately even when the ``DatasetInfo`` did
-        not originally declare the slot (e.g. a 3D-only dataset that gains 2D
-        bbox annotations).  To use a **custom** schema with extra fields,
-        recreate the dataset with ``DatasetInfo(<slot>=YourCustomSchema)``.
+        One that the dataset declares, and whose files are missing, is no table either.
         """
         resolved_table = self.resource.canonical_table_name
         schema_type = self.dataset.info.tables.get(resolved_table)
+        missing = f"No table found for resource '{self.resource.path}'."
         if schema_type is None:
-            if self.resource.schema_group in (SchemaGroup.ANNOTATION, SchemaGroup.ENTITY):
-                with self.dataset.write_lock():
-                    if resolved_table in self.dataset.info.tables:
-                        return self.resolve_table()
-                    logger.warning(
-                        "Table '%s' does not exist in dataset '%s'. Auto-creating with base schema '%s'.",
-                        resolved_table,
-                        self.dataset.info.id,
-                        self.resource.schema_cls.__name__,
-                    )
-                    self.dataset.create_table(resolved_table, self.resource.schema_cls, exist_ok=True)
-                    # Update the in-memory tables dict so that subsequent
-                    # validate_entity_exists / validate_tracklet_exists calls
-                    # can find the newly created table within the same request
-                    # chain without requiring a full reload from disk.
-                    self.dataset.info.tables[resolved_table] = self.resource.schema_cls
-                    # Persist the slot as well as the physical table.
-                    slot_name = self.resource.name
-                    if hasattr(self.dataset.info, slot_name) and getattr(self.dataset.info, slot_name) is None:
-                        setattr(self.dataset.info, slot_name, self.resource.schema_cls)
-                        self.dataset.info.to_json(self.dataset._info_file)
-                    return resolved_table
-            raise HTTPException(status_code=404, detail=f"No table found for resource '{self.resource.path}'.")
+            raise HTTPException(status_code=404, detail=missing)
+        try:
+            self.dataset.open_table(resolved_table)
+        except TableMissingError as error:
+            logger.error("a request met a table that was lost: %s", error)
+            raise HTTPException(status_code=404, detail=missing) from error
         if not issubclass(schema_type, self.resource.schema_cls):
             raise HTTPException(
                 status_code=500,
@@ -284,8 +264,10 @@ class BaseService:
             # fault — but only when a raw clause was actually supplied; the
             # compiled filter path is allowlisted and can't be malformed.
             if raw_where:
-                raise HTTPException(status_code=400, detail=f"Invalid filter. {err}")
-            raise HTTPException(status_code=500, detail=f"Internal server error. {err}")
+                raise HTTPException(status_code=400, detail=f"Invalid filter. {said_to_a_client(err, self.dataset)}")
+            raise HTTPException(
+                status_code=500, detail=f"Internal server error. {said_to_a_client(err, self.dataset)}"
+            )
         except DatasetAccessError as err:
             raise HTTPException(status_code=500, detail=f"Internal server error. {err}")
 

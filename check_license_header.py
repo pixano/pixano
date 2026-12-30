@@ -49,6 +49,8 @@ EXCLUDE_PATHS = {
     ".svelte-kit",
     ".venv",
     ".astro",
+    # Another header, checked by packages/pixano-inference/check_license_header.py
+    "pixano-inference",
 }
 
 

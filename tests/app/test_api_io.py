@@ -26,11 +26,12 @@ from pixano.api.jobs.follow_ups import (
     QUEUE_UNREADABLE,
     STATISTICS_KIND,
 )
-from pixano.api.main import create_app
 from pixano.api.routers import data_io as data_io_router
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
+from pixano.datasets.io import api as io_api
 from pixano.datasets.io.jobs import JobStore
+from pixano.datasets.io.testing import create_dataset
 from pixano.inference.types import InferenceTask, ModelInfo
 from tests.datasets.io._review_fixture import (
     DROPPED_ENTITIES,
@@ -40,6 +41,7 @@ from tests.datasets.io._review_fixture import (
 )
 from tests.datasets.io.formats.test_jsonl_importer import SPECS, materialize_corpus
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset, needs_ffmpeg
+from tests.fixtures.deployment import catalogue_of, deploy
 from tests.fixtures.job_queue import queued_jobs
 
 
@@ -55,9 +57,15 @@ def client_and_dirs(tmp_path: Path) -> tuple[TestClient, Path, Path]:
         yaml.safe_dump({"pixano": 2, "format": "pixano_jsonl", "dataset": {"name": "io_ds", "workspace": "image"}})
     )
     settings = Settings(library_dir=str(data_dir / "library"))
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app), data_dir, source
+
+
+def _imported(client: TestClient, name: str) -> Dataset:
+    """The dataset that an import put in the library."""
+    catalogue = client.app.state.catalogue
+    return catalogue.open(catalogue.resolve(name))
 
 
 def _wait_done(client: TestClient, job_id: str, timeout: float = 60.0) -> dict:
@@ -107,7 +115,7 @@ def _embeddings_client(
         default_inference_provider="inference",
         **deployment,
     )
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app)
 
@@ -125,6 +133,7 @@ def _image_source(tmp_path: Path) -> Path:
 
 
 class TestEmbeddingsAfterAnImport:
+    @pytest.mark.usefixtures("on_sqlite")
     def test_the_offer_says_why_the_job_cannot_run(self, tmp_path: Path):
         offer = _embeddings_client(tmp_path).get("/io/imports/embeddings").json()
 
@@ -193,6 +202,43 @@ class TestEmbeddingsAfterAnImport:
         assert follow_up["job_id"] and not follow_up["error"], follow_up
         assert queued_jobs(embeddings_declared) == [(EMBEDDINGS_KIND, final["dataset"], {"model": "clip"})]
 
+    def test_two_servers_of_one_data_directory_have_each_their_queue(self, tmp_path: Path, embeddings_declared: str):
+        """In one process, as in a notebook that starts a second one on another database."""
+        assert _embeddings_client(tmp_path).get("/io/jobs").json() == []
+        client = _embeddings_client(tmp_path, PIXANO_DATABASE_URL=embeddings_declared)
+
+        started = client.post("/io/imports", json={"source": str(_image_source(tmp_path))})
+        final = _wait_done(client, started.json()["job_id"])
+
+        assert [follow_up["error"] for follow_up in final["follow_ups"]] == [""]
+        assert queued_jobs(embeddings_declared) == [(EMBEDDINGS_KIND, final["dataset"], {"model": "clip"})]
+
+    def test_two_servers_of_one_data_directory_import_one_after_the_other(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Whichever server was asked: an import has the data directory to itself."""
+        import_dataset, running, most = io_api.import_dataset, [], []
+
+        def import_slowly(*args: object, **options: object) -> object:
+            running.append(True)
+            most.append(len(running))
+            time.sleep(0.2)
+            running.pop()
+            return import_dataset(*args, **options)
+
+        monkeypatch.setattr(io_api, "import_dataset", import_slowly)
+        source = _image_source(tmp_path)
+        clients = [_embeddings_client(tmp_path) for _ in range(2)]
+
+        started = [
+            client.post("/io/imports", json={"source": str(source), "spec": {"dataset": {"name": f"photos_{number}"}}})
+            for number, client in enumerate(clients)
+        ]
+        ended = [_wait_done(client, answer.json()["job_id"]) for client, answer in zip(clients, started, strict=True)]
+
+        assert [job["status"] for job in ended] == ["done", "done"]
+        assert most == [1, 1]
+
     def test_by_default_an_import_where_the_job_cannot_run_asks_nothing(self, tmp_path: Path):
         """No queue: the import ends as it did before the embeddings could follow it."""
         client = _embeddings_client(tmp_path)
@@ -212,6 +258,7 @@ class TestEmbeddingsAfterAnImport:
 
         assert queued_jobs(embeddings_declared) == []
 
+    @pytest.mark.usefixtures("on_sqlite")
     def test_asked_for_the_import_says_why_it_was_not_queued(self, tmp_path: Path):
         client = _embeddings_client(tmp_path)
 
@@ -238,6 +285,7 @@ class TestEmbeddingsAfterAnImport:
         ]
         assert final["follow_ups"] == started.json()["follow_ups"]
 
+    @pytest.mark.usefixtures("on_sqlite")
     def test_the_statistics_offer_says_why_their_job_cannot_run(self, tmp_path: Path):
         offer = _embeddings_client(tmp_path).get("/io/imports/statistics").json()
 
@@ -290,6 +338,7 @@ class TestEmbeddingsAfterAnImport:
             "",
         )
 
+    @pytest.mark.usefixtures("on_sqlite")
     def test_a_model_named_asks_for_the_job(self, tmp_path: Path):
         """Without saying whether to compute them: naming the model is asking."""
         client = _embeddings_client(tmp_path)
@@ -360,15 +409,15 @@ class TestS3LibraryGuards:
 
     def test_server_skips_local_boot_recovery_for_s3(self, tmp_path: Path, monkeypatch):
         recovered = []
-        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path: recovered.append(path))
-        app = create_app(self.settings(tmp_path))
+        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path, _: recovered.append(path))
+        app = deploy(self.settings(tmp_path))
         assert recovered == []
         assert TestClient(app).get("/health").json() == {"status": "ok"}
 
     def test_server_still_recovers_local_library(self, tmp_path: Path, monkeypatch):
         recovered = []
-        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path: recovered.append(path))
-        create_app(Settings(data_dir=tmp_path))
+        monkeypatch.setattr("pixano.datasets.io.jobs.boot_recover", lambda path, _: recovered.append(path))
+        deploy(Settings(data_dir=tmp_path))
         assert recovered == [tmp_path]
 
     @pytest.mark.parametrize(
@@ -382,7 +431,7 @@ class TestS3LibraryGuards:
     )
     def test_data_io_rejects_s3_before_creating_local_state(self, tmp_path: Path, monkeypatch, method, path, payload):
         settings = self.settings(tmp_path)
-        app = create_app(settings)
+        app = deploy(settings)
         app.dependency_overrides[get_settings] = lambda: settings
 
         def unexpected_store(*args, **kwargs):
@@ -415,7 +464,7 @@ class TestIoRoutes:
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
         assert final["progress"]["table_counts"]["records"] == 3
-        assert (data_dir / "library" / "io_ds").is_dir()
+        assert _imported(client, "io_ds").num_rows == 3
 
     def test_analyze_raw_folder_with_custom_entity_attrs(self, client_and_dirs, tmp_path: Path):
         """The wizard's raw-media flow: bare view folders + a UI-built schema."""
@@ -443,7 +492,7 @@ class TestIoRoutes:
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
         assert final["progress"]["table_counts"] == {"records": 2, "images": 4}
-        assert (data_dir / "library" / "raw_ds").is_dir()
+        assert _imported(client, "raw_ds").num_rows == 2
 
     @needs_ffmpeg
     @pytest.mark.parametrize("frames", ["extract", "reference"])
@@ -485,7 +534,7 @@ class TestIoRoutes:
         assert started.status_code == 202, started.text
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
-        dataset = Dataset(data_dir / "library" / "robot_schema")
+        dataset = _imported(client, "robot_schema")
         assert dataset.info.workspace.value == "video"
         record = dataset.get_data("records")[0]
         assert record.episode_index == 0
@@ -543,7 +592,7 @@ class TestIoRoutes:
         )
         final = _wait_done(client, started.json()["job_id"])
         assert final["status"] == "done", final["error"]
-        assert (data_dir / "library" / "uploaded_ds").is_dir()
+        assert _imported(client, "uploaded_ds").num_rows == 2
         # Eager GC: the staged upload is disposable after import. The job thread
         # removes it just after recording "done", so wait for it rather than race it.
         deadline = time.monotonic() + 10.0
@@ -591,7 +640,7 @@ class TestIoRoutes:
         two_days_ago = time.time() - 48 * 3600
         os.utime(stale, (two_days_ago, two_days_ago))
 
-        boot_recover(data_dir)
+        boot_recover(data_dir, catalogue_of(data_dir))
         assert not stale.exists()
         assert fresh.exists()
 
@@ -637,7 +686,7 @@ class TestIoRoutes:
         store.update_job(orphan.id, status="running", pid=999_999_999)
 
         settings = Settings(library_dir=str(data_dir / "library"))
-        app2 = create_app(settings)  # boot hook runs recovery
+        app2 = deploy(settings)  # boot hook runs recovery
         app2.dependency_overrides[get_settings] = lambda: settings
         restarted = TestClient(app2)
         assert restarted.get(f"/io/jobs/{orphan.id}").json()["status"] == "interrupted"
@@ -673,7 +722,7 @@ class TestLegacyAliasParity:
             time.sleep(0.05)
         assert body["status"] == "done", body["message"]
         assert "2 item(s)" in body["message"]
-        assert (data_dir / "library" / "my_photos").is_dir()
+        assert _imported(client, "My Photos").num_rows == 2
 
     def test_alias_and_io_share_the_store(self, client_and_dirs, tmp_path: Path):
         client, _, _ = client_and_dirs
@@ -780,10 +829,10 @@ class TestTimeSeriesDatasetSerialization:
             timeseries=create_timeseries_schema({"action": 3, "observation_state": 3}),
             views={"top": SequenceFrame},
         )
-        Dataset.create(library / "robo", info)
+        create_dataset(library / "robo", info)
 
         settings = Settings(library_dir=str(library))
-        app = create_app(settings)
+        app = deploy(settings)
         app.dependency_overrides[get_settings] = lambda: settings
         client = TestClient(app)
 
@@ -811,7 +860,7 @@ class TestSframeBatchPagination:
         library = tmp_path / "lib" / "library"
         library.mkdir(parents=True)
         info = DatasetInfo(name="clips", record=Record, views={"cam": SequenceFrame})
-        dataset = Dataset.create(library / "clips", info)
+        dataset = create_dataset(library / "clips", info)
 
         jpeg = PIL.Image.new("RGB", (4, 4), (5, 6, 7))
         buffer = io.BytesIO()
@@ -837,7 +886,7 @@ class TestSframeBatchPagination:
             dataset.add_records({"records": record, "sequence_frames": frames}, check_integrity="none")
 
         settings = Settings(library_dir=str(library))
-        app = create_app(settings)
+        app = deploy(settings)
         app.dependency_overrides[get_settings] = lambda: settings
         client = TestClient(app)
         dataset_id = dataset.info.id
@@ -863,7 +912,7 @@ class TestSframeBatchPagination:
         library = tmp_path / "lib2" / "library"
         library.mkdir(parents=True)
         info = DatasetInfo(name="ents", record=Record, entity=Entity)
-        dataset = Dataset.create(library / "ents", info)
+        dataset = create_dataset(library / "ents", info)
         for record_index in range(3):
             record = Record(id=f"rec{record_index}", split="train")
             entities = [Entity(id=f"r{record_index}e{i}", record_id=record.id) for i in range(120)]

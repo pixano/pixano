@@ -15,37 +15,58 @@ All paths below are absolute; replace `/srv/pixano` with yours.
 
 ## 1. PostgreSQL
 
-Any PostgreSQL 14 or later, with a database and a role that may create a schema in it. The
-worker installs the queue schema itself on its first start, so nothing else is needed.
+Any PostgreSQL 14 or later, with a database and a role that may create a schema and tables in it.
 
 ```sh
 createdb pixano
 export PIXANO_DATABASE_URL=postgresql://pixano:changeme@127.0.0.1:5432/pixano
+uv run pixano init /srv/pixano/data
 ```
+
+`pixano init` creates the tables of the application, or brings them to the version of this release.
+Run it once at the install, and once at each upgrade, before the new application and the new worker
+start. Run again, it changes nothing. It comes before the worker's first start: a database where a
+worker already installed its queue is one that was in use, so its library is expected to be there
+and is not created.
+
+The worker installs the schema of the queue itself, on its first start. The application creates no
+table: it can run with a role that only reads and writes rows.
+
+Make the database in `UTF8`, the usual default. One in `SQL_ASCII` is refused, and one in another
+encoding cannot hold every text.
+
+A URL may name several hosts, tried in its order: the next one is tried too as soon as one fails or is
+slow to answer. When some of them are standbys, add `target_session_attrs=read-write` to the URL, or
+the application may be connected to one that it cannot write to.
+
+Without `PIXANO_DATABASE_URL`, the application keeps its database in a SQLite file,
+`<data_dir>/pixano.sqlite`, which `pixano init` creates. That is enough for everything but
+the background jobs. The file must be on a local disk, and serves one application at a time. The user
+who runs the application must have the right to write the file and the data directory, where SQLite
+puts its journal: run `pixano init` as that user. Without that right, the application does not start.
 
 ## 2. The inference server
 
-A checkout of [pixano-inference](https://github.com/pixano/pixano-inference), its CLIP
-embedding, YOLO detection and SAM 2.1 segmentation plugins, and a model list. The list the
-demo uses on CPU is in this repository:
+The server in `packages/pixano-inference`, its CLIP embedding, YOLO detection and SAM 2.1
+segmentation plugins, and a model list, the one the demo uses on CPU. From the root of this
+repository:
 
 ```sh
-git clone https://github.com/pixano/pixano-inference.git ../pixano-inference
-cd ../pixano-inference
-git checkout v0.7.1   # the release Pixano's client requires
+cd packages/pixano-inference
 uv sync
-# The SAM 2.1 and CLIP plugins and the YOLO example, from the checkout; the sam-2 library, from
-# GitHub at the commit their Dockerfile pins; Ultralytics at the version the compose pins. Into
-# the checkout's environment, named, since `uv pip` would otherwise take an activated one.
+# The SAM 2.1 and CLIP plugins and the YOLO example, from this folder; the sam-2 library, from
+# GitHub at the commit their Dockerfile pins; Ultralytics at the version the compose pins; torch
+# below 2.16, which removed the `torch.jit.script` that sam-2 calls. Into this folder's
+# environment, named, since `uv pip` would otherwise take an activated one.
 uv pip install --python .venv/bin/python \
   ./packages/pixano-inference-sam ./packages/pixano-inference-clip ./examples/yolo \
   "sam-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4" \
-  "ultralytics==8.4.160"
+  "ultralytics==8.4.160" "torch<2.16"
 cd -
 
 PIXANO_INFERENCE_MEDIA_ROOTS=/srv/pixano/data/media \
 PIXANO_INFERENCE_WEIGHTS_DIR=/srv/pixano/inference-weights \
-  uv run --directory ../pixano-inference pixano-inference \
+  uv run --directory packages/pixano-inference pixano-inference \
   --host 127.0.0.1 --port 7463 --config "$PWD/docker/inference/models.cpu.py"
 ```
 
@@ -131,9 +152,28 @@ export PIXANO_MEDIA_ROOT=/srv/pixano/data/media
 # The Jobs panel lives in the new UI, which the app serves only when this is true.
 export ACTIVATE_UI_V1_0=true
 
-uv run pixano init /srv/pixano/data   # once
 uv run pixano server run /srv/pixano/data --port 7492 --pixano-inference-url http://127.0.0.1:7463
 ```
+
+The application refuses to start on a database that `pixano init` did not set up, or that is behind
+this release, and says so. It gives the database and the storage 5 s to answer when it starts. After
+that it is alive and not ready, and goes on once they answer. Until the database does, it touches
+nothing in the library: every route of the API answers 503, the ones that read included, since the
+application may still have to refuse the database.
+
+A SQLite file that is replaced, or restored in place, while the application starts is checked again.
+Do neither while the application runs: stop it first.
+
+The first start creates the library, `/srv/pixano/data/library`, and records it in the database. If
+that folder is missing later, it was lost or is not mounted: the application is then not ready, and
+refuses to write rather than start an empty library. To start again with an empty one, make the
+folder. A library named by `LIBRARY_DIR` is never created. A models folder that `MODELS_DIR` puts
+inside the library is made only when the library is there.
+
+On Linux, the application and the worker hold the folder of the library open while they use it. Stop
+them before you unmount its storage: it is busy until then. Stop them too before you put back a
+backup of a dataset: what they write meanwhile is refused or lost, and files that are replaced one by
+one in its `db` folder are not noticed.
 
 Open <http://localhost:7492> and switch to the new UI with the button in the header. Its Jobs
 panel shows the worker's kinds; a job submitted there is picked up by the worker started in
@@ -141,8 +181,8 @@ step 3.
 
 A probe has two routes to ask. `GET /health/live` answers 200 as long as the process is alive,
 and tests nothing else. `GET /health/ready` answers 200 when the app can serve, and 503 with the
-name of what is missing otherwise: the library directory, or PostgreSQL when `PIXANO_DATABASE_URL`
-is set. Each is given 2 s to answer, so a probe that reads the answer waits a little longer than
+name of what is missing otherwise: `storage`, the library directory, or `database`, on PostgreSQL as
+on SQLite. Each is given 2 s to answer, so a probe that reads the answer waits a little longer than
 that. The inference is asked too, and never makes the app not ready: the app serves everything
 that needs no model without it, and the answer names it under `degraded` when it does not answer.
 `GET /health` still answers without testing anything.

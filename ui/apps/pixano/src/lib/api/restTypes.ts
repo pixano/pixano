@@ -36,9 +36,6 @@ export interface DatasetInfoResponse {
 
 export interface DatasetResponse {
   id: string;
-  path: string;
-  previews_path: string;
-  thumbnail: string;
   tables: Record<string, string>;
   feature_values: Record<string, unknown>;
   info: DatasetInfoResponse;
@@ -106,11 +103,6 @@ export interface SearchCapabilitiesResponse {
   total_media?: number;
   /** Every embeddings model of the dataset, with its health. */
   spaces?: EmbeddingSpaceStatusResponse[];
-  /**
-   * Whether the dataset's description of its embeddings was read entirely: if not, nothing changes
-   * it but computing them again with force, which deletes every model's embeddings first.
-   */
-  fully_read?: boolean;
 }
 
 export interface FilterSchemaResponse {

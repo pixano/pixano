@@ -10,13 +10,25 @@ from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io import ImportSpec, SpecValidationError, export_dataset, ffprobe_available, import_dataset
+from pixano.datasets.io import (
+    ImportPlan,
+    ImportSpec,
+    MetadataError,
+    SpecValidationError,
+    analyze,
+    export_dataset,
+    ffprobe_available,
+)
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
+from pixano.datasets.io.formats.pixano_jsonl.exporter import PixanoJsonlExporter
 from pixano.datasets.io.reader import RecordBundleReader
+from pixano.datasets.io.spec import resolve_dataset_info
+from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
-from pixano.schemas import BBox, Entity, EntityDynamicState, Image, Record, Relation, Tracklet
+from pixano.schemas import BBox, BBox3D, Entity, EntityDynamicState, Image, Record, Relation, Tracklet
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
 from tests.datasets.io._review_fixture import (
     DROPPED_ANNOTATIONS,
@@ -41,7 +53,14 @@ def _import(source: Path, data_dir: Path, name: str, spec_overrides: dict | None
     payload = {**SPECS[name], "ids": {"namespace": name}, **(spec_overrides or {})}
     spec = ImportSpec.model_validate(payload)
     result = import_dataset(source, data_dir, spec, importer=PixanoJsonlImporter())
-    return Dataset(result.dataset_path)
+    return open_dataset(result.dataset_path)
+
+
+def _import_by_its_own_spec(exported: Path, data_dir: Path) -> Dataset:
+    """Import an export as the command line and the interface do: by the `dataset.yaml` it holds."""
+    return open_dataset(
+        import_dataset(exported, data_dir, ImportSpec.from_yaml(exported / "dataset.yaml")).dataset_path
+    )
 
 
 ROUND_TRIP_CORPORA = sorted(SPECS)
@@ -64,6 +83,7 @@ class TestGoldenRoundTrips:
         assert _sorted_ids(second) == _sorted_ids(first)  # the id-equal round-trip contract (spec §5)
         for table_name, expected in EXPECTED_COUNTS[name].items():
             assert second.open_table(table_name).count_rows() == expected
+        assert _sorted_ids(_import_by_its_own_spec(exported, tmp_path / "data3")) == _sorted_ids(first)
 
     def test_exported_yaml_is_a_valid_spec(self, tmp_path: Path):
         source = materialize_corpus("voc_like", tmp_path / "src")
@@ -72,10 +92,9 @@ class TestGoldenRoundTrips:
 
         spec = ImportSpec.from_yaml(exported / "dataset.yaml")
         assert spec.format == "pixano_jsonl"
-        from pixano.datasets.io.spec import resolve_dataset_info
 
         recompiled = resolve_dataset_info(spec)
-        assert set(recompiled.tables) == set(dataset.info.tables)
+        assert recompiled.tables.keys() == {table for table, ids in _sorted_ids(dataset).items() if ids}
         assert "license" in recompiled.record.model_fields  # custom attrs survive the yaml
 
     def test_annotation_values_survive(self, tmp_path: Path):
@@ -193,9 +212,177 @@ class TestGoldenRoundTrips:
         )
         spec = ImportSpec.model_validate({"format": "pixano_jsonl", "dataset": {"name": "ts", "workspace": "image"}})
         result = import_dataset(tmp_path / "src", tmp_path / "data", spec, importer=PixanoJsonlImporter())
-        rec = Dataset(result.dataset_path).get_data("records")[0]
+        rec = open_dataset(result.dataset_path).get_data("records")[0]
         assert rec.created_at == datetime(2020, 1, 2, 3, 4, 5)
         assert rec.status == "validated"
+
+
+class TestKindsAnExportDeclares:
+    """Those it holds (API-94): every dataset has a table for every kind, and an empty one counts as absent."""
+
+    @staticmethod
+    def _import_boxes(tmp_path: Path) -> Dataset:
+        """Two images with a box each, imported with the schema of their workspace, which declares keypoints too."""
+        box = {"kind": "bbox", "coords": [0.1, 0.1, 0.2, 0.2], "format": "xywh", "is_normalized": True}
+        lines = [
+            {
+                "views": {"image": {"uri": f"https://media/{name}.jpg", "width": 2, "height": 2}},
+                "entities": [{"annotations": [box]}],
+            }
+            for name in "ab"
+        ]
+        split = tmp_path / "src" / "train"
+        split.mkdir(parents=True)
+        (split / "metadata.jsonl").write_text("\n".join(map(json.dumps, lines)), encoding="utf-8")
+        spec = {"dataset": {"name": "boxes", "workspace": "image"}, "media": {"mode": "uri"}}
+        return open_dataset(
+            import_dataset(tmp_path / "src", tmp_path / "data", ImportSpec.model_validate(spec)).dataset_path
+        )
+
+    @staticmethod
+    def _import_declaring(name: str, tmp_path: Path, **schema: object) -> Dataset:
+        """A corpus imported with these parts of its schema replaced."""
+        source = materialize_corpus(name, tmp_path / "src")
+        return _import(source, tmp_path / "data", name, {"schema": {**SPECS[name]["schema"], **schema}})
+
+    @staticmethod
+    def _declared(exported: Path) -> DatasetInfo:
+        return resolve_dataset_info(ImportSpec.from_yaml(exported / "dataset.yaml"))
+
+    def test_a_dataset_of_boxes_alone_declares_them_alone(self, tmp_path: Path):
+        dataset = self._import_boxes(tmp_path)
+
+        exported = export_dataset(dataset, tmp_path / "exported", media="uris")
+
+        schema = yaml.safe_load((exported / "dataset.yaml").read_text(encoding="utf-8"))["schema"]
+        assert schema == {"views": {"image": {"kind": "image"}}, "annotations": ["bbox"]}
+        assert _sorted_ids(_import_by_its_own_spec(exported, tmp_path / "again")) == _sorted_ids(dataset)
+
+    def test_a_kind_added_by_hand_is_refused_before_an_add_import_writes(self, tmp_path: Path):
+        """It stopped at the kind halfway, what came before it written."""
+        dataset = self._import_boxes(tmp_path)
+        exported = export_dataset(dataset, tmp_path / "exported", media="uris")
+        metadata = exported / "train" / "metadata.jsonl"
+        header, *lines = metadata.read_text(encoding="utf-8").splitlines()
+        first, last = map(json.loads, lines)
+        first["entities"][0]["annotations"][0]["coords"] = [0.5, 0.5, 0.2, 0.2]
+        last["entities"][0]["annotations"].append({"kind": "mask", "rle": {"size": [2, 2], "counts": "04"}})
+        metadata.write_text("\n".join([header, json.dumps(first), json.dumps(last)]), encoding="utf-8")
+
+        def add_declaring(*kinds: str) -> None:
+            spec_file = exported / "dataset.yaml"
+            spec = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
+            spec = {**spec, "mode": "add", "schema": {**spec["schema"], "annotations": list(kinds)}}
+            spec_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
+            engine = import_engine(tmp_path / "data", flush_rows=1)
+            import_dataset(exported, tmp_path / "data", ImportSpec.from_yaml(spec_file), engine=engine)
+
+        files = sorted(dataset.path.rglob("*"))
+        with pytest.raises(SpecValidationError, match="does not declare mask: add to its annotations"):
+            add_declaring("bbox")
+        assert sorted(dataset.path.rglob("*")) == files  # a write adds some
+
+        add_declaring("bbox", "mask")
+        ids = _sorted_ids(open_dataset(dataset.path))
+        assert (len(ids["bboxes"]), len(ids["masks"])) == (2, 1)
+
+    @pytest.mark.parametrize("schema", [Tracklet, create_model("Track", __base__=Tracklet)])
+    def test_a_video_dataset_without_tracklets_is_imported_back_without(self, schema: type, tmp_path: Path):
+        """An import that declares `tracklet` derives them, from the frames of the masks."""
+        dataset = self._import_declaring("frames_masks", tmp_path, annotations=["mask"])
+        dataset.info.tracklet = schema
+        ids = _sorted_ids(dataset)
+        assert (len(ids["masks"]), len(ids["tracklets"])) == (3, 0)
+
+        exported = export_dataset(dataset, tmp_path / "exported")
+
+        assert _sorted_ids(_import_by_its_own_spec(exported, tmp_path / "again")) == ids
+
+    def test_so_is_an_export_whose_selection_leaves_the_tracklets_out(self, tmp_path: Path):
+        dataset = self._import_declaring("frames_masks", tmp_path, annotations=["mask"])
+        ids = _sorted_ids(dataset)
+        mask = dataset.get_data("masks")[0]
+        pending = {"record_id": mask.record_id, "view_id": mask.view_id, "entity_id": "new", "source_type": "model"}
+        dataset.add_records(
+            {
+                "entities": [Entity(id="new", record_id=mask.record_id)],
+                "tracklets": [Tracklet(id="new", **pending)],
+                "masks": [mask.model_copy(update={"id": "new", **pending})],
+            }
+        )
+
+        exported = export_dataset(dataset, tmp_path / "exported", review_statuses=["accepted"])
+
+        assert _sorted_ids(_import_by_its_own_spec(exported, tmp_path / "again")) == ids
+
+    def test_tracklets_added_to_an_export_that_declares_none_are_refused(self, tmp_path: Path):
+        """The import would leave them out without a word."""
+        dataset = self._import_declaring("frames_masks", tmp_path, annotations=["mask"])
+        exported = export_dataset(dataset, tmp_path / "exported")
+        metadata = exported / "train" / "metadata.jsonl"
+        header, line = metadata.read_text(encoding="utf-8").splitlines()
+        record = json.loads(line)
+        record["entities"][0]["tracklets"] = [{"view": "camera", "start_timestep": 0, "end_timestep": 1}]
+        metadata.write_text(f"{header}\n{json.dumps(record)}\n", encoding="utf-8")
+        spec = ImportSpec.from_yaml(exported / "dataset.yaml")
+
+        assert "undeclared_kind" in analyze(exported, spec).report.findings
+        unread = ImportPlan(format="pixano_jsonl")  # the plan of an analysis that did not reach the line
+        with pytest.raises(MetadataError, match="no tracklet slot"):
+            import_dataset(exported, tmp_path / "again", spec, plan=unread)
+
+    def test_an_export_nobody_annotated_declares_tracklets(self, tmp_path: Path):
+        """It lists no kind, so its import takes the workspace's: whoever annotates its frames gets them derived."""
+        dataset = self._import_declaring("lerobot_window", tmp_path)
+
+        assert self._declared(export_dataset(dataset, tmp_path / "exported", media="uris")).tracklet is Tracklet
+
+    def test_a_kind_that_holds_rows_is_declared(self, tmp_path: Path):
+        dataset = self._import_declaring("voc_like", tmp_path)
+        (box,) = dataset.get_data("bboxes")
+        of_the_object = {"id": "new", "record_id": box.record_id, "view_id": box.view_id, "entity_id": box.entity_id}
+        dataset.add_records(
+            {
+                "bbox3ds": [BBox3D.none().model_copy(update=of_the_object)],
+                "tracklets": [Tracklet(**of_the_object)],
+            }
+        )
+
+        declared = self._declared(export_dataset(dataset, tmp_path / "exported"))
+
+        assert (declared.bbox3d, declared.tracklet) == (BBox3D, Tracklet)
+
+    def test_an_empty_kind_keeps_the_fields_it_was_declared_with(self, tmp_path: Path):
+        ranked = {"attrs": {"rank": "int"}}
+        kinds = {"bbox": {}, "keypoint": {}, "mask": {}, "bbox3d": ranked, "tracklet": ranked}
+        dataset = self._import_declaring("voc_like", tmp_path, annotations=kinds)
+
+        declared = self._declared(export_dataset(dataset, tmp_path / "exported"))
+
+        assert "rank" in declared.bbox3d.model_fields
+        assert "rank" in declared.tracklet.model_fields
+
+    def test_an_object_added_as_the_export_starts_is_exported_with_its_box(self, tmp_path: Path):
+        """A table opened before the records are listed would miss its rows."""
+        dataset = self._import_declaring("voc_like", tmp_path)
+        (entity,), (box,) = dataset.get_data("entities"), dataset.get_data("bboxes")
+        added = {
+            "entities": [entity.model_copy(update={"id": "new"})],
+            "bboxes": [box.model_copy(update={"id": "new", "entity_id": "new"})],
+        }
+
+        class AddedMeanwhile(RecordBundleReader):
+            def iter_bundles(self, *args, **kwargs):
+                open_dataset(dataset.path).add_records(added)  # as another process does
+                return super().iter_bundles(*args, **kwargs)
+
+        exported = PixanoJsonlExporter(reader=AddedMeanwhile()).export(
+            open_dataset(dataset.path), tmp_path / "exported"
+        )
+
+        ids = _sorted_ids(open_dataset(dataset.path))
+        assert len(ids["bboxes"]) == 2
+        assert _sorted_ids(_import_by_its_own_spec(exported, tmp_path / "again")) == ids
 
 
 REVIEWED = ["accepted"]
@@ -267,7 +454,7 @@ class TestExportByReviewStatus:
         exported = export_dataset(review_dataset, tmp_path / "out", review_statuses=REVIEWED)
 
         spec = ImportSpec.from_yaml(exported / "dataset.yaml")
-        reimported = Dataset(
+        reimported = open_dataset(
             import_dataset(exported, tmp_path / "data", spec, importer=PixanoJsonlImporter()).dataset_path
         )
 
@@ -426,7 +613,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         was filtered as a pending model row, and the re-import derived another under a new id."""
         spec = ImportSpec.model_validate(TRACK_SPEC)
         source = _track_source(tmp_path / "src")
-        dataset = Dataset(import_dataset(source, tmp_path / "data", spec).dataset_path)
+        dataset = open_dataset(import_dataset(source, tmp_path / "data", spec).dataset_path)
         assert {(row.id, row.source_type, row.review_status) for row in dataset.get_data("tracklets")} == {
             ("t_bear", "model", ""),
             ("t_fox", "model", ""),
@@ -441,7 +628,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         )
 
         exported = export_dataset(dataset, tmp_path / "out", review_statuses=["accepted"])
-        reimported = Dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
+        reimported = open_dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
 
         # The fox lost every box, so it goes, and its tracklet with it.
         assert [row.id for row in reimported.get_data("tracklets")] == ["t_bear"]
@@ -457,7 +644,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         stamps the tracklet ground truth. The fox's tracklet went with the fox once its boxes were
         left out."""
         spec = ImportSpec.model_validate(TRACK_SPEC)
-        dataset = Dataset(import_dataset(_track_source(tmp_path / "src"), tmp_path / "data", spec).dataset_path)
+        dataset = open_dataset(import_dataset(_track_source(tmp_path / "src"), tmp_path / "data", spec).dataset_path)
         (fox_track,) = dataset.get_data("tracklets", ids=["t_fox"])
         fox_track.source_type = source_type
         dataset.update_data("tracklets", [fox_track])
@@ -471,7 +658,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
         )
 
         exported = export_dataset(dataset, tmp_path / "out", review_statuses=["accepted"])
-        reimported = Dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
+        reimported = open_dataset(import_dataset(exported, tmp_path / "again", spec).dataset_path)
 
         assert sorted(row.id for row in reimported.get_data("tracklets")) == ["t_bear", "t_fox"]
         assert sorted(row.id for row in reimported.get_data("entities")) == ["e_bear", "e_fox"]
@@ -494,7 +681,7 @@ class TestExportByReviewStatusKeepsWhatNobodyReviews:
 def _tracked_object_with_a_relation(path: Path, tracklet_source: str) -> Dataset:
     """An object whose only box is pending, with its tracklet and dynamic state, and a person's
     relation from their own box to the object's tracklet."""
-    dataset = Dataset.create(
+    dataset = create_dataset(
         path,
         DatasetInfo(
             name="relation_ds",
@@ -649,3 +836,45 @@ def _embedding_rows(dataset: Dataset) -> int:
         if "embedding" in name:
             total += dataset.open_table(name).count_rows()
     return total
+
+
+def _video_track_source(tmp_path: Path, **camera: object) -> Path:
+    """The video_track corpus, its camera view given these extra fields."""
+    source = materialize_corpus("video_track", tmp_path)
+    metadata = source / "train" / "metadata.jsonl"
+    header, line = metadata.read_text(encoding="utf-8").splitlines()
+    record = json.loads(line)
+    record["views"]["camera"].update(camera)
+    metadata.write_text(f"{header}\n{json.dumps(record)}\n", encoding="utf-8")
+    return source
+
+
+def _stored_video(dataset: Dataset) -> dict:
+    """The one video row as the table stores it, read past the `Video` validator."""
+    [row] = dataset.open_table("videos").search().select(["to_timestamp", "duration"]).to_list()
+    return row
+
+
+@pytest.mark.skipif(not ffprobe_available(), reason="ffprobe not installed")
+class TestVideoWindowEnds:
+    """A video's end is imported and exported as a time, never as the -1 end-of-media marker (DATA-13)."""
+
+    @pytest.mark.parametrize("camera", [{}, {"to_timestamp": -1.0}], ids=["open", "legacy-marker"])
+    def test_an_open_window_ends_with_the_media(self, camera: dict, tmp_path: Path):
+        dataset = _import(_video_track_source(tmp_path / "src", **camera), tmp_path / "data", "video_track")
+
+        stored = _stored_video(dataset)
+        assert stored["to_timestamp"] > 0
+        assert stored["to_timestamp"] == pytest.approx(stored["duration"])
+        view = _record_line(export_dataset(dataset, tmp_path / "out", media="files"))["views"]["camera"]
+        assert view["to_timestamp"] == pytest.approx(stored["to_timestamp"])
+
+    def test_an_unprobed_window_has_no_end_and_exports_none(self, tmp_path: Path):
+        source = _video_track_source(tmp_path / "src")
+        media = {"mode": "uri", "uri_prefix": "https://cdn.example.com/video_track/"}
+        dataset = _import(source, tmp_path / "data", "video_track", {"media": media})
+
+        assert _stored_video(dataset)["to_timestamp"] is None
+        exported = export_dataset(dataset, tmp_path / "out", media="uris")
+        assert "to_timestamp" not in _record_line(exported)["views"]["camera"]
+        assert "-1" not in (exported / "train" / "metadata.jsonl").read_text(encoding="utf-8")

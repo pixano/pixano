@@ -36,6 +36,14 @@ STATISTICS_SCHEMA = {
 }
 
 
+def _empty(conn: psycopg.Connection) -> None:
+    """Leave no job, and no dataset of an app that a test deployed on the database of the queue."""
+    conn.execute(f"TRUNCATE {SCHEMA_NAME}.jobs, {SCHEMA_NAME}.job_kinds CASCADE")
+    deployed = conn.execute("SELECT to_regclass('datasets')").fetchone()
+    if deployed is not None and deployed[0] is not None:
+        conn.execute("TRUNCATE datasets CASCADE")
+
+
 @pytest.fixture
 def queue_url() -> Iterator[str]:
     """The URL of a throwaway queue, emptied around each test."""
@@ -46,9 +54,9 @@ def queue_url() -> Iterator[str]:
         exists = conn.execute(f"SELECT to_regclass('{SCHEMA_NAME}.jobs')").fetchone()
         if exists is None or exists[0] is None:
             pytest.skip("the queue schema is absent — pixano-worker installs it")
-        conn.execute(f"TRUNCATE {SCHEMA_NAME}.jobs, {SCHEMA_NAME}.job_kinds CASCADE")
+        _empty(conn)
         yield url
-        conn.execute(f"TRUNCATE {SCHEMA_NAME}.jobs, {SCHEMA_NAME}.job_kinds CASCADE")
+        _empty(conn)
 
 
 @pytest.fixture

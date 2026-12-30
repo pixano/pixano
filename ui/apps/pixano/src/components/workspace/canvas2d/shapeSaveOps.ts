@@ -4,6 +4,7 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
+import { cutRectToImage } from "./canvasGeometry";
 import type { Reference } from "$lib/types/dataset";
 import type { Point2D, PolygonOutputMode } from "$lib/types/geometry";
 import { ShapeType, type PolygonVertex, type Shape } from "$lib/types/shapeTypes";
@@ -122,13 +123,19 @@ export function buildRectangleSaveShape(
 
   if (!currentImage) return null;
 
+  // Every new box, of the image workspace and of a video track, leaves the canvas here: cut it
+  // at the image's edges, since the server refuses a box that starts before the image and
+  // would store one reaching past it. A box drawn wholly off the image holds nothing of it.
+  const inside = cutRectToImage(finalGeo, currentImage.width, currentImage.height);
+  if (!inside) return null;
+
   return {
     status: "saving",
     attrs: {
-      x: finalGeo.x,
-      y: finalGeo.y,
-      width: finalGeo.width,
-      height: finalGeo.height,
+      x: inside.x,
+      y: inside.y,
+      width: inside.width,
+      height: inside.height,
     },
     type: ShapeType.bbox,
     viewRef,

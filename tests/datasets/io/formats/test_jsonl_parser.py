@@ -61,7 +61,7 @@ class TestGoldenCorpora:
         camera = lines[0].views["camera"]
         assert isinstance(camera, VideoViewPayload)
         assert camera.fps == 24
-        assert camera.to_timestamp == -1.0
+        assert camera.to_timestamp is None  # the golden line's legacy -1.0: to the end of the media
         entity = lines[0].model.entities[0]
         assert entity.tracklets[0].end_timestep == 81
         assert entity.states[0].attrs == {"occluded": True}

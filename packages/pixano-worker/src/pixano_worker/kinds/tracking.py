@@ -69,6 +69,7 @@ MASK_TABLE = canonical_table_name_for_slot(MASK_SLOT)
 BBOX_SLOT = "bbox"
 BBOX_TABLE = canonical_table_name_for_slot(BBOX_SLOT)
 TRACKLET_SLOT = "tracklet"
+TRACKLET_TABLE = canonical_table_name_for_slot(TRACKLET_SLOT)
 
 #: What the job proposes on each frame it follows an object to: the object's mask, the box around
 #: that mask, or both.
@@ -212,30 +213,22 @@ class TrackingKind(JobKind[TrackingParams]):
         """The model's name, and the checkpoint the server loaded under it."""
         return self.server.model_identity(params.model)
 
-    def prepare(self, writer: JobWriter, params: TrackingParams) -> None:
-        """Give the dataset the tables of what the job writes, and of tracklets, where it has none.
-
-        A video annotated with boxes only has no table of masks: one is added only when masks are
-        asked for.
-        """
-        for slot in OUTPUT_SLOTS[params.output]:
-            writer.ensure_table(slot)
-        writer.ensure_table(TRACKLET_SLOT)
-
     def plan(self, reader: JobReader, params: TrackingParams) -> Iterable[Chunk]:
         """A chunk per video holding an object to track, from the earliest keyframe of its objects.
 
         Raises:
-            ValueError: Videos cannot be processed, the dataset has no frames or objects, an object
-                named cannot be tracked, nothing is left to track, or the inference serves no such
-                model.
+            ValueError: Videos cannot be processed, the dataset has no frames or objects, or no table
+                for what the job proposes, an object named cannot be tracked, nothing is left to
+                track, or the inference serves no such model.
         """
         self.refuse_unsupported_media(params.media)
-        tables = reader.dataset.info.tables
-        if FRAME_TABLE not in tables:
+        if FRAME_TABLE not in reader.dataset.info.tables:
             raise ValueError(NOT_A_VIDEO_DATASET)
-        if ENTITY_TABLE not in tables:
+        if ENTITY_TABLE not in reader.dataset.info.tables:
             raise ValueError(NOTHING_TO_TRACK)
+        for table in (*(TABLE_OF_SLOT[slot] for slot in OUTPUT_SLOTS[params.output]), TRACKLET_TABLE):
+            if not reader.has_table(table):
+                raise ValueError(f"this dataset has no '{table}' table to write tracks into")
         self.server.require_served(params.model, TRACKING_CAPABILITY)
         keyframes = _named_keyframes(reader, params.objects) if params.objects else _persons_keyframes(reader)
         if not keyframes:
@@ -367,8 +360,8 @@ class TrackingKind(JobKind[TrackingParams]):
         wrote that names it.
         """
         started = time.perf_counter()
-        tables = {slot: writer.ensure_table(slot) for slot in OUTPUT_SLOTS[params.output]}
-        tracklets_table = writer.ensure_table(TRACKLET_SLOT)
+        tables = {slot: TABLE_OF_SLOT[slot] for slot in OUTPUT_SLOTS[params.output]}
+        tracklets_table = TRACKLET_TABLE
         schemas = {slot: writer.table_schema(table) for slot, table in tables.items()}
         tracklet_schema = writer.table_schema(tracklets_table)
         # The tables of masks and boxes the dataset holds, whatever this run writes: an earlier run's
@@ -718,14 +711,21 @@ def _box_prompt(reader: JobReader, frame: Any, box: Any) -> TrackingPrompts | No
 def _named_keyframes(reader: JobReader, targets: Sequence[TrackingTarget]) -> dict[Track, int]:
     """The keyframe of each object named, in each video of its record where it is: the frame given, else the first.
 
+    The objects come from the caller: each is checked against the dataset's objects, read without a
+    filter, before its identifier reaches one.
+
     Raises:
         ValueError: An object is not in the record named, or not annotated on the frame given.
     """
+    known = set(reader.ids(ENTITY_TABLE))
+    for target in targets:
+        if target.entity_id not in known:
+            raise ValueError(f"object '{target.entity_id}' is not in record '{target.record_id}'")
     entity_ids = sorted({target.entity_id for target in targets})
     entities = {row.id: row for row in reader.rows(ENTITY_TABLE, entity_ids)}
     for target in targets:
-        entity = entities.get(target.entity_id)
-        if entity is None or entity.record_id != target.record_id:
+        entity = entities[target.entity_id]
+        if entity.record_id != target.record_id:
             raise ValueError(f"object '{target.entity_id}' is not in record '{target.record_id}'")
     where = f"entity_id IN {to_sql_list(entity_ids)}"
     # Each object pointed at on a frame: only that frame's annotations are read.

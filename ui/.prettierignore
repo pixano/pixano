@@ -8,3 +8,10 @@ dist
 # unformatted.
 **/build/**
 **/coverage/**
+# Three of the new UI's design docs, moved here from the repository's docs/ so
+# that they leave with the app. They were never formatted by Prettier, and
+# reformatting them would change their text (a line starting with "+" becomes a
+# list item). The other docs of the folder pass the check and stay under it.
+apps/web/docs/ADDING_AN_ANNOTATION_KIND.md
+apps/web/docs/ARCHITECTURE_TOOLING.md
+apps/web/docs/FRONTEND_ARCHITECTURE.md

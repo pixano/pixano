@@ -22,6 +22,7 @@ class TestDefaultJSONDatasetExporter:
         # The new exporter no longer includes sources; verify expected keys
         assert "info" in export_data
         assert export_data["info"] == info.json_info_dump()
+        assert export_data["annotations"] == {"bboxes": []}  # the tables of the other kinds are empty
 
     def test_export_record(self, dataset_image_bboxes_keypoint: Dataset):
         exporter = DefaultJSONDatasetExporter(dataset_image_bboxes_keypoint, "/")

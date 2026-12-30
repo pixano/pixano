@@ -19,10 +19,6 @@ runs a small CLIP model on CPU, at about three images per second.
 About 20 minutes the first time, mostly image builds and a model download.
 
 ```sh
-# The inference server is a sibling repository, used as is: the compose builds its image and
-# adds the CLIP embedding plugin on top (see docker-compose.inference.yml).
-git clone https://github.com/pixano/pixano-inference.git ../pixano-inference
-
 cp .env.example .env
 # The demo runs in the new UI, which the app only serves once enabled.
 sed -i.bak 's/^ACTIVATE_UI_V1_0=.*/ACTIVATE_UI_V1_0=true/' .env && rm .env.bak
@@ -82,9 +78,7 @@ the new one, where the demo takes place.
 
 While it runs, click the **Explorer** icon and scroll through the records of **Demo shapes**: their
 thumbnails load and the interface stays responsive. The job runs in `pixano-worker`, never in the
-process serving the pages. Scroll, but do not open a record: opening one can write the dataset —
-the application adds the annotation tables it lacks — and a chunk writing at that moment fails.
-Click **Jobs** again to come back to the bar.
+process serving the pages. Click **Jobs** again to come back to the bar.
 
 ## 2. Cancel it halfway — 1 min
 
@@ -191,13 +185,13 @@ minutes to restart before a chunk is given up.
 
 ## If something does not match
 
-| Symptom                                                         | Cause and fix                                                                                                                                                                                                                                                                                                                |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| "Jobs are not available on this installation" in the Jobs panel | The server's reason, quoted below it, says which. "does not exist yet": `pixano-worker` is not up, or started before PostgreSQL — `docker compose logs pixano-worker`. "unreachable": PostgreSQL is down — `docker compose ps`. "no job queue is configured": `.env` lacks `PIXANO_DATABASE_URL`. Then click **Check again** |
-| The worker exits at start with "incompatible database schema"   | the database holds an older queue schema. There is no migration on purpose: drop the queue schema, then restart the worker — see below                                                                                                                                                                                       |
-| A job fails at once with "Table 'embeddings' was not found"     | the worker cached a dataset that was recreated underneath it. `docker compose restart pixano-worker`                                                                                                                                                                                                                         |
-| Every job ends `error`, the chunks mention the inference        | `pixano-inference` is not healthy yet — its first start downloads the model. `docker compose ps`, and wait for `healthy`                                                                                                                                                                                                     |
-| The bar is much slower than two minutes for 400 images          | Docker has fewer CPUs than expected. The demo still works; allow for it in the cancel and kill steps                                                                                                                                                                                                                         |
+| Symptom                                                         | Cause and fix                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "Jobs are not available on this installation" in the Jobs panel | The server's reason, quoted below it, says which. "does not exist yet": `pixano-worker` is not up, or started before PostgreSQL — `docker compose logs pixano-worker`. "unreachable": PostgreSQL is down — `docker compose ps`. "no job queue is configured": the application runs without `PIXANO_DATABASE_URL`, on its SQLite file. Then click **Check again** |
+| The worker exits at start with "incompatible database schema"   | the database holds an older queue schema. There is no migration on purpose: drop the queue schema, then restart the worker — see below                                                                                                                                                                                                                           |
+| A job fails at once with "Table 'embeddings' was not found"     | the worker cached a dataset that was recreated underneath it. `docker compose restart pixano-worker`                                                                                                                                                                                                                                                             |
+| Every job ends `error`, the chunks mention the inference        | `pixano-inference` is not healthy yet — its first start downloads the model. `docker compose ps`, and wait for `healthy`                                                                                                                                                                                                                                         |
+| The bar is much slower than two minutes for 400 images          | Docker has fewer CPUs than expected. The demo still works; allow for it in the cancel and kill steps                                                                                                                                                                                                                                                             |
 
 Dropping the queue schema, which recreates it empty at the worker's next start. Prefer it to
 `docker compose down -v`, which would also delete the inference's downloaded model weights:

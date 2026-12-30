@@ -15,11 +15,11 @@ import PIL.Image
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
-from pixano.datasets.dataset import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.features import Image, Record, Text
+from tests.fixtures.deployment import deploy
 
 
 DATASET_ID = "preview_resize_dataset"
@@ -38,7 +38,7 @@ def _png_bytes(width: int, height: int) -> bytes:
 def client() -> TestClient:
     tmp = Path(tempfile.mkdtemp())
     target = tmp / "library" / DATASET_ID
-    dataset = Dataset.create(
+    dataset = create_dataset(
         target,
         DatasetInfo(
             id=DATASET_ID,
@@ -86,7 +86,7 @@ def client() -> TestClient:
     def get_settings_override():
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = get_settings_override
     return TestClient(app)
 

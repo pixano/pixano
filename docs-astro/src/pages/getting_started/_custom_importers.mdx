@@ -106,7 +106,7 @@ my_format = "my_package.importer:MY_FORMAT"
 ```
 
 <Callout type="warning" title="Migrating from DatasetBuilder">
-`DatasetBuilder` is deprecated and will be removed in 0.9. The equivalent importer is usually *smaller*: builders had to manage tables and writes themselves; an importer only yields rows.
+`DatasetBuilder` is deprecated and will be removed in 0.9. What it builds is not in the library until you add it there, with `Catalogue.adding`. The equivalent importer is usually *smaller*: builders had to manage tables and writes themselves; an importer only yields rows.
 </Callout>
 
 <PrevNext

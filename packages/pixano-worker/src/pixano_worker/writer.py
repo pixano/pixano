@@ -30,6 +30,7 @@ import logging
 import threading
 import uuid
 from collections import defaultdict
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Iterator, Protocol, Sequence
@@ -39,12 +40,11 @@ from pixano.schemas import (
     NOT_REVIEWED_STATUSES,
     AnnotationSourceKind,
     ReviewStatus,
-    SchemaGroup,
     is_statistics,
     label_field_of,
     statistics_slot,
 )
-from pixano.schemas.table_names import canonical_family_spec_for_slot, canonical_table_name_for_slot
+from pixano.schemas.table_names import canonical_table_name_for_slot
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticDefinition, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list
@@ -152,11 +152,17 @@ class DatasetReadSource(Protocol):
     accesses one day remains a change to a single file.
     """
 
-    #: What the dataset holds: its tables and their schemas.
-    info: Any
+    @property
+    def info(self) -> Any:
+        """What the dataset holds: its tables and their schemas, and the statistics it recorded as computed."""
+        ...
 
     def count_rows_where(self, table_name: str, where: str | None = None) -> int:
         """Count the rows of a table, without materialising it."""
+        ...
+
+    def open_latest_table(self, name: str) -> Any:
+        """The LanceDB table itself as it is now, through a handle that serves no later read."""
         ...
 
     # The parameters mirror those of `Dataset` one to one, names included. A `**kwargs` here
@@ -181,10 +187,6 @@ class DatasetReadSource(Protocol):
 
     def record_embedding_space(self, model: str | None = None) -> dict[str, Any] | None:
         """One model's embeddings, by its space's id or its name — the default ones when None —, or None."""
-        ...
-
-    def record_embeddings_fully_read(self) -> bool:
-        """Whether the description of the embeddings was read entirely: if not, no job may change it."""
         ...
 
     def record_embedding_spaces(self) -> list[dict[str, Any]]:
@@ -233,7 +235,7 @@ class DatasetWriteTarget(Protocol):
         ...
 
     def ensure_statistic_columns(self, level: StatisticLevel, columns: dict[str, str]) -> str:
-        """Give the dataset the statistics table of a level, with these columns; the table's name."""
+        """Give the statistics table of a level these columns; the table's name."""
         ...
 
     def write_statistic_values(
@@ -246,12 +248,12 @@ class DatasetWriteTarget(Protocol):
         """Keep what a job computed, each statistic replacing the one of the same level and name."""
         ...
 
-    def ensure_annotation_table(self, slot: str) -> str:
-        """Give the dataset the canonical table of an annotation slot it lacks; the table's name."""
+    def open_table(self, name: str) -> Any:
+        """The LanceDB table itself, to read which columns it holds."""
         ...
 
-    def open_table(self, name: str) -> Any:
-        """The LanceDB table itself, to compact it, or to read which columns it holds."""
+    def table_to_maintain(self, name: str) -> AbstractContextManager[Any]:
+        """The same as it is now, to compact it or to index it without the dataset's write lock."""
         ...
 
     @property
@@ -647,37 +649,6 @@ class JobWriter:
         """
         return self._attached_work(set(entity_ids), own_table).held
 
-    def ensure_table(self, slot: str) -> str:
-        """The canonical table of an annotation slot, added to the dataset if it has none.
-
-        For a kind that writes annotations the dataset was not built with — masks on a dataset
-        of boxes. Called from `prepare`, and again before writing: a worker whose cached dataset
-        predates the table holds metadata without it.
-
-        A table the dataset already declares is answered from its metadata, without its write
-        lock. That lock never waits: taken by every job for nothing, it refused the job whenever
-        someone else was writing the dataset — a person's save, another job's chunk —, and marked
-        the dataset modified. Planning has just reopened the dataset, so what it declares is
-        current; and a table is never undeclared short of the dataset being replaced, which its
-        next write detects. Only creating the table takes the lock, under which the dataset
-        rereads its metadata before deciding, so a table another process created meanwhile is
-        found, not created twice.
-
-        Args:
-            slot: The `DatasetInfo` slot of an annotation family, such as `mask`.
-
-        Returns:
-            The table's name, as `replace` takes it.
-
-        Raises:
-            ValueError: The slot holds no annotations.
-        """
-        family = canonical_family_spec_for_slot(slot)
-        if family.schema_group is SchemaGroup.ANNOTATION and family.table_name in self.dataset.info.tables:
-            return family.table_name
-        # Creating it, or refusing a slot that holds no annotations, is the dataset's to decide.
-        return self.dataset.ensure_annotation_table(slot)
-
     def ensure_label_field(self) -> str:
         """The entity field this job writes a class into, added to the dataset if there is none.
 
@@ -759,22 +730,20 @@ class JobWriter:
             self.compact(table_name)
 
     def ensure_statistics(self, definitions: Sequence[StatisticDefinition]) -> None:
-        """The tables and columns these statistics write into, added to the dataset where missing.
+        """The columns these statistics write into, added to the dataset's tables where missing.
 
-        Called from `prepare`, and again before writing: a worker whose cached dataset predates the
-        tables holds metadata without them. Columns the dataset holds already are answered from its
-        tables, without its write lock, which never waits and would refuse the job whenever someone
-        else writes the dataset: only adding them takes it.
+        Called from `prepare`, and again before writing. Columns the dataset holds already are answered
+        from its tables, without its write lock, which never waits and would refuse the job whenever
+        someone else writes the dataset: only adding them takes it. The tables are the dataset's own:
+        no job makes one (JOB-162).
 
         Args:
             definitions: The statistics.
         """
         for level, columns in columns_by_level(definitions).items():
             table_name = canonical_table_name_for_slot(statistics_slot(level.value))
-            if table_name in self.dataset.info.tables:
-                present = set(self.dataset.open_table(table_name).schema.names)
-                if set(columns) <= present:
-                    continue
+            if set(columns) <= set(self.dataset.open_table(table_name).schema.names):
+                continue
             self.dataset.ensure_statistic_columns(level, columns)
 
     def write_statistics(
@@ -838,7 +807,8 @@ class JobWriter:
         next one will retry.
         """
         try:
-            self.dataset.open_table(table_name).optimize(cleanup_older_than=KEEP_OLD_VERSIONS_FOR)
+            with self.dataset.table_to_maintain(table_name) as table:
+                table.optimize(cleanup_older_than=KEEP_OLD_VERSIONS_FOR)
         except Exception as error:
             logger.warning("job %s: cannot compact %s (%s)", self.job_id, table_name, error)
 
@@ -982,22 +952,22 @@ class JobWriter:
         """Index one space's table; the vector index built, if it holds enough vectors for one."""
         table_name = space["table"]
         self.compact(table_name)
-        table = self.dataset.open_table(table_name)
-        table.create_scalar_index("record_id", index_type="BTREE", replace=True)
-        rows = table.count_rows()
-        if rows < min_rows:
-            logger.info(
-                "job %s: %d vector(s) of %s, under the %d that call for a vector index: exact search",
-                self.job_id,
-                rows,
-                space["id"],
-                min_rows,
+        with self.dataset.table_to_maintain(table_name) as table:
+            table.create_scalar_index("record_id", index_type="BTREE", replace=True)
+            rows = table.count_rows()
+            if rows < min_rows:
+                logger.info(
+                    "job %s: %d vector(s) of %s, under the %d that call for a vector index: exact search",
+                    self.job_id,
+                    rows,
+                    space["id"],
+                    min_rows,
+                )
+                return None
+            index_type = space.get("index_type", EMBEDDING_INDEX_TYPE)
+            table.create_index(
+                metric=space.get("metric", "cosine"), index_type=index_type, vector_column_name="vector", replace=True
             )
-            return None
-        index_type = space.get("index_type", EMBEDDING_INDEX_TYPE)
-        table.create_index(
-            metric=space.get("metric", "cosine"), index_type=index_type, vector_column_name="vector", replace=True
-        )
         logger.info(
             "job %s: %s vector index built over %d vector(s) of %s", self.job_id, index_type, rows, space["id"]
         )

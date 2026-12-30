@@ -165,11 +165,10 @@ class DetectionKind(JobKind[DetectionParams]):
                 such model.
         """
         self.refuse_unsupported_media(params.media)
-        tables = reader.dataset.info.tables
         for table in (BBOX_TABLE, ENTITY_TABLE):
-            if table not in tables:
+            if not reader.has_table(table):
                 raise ValueError(f"this dataset has no '{table}' table to write detections into")
-        entity = tables[ENTITY_TABLE]
+        entity = reader.dataset.info.tables[ENTITY_TABLE]
         if label_field_of(entity) is None and DEFAULT_LABEL_FIELD in getattr(entity, "model_fields", {}):
             # The field a class would be added as exists with another type: every write would
             # fail on it, chunk after chunk. Said once, here.

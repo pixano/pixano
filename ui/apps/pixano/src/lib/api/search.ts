@@ -63,8 +63,7 @@ export async function searchRecords(
  * Launch the record-embedding computation job; returns the job id (poll via getIoJob).
  *
  * The model's embeddings go beside the other models'. `force` empties that model's embeddings
- * first — to compute them again from nothing, or to repair them —, or deletes every model's when
- * the dataset's description of them cannot be read entirely. `provider` names the inference to
+ * first: to compute them again from nothing, or to repair them. `provider` names the inference to
  * compute them on; the server's default one when absent.
  */
 export async function computeEmbeddings(

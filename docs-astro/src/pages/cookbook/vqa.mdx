@@ -75,7 +75,7 @@ Let's break this down:
 
 - **`entity.attrs`** — Custom entity fields: `category` (e.g. `"animal"`, `"furniture"`) and `subcategory` (e.g. `"cat"`, `"couch"`). These entities represent the objects that questions refer to.
 
-- **`message`** — Creates a message table for Q&A pairs. Each message has:
+- **`message`** — The questions and their answers. Each message has:
   - `type` — `"QUESTION"` or `"ANSWER"` (or `"SYSTEM"` for instructions)
   - `content` — the text of the question or answer
   - `question_type` — `"OPEN"` for free-form, `"SINGLE_CHOICE"` or `"MULTI_CHOICE"` for multiple-choice

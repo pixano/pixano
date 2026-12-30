@@ -43,10 +43,6 @@ function makeDataset(views: Record<string, { base: string }>): Dataset {
   info.views = views;
   return {
     id: "ds-1",
-    path: "",
-    previews_path: "",
-    media_dir: "",
-    thumbnail: "",
     schema: {} as never,
     featureValues: {},
     info,

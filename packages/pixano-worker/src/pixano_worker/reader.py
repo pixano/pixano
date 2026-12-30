@@ -23,6 +23,7 @@ from typing import Any, BinaryIO, Callable, Iterator, Sequence
 
 from PIL import Image, UnidentifiedImageError
 
+from pixano.datasets.utils.errors import TableMissingError
 from pixano.schemas import MEDIA_TYPES, MediaType, media_type_of
 
 from .media import MediaResolver, ResolvedMedia
@@ -68,6 +69,19 @@ class JobReader:
         if self._dataset is None:
             self._dataset = self._open_dataset()
         return self._dataset
+
+    def has_table(self, table_name: str) -> bool:
+        """Whether the dataset has a table: it declares the table, and holds its files.
+
+        For planning, which refuses a dataset that lacks a table the job writes into (JOB-162): no job makes one.
+        """
+        if table_name not in self.dataset.info.tables:
+            return False
+        try:
+            self.dataset.open_latest_table(table_name)
+        except TableMissingError:
+            return False
+        return True
 
     def count(self, table_name: str, where: str | None = None) -> int:
         """How many rows a table contains, without materialising it."""

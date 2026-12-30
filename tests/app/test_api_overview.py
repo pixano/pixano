@@ -12,15 +12,16 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from pixano.api.main import create_app
 from pixano.api.routers import overview as overview_router
 from pixano.api.settings import Settings, get_settings
-from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets import DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.queries.computed_columns import InvalidRecordFilter
 from pixano.datasets.statistic_choices import default_statistics
 from pixano.schemas import Record
 from pixano.statistics.definitions import define_statistic
 from pixano.statistics.registry import StatisticRegistry
+from tests.fixtures.deployment import deploy
 from tests.fixtures.overview import OVERVIEW_DATASET_ID, ClassedEntity, build_overview_dataset
 
 
@@ -38,7 +39,7 @@ def _client(tmp_path: Path, raise_server_exceptions: bool = True) -> TestClient:
     def settings_override() -> Settings:
         return settings
 
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = settings_override
     return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
@@ -122,7 +123,7 @@ class TestTheOverview:
     def test_a_default_statistic_to_compute_keeps_the_label_the_library_gave_it(self, tmp_path: Path) -> None:
         client = _client(tmp_path)
         library = tmp_path / "library"
-        fresh = Dataset.create(
+        fresh = create_dataset(
             library / "fresh", DatasetInfo(id="fresh", name="fresh", record=Record, entity=ClassedEntity)
         )
         fresh.add_records({"records": [Record(id="r1")]})

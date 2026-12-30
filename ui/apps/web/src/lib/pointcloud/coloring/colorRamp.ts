@@ -10,7 +10,7 @@ License: CECILL-C
  *
  * Writes rather than returns so a per-point loop over tens of thousands of
  * points allocates nothing — the same rule the Three.js scratch objects follow
- * elsewhere (docs/CODING_STANDARDS.md).
+ * elsewhere (ui/apps/web/docs/CODING_STANDARDS.md).
  */
 export type ColorRamp = (t: number, out: Float32Array, offset: number) => void;
 

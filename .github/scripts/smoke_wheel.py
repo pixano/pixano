@@ -60,13 +60,14 @@ def smoke_test(expected_version: str) -> None:
                     if process.poll() is not None:
                         raise RuntimeError(f"Server exited with status {process.returncode}.")
                     try:
-                        with urlopen(f"{base}/health", timeout=2) as response:
-                            if json.load(response) != {"status": "ok"}:
-                                raise RuntimeError("Unexpected health response.")
+                        # 503 until the library and the production database answer: `/health` tests neither.
+                        with urlopen(f"{base}/health/ready", timeout=5) as response:
+                            if json.load(response)["status"] != "ok":
+                                raise RuntimeError("Unexpected readiness response.")
                         break
                     except (URLError, TimeoutError):
                         if time.monotonic() >= deadline:
-                            raise RuntimeError("Server did not become healthy within 60 seconds.") from None
+                            raise RuntimeError("Server did not become ready within 60 seconds.") from None
                         time.sleep(0.2)
 
                 with urlopen(base, timeout=10) as response:
@@ -125,7 +126,7 @@ def smoke_test(expected_version: str) -> None:
                     process.kill()
                     process.wait(timeout=5)
     print(
-        f"Pixano {installed}: installed CLI, initialization, health, home page, "
+        f"Pixano {installed}: installed CLI, initialization, readiness, home page, "
         f"and all {len(ui_assets) - 1} bundled UI assets passed."
     )
 

@@ -12,7 +12,7 @@ contract, and the import engine.
 """
 
 from .api import analyze, export_dataset, import_dataset
-from .engine import ImportEngine, ImportResult, replay_journals
+from .engine import ImportEngine, ImportResult, find_target, replay_journals
 from .errors import (
     FormatDetectionError,
     JobStateError,
@@ -26,7 +26,6 @@ from .errors import (
 )
 from .ids import IdLedger, namespace_prefix, stable_id
 from .importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from .manifest import ImportManifest
 from .media import (
     MediaResolver,
     ResolvedMedia,
@@ -60,7 +59,6 @@ __all__ = [
     "FormatRegistry",
     "IdLedger",
     "IdPolicy",
-    "ImportManifest",
     "ImportPlan",
     "ImportSpec",
     "JobStateError",
@@ -91,6 +89,7 @@ __all__ = [
     "ffprobe_available",
     "analyze",
     "export_dataset",
+    "find_target",
     "import_dataset",
     "namespace_prefix",
     "probe_image",

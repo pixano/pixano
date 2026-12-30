@@ -21,8 +21,8 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from pixano.api.main import create_app
 from pixano.api.settings import Settings, get_settings
+from tests.fixtures.deployment import deploy
 
 
 DATABASE_URL_VARIABLE = "PIXANO_DATABASE_URL"
@@ -64,13 +64,14 @@ def database_without_a_queue() -> Iterator[str]:
 def _client(tmp_path: Path) -> TestClient:
     """A client of an app configured from the environment, as a server started by hand is."""
     settings = Settings(data_dir=tmp_path)
-    app = create_app(settings)
+    app = deploy(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     return TestClient(app)
 
 
 @pytest.mark.parametrize("path", PANEL_ENDPOINTS)
 class TestWithoutAJobQueue:
+    @pytest.mark.usefixtures("on_sqlite")
     def test_no_database_configured_says_what_to_set(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
     ) -> None:
@@ -83,10 +84,13 @@ class TestWithoutAJobQueue:
         assert DATABASE_URL_VARIABLE in detail
         assert "pixano-worker" in detail
 
-    def test_an_unreachable_database_says_so(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
-        monkeypatch.setenv(DATABASE_URL_VARIABLE, UNREACHABLE_DATABASE_URL)
+    def test_an_unreachable_database_says_so(self, tmp_path: Path, path: str) -> None:
+        """One that went down once the server had checked it: before that, no route of the API answers."""
+        client = _client(tmp_path)
+        settings = Settings(data_dir=tmp_path, PIXANO_DATABASE_URL=UNREACHABLE_DATABASE_URL)
+        client.app.dependency_overrides[get_settings] = lambda: settings
 
-        response = _client(tmp_path).get(path)
+        response = client.get(path)
 
         assert response.status_code == QUEUE_UNAVAILABLE_STATUS
         assert "unreachable" in response.json()["detail"]

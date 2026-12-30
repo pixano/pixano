@@ -18,6 +18,7 @@ sends its requests and parses the answers, shaped as the real server shapes them
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from pixano.api.resources import BBOX_RESOURCE, ENTITY_RESOURCE, MASK_RESOURCE
 from pixano.api.service import BaseService
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
 from pixano.schemas import BBox, CompressedRLE, Entity, Image, Record, label_field_of
 
 
@@ -191,8 +193,7 @@ class _Deployment:
 
 @pytest.fixture
 def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
-    """A library holding one dataset: one record, one image on disk, tables for boxes and objects
-    — and none for masks, as a dataset imported with boxes only."""
+    """A library holding one dataset: one record, one image on disk."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
@@ -200,7 +201,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Deployment:
     media_root.mkdir()
     PILImage.new("RGB", (WIDTH, HEIGHT)).save(media_root / IMAGE_FILE)
     library = tmp_path / "library"
-    created = Dataset.create(
+    created = create_dataset(
         library / DATASET_ID,
         DatasetInfo(id=DATASET_ID, name="Shapes", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
@@ -248,16 +249,19 @@ def _run(deployment: _Deployment, kind: JobKind, job_id: str, **params: Any) -> 
     """
     checked = kind.validate_params(params)
     chunks = runner._plan_and_prepare(
-        kind, deployment.library, DATASET_ID, deployment.media, job_id, checked, threading.Event()
+        kind, catalogue_of(deployment.library), DATASET_ID, deployment.media, job_id, checked, threading.Event()
     )
     outcomes = []
     for chunk in chunks:
         result = kind.process(
-            runner._reader_for(deployment.library, DATASET_ID, deployment.media), chunk.payload, checked
+            runner._reader_for(catalogue_of(deployment.library), DATASET_ID, deployment.media), chunk.payload, checked
         )
         outcomes.append(kind.outcome(result, chunk.payload, chunk.task_count))
         kind.write(
-            runner._writer_for(deployment.library, DATASET_ID, kind, job_id, checked), result, chunk.payload, checked
+            runner._writer_for(catalogue_of(deployment.library), DATASET_ID, kind, job_id, checked),
+            result,
+            chunk.payload,
+            checked,
         )
     return outcomes
 
@@ -274,7 +278,7 @@ def _segment(deployment: _Deployment, job_id: str, model: str, **params: Any) ->
 
 def _open_as_the_application(deployment: _Deployment) -> Dataset:
     """The dataset as the application opens it for a request (`get_dataset_dep`): an instance of its own."""
-    return Dataset.find(DATASET_ID, deployment.library)
+    return catalogue_of(deployment.library).open(DATASET_ID)
 
 
 @dataclass(frozen=True)
@@ -302,7 +306,7 @@ def _content(row: Any) -> dict[str, Any]:
 
 def _objects(deployment: _Deployment) -> dict[str, _Object]:
     """Every object of the dataset with its boxes and masks, read through a newly opened instance."""
-    dataset = Dataset(deployment.path)
+    dataset = open_dataset(deployment.path)
     assert dataset.info.entity is not None
     field = label_field_of(dataset.info.entity)
     assert field is not None
@@ -417,11 +421,8 @@ def _moved(mask: CompressedRLE) -> str:
 class TestDetectionThenSegmentation:
     """Masks on the objects a detection found, pending review, on a dataset that had no masks."""
 
-    def test_each_box_gets_a_pending_mask_on_its_object_in_a_table_the_job_added(
-        self, deployment: _Deployment
-    ) -> None:
+    def test_each_box_gets_a_pending_mask_on_its_object(self, deployment: _Deployment) -> None:
         _detect(deployment, "detect-1")
-        assert json.loads((deployment.path / "info.json").read_text())["mask"] is None
 
         outcome = _segment(deployment, "segment-1", TINY)
 
@@ -438,20 +439,17 @@ class TestDetectionThenSegmentation:
             metadata = json.loads(mask.source_metadata)
             assert (metadata["model"], metadata["model_version"]) == (TINY, SERVED[TINY][2])
 
-    def test_the_application_sees_the_table_without_creating_it_again(self, deployment: _Deployment) -> None:
-        """The application lists masks through a service that creates a missing table: it finds
-        the job's, and leaves `info.json` as the job wrote it."""
+    def test_the_application_sees_them_and_changes_nothing(self, deployment: _Deployment) -> None:
         _detect(deployment, "detect-1")
         _segment(deployment, "segment-1", TINY)
-        info = deployment.path / "info.json"
-        written = (info.read_text(), info.stat().st_mtime_ns)
+        written = _open_as_the_application(deployment).description.revision
 
         application = _open_as_the_application(deployment)
         table = BaseService(application, MASK_RESOURCE).resolve_table()
 
         assert table == "masks"
         assert len(application.get_data(table, limit=None)) == len(DETECTIONS)
-        assert (info.read_text(), info.stat().st_mtime_ns) == written
+        assert _open_as_the_application(deployment).description.revision == written
 
     def test_the_inference_is_asked_once_for_every_box(self, deployment: _Deployment) -> None:
         _detect(deployment, "detect-1")

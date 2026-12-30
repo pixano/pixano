@@ -79,12 +79,22 @@ class ImageViewPayload(_Strict):
 
 
 class VideoViewPayload(_Strict):
-    """Video view: a time window inside the media file (spec §11.1)."""
+    """Video view: a time window inside the media file (spec §11.1).
+
+    `to_timestamp` left out (or null) runs the window to the end of the media. A negative value, the
+    end-of-media marker of older files, means the same.
+    """
 
     uri: str
     fps: float | None = None
     from_timestamp: float = 0.0
-    to_timestamp: float = -1.0
+    to_timestamp: float | None = None
+
+    @model_validator(mode="after")
+    def _open_window_end(self) -> Self:
+        if self.to_timestamp is not None and self.to_timestamp < 0:
+            self.to_timestamp = None
+        return self
 
 
 class FrameItem(_Strict):

@@ -12,12 +12,14 @@ import pytest
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io.testing import create_dataset
 from pixano.datasets.queries.computed_columns import ComputedFilter, CrossFilter
 from pixano.datasets.queries.overview import BARS, OverviewCard, dataset_overview
 from pixano.datasets.statistic_choices import default_statistics
 from pixano.schemas import BBox, Image, Record
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import StatisticLevel
+from tests.fixtures.datasets.older import drop_tables
 from tests.fixtures.overview import (
     COMPUTED_AT,
     OBJECTS_PER_RECORD,
@@ -65,7 +67,7 @@ def _count_at(card: OverviewCard, value: float) -> int:
 def _dataset_of(tmp_path: Path, record: type[Record], records: list[Record], **tables: type) -> Dataset:
     """A dataset of these records, with these tables declared."""
     info = DatasetInfo(id="other", name="other", record=record, **tables)
-    dataset = Dataset.create(tmp_path / "other", info)
+    dataset = create_dataset(tmp_path / "other", info)
     if records:
         dataset.add_records({"records": records})
     return dataset
@@ -425,7 +427,7 @@ class TestEmptyDatasets:
         assert all(card.population == 0 and not card.bars and not card.values for card in overview.cards)
 
     def test_a_dataset_without_images_nor_objects_has_its_records_cards_alone(self, tmp_path: Path) -> None:
-        dataset = _dataset_of(tmp_path, Record, [Record(id="r1", split="train")])
+        dataset = drop_tables(_dataset_of(tmp_path, Record, [Record(id="r1", split="train")]), "entity")
 
         overview = dataset_overview(dataset, EVERY_RECORD)
 

@@ -4,9 +4,17 @@
 # License: CECILL-C
 # =====================================
 
+import sys
 from pathlib import Path
 
+
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    from typing_extensions import Self
+
 import shortuuid
+from pydantic import model_validator
 
 from pixano.utils import issubclass_strict
 
@@ -18,10 +26,16 @@ class Video(View):
 
     A `Video` row addresses a time window inside the media it references:
     `[from_timestamp, to_timestamp)` in seconds. Whole files are the
-    degenerate window (`from_timestamp=0.0`, `to_timestamp=-1.0` meaning end
-    of media). `num_frames` and `duration` describe the window, not the
+    degenerate window (`from_timestamp=0.0`, `to_timestamp` the media's
+    duration). `num_frames` and `duration` describe the window, not the
     underlying file. Frame addressing inside the window is
     `media_ts = from_timestamp + frame_index / fps`.
+
+    The end is always stored as a time (DATA-13): a window left open gets
+    `from_timestamp + duration`, and stays `None` only while its duration is
+    unknown, as for a media referenced by URI and never probed. A negative end,
+    the end-of-media marker of older datasets and imports, is read as an open
+    window.
 
     Attributes:
         num_frames: The number of frames in the video window.
@@ -31,7 +45,7 @@ class Video(View):
         format: The video format.
         duration: The video window duration.
         from_timestamp: Window start inside the media, in seconds.
-        to_timestamp: Window end inside the media, in seconds (-1 means end of media).
+        to_timestamp: Window end inside the media, in seconds, or None while the duration is unknown.
     """
 
     num_frames: int
@@ -41,7 +55,15 @@ class Video(View):
     format: str
     duration: float
     from_timestamp: float = 0.0
-    to_timestamp: float = -1.0
+    to_timestamp: float | None = None
+
+    @model_validator(mode="after")
+    def _resolve_window_end(self) -> Self:
+        if self.to_timestamp is not None and self.to_timestamp < 0:
+            self.to_timestamp = None
+        if self.to_timestamp is None and self.duration > 0:
+            self.to_timestamp = self.from_timestamp + self.duration
+        return self
 
 
 def is_video(cls: type, strict: bool = False) -> bool:
@@ -61,7 +83,7 @@ def create_video(
     format: str | None = None,
     duration: float | None = None,
     from_timestamp: float = 0.0,
-    to_timestamp: float = -1.0,
+    to_timestamp: float | None = None,
     preview: bytes = b"",
     preview_format: str = "",
 ) -> Video:
@@ -79,9 +101,10 @@ def create_video(
         width: The video width. If None, the width is extracted from the video file.
         height: The video height. If None, the height is extracted from the video file.
         format: The video format. If None, the format is extracted from the video file.
-        duration: The video duration. If None, the duration is extracted from the video file.
+        duration: The duration of the window. If None, it is extracted from the video file.
         from_timestamp: Window start inside the media, in seconds.
-        to_timestamp: Window end inside the media, in seconds (-1 means end of media).
+        to_timestamp: Window end inside the media, in seconds. None leaves the window open: it ends
+            with the media when the video file is probed, and `from_timestamp + duration` otherwise.
         preview: Thumbnail/preview bytes.
         preview_format: Preview format (e.g. "jpeg", "png").
 
@@ -118,11 +141,14 @@ def create_video(
 
         probe = probe_video(uri)
         fps = probe.fps
-        num_frames = probe.num_frames
         width = probe.width
         height = probe.height
         format = probe.format
-        duration = probe.duration
+        if to_timestamp is None or to_timestamp < 0:
+            to_timestamp, duration, num_frames = probe.open_window(from_timestamp, fps)
+        else:
+            duration = max(to_timestamp - from_timestamp, 0.0)
+            num_frames = int(round(duration * fps))
     return Video(
         id=id,
         record_id=record_id,

@@ -34,7 +34,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -42,6 +41,7 @@ import psycopg
 from pixano.datasets import Dataset
 from pixano.datasets.io.jobs import FollowUp
 from pixano.datasets.statistic_choices import default_statistics
+from pixano.db import Catalogue
 from pixano.schemas import media_type_of
 from pixano.statistics.registry import StatisticRegistry
 
@@ -72,12 +72,6 @@ NO_MODEL_SERVED = "no embeddings model — set PIXANO_EMBEDDINGS_MODEL, or serve
 NO_IMAGE = "the dataset has no image to embed"
 NO_STATISTICS_WORKER = NO_WORKER_FOR_KIND.format(kind=STATISTICS_KIND)
 NOTHING_TO_COUNT = "the dataset holds no objects, boxes nor masks to count"
-# As the worker words its own refusal of such a dataset, at a job's planning.
-EMBEDDINGS_UNREADABLE = (
-    "this dataset's description of its embeddings (embeddings.json) cannot be read entirely, so no job may "
-    "change it: submit the job again if it was a passing error; if it stays so, repair the file, or compute "
-    "every model's embeddings again from nothing from the explorer"
-)
 QUEUE_UNREADABLE = "the job queue cannot be read — the log of the process that asked says why"
 FITTING_FAILED = "it could not be fitted to the dataset written — the log of the process that asked says why"
 
@@ -222,7 +216,7 @@ def decide_statistics(wanted: bool | None, *, default_on: bool, unavailable: str
 
 
 def submit_follow_ups(
-    database_url: str | None, library_dir: Path, dataset_id: str, follow_ups: list[FollowUp]
+    database_url: str | None, catalogue: Catalogue, dataset_id: str, follow_ups: list[FollowUp]
 ) -> list[list[FollowUp]]:
     """Queue an import's pending follow-ups on the job queue; bound to a deployment, its `FollowUpStarter`.
 
@@ -233,7 +227,7 @@ def submit_follow_ups(
 
     Args:
         database_url: The job queue's database.
-        library_dir: The library the import wrote the dataset into.
+        catalogue: The catalogue of the library the import wrote the dataset into.
         dataset_id: The imported dataset.
         follow_ups: The pending follow-ups.
 
@@ -242,14 +236,14 @@ def submit_follow_ups(
         with the queued job's identifier or the reason it was not queued.
 
     Raises:
-        FileNotFoundError: The dataset is not in the library; `queue_follow_ups` turns it into a
+        DatasetNotFoundError: The dataset is not in the library; `queue_follow_ups` turns it into a
             reason for each.
     """
     fitters: dict[str, Callable[[Dataset, FollowUp], list[FollowUp]]] = {
         EMBEDDINGS_KIND: _fit_embeddings,
-        STATISTICS_KIND: partial(_fit_statistics, registry=StatisticRegistry(library_dir)),
+        STATISTICS_KIND: partial(_fit_statistics, registry=StatisticRegistry(catalogue.library_dir)),
     }
-    dataset = Dataset.find(dataset_id, library_dir) if any(f.kind in fitters for f in follow_ups) else None
+    dataset = catalogue.open(dataset_id) if any(f.kind in fitters for f in follow_ups) else None
     fitted = [
         _fitted(fitters[follow_up.kind], dataset, follow_up)
         if dataset is not None and follow_up.kind in fitters
@@ -302,8 +296,6 @@ def _fit_embeddings(dataset: Dataset, follow_up: FollowUp) -> list[FollowUp]:
     """The embeddings follow-up fitted to the dataset the import wrote: one per model name to compute.
 
     - A dataset with no still image has nothing for the job to embed.
-    - A dataset whose description of its embeddings cannot be read entirely takes no job: the
-      worker would refuse each.
     - Otherwise every model the dataset already holds is computed again — the media an import
       added are in none of their embeddings yet —, and so is the model the import named, first.
       A model the deployment chose instead stands in only for a dataset without embeddings: it
@@ -318,8 +310,6 @@ def _fit_embeddings(dataset: Dataset, follow_up: FollowUp) -> list[FollowUp]:
     """
     if not any(media_type_of(schema) == EMBEDDED_MEDIA for schema in dataset.info.tables.values()):
         return [replace(follow_up, error=f"not queued: {NO_IMAGE}")]
-    if not dataset.record_embeddings_fully_read():
-        return [replace(follow_up, error=f"not queued: {EMBEDDINGS_UNREADABLE}")]
     held = [space["model_id"] for space in dataset.record_embedding_spaces() if space["model_id"]]
     asked = follow_up.params.get("model")
     # A model no one named is not needed where the dataset holds some.

@@ -22,9 +22,6 @@ const mockDatasetInfoResponse = {
 
 const mockDatasetResponse = {
   id: "ds-1",
-  path: "/data/ds-1",
-  previews_path: "/previews/ds-1",
-  thumbnail: "",
   tables: { records: "Record" },
   feature_values: {},
   info: mockDatasetInfoResponse,

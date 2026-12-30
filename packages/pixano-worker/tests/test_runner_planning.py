@@ -37,9 +37,10 @@ from pixano_worker.schema import SCHEMA_NAME
 from pixano_worker.threads import WorkerThreads
 from pixano_worker.writer import JobWriter
 
-from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
-from pixano.schemas import BBox, Entity, Image, Record
+from pixano.datasets.io.testing import catalogue_of, create_dataset, open_dataset
+from pixano.db import Catalogue, DatabaseUnreachableError
+from pixano.schemas import DEFAULT_LABEL_FIELD, BBox, Entity, Image, Record
 
 
 #: Someone else writing a dataset for the length of a block: the `writing` fixture (conftest.py).
@@ -155,18 +156,18 @@ class _ChunksJob:
         return _Answer(("pending",))
 
 
-class _AddsTheMasksTable(FakeKind):
-    """A kind whose `prepare` gives the dataset the masks table its chunks will write into, and
+class _AddsAClassField(FakeKind):
+    """A kind whose `prepare` gives the dataset the field its chunks will write a class into, and
     notes each time it starts."""
 
-    name = "adds-masks"
+    name = "adds-a-field"
 
     def __init__(self) -> None:
         self.prepared: list[str] = []
 
     def prepare(self, writer: JobWriter, params: FakeParams) -> None:
         self.prepared.append(writer.job_id)
-        writer.ensure_table("mask")
+        writer.ensure_label_field()
 
 
 class _RefusesItsDataset(FakeKind):
@@ -178,7 +179,7 @@ class _RefusesItsDataset(FakeKind):
         raise ValueError("this dataset cannot hold what the job writes")
 
 
-class _SplitsOnSilentStorage(_AddsTheMasksTable):
+class _SplitsOnSilentStorage(_AddsAClassField):
     """A kind whose split reads a dataset on storage that stopped answering, until it answers.
 
     Attributes:
@@ -206,16 +207,15 @@ class _SplitTimesOut(FakeKind):
 
 
 def _boxes_dataset(library: Path, dataset_id: str) -> None:
-    """A dataset of boxes, with no masks table, as a dataset imported with boxes only has."""
-    Dataset.create(
+    create_dataset(
         library / dataset_id,
-        DatasetInfo(id=dataset_id, name="Boxes only", record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
+        DatasetInfo(id=dataset_id, name=dataset_id, record=Record, entity=Entity, bbox=BBox, views={"image": Image}),
     )
 
 
 @pytest.fixture
 def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A library holding a dataset of boxes, with no masks table, as one imported with boxes only."""
+    """A library holding a dataset of boxes, whose objects have no field to hold a class."""
     # The runner keeps the datasets it opened in a module-level cache: empty, the tests stay
     # independent of each other.
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
@@ -247,22 +247,22 @@ def _planning(kind: FakeKind) -> tuple[Registry, _JobsTable]:
     return registry, _JobsTable(kind.name, ONE_TASK)
 
 
-def _tables(library: Path) -> set[str]:
-    """The tables the dataset declares, as an instance opened now reads them."""
-    return set(Dataset(library / DATASET_ID).info.tables)
+def _has_the_field(library: Path) -> bool:
+    """Whether the dataset declares the field, as an instance opened now reads it."""
+    return DEFAULT_LABEL_FIELD in open_dataset(library / DATASET_ID).info.tables["entities"].model_fields
 
 
 async def test_prepare_waits_for_a_chunk_of_another_job_writing_the_same_dataset(
     library: Path, writing: Writing
 ) -> None:
-    """A job that adds a table, submitted while another job's chunk writes the same dataset:
+    """A job that adds a field, submitted while another job's chunk writes the same dataset:
     `prepare` ran beside the chunk, met the dataset's lock, which never waits, and the job failed.
     It now waits for the chunk's write, as another chunk's write does."""
-    kind = _AddsTheMasksTable()
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
 
     with writing(library / DATASET_ID, DATASET_ID) as write_done:
-        planning = asyncio.create_task(runner.plan_one(jobs, registry, library))  # type: ignore[arg-type]
+        planning = asyncio.create_task(runner.plan_one(jobs, registry, catalogue_of(library)))  # type: ignore[arg-type]
         await asyncio.sleep(CHUNK_WRITE_S)
         assert kind.prepared == [], "prepare ran in the middle of the chunk's write"
         write_done.set()
@@ -270,49 +270,69 @@ async def test_prepare_waits_for_a_chunk_of_another_job_writing_the_same_dataset
 
     assert jobs.state == "pending"
     assert kind.prepared == [JOB_ID]
-    assert "masks" in _tables(library)
+    assert _has_the_field(library)
 
 
-async def test_a_table_already_there_is_ensured_while_a_person_saves(library: Path, writing: Writing) -> None:
-    """A second job writing masks, planned while a person saves: the table is already there,
-    nothing to create, so nothing to wait for, and the job is planned at once."""
-    Dataset(library / DATASET_ID).ensure_annotation_table("mask")
-    kind = _AddsTheMasksTable()
+async def test_a_field_already_there_is_ensured_while_a_person_saves(library: Path, writing: Writing) -> None:
+    """A second job writing classes, planned while a person saves: the field is already there,
+    nothing to add, so nothing to wait for, and the job is planned at once."""
+    open_dataset(library / DATASET_ID).ensure_entity_text_field(DEFAULT_LABEL_FIELD)
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
 
     with writing(library / DATASET_ID):
-        assert await runner.plan_one(jobs, registry, library) == JOB_ID  # type: ignore[arg-type]
+        assert await runner.plan_one(jobs, registry, catalogue_of(library)) == JOB_ID  # type: ignore[arg-type]
 
         assert jobs.state == "pending"
         assert runner.REFRESH_PLANNING not in jobs.sent
 
 
 async def test_a_dataset_busy_at_planning_leaves_the_job_to_be_planned_again(library: Path, writing: Writing) -> None:
-    """The table must be created while a person saves: the dataset refuses, and that says nothing
+    """The field must be added while a person saves: the dataset refuses, and that says nothing
     about the job. It stays to be planned, after a delay, instead of failing."""
-    kind = _AddsTheMasksTable()
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
 
     with writing(library / DATASET_ID):
-        assert await runner.plan_one(jobs, registry, library) == JOB_ID  # type: ignore[arg-type]
+        assert await runner.plan_one(jobs, registry, catalogue_of(library)) == JOB_ID  # type: ignore[arg-type]
 
         assert (jobs.state, jobs.lease) == ("planning", runner.PLANNING_RETRY_DELAY)
         assert runner.FAIL_JOB not in jobs.sent
-        assert "masks" not in _tables(library)
+        assert not _has_the_field(library)
 
     jobs.lease_expires()
-    assert await runner.plan_one(jobs, registry, library) == JOB_ID  # type: ignore[arg-type]
+    assert await runner.plan_one(jobs, registry, catalogue_of(library)) == JOB_ID  # type: ignore[arg-type]
 
     assert jobs.state == "pending"
-    assert "masks" in _tables(library)
+    assert _has_the_field(library)
     assert kind.prepared == [JOB_ID, JOB_ID], "the second planning prepared again"
+
+
+async def test_a_catalogue_that_does_not_answer_leaves_the_job_to_be_planned_again(
+    library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The production database is back a moment later, and the outage says nothing about the job."""
+    registry, jobs = _planning(_AddsAClassField())
+    catalogue = catalogue_of(library)
+
+    def unreachable(*_: object) -> None:
+        raise DatabaseUnreachableError("the production database does not answer")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(Catalogue, "find", unreachable)
+        assert await runner.plan_one(jobs, registry, catalogue) == JOB_ID  # type: ignore[arg-type]
+
+    assert (jobs.state, jobs.lease) == ("planning", runner.PLANNING_RETRY_DELAY)
+    jobs.lease_expires()
+    assert await runner.plan_one(jobs, registry, catalogue) == JOB_ID  # type: ignore[arg-type]
+    assert jobs.state == "pending"
 
 
 async def test_a_preparation_that_fails_for_its_own_reason_still_fails_the_job(library: Path) -> None:
     """Only a busy dataset is worth planning again: any other failure is the job's."""
     registry, jobs = _planning(_RefusesItsDataset())
 
-    assert await runner.plan_one(jobs, registry, library) == JOB_ID  # type: ignore[arg-type]
+    assert await runner.plan_one(jobs, registry, catalogue_of(library)) == JOB_ID  # type: ignore[arg-type]
 
     assert jobs.state == "error"
     assert runner.REFRESH_PLANNING not in jobs.sent
@@ -328,25 +348,25 @@ async def test_a_write_of_this_worker_that_hangs_postpones_the_planning_of_its_d
     loop's next turn plans a job of another dataset."""
     monkeypatch.setattr(runner, "PLANNING_WRITE_LOCK_WAIT_S", SHORT_WAIT_S)
     _boxes_dataset(library, OTHER_DATASET_ID)
-    kind = _AddsTheMasksTable()
+    kind = _AddsAClassField()
     registry, jobs = _planning(kind)
     other = _JobsTable(kind.name, ONE_TASK, job_id=OTHER_JOB_ID, dataset_id=OTHER_DATASET_ID)
 
     with writing(library / DATASET_ID, DATASET_ID):
-        planned = runner.plan_one(jobs, registry, library, threads=threads)  # type: ignore[arg-type]
+        planned = runner.plan_one(jobs, registry, catalogue_of(library), threads=threads)  # type: ignore[arg-type]
         assert await asyncio.wait_for(planned, HUNG_AFTER_S) == JOB_ID
 
         assert (jobs.state, jobs.lease) == ("planning", runner.PLANNING_RETRY_DELAY)
         assert runner.FAIL_JOB not in jobs.sent
         assert kind.prepared == []
 
-        planned = runner.plan_one(other, registry, library, threads=threads)  # type: ignore[arg-type]
+        planned = runner.plan_one(other, registry, catalogue_of(library), threads=threads)  # type: ignore[arg-type]
         assert await asyncio.wait_for(planned, HUNG_AFTER_S) == OTHER_JOB_ID
 
         assert other.state == "pending"
 
     jobs.lease_expires()
-    assert await runner.plan_one(jobs, registry, library, threads=threads) == JOB_ID  # type: ignore[arg-type]
+    assert await runner.plan_one(jobs, registry, catalogue_of(library), threads=threads) == JOB_ID  # type: ignore[arg-type]
 
     assert jobs.state == "pending"
     assert kind.prepared == [OTHER_JOB_ID, JOB_ID]
@@ -364,7 +384,7 @@ async def test_a_planning_that_never_ends_fails_its_job_and_prepares_nothing_aft
     registry, jobs = _planning(kind)
 
     try:
-        planned = runner.plan_one(jobs, registry, library, threads=threads)  # type: ignore[arg-type]
+        planned = runner.plan_one(jobs, registry, catalogue_of(library), threads=threads)  # type: ignore[arg-type]
         assert await asyncio.wait_for(planned, HUNG_AFTER_S) == JOB_ID
 
         assert jobs.state == "error"
@@ -374,7 +394,7 @@ async def test_a_planning_that_never_ends_fails_its_job_and_prepares_nothing_aft
     await _until_free(threads)
 
     assert kind.prepared == []
-    assert "masks" not in _tables(library)
+    assert not _has_the_field(library)
 
 
 async def test_a_timeout_the_planning_meets_itself_is_its_failure_not_the_limit(
@@ -384,7 +404,7 @@ async def test_a_timeout_the_planning_meets_itself_is_its_failure_not_the_limit(
     the loop's limit, the job would say it ran out of a time it never used up."""
     registry, jobs = _planning(_SplitTimesOut())
 
-    assert await runner.plan_one(jobs, registry, library, threads=threads) == JOB_ID  # type: ignore[arg-type]
+    assert await runner.plan_one(jobs, registry, catalogue_of(library), threads=threads) == JOB_ID  # type: ignore[arg-type]
 
     assert jobs.state == "error"
     assert jobs.errors == [{"reason": "planning failed", "detail": "the storage did not answer the socket in time"}]
@@ -407,7 +427,7 @@ async def test_a_chunk_behind_a_write_that_hangs_is_handed_back_as_transient(
     )
 
     with writing(library / DATASET_ID, DATASET_ID):
-        executed = runner._execute(job, registry, chunk, library, None, CHUNK_TIME_LIMIT_S, threads)  # type: ignore[arg-type]
+        executed = runner._execute(job, registry, chunk, catalogue_of(library), None, CHUNK_TIME_LIMIT_S, threads)  # type: ignore[arg-type]
         await asyncio.wait_for(executed, HUNG_AFTER_S)
 
         assert [error["reason"] for error in job.retried] == ["transient failure"]

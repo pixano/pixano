@@ -27,7 +27,7 @@ class EpisodeCamera:
 
     video_path: str  # relative to the dataset root
     from_timestamp: float = 0.0
-    to_timestamp: float = -1.0  # -1 = whole file (v2.1)
+    to_timestamp: float | None = None  # None: to the end of the file (v2.1)
 
 
 @dataclass
@@ -138,6 +138,11 @@ def _parse_v21_episodes(root: Path, info: dict, video_keys: list[str]) -> list[E
     return sorted(episodes, key=lambda episode: episode.index)
 
 
+def _optional_float(value: object) -> float | None:
+    """A parquet cell as a float, or None when it is missing."""
+    return None if value is None else float(value)  # type: ignore[arg-type]
+
+
 def _parse_v3_episodes(root: Path, info: dict, video_keys: list[str]) -> list[Episode]:
     import pyarrow.parquet as pq
 
@@ -163,7 +168,7 @@ def _parse_v3_episodes(root: Path, info: dict, video_keys: list[str]) -> list[Ep
                         file_index=int(payload.get(f"videos/{key}/file_index", 0) or 0),
                     ),
                     from_timestamp=float(payload.get(f"videos/{key}/from_timestamp", 0.0) or 0.0),
-                    to_timestamp=float(payload.get(f"videos/{key}/to_timestamp", -1.0) or -1.0),
+                    to_timestamp=_optional_float(payload.get(f"videos/{key}/to_timestamp")),
                 )
             tasks = payload.get("tasks", [])
             episodes.append(

@@ -29,21 +29,43 @@ import sqlite3
 import threading
 import time
 import traceback
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import shortuuid
 
 from pixano.datasets.locking import dataset_mutation_lock
-from pixano.datasets.utils.errors import DatasetBusyError
+from pixano.datasets.utils.errors import (
+    DatasetBusyError,
+    DatasetNotFoundError,
+    DatasetSpecVersionError,
+    LibraryMissingError,
+    NameTakenError,
+    require_library,
+)
 
 from .errors import JobStateError, PixanoDataError
 from .plan import ImportPlan
 from .progress import ProgressEvent, ProgressSink, ThrottledSink
 
 
+if TYPE_CHECKING:
+    from pixano.db import Catalogue
+
+
 logger = logging.getLogger(__name__)
+
+# What a job fails with that its message says entirely: no trace is kept of where it happened.
+_EXPLAINED = (
+    PixanoDataError,
+    LibraryMissingError,
+    DatasetBusyError,
+    DatasetNotFoundError,
+    DatasetSpecVersionError,
+    NameTakenError,
+)
 
 JOB_STATES = ("pending", "running", "interrupted", "done", "error", "cancelled", "rolled_back")
 _TERMINAL_STATES = frozenset({"done", "error", "cancelled", "rolled_back"})
@@ -58,7 +80,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     plan_id TEXT NOT NULL DEFAULT '',
     progress_json TEXT NOT NULL DEFAULT '{}',
     cursor_json TEXT NOT NULL DEFAULT '{}',
-    manifest_path TEXT NOT NULL DEFAULT '',
     error_json TEXT NOT NULL DEFAULT '{}',
     pid INTEGER NOT NULL DEFAULT 0,
     heartbeat REAL NOT NULL DEFAULT 0,
@@ -254,7 +275,6 @@ class JobRecord:
     plan_id: str = ""
     progress: dict[str, Any] = field(default_factory=dict)
     cursor: dict[str, Any] = field(default_factory=dict)
-    manifest_path: str = ""
     error: dict[str, Any] = field(default_factory=dict)
     pid: int = 0
     heartbeat: float = 0.0
@@ -273,7 +293,6 @@ def _decode(row: sqlite3.Row) -> JobRecord:
         plan_id=row["plan_id"],
         progress=json.loads(row["progress_json"] or "{}"),
         cursor=json.loads(row["cursor_json"] or "{}"),
-        manifest_path=row["manifest_path"],
         error=json.loads(row["error_json"] or "{}"),
         pid=row["pid"],
         heartbeat=row["heartbeat"],
@@ -306,6 +325,7 @@ class JobStore:
         """Open (and initialize) the store at ``db_path``."""
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.running = threading.Lock()  # held by the job that runs: one at a time, whichever runner has it
         self._local = threading.local()
         with self._connect() as db:
             db.executescript(_SCHEMA)
@@ -494,19 +514,27 @@ class _CallbackSink(ProgressSink):
 class JobRunner:
     """Single-worker job executor: one import/export at a time, cooperatively cancellable."""
 
-    def __init__(self, store: JobStore, data_dir: Path, follow_up_starter: FollowUpStarter | None = None):
+    def __init__(
+        self,
+        store: JobStore,
+        data_dir: Path,
+        catalogue: Catalogue,
+        follow_up_starter: FollowUpStarter | None = None,
+    ):
         """Bind the runner to a store and data directory.
 
         Args:
             store: Where the jobs are kept.
             data_dir: The Pixano data directory imports write into.
+            catalogue: The catalogue of its library, which finds the datasets of the jobs and gets a row
+                for each one that an import makes.
             follow_up_starter: What queues an import's follow-ups once it is done. Without it, they
                 are recorded as not queued.
         """
         self.store = store
         self.data_dir = Path(data_dir)
+        self.catalogue = catalogue
         self._follow_up_starter = follow_up_starter
-        self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
 
     def submit_import(
@@ -594,7 +622,7 @@ class JobRunner:
         from .engine import ImportEngine
         from .spec import ImportSpec
 
-        with self._lock:  # concurrency 1: imports serialize
+        with self.store.running:  # concurrency 1: imports serialize
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
                 self._discard_upload_source(source)
@@ -611,8 +639,10 @@ class JobRunner:
                     source = source or plan_source
                 engine = ImportEngine(
                     self.data_dir,
+                    self.catalogue,
                     checkpoint=lambda cursor, counts: self.store.update_job(job_id, cursor=dict(cursor)),
                     cancel_check=lambda: self.store.cancel_requested(job_id),
+                    create_library=False,
                 )
                 sink = JobSink(self.store, job_id)
                 result = import_dataset(
@@ -633,12 +663,11 @@ class JobRunner:
                     job_id,
                     status="done",
                     dataset=result.dataset_id,
-                    manifest_path=str(result.manifest_path or ""),
                     progress={"phase": "done", "table_counts": result.table_counts, "final": True},
                     follow_ups=follow_ups,
                 )
                 self._discard_upload_source(source)
-            except PixanoDataError as error:
+            except _EXPLAINED as error:
                 cancelled = self.store.cancel_requested(job_id)
                 self.store.update_job(
                     job_id,
@@ -647,16 +676,20 @@ class JobRunner:
                 )
                 if cancelled:  # cancelled imports cannot resume; errored ones keep their upload
                     self._discard_upload_source(source)
-            except Exception as error:  # pragma: no cover - defensive
-                self.store.update_job(
-                    job_id,
-                    status="error",
-                    error={
-                        "type": type(error).__name__,
-                        "message": str(error),
-                        "trace": traceback.format_exc()[-2000:],
-                    },
-                )
+            except Exception as error:
+                self._fail_unexpectedly(job_id, error)
+
+    def _fail_unexpectedly(self, job_id: str, error: Exception) -> None:
+        """Say what a job failed with. An error of the production database is only logged: it can name a host."""
+        from pixano.db import DATABASE_FAILED, ProductionDatabaseError
+
+        said: dict[str, str]
+        if isinstance(error, ProductionDatabaseError):
+            logger.error("the production database failed the job %s: %s", job_id, error)
+            said = {"message": DATABASE_FAILED}
+        else:
+            said = {"message": str(error), "trace": traceback.format_exc()[-2000:]}
+        self.store.update_job(job_id, status="error", error={"type": type(error).__name__, **said})
 
     def _discard_upload_source(self, source: str) -> None:
         """Remove a staged client upload once its import can never resume again."""
@@ -672,14 +705,14 @@ class JobRunner:
 
     def submit_export(
         self,
-        dataset_path: str,
+        dataset_id: str,
         destination: str,
         format: str,
         media: str,
         options: dict[str, Any] | None = None,
         review_statuses: Sequence[str] = (),
     ) -> JobRecord:
-        """Create a pending export job and start it on the worker thread.
+        """Create a pending export job of a dataset of the library, and start it on the worker thread.
 
         ``review_statuses`` is the export's review-status selection (see ``ExportSpec``); the job
         spec records it when there is one.
@@ -687,10 +720,10 @@ class JobRunner:
         spec: dict[str, Any] = {"format": format, "media": media, **(options or {})}
         if review_statuses:
             spec["review_statuses"] = list(review_statuses)
-        job = self.store.create_job("export", dataset=Path(dataset_path).name, spec=spec)
+        job = self.store.create_job("export", dataset=dataset_id, spec=spec)
         thread = threading.Thread(
             target=self._run_export,
-            args=(job.id, dataset_path, destination, format, media, options, review_statuses),
+            args=(job.id, dataset_id, destination, format, media, options, review_statuses),
             daemon=True,
         )
         self._threads.append(thread)
@@ -700,7 +733,7 @@ class JobRunner:
     def _run_export(
         self,
         job_id: str,
-        dataset_path: str,
+        dataset_id: str,
         destination: str,
         format: str,
         media: str,
@@ -709,14 +742,14 @@ class JobRunner:
     ) -> None:
         from .api import export_dataset
 
-        with self._lock:
+        with self.store.running:
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
                 return
             self.store.update_job(job_id, status="running", pid=os.getpid(), heartbeat=time.time())
             try:
                 exported = export_dataset(
-                    dataset_path,
+                    self.catalogue.open(dataset_id),
                     destination,
                     format=format,
                     media=media,
@@ -726,25 +759,20 @@ class JobRunner:
                 self.store.update_job(
                     job_id, status="done", progress={"phase": "done", "message": str(exported), "final": True}
                 )
-            except PixanoDataError as error:
+            except _EXPLAINED as error:
                 self.store.update_job(
                     job_id, status="error", error={"type": type(error).__name__, "message": str(error)}
                 )
-            except Exception as error:  # pragma: no cover - defensive
-                self.store.update_job(
-                    job_id,
-                    status="error",
-                    error={
-                        "type": type(error).__name__,
-                        "message": str(error),
-                        "trace": traceback.format_exc()[-2000:],
-                    },
-                )
+            except Exception as error:
+                self._fail_unexpectedly(job_id, error)
 
     def rollback(self, job_id: str) -> dict[str, int]:
-        """Roll back a finished add-mode import; the job flips to rolled_back."""
-        from pixano.utils import to_snake_case
+        """Roll back a finished add-mode import; the job flips to rolled_back.
 
+        Raises:
+            JobStateError: This import cannot be rolled back.
+            DatasetNotFoundError: The dataset that it added to is not in the library any more.
+        """
         from .engine import ImportEngine
 
         job = self.store.get_job(job_id)
@@ -752,12 +780,8 @@ class JobRunner:
             raise JobStateError(f"Unknown job '{job_id}'.")
         if job.kind != "import" or job.status != "done":
             raise JobStateError(f"Job '{job_id}' is {job.status}; only completed imports roll back.")
-        spec = job.spec
-        dataset_name = to_snake_case(str(spec.get("dataset", {}).get("name", "")) or job.dataset)
-        target_dir = self.data_dir / "library" / dataset_name
-        if job.manifest_path:
-            target_dir = Path(job.manifest_path).parent.parent
-        removed = ImportEngine(self.data_dir).rollback(target_dir, job_id)
+        # Once an import is done, its job names the dataset by its ID.
+        removed = ImportEngine(self.data_dir, self.catalogue).rollback(self.catalogue.open(job.dataset), job_id)
         self.store.update_job(job_id, status="rolled_back", progress={"phase": "rolled_back", "removed": removed})
         return removed
 
@@ -772,7 +796,8 @@ def _referenced_by_swap_journal(state: Path, artifact: Path) -> bool:
     for journal_file in (state / "journal").glob("*.json"):
         try:
             journal = json.loads(journal_file.read_text(encoding="utf-8"))
-            paths = {Path(journal[key]).resolve() for key in ("target", "staging", "trash")}
+            named = [journal[key] for key in ("target", "staging", "trash", "replaced")]
+            paths = {Path(path).resolve() for path in named if path is not None}
         except FileNotFoundError:
             continue  # another dataset's completed promotion removed its journal
         except (OSError, ValueError, TypeError, KeyError):
@@ -782,27 +807,47 @@ def _referenced_by_swap_journal(state: Path, artifact: Path) -> bool:
     return False
 
 
-def boot_recover(data_dir: Path) -> Sequence[str]:
-    """Server-boot hook: replay journals, mark orphaned jobs, reclaim dead state dirs."""
+def _lock_of(folder: Path) -> AbstractContextManager[None]:
+    """The lock of a dataset of the library. None for a folder that is not there: a lock would leave its file."""
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        require_library(folder.parent)  # with its library, it may only be out of reach
+        return nullcontext()
+    except OSError:  # a storage that does not answer: the lock says so
+        pass
+    return dataset_mutation_lock(folder)
+
+
+def boot_recover(data_dir: Path, catalogue: Catalogue) -> Sequence[str]:
+    """Server-boot hook: replay journals, mark orphaned jobs, reclaim dead state dirs.
+
+    Args:
+        data_dir: The Pixano data directory.
+        catalogue: The catalogue of its library.
+    """
     from .engine import replay_journals, state_dir
 
     data_dir = Path(data_dir)
-    replay_journals(data_dir)
+    replay_journals(data_dir, catalogue)
     store = JobStore.for_data_dir(data_dir)
     flipped = store.mark_interrupted_on_boot()
 
     # Replay may skip a busy target or fail. Clean individual artifacts only
     # under their writer locks, then recheck journals and current job state.
+    # Without the library, they stay: they may be all that is left of a dataset.
     state = state_dir(data_dir)
+    library_is_there = os.path.isdir(data_dir / "library")  # `Path.is_dir` fails on a mount that died
     trash_root = state / "trash"
-    if trash_root.is_dir():
+    if library_is_there and trash_root.is_dir():
         for trashed in trash_root.iterdir():
-            target = data_dir / "library" / trashed.name.partition("-")[0]
+            # Named after the folder that was replaced, then the job, whose ID holds no hyphen.
+            target = data_dir / "library" / trashed.name.rpartition("-")[0]
             try:
-                with dataset_mutation_lock(target):
+                with _lock_of(target):
                     if not _referenced_by_swap_journal(state, trashed):
                         shutil.rmtree(trashed, ignore_errors=True)
-            except DatasetBusyError:
+            except (DatasetBusyError, LibraryMissingError):  # a dataset that is a link has a storage of its own
                 continue
         try:
             trash_root.rmdir()  # never remove entries created after our scan
@@ -814,12 +859,13 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
         if job.kind == "import" and (job.status != "error" or job.cursor)
     ]
     staging_root = state / "staging"
-    if staging_root.is_dir():
+    if library_is_there and staging_root.is_dir():
         for staged in staging_root.iterdir():
-            dataset_name, _, job_id = staged.name.partition("-")
-            target = data_dir / "library" / dataset_name
+            label, _, job_id = staged.name.partition("-")
+            # Folders are named after IDs: only one that a person put there can have this name.
+            target = data_dir / "library" / label
             try:
-                with dataset_mutation_lock(staged), dataset_mutation_lock(target):
+                with dataset_mutation_lock(staged), _lock_of(target):
                     if _referenced_by_swap_journal(state, staged):
                         continue
                     job = store.get_job(job_id)
@@ -833,7 +879,7 @@ def boot_recover(data_dir: Path) -> Sequence[str]:
                     ):
                         continue
                     shutil.rmtree(staged, ignore_errors=True)
-            except DatasetBusyError:
+            except (DatasetBusyError, LibraryMissingError):
                 continue
 
     # Staged client uploads: kept while a resumable job imports from them, or

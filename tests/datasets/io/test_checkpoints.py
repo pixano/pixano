@@ -9,11 +9,12 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pixano.datasets import Dataset
-from pixano.datasets.io import BatchBundle, ImportSpec, import_dataset
+from pixano.datasets.io import BatchBundle, ImportSpec
 from pixano.datasets.io.engine import ImportEngine, state_dir
 from pixano.datasets.io.errors import JobStateError
+from pixano.datasets.io.testing import catalogue_of, import_dataset, import_engine, open_dataset
 from tests.datasets.io._toy_importer import ToyImporter
+from tests.fixtures.storage import count_stored
 
 
 class ArrowImporter(ToyImporter):
@@ -38,7 +39,7 @@ def _spec() -> ImportSpec:
 
 
 def _ids(dataset_path: Path) -> dict[str, list[str]]:
-    dataset = Dataset(dataset_path)
+    dataset = open_dataset(dataset_path)
     return {
         name: sorted(row["id"] for row in dataset.open_table(name).search().select(["id"]).limit(None).to_list())
         for name in dataset.info.tables
@@ -51,9 +52,7 @@ def test_arrow_checkpoints_cover_every_table_in_each_bundle(tmp_path: Path, mixe
     staging = state_dir(tmp_path) / "staging" / "ds-arrowjob"
 
     def checkpoint(cursor, counts):
-        dataset = Dataset(staging)
-        ordinal = cursor["ordinal"]
-        assert all(dataset.open_table(name).count_rows() == ordinal for name in ("records", "images", "entities"))
+        assert {count_stored(staging, name) for name in ("records", "images", "entities")} == {cursor["ordinal"]}
         checkpoints.append(dict(cursor))
 
     import_dataset(
@@ -61,7 +60,7 @@ def test_arrow_checkpoints_cover_every_table_in_each_bundle(tmp_path: Path, mixe
         tmp_path,
         _spec(),
         importer=ArrowImporter(mixed),
-        engine=ImportEngine(tmp_path, checkpoint=checkpoint),
+        engine=import_engine(tmp_path, checkpoint=checkpoint),
         job_id="arrowjob",
     )
     assert checkpoints == [{"ordinal": 1}, {"ordinal": 2}, {"ordinal": 3}]
@@ -86,12 +85,15 @@ def test_failure_inside_mixed_bundle_replays_from_last_complete_bundle(tmp_path:
             _spec(),
             importer=ArrowImporter(mixed=True),
             job_id="mixedjob",
-            engine=FailsOnSecondRows(data_dir, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))),
+            engine=FailsOnSecondRows(
+                data_dir,
+                checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor)),
+                catalogue=catalogue_of(data_dir / "library"),
+            ),
         )
     assert checkpoints == [{"ordinal": 1}]
-    staged = Dataset(state_dir(data_dir) / "staging" / "ds-mixedjob")
-    assert staged.open_table("records").count_rows() == 2
-    assert staged.open_table("images").count_rows() == 1
+    staged = state_dir(data_dir) / "staging" / "ds-mixedjob"
+    assert (count_stored(staged, "records"), count_stored(staged, "images")) == (2, 1)
 
     resumed = import_dataset(
         "unused-source",
@@ -112,7 +114,7 @@ def test_small_row_import_checkpoints_its_final_bundle(tmp_path: Path):
         tmp_path,
         _spec(),
         importer=ToyImporter(num_records=3, batch_size=1),
-        engine=ImportEngine(tmp_path, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))),
+        engine=import_engine(tmp_path, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))),
     )
     assert checkpoints == [{"ordinal": 3}]
 
@@ -130,7 +132,11 @@ def test_resume_at_eof_does_not_clear_the_committed_cursor(tmp_path: Path):
             _spec(),
             importer=ToyImporter(num_records=3),
             job_id="tailjob",
-            engine=FailsAtFinalize(tmp_path, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))),
+            engine=FailsAtFinalize(
+                tmp_path,
+                checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor)),
+                catalogue=catalogue_of(tmp_path / "library"),
+            ),
         )
     assert checkpoints == [{"ordinal": 3}]
     resumed = import_dataset(
@@ -140,10 +146,10 @@ def test_resume_at_eof_does_not_clear_the_committed_cursor(tmp_path: Path):
         importer=ToyImporter(num_records=3),
         job_id="tailjob",
         resume_cursor=checkpoints[-1],
-        engine=ImportEngine(tmp_path, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))),
+        engine=import_engine(tmp_path, checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor))),
     )
     assert checkpoints == [{"ordinal": 3}]
-    assert Dataset(resumed.dataset_path).open_table("records").count_rows() == 3
+    assert open_dataset(resumed.dataset_path).open_table("records").count_rows() == 3
 
 
 def test_arrow_cancellation_stops_after_a_committed_bundle(tmp_path: Path):
@@ -155,14 +161,15 @@ def test_arrow_cancellation_stops_after_a_committed_bundle(tmp_path: Path):
             _spec(),
             importer=ArrowImporter(),
             job_id="canceljob",
-            engine=ImportEngine(
+            engine=import_engine(
                 tmp_path,
                 checkpoint=lambda cursor, counts: checkpoints.append(dict(cursor)),
                 cancel_check=lambda: bool(checkpoints),
             ),
         )
     assert checkpoints == [{"ordinal": 1}]
-    assert not (tmp_path / "library" / "ds").exists()
+    assert catalogue_of(tmp_path / "library").list_datasets() == []
+    assert not list((tmp_path / "library").glob("[!.]*"))
     assert not (state_dir(tmp_path) / "staging" / "ds-canceljob").exists()
 
 
@@ -188,7 +195,7 @@ def test_resumed_arrow_children_resolve_previously_committed_parents(tmp_path: P
             _spec(),
             importer=SplitTablesImporter(),
             job_id="splitjob",
-            engine=ImportEngine(tmp_path, checkpoint=fail_after_record),
+            engine=import_engine(tmp_path, checkpoint=fail_after_record),
         )
     resumed = import_dataset(
         "unused-source",
@@ -198,5 +205,5 @@ def test_resumed_arrow_children_resolve_previously_committed_parents(tmp_path: P
         job_id="splitjob",
         resume_cursor=checkpoints[-1],
     )
-    dataset = Dataset(resumed.dataset_path)
+    dataset = open_dataset(resumed.dataset_path)
     assert all(dataset.open_table(name).count_rows() == 1 for name in ("records", "images", "entities"))

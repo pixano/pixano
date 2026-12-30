@@ -6,28 +6,14 @@
 
 from __future__ import annotations
 
-import json
-import logging
-import os
-import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Literal, overload
+from typing import Literal
 
-import PIL.Image
 from lancedb.pydantic import LanceModel
-from pydantic import BaseModel, Field, ValidationError, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, Field, field_serializer, field_validator, model_validator
 from typing_extensions import Self
 
-# ---------------------------------------------------------------------------
-# Schema serialization helpers (moved from dataset_schema.py)
-# ---------------------------------------------------------------------------
-from pixano.datasets.dataset_schema import (
-    _deserialize_table_schema,
-    _serialize_table_schema,
-)
 from pixano.datasets.workspaces import WorkspaceType
-from pixano.features.utils.image import get_image_thumbnail, image_to_base64
 from pixano.schemas import (
     BBox,
     BBox3D,
@@ -54,15 +40,14 @@ from pixano.schemas import (
     validate_canonical_table_map,
 )
 from pixano.schemas.schema_group import SchemaGroup, schema_to_group
+from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from pixano.statistics.computed import ComputedStatistic
 
 
 BOOKMARK_TYPES: tuple[str, ...] = ("TODO", "NEW", "FAVORITE")
 
-logger = logging.getLogger(__name__)
-
-# The computed statistics already logged as unreadable, by `info.json` and entry.
-_UNREADABLE_STATISTICS_LOGGED: set[tuple[str, str]] = set()
+LAYOUT_VERSION = 6
+"""The version of the layout that this release makes, and the only one that it opens (DATA-51, DATA-65)."""
 
 
 _DATASET_INFO_SLOT_TYPES: dict[str, type[LanceModel]] = {
@@ -97,13 +82,11 @@ class DatasetInfo(BaseModel):
         name: Dataset name.
         description: Dataset description.
         size: Dataset estimated size.
-        preview: Path to a preview thumbnail.
         creation_date: ISO creation date string. Auto-populated if empty.
-        bookmarks: List of bookmark labels (e.g. TODO, NEW, FAVORITE).
         workspace: Workspace type.
         storage_mode: How media data is stored.
-        spec_version: Version of the on-disk dataset layout this dataset conforms to
-            (datasets written before the field existed load as version 1).
+        spec_version: Version of the layout of the dataset (DATA-51). `Dataset.create` gives it
+            this release's.
         record: Main record schema.
         entity: Entity schema.
         entity_dynamic_state: Entity dynamic state schema.
@@ -116,10 +99,10 @@ class DatasetInfo(BaseModel):
         tracklet: Tracklet schema.
         message: Message schema.
         text_span: Text span schema.
-        record_statistics: Schema of the records' statistics table, once a statistic per record
-            was computed.
-        entity_statistics: Schema of the objects' statistics table, once a statistic per object
-            was computed.
+        record_statistics: Schema of the records' statistics table, which gains a column per
+            statistic computed.
+        entity_statistics: Schema of the objects' statistics table, which gains a column per
+            statistic computed.
         statistics: The statistics the dataset holds the values of, with the job that computed
             them last (backend-processing §22).
         views: Mapping of logical view names to view schema classes.
@@ -129,12 +112,10 @@ class DatasetInfo(BaseModel):
     name: str = ""
     description: str = ""
     size: str = "Unknown"
-    preview: str = ""
     creation_date: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    bookmarks: list[str] = Field(default_factory=list)
     workspace: WorkspaceType = WorkspaceType.UNDEFINED
     storage_mode: Literal["filesystem", "embedded", "mixed"] = "filesystem"
-    spec_version: int = 3
+    spec_version: int = LAYOUT_VERSION
     record: type[Record] | None = None
     entity: type[Entity] | None = None
     entity_dynamic_state: type[EntityDynamicState] | None = None
@@ -168,7 +149,7 @@ class DatasetInfo(BaseModel):
 
     @field_serializer("statistics")
     def serialize_statistics(self, statistics: list[ComputedStatistic]) -> list[dict]:
-        """Dump the computed statistics as JSON values: `info.json` holds their dates as text."""
+        """Dump the computed statistics as JSON values, their dates as text."""
         return [computed.model_dump(mode="json") for computed in statistics]
 
     @field_validator("id", mode="after")
@@ -264,6 +245,24 @@ class DatasetInfo(BaseModel):
                 pass
         return groups
 
+    def with_tables_of_every_dataset(self) -> Self:
+        """A copy that also declares the tables every dataset holds (DATA-54).
+
+        A slot declared keeps its schema, and one left undeclared takes its family's base schema. This
+        description itself does not change: an import reads the kinds its own schema declares, not
+        those its dataset holds a table for.
+
+        Returns:
+            The completed copy.
+        """
+        missing = [family for family in FAMILIES_OF_EVERY_DATASET if getattr(self, family.slot_name) is None]
+        return self.model_copy(
+            update={
+                **{family.slot_name: family.base_schema for family in missing},
+                "tables": {**self.tables, **{family.table_name: family.base_schema for family in missing}},
+            }
+        )
+
     # ------------------------------------------------------------------
     # Serialization
     # ------------------------------------------------------------------
@@ -279,222 +278,3 @@ class DatasetInfo(BaseModel):
         computed: no export carries them (backend-processing §22.3).
         """
         return self.model_dump(exclude={*self._SCHEMA_FIELDS, "statistics"})
-
-    def to_json(self, json_fp: Path) -> None:
-        """Writes the DatasetInfo object to a JSON file.
-
-        The write is atomic: the payload goes to a temporary file in the same
-        directory and is then renamed over the target, so a reader never sees a
-        half-written file.
-
-        This matters because `BaseService.resolve_table` creates a missing table
-        on the fly — including while serving a read — and persists the new slot
-        here. A client that lists several absent annotation resources at once
-        therefore triggers concurrent writes to this one file. Writing in place
-        (`Path.write_text` truncates, then writes) let two of them interleave at
-        the byte level and leave a document that is neither version: a shorter
-        one followed by the tail of a longer one, which no longer parses. Same
-        technique as the spec-version migration in `dataset.py`.
-
-        The rename removes torn files, not lost updates: concurrent writers
-        still race and the last rename wins. That is tolerable here because they
-        share the in-memory `DatasetInfo`, so the winner already carries the
-        slots the others set.
-
-        Args:
-            json_fp: The path to the file where the DatasetInfo object
-                will be written.
-        """
-        model_dumped = self.model_dump(exclude={"tables", *supported_dataset_info_slots(), "views"})
-        for slot_name in supported_dataset_info_slots():
-            schema_cls = getattr(self, slot_name)
-            model_dumped[slot_name] = _serialize_table_schema(schema_cls) if schema_cls is not None else None
-        model_dumped["views"] = {
-            logical_name: _serialize_table_schema(schema_cls) for logical_name, schema_cls in self.views.items()
-        }
-
-        # A unique temporary name per writer: sharing one `.tmp` would just move
-        # the race one file along. Same directory, so the rename stays within a
-        # single filesystem and keeps its atomicity.
-        fd, tmp_name = tempfile.mkstemp(dir=json_fp.parent, prefix=f"{json_fp.name}.", suffix=".tmp")
-        tmp_fp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-                tmp_file.write(json.dumps(model_dumped, indent=4))
-            tmp_fp.replace(json_fp)
-        except BaseException:
-            tmp_fp.unlink(missing_ok=True)
-            raise
-
-    @staticmethod
-    def from_json(
-        json_fp: Path,
-    ) -> "DatasetInfo":
-        """Read DatasetInfo from JSON file.
-
-        Args:
-            json_fp: JSON file path.
-
-        Returns:
-            the dataset info object.
-        """
-        info_json = json.loads(json_fp.read_text(encoding="utf-8"))
-
-        info_json["workspace"] = (
-            WorkspaceType(info_json["workspace"]) if "workspace" in info_json else WorkspaceType.UNDEFINED
-        )
-        # Datasets written before spec_version existed are layout version 1.
-        info_json.setdefault("spec_version", 1)
-        # Datasets written before creation_date existed load a STABLE empty value —
-        # never a fabricated load-time date (the fix-creation-dates CLI backfills it).
-        info_json.setdefault("creation_date", "")
-
-        for slot_name in supported_dataset_info_slots():
-            schema_payload = info_json.get(slot_name)
-            if schema_payload is not None:
-                info_json[slot_name] = _deserialize_table_schema(schema_payload)
-        views_json = info_json.get("views", {})
-        deserialized_views: dict[str, type[LanceModel]] = {}
-        for logical_name, schema_payload in views_json.items():
-            try:
-                deserialized_views[logical_name] = _deserialize_table_schema(schema_payload)
-            except Exception as e:
-                # Drop views whose schema cannot be deserialized (e.g. it references a base schema
-                # not registered in this build) so the rest of the dataset stays usable instead of
-                # making every endpoint that loads this dataset fail.
-                logger.warning("Dropping view '%s' from %s with unsupported schema: %s", logical_name, json_fp, e)
-        info_json["views"] = deserialized_views
-
-        # Drop the computed statistics that no longer read — composed under a rule changed since —
-        # rather than every endpoint that loads the dataset failing: their columns keep their
-        # values, and the dataset does not list them until they are computed again.
-        readable_statistics = []
-        for computed in info_json.get("statistics") or []:
-            try:
-                readable_statistics.append(ComputedStatistic.model_validate(computed))
-            except (ValidationError, TypeError, ValueError) as e:
-                # Logged once per entry: a dataset is read again at every write and every listing.
-                unreadable = (str(json_fp), json.dumps(computed, sort_keys=True, default=str))
-                if unreadable not in _UNREADABLE_STATISTICS_LOGGED:
-                    _UNREADABLE_STATISTICS_LOGGED.add(unreadable)
-                    logger.warning("Leaving out a computed statistic of %s that no longer reads: %s", json_fp, e)
-        info_json["statistics"] = readable_statistics
-
-        info = DatasetInfo.model_validate(info_json)
-        return info
-
-    # ------------------------------------------------------------------
-    # Directory / ID loading helpers
-    # ------------------------------------------------------------------
-
-    @overload
-    @staticmethod
-    def load_directory(
-        directory: Path,
-        return_path: Literal[False] = False,
-    ) -> list["DatasetInfo"]: ...
-    @overload
-    @staticmethod
-    def load_directory(
-        directory: Path,
-        return_path: Literal[True],
-    ) -> list[tuple["DatasetInfo", Path]]: ...
-    @staticmethod
-    def load_directory(
-        directory: Path,
-        return_path: bool = False,
-    ) -> list[tuple["DatasetInfo", Path]] | list["DatasetInfo"]:
-        """Load list of DatasetInfo from directory.
-
-        Args:
-            directory: Directory to load.
-            return_path: Return the paths of the datasets.
-
-        Returns:
-            The list of DatasetInfo and the paths of the datasets.
-        """
-        library: list[DatasetInfo] | list[tuple[DatasetInfo, Path]] = []
-
-        # Browse directory (dot-directories such as engine staging/trash are not datasets)
-        for json_fp in sorted(directory.glob("*/info.json")):
-            if json_fp.parent.name.startswith("."):
-                continue
-            try:
-                info: DatasetInfo = DatasetInfo.from_json(json_fp)
-            except Exception as e:
-                # Skip datasets whose stored schema cannot be deserialized (e.g. it references a
-                # base schema not registered in this build) so one bad dataset does not break the
-                # whole library listing.
-                logger.warning("Failed to load dataset info from %s, skipping: %s", json_fp, e)
-                continue
-            try:
-                preview_path = json_fp.parent.resolve() / "previews/dataset_preview.jpg"
-                if not preview_path.exists():
-                    from pixano.datasets.dataset import Dataset
-
-                    dataset = Dataset(json_fp.parent)
-                    info.preview = dataset.generate_preview()
-                else:
-                    thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
-                    info.preview = image_to_base64(thumb, "JPEG")
-            except Exception:  # TODO: specify exception URL and Value
-                info.preview = ""
-            if return_path:
-                library.append((info, json_fp.parent))  #  type: ignore[arg-type]
-            else:
-                library.append(info)
-
-        if library == []:
-            raise FileNotFoundError(f"No dataset found in {directory}.")
-
-        return library
-
-    @overload
-    @staticmethod
-    def load_id(
-        id: str,
-        directory: Path,
-        return_path: Literal[False] = False,
-    ) -> "DatasetInfo": ...
-    @overload
-    @staticmethod
-    def load_id(
-        id: str,
-        directory: Path,
-        return_path: Literal[True] = True,
-    ) -> tuple["DatasetInfo", Path]: ...
-    @staticmethod
-    def load_id(
-        id: str,
-        directory: Path,
-        return_path: bool = False,
-    ) -> tuple["DatasetInfo", Path] | "DatasetInfo":
-        """Load a specific DatasetInfo from directory.
-
-        Args:
-            id: The ID of the dataset to load.
-            directory: Directory to load.
-            return_path: Return the path of the dataset.
-
-        Returns:
-            The DatasetInfo.
-        """
-        for json_fp in directory.glob("*/info.json"):
-            if json_fp.parent.name.startswith("."):
-                continue
-            info = DatasetInfo.from_json(json_fp)
-            if info.id == id:
-                try:
-                    preview_path = json_fp.parent / "previews/dataset_preview.jpg"
-                    if not preview_path.exists():
-                        from pixano.datasets.dataset import Dataset
-
-                        dataset = Dataset(json_fp.parent)
-                        info.preview = dataset.generate_preview()
-                    else:
-                        thumb = get_image_thumbnail(PIL.Image.open(preview_path), (350, 150))
-                        info.preview = image_to_base64(thumb, "JPEG")
-                except Exception:
-                    info.preview = ""
-                return (info, json_fp.parent) if return_path else info
-        raise FileNotFoundError(f"No dataset found with ID {id}")

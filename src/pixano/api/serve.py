@@ -6,7 +6,6 @@
 
 import asyncio
 import warnings
-from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 
@@ -20,7 +19,7 @@ from fastapi.templating import Jinja2Templates
 from pixano.api.display import display_cli, display_colab, display_ipython
 from pixano.api.main import create_app
 from pixano.api.routers import API_PREFIXES
-from pixano.api.settings import Settings, get_settings
+from pixano.api.settings import Settings
 
 
 LOGO = """
@@ -136,39 +135,38 @@ class App:
             host: App host.
             port: App port.
             pixano_inference_url: Pixano inference URL if any.
+
+        Raises:
+            ProductionDatabaseError: `pixano init` has not set up the production database, or has not
+                brought it to the version of this release.
         """
+        inference_providers: dict = {}
+        if pixano_inference_url is not None:
+            from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
 
-        # Override app settings
-        @lru_cache
-        def get_settings_override():
-            inference_providers: dict = {}
-            if pixano_inference_url is not None:
-                from pixano.inference.providers.pixano_inference import PixanoInferenceProvider
-
-                provider = PixanoInferenceProvider(url=pixano_inference_url)
-                inference_providers[provider.name] = provider
-            kwargs: dict = {
-                "data_dir": data_dir,
-                "aws_endpoint": aws_endpoint,
-                "aws_region": aws_region,
-                "aws_access_key": aws_access_key,
-                "aws_secret_key": aws_secret_key,
-                "inference_providers": inference_providers,
-            }
-            if inference_providers:
-                kwargs["default_inference_provider"] = next(iter(inference_providers))
-            if library_dir is not None:
-                kwargs["library_dir"] = library_dir
-            if models_dir is not None:
-                kwargs["models_dir"] = models_dir
-            return Settings(**kwargs)
+            provider = PixanoInferenceProvider(url=pixano_inference_url)
+            inference_providers[provider.name] = provider
+        kwargs: dict = {
+            "data_dir": data_dir,
+            "aws_endpoint": aws_endpoint,
+            "aws_region": aws_region,
+            "aws_access_key": aws_access_key,
+            "aws_secret_key": aws_secret_key,
+            "inference_providers": inference_providers,
+        }
+        if inference_providers:
+            kwargs["default_inference_provider"] = next(iter(inference_providers))
+        if library_dir is not None:
+            kwargs["library_dir"] = library_dir
+        if models_dir is not None:
+            kwargs["models_dir"] = models_dir
 
         # Create app
-        settings = get_settings_override()
+        settings = Settings(**kwargs)
         templates = Jinja2Templates(directory=TEMPLATE_PATH)
         legacy_templates = Jinja2Templates(directory=LEGACY_TEMPLATE_PATH)
-        self.app = create_app(settings=settings)
-        self.app.dependency_overrides[get_settings] = get_settings_override
+        # A production database that answers late, and is refused, stops the server that waited for it.
+        self.app = create_app(settings=settings, stop=lambda: setattr(self.server, "should_exit", True))
 
         @self.app.get("/", response_class=HTMLResponse)
         def main_page(request: fastapi.Request):
@@ -228,6 +226,8 @@ class App:
 
         # Serve app
         task_functions[self.get_env()](self.server.serve())  # type: ignore[operator]
+        if self.app.state.database_startup.refusal is not None:
+            raise self.app.state.database_startup.refusal
 
     def display(self, height: int = 1000) -> None:
         """Display the Pixano app.

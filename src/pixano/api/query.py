@@ -129,8 +129,9 @@ class ColumnDescriptor:
     unit: str | None = None
 
 
-# Per-(dataset, table, version) cache of enumerable column values.
-_enum_cache: dict[tuple[str, str, int], dict[str, tuple[tuple[str, ...], bool]]] = {}
+# Per-(dataset, creation date, table, version) cache of enumerable column values: what replaces a dataset
+# counts its versions from the start, and only its creation date tells it apart (DATA-67).
+_enum_cache: dict[tuple[str, str, str, int], dict[str, tuple[tuple[str, ...], bool]]] = {}
 
 
 def _indexed_columns(table) -> set[str]:  # noqa: ANN001 - lancedb table
@@ -148,7 +149,7 @@ def _enumerable_values(dataset: "Dataset", table_name: str, column: str) -> tupl
     from pixano.datasets.queries import TableQueryBuilder
 
     table = dataset.open_table(table_name)
-    cache_key = (dataset.info.id, table_name, int(table.version))
+    cache_key = (dataset.info.id, dataset.info.creation_date, table_name, int(table.version))
     cached = _enum_cache.get(cache_key)
     if cached is not None and column in cached:
         return cached[column]

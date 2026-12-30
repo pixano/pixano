@@ -6,19 +6,15 @@ validated by hand. Automated gates (full pytest suite locally and in CI on every
 first — this checklist covers what automation cannot: a human confirming the real app
 behaves correctly on real data.
 
-**Always test on a COPY of a library, never the original.** Opening a dataset with 0.8.0
-code performs a one-time additive migration (stamps `spec_version: 2` in `info.json` and,
-for datasets with a `videos` table, backfills the `from_timestamp`/`to_timestamp` columns).
-The current code stamps `spec_version: 3` and also gives every entity annotation table an
-empty `review_status` column.
-It is tested — including under concurrent opens — but a copy keeps working data untouched
-and lets you diff the directory afterwards.
+**Always test on a COPY of a data directory, never the original**: `library/` and the database that
+describes it, together. A release opens the datasets of its own layout only, and migrates none.
 
 ```sh
 # Common setup for every checkpoint
 cd /path/to/data-import-audit                # the redesign checkout
 git checkout <branch under test> && uv sync
 cp -R /path/to/real/data-dir /tmp/pixano-e2e # data dir = the folder holding library/
+uv run pixano init /tmp/pixano-e2e           # its production database, which the server needs
 uv run pixano server run /tmp/pixano-e2e --port 7981
 ```
 
@@ -27,13 +23,12 @@ uv run pixano server run /tmp/pixano-e2e --port 7981
 The stack so far is additive plumbing: behavior must be identical to `arch/data-import`.
 
 - [ ] Server starts; `GET /health` returns `{"status":"ok"}`.
-- [ ] `GET /datasets` lists every dataset from the copy with correct `num_records`;
-      payloads now include `spec_version: 3` (`2` with 0.8.0 code).
+- [ ] `GET /datasets` lists every dataset from the copy with correct `num_records`.
 - [ ] Browse a dataset in the UI: records grid, image display, existing annotations render.
 - [ ] Create + save an annotation (bbox on an image); reload; it persisted.
-- [ ] `info.json` in the copy gained only `spec_version` (diff against the original).
-- [ ] For a dataset with videos: rows show `from_timestamp: 0.0` / `to_timestamp: -1.0`
-      defaults and nothing else changed.
+- [ ] For a dataset with videos: rows show `from_timestamp: 0.0` and a `to_timestamp`
+      equal to the video's `duration` (`null` if the duration was never probed, never `-1`),
+      and nothing else changed.
 
 ## Checkpoint B — new import CLI + JSONL v2 (after the P2 PRs)
 

@@ -33,11 +33,9 @@ resulting vectors in the dataset:
   own with its own vector index. A model is its name and its checkpoint — the weights the
   inference loaded under that name: two checkpoints of one name are two models, whose vectors
   are never compared.
-- An `embeddings.json` sidecar describes every model's table — its checkpoint, the vector
-  dimension and the distance metric — and names the **default** model, the one a search reads
-  when it names none.
-- Because the sidecar carries that metadata, the tables open without registering an embedding
-  function — embeddings survive a restart, and an export/import round trip.
+- Pixano's database describes every model's table — its checkpoint, the vector dimension and
+  the distance metric — and names the **default** model, the one a search reads when it names
+  none.
 
 <Callout type="note" title="Scope in 0.8">
 Search is **record-level** and works from the **image** view. Text-modality queries and
@@ -121,12 +119,6 @@ panel. The job embeds every image of a record, so a record holding several image
 for each; to compute a model's embeddings again from nothing, or to repair them, tick **Replace
 Existing Embeddings** in its form. Without a worker, the buttons stay, and a dataset with several
 images per record keeps a partial count.
-
-If the dataset's `embeddings.json` cannot be read entirely — written by a later version, or
-damaged —, nothing may change it any more: no model can be computed, nor made the default, and
-the embeddings job refuses the dataset. The popover then offers **Start again from nothing**,
-worker or not: after a confirmation, it deletes every model's embeddings and computes the
-searched model's again, or the first model's the inference serves.
 
 Pixano never mixes two models' vectors: each model's go to its own table, and a text search is
 refused when the inference serves the model with other weights than its embeddings were

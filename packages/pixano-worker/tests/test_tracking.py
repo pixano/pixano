@@ -15,6 +15,7 @@ frame, so that a mask says which frame it was drawn on.
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ from pycocotools import mask as mask_api
 
 from pixano.datasets import Dataset
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.io.testing import catalogue_of, create_dataset
 from pixano.schemas import (
     NOT_REVIEWED_STATUSES,
     BBox,
@@ -145,11 +147,11 @@ class _Scene:
     kind: TrackingKind
 
     def dataset(self) -> Dataset:
-        return Dataset.find(DATASET_ID, self.library)
+        return catalogue_of(self.library).open(DATASET_ID)
 
     def plan(self, params: TrackingParams) -> list[Any]:
         return runner._plan_and_prepare(
-            self.kind, self.library, DATASET_ID, self.media, "job-1", params, threading.Event()
+            self.kind, catalogue_of(self.library), DATASET_ID, self.media, "job-1", params, threading.Event()
         )
 
     def run(self, params: TrackingParams, job_id: str = "job-1", progress: ChunkProgress | None = None) -> list[Any]:
@@ -157,12 +159,18 @@ class _Scene:
         outcomes = []
         for chunk in self.plan(params):
             reader = runner._reader_for(
-                self.library, DATASET_ID, self.media, progress=progress or ChunkProgress(chunk.task_count)
+                catalogue_of(self.library),
+                DATASET_ID,
+                self.media,
+                progress=progress or ChunkProgress(chunk.task_count),
             )
             result = self.kind.process(reader, chunk.payload, params)
             outcomes.append(self.kind.outcome(result, chunk.payload, chunk.task_count))
             self.kind.write(
-                runner._writer_for(self.library, DATASET_ID, self.kind, job_id, params), result, chunk.payload, params
+                runner._writer_for(catalogue_of(self.library), DATASET_ID, self.kind, job_id, params),
+                result,
+                chunk.payload,
+                params,
             )
         return outcomes
 
@@ -195,24 +203,20 @@ def _frame(media_root: Path, record_id: str, index: int, view: str = VIDEO) -> S
     )
 
 
-def _scene(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_masks: bool = True, with_boxes: bool = True
-) -> _Scene:
+def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
     media_root = tmp_path / "media"
     media_root.mkdir()
     library = tmp_path / "library"
-    dataset = Dataset.create(
+    dataset = create_dataset(
         library / DATASET_ID,
         DatasetInfo(
             id=DATASET_ID,
             name="Traffic",
             record=Record,
             entity=Entity,
-            **({"bbox": BBox} if with_boxes else {}),
-            **({"mask": CompressedRLE} if with_masks else {}),
-            # A dataset that holds tracklets already: the job adds no table, and reads through the
-            # worker's dataset as it opened it.
+            bbox=BBox,
+            mask=CompressedRLE,
             tracklet=Tracklet,
             views={VIDEO: SequenceFrame, BACK: SequenceFrame},
         ),
@@ -234,15 +238,19 @@ def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
 
 
 @pytest.fixture
-def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
-    """A video annotated with boxes alone: its dataset has no table of masks."""
-    return _scene(tmp_path, monkeypatch, with_masks=False)
+def boxes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+    """A video annotated with boxes alone, in a dataset that has no table of masks."""
+    scene = _scene(tmp_path, monkeypatch)
+    drop_tables(scene.library / DATASET_ID, "mask")
+    return scene
 
 
 @pytest.fixture
-def masks_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
-    """A video annotated with masks alone: its dataset has no table of boxes."""
-    return _scene(tmp_path, monkeypatch, with_boxes=False)
+def masks_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_tables: Callable[..., None]) -> _Scene:
+    """A video annotated with masks alone, in a dataset that has no table of boxes."""
+    scene = _scene(tmp_path, monkeypatch)
+    drop_tables(scene.library / DATASET_ID, "bbox")
+    return scene
 
 
 def _annotate(
@@ -401,8 +409,14 @@ class TestPlan:
             (_target("car", "r2", 0), "is not in record"),
             (_target("car", "r1", 4), "has no mask nor box on frame 4"),
             (_target("ghost", "r1", 0), "is not in record"),
+            (_target("car' OR entity_id != '", "r1", 0), "is not in record"),
         ],
-        ids=["another record", "a frame it is not annotated on", "an object that does not exist"],
+        ids=[
+            "another record",
+            "a frame it is not annotated on",
+            "an object that does not exist",
+            "an identifier written as a filter",
+        ],
     )
     def test_an_object_named_wrong_is_refused(self, scene: _Scene, target: dict[str, Any], refusal: str) -> None:
         _annotate(scene)
@@ -425,7 +439,7 @@ class TestPlan:
     def test_a_dataset_of_images_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(runner, "_open_datasets", OrderedDict())
         library = tmp_path / "images"
-        Dataset.create(
+        create_dataset(
             library / DATASET_ID, DatasetInfo(id=DATASET_ID, name="Images", record=Record, views={"image": Image})
         )
         kind = TrackingKind("http://inference")
@@ -433,7 +447,13 @@ class TestPlan:
 
         with pytest.raises(ValueError, match=NOT_A_VIDEO_DATASET):
             runner._plan_and_prepare(
-                kind, library, DATASET_ID, MediaResolver.unconfigured(), "job-1", _params(), threading.Event()
+                kind,
+                catalogue_of(library),
+                DATASET_ID,
+                MediaResolver.unconfigured(),
+                "job-1",
+                _params(),
+                threading.Event(),
             )
 
 
@@ -623,7 +643,9 @@ class TestFailures:
 
         monkeypatch.setattr("pixano_worker.kinds.inference.SyncPixanoInferenceClient", SyncPixanoInferenceClient)
         monkeypatch.setattr(httpx.Client, "request", timed_out)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = runner._reader_for(
+            catalogue_of(scene.library), DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count)
+        )
 
         with pytest.raises(TransientError):
             scene.kind.process(reader, chunk.payload, params)
@@ -679,14 +701,19 @@ class TestWrite:
         _annotate(scene)
         params = _params(objects=[_target()])
         [chunk] = scene.plan(params)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = runner._reader_for(
+            catalogue_of(scene.library), DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count)
+        )
         result = scene.kind.process(reader, chunk.payload, params)
         # Deleted through the worker's own dataset: `write` sees what this worker wrote, not what
         # a person saved through the application meanwhile (backend-processing §18).
-        runner._open_dataset(scene.library, DATASET_ID).delete_data("entities", ["car"])
+        runner._open_dataset(catalogue_of(scene.library), DATASET_ID).delete_data("entities", ["car"])
 
         scene.kind.write(
-            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params), result, chunk.payload, params
+            runner._writer_for(catalogue_of(scene.library), DATASET_ID, scene.kind, "job-1", params),
+            result,
+            chunk.payload,
+            params,
         )
 
         assert scene.masks() == []
@@ -875,7 +902,7 @@ class TestBoxes:
         identifiers = [tracklet.id, *(mask.id for mask in masks), *(box.id for box in boxes)]
         assert len(set(identifiers)) == len(identifiers)
 
-    def test_boxes_alone_add_no_table_of_masks_to_a_video_of_boxes(self, boxes_only: _Scene) -> None:
+    def test_boxes_alone_need_no_table_of_masks(self, boxes_only: _Scene) -> None:
         _annotate(boxes_only)
 
         boxes_only.run(_params(objects=[_target()], output="boxes"))
@@ -885,21 +912,21 @@ class TestBoxes:
         [tracklet] = boxes_only.dataset().get_data("tracklets", where="entity_id = 'car'")
         assert (tracklet.start_timestep, tracklet.end_timestep) == (0, 6)
 
-    def test_boxes_add_their_table_to_a_video_of_masks(self, masks_only: _Scene) -> None:
+    @pytest.mark.parametrize("output", ["boxes", "both"])
+    def test_a_dataset_without_a_table_of_boxes_is_refused_when_they_are_asked_for(
+        self, masks_only: _Scene, output: str
+    ) -> None:
+        """No job makes a table (JOB-162)."""
         _annotate(masks_only, as_mask=True)
 
-        masks_only.run(_params(objects=[_target()], output="boxes"))
+        with pytest.raises(ValueError, match="no 'bboxes' table to write tracks into"):
+            masks_only.run(_params(objects=[_target()], output=output))
 
-        assert "bboxes" in masks_only.dataset().info.tables
-        assert [box.frame_index for box in masks_only.boxes()] == list(range(1, 7))
-
-    def test_masks_add_their_table_to_a_video_of_boxes(self, boxes_only: _Scene) -> None:
+    def test_one_without_a_table_of_masks_is_refused_when_they_are(self, boxes_only: _Scene) -> None:
         _annotate(boxes_only)
 
-        boxes_only.run(_params(objects=[_target()]))
-
-        assert "masks" in boxes_only.dataset().info.tables
-        assert boxes_only.boxes() == []
+        with pytest.raises(ValueError, match="no 'masks' table to write tracks into"):
+            boxes_only.run(_params(objects=[_target()]))
 
     def test_a_frame_holding_a_persons_box_gets_no_model_box(self, scene: _Scene) -> None:
         _annotate(scene)
@@ -951,12 +978,17 @@ class TestBoxes:
         assert scene.boxes()
         params = _params(objects=[_target()])
         [chunk] = scene.plan(params)
-        reader = runner._reader_for(scene.library, DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count))
+        reader = runner._reader_for(
+            catalogue_of(scene.library), DATASET_ID, scene.media, progress=ChunkProgress(chunk.task_count)
+        )
         result = scene.kind.process(reader, chunk.payload, params)
-        runner._open_dataset(scene.library, DATASET_ID).delete_data("entities", ["car"])
+        runner._open_dataset(catalogue_of(scene.library), DATASET_ID).delete_data("entities", ["car"])
 
         scene.kind.write(
-            runner._writer_for(scene.library, DATASET_ID, scene.kind, "job-1", params), result, chunk.payload, params
+            runner._writer_for(catalogue_of(scene.library), DATASET_ID, scene.kind, "job-1", params),
+            result,
+            chunk.payload,
+            params,
         )
 
         assert scene.boxes() == [] and scene.masks() == []

@@ -1,0 +1,354 @@
+# =====================================
+# Copyright: CEA-LIST/DIASI/SIALV/LVA
+# Author : pixano@cea.fr
+# License: CECILL-C
+# =====================================
+
+name: Inference
+
+# The tests pixano-inference had in its own repository. They are heavy (Ray Serve, torch, an image),
+# so they run only when its files change. Branch protection must therefore not require this
+# workflow's check: it does not report on the other pull requests. Its lint, its types and its
+# license headers are checked with the rest of the repository (`Backend`, `License header`).
+on:
+  push:
+    paths:
+      - "packages/pixano-inference/**"
+      - ".github/workflows/inference.yml"
+    branches:
+      - "main"
+      - "release/**"
+  pull_request:
+    paths:
+      - "packages/pixano-inference/**"
+      - ".github/workflows/inference.yml"
+    branches:
+      - "main"
+      - "release/**"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: packages/pixano-inference
+
+jobs:
+  core:
+    name: Core
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The core is framework-free: it is tested with no ML framework installed. Every model
+      # lives in its own package, tested by the `model_packages` job below.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[server,test]"
+          python -m pip install -e examples/numpy_detector  # framework-free example entry-point plugin
+
+      - name: Assert no ML framework is installed
+        run: |
+          python - <<'PY'
+          import importlib.util
+          present = [m for m in ("torch", "tensorflow", "jax", "mlx", "transformers", "vllm") if importlib.util.find_spec(m)]
+          assert not present, f"the core must not pull ML frameworks: {present}"
+          PY
+
+      # Fast unit tests (the Ray Serve integration suite runs in its own job below).
+      - name: Test with pytest
+        run: |
+          pytest -m "not integration" tests/
+
+  integration:
+    name: Ray Serve integration (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Integration tests boot a real local Ray + Serve runtime with a numpy-only stub
+      # model (no torch, no GPU) and exercise deploy -> RUNNING -> predict -> undeploy.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[server,test]"
+          python -m pip install -e examples/numpy_detector  # example entry-point plugin
+
+      - name: Run integration tests
+        run: |
+          pytest -m integration tests/integration/
+
+  model_packages:
+    name: Model package ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - packages/pixano-inference-torch
+          - packages/pixano-inference-sam
+          - packages/pixano-inference-clip
+          - packages/pixano-inference-grounding-dino
+          - packages/pixano-inference-transformers-vlm
+          - packages/pixano-inference-vllm
+          - examples/numpy_detector
+          - examples/yolo
+    defaults:
+      run:
+        working-directory: packages/pixano-inference/${{ matrix.package }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Each package is self-contained: its own pyproject.toml and uv.lock. Fail if the lock
+      # is stale with respect to the pyproject.
+      - name: Check the lock file is up to date
+        run: uv lock --check
+
+      # Install from the package's own metadata with CPU torch (the locked CUDA wheels are
+      # several GB), then run its tests. vLLM needs a GPU, so its tests fake the `vllm` module
+      # and everything but vllm itself is installed.
+      - name: Install the package
+        run: |
+          uv venv
+          if [ "${{ matrix.package }}" = "packages/pixano-inference-vllm" ]; then
+            uv pip install --torch-backend=cpu -e "../..[server]" msgspec torch pytest
+            uv pip install --no-deps -e .
+          else
+            uv pip install --torch-backend=cpu -e . pytest
+          fi
+
+      - name: Run the package tests
+        run: uv run --no-sync pytest -m "not integration"
+
+      # The CLIP package's end-to-end test deploys MobileCLIP2 on a real (CPU) Ray Serve runtime.
+      - name: Run the package integration tests
+        if: ${{ matrix.package == 'packages/pixano-inference-clip' }}
+        run: uv run --no-sync pytest -m integration
+
+  install_from_source:
+    name: Install a model package from source
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: uv fetches the git URL below from this checkout, and git cannot serve a
+      # branch out of a shallow (depth-1) repository.
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # A model package never has to be published: it installs from its source, and `uv`
+      # follows its [tool.uv.sources] to the core (and torch helpers) it depends on. Each
+      # environment below ends with the server discovering the model through its entry point.
+      - name: From a local directory
+        run: |
+          uv venv .venv-path
+          VIRTUAL_ENV=$PWD/.venv-path uv pip install --torch-backend=cpu ./packages/pixano-inference-sam
+          .venv-path/bin/python -c "from pixano_inference.plugins import load_plugin_models as l; r = l(); assert r == {'loaded': ['sam2'], 'failed': []}, r"
+
+      # git+file:// stands in for a private repository; the subdirectory form is what a
+      # monorepo of models needs. The checkout is a detached HEAD, so give uv a branch to fetch.
+      # (The `git+file://` URL is only for CI; users install from their repository's URL.)
+      - name: From a git URL with a subdirectory
+        run: |
+          git branch -f under-test HEAD
+          uv venv .venv-git
+          VIRTUAL_ENV=$PWD/.venv-git uv pip install --torch-backend=cpu "pixano-inference-sam @ git+file://$GITHUB_WORKSPACE@under-test#subdirectory=packages/pixano-inference/packages/pixano-inference-sam"
+          .venv-git/bin/python -c "from pixano_inference.plugins import load_plugin_models as l; r = l(); assert r == {'loaded': ['sam2'], 'failed': []}, r"
+
+      # Plain pip ignores uv sources, so every local package goes on the command line.
+      - name: With pip, from local paths
+        run: |
+          python -m venv .venv-pip
+          .venv-pip/bin/pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          .venv-pip/bin/pip install --quiet ".[server]" ./packages/pixano-inference-torch ./packages/pixano-inference-sam
+          .venv-pip/bin/python -c "from pixano_inference.plugins import load_plugin_models as l; r = l(); assert r == {'loaded': ['sam2'], 'failed': []}, r"
+
+  docker_smoke:
+    name: Docker build & smoke (CPU, framework-free)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Build a minimal, framework-free image (no torch, no SAM) with the numpy example
+      # plugin, so the Dockerfile mechanics + entrypoint + healthcheck + Serve deploy path
+      # are validated fast, without pulling multi-GB torch/sam-2.
+      - name: Build minimal image
+        run: |
+          docker build \
+            --build-arg TORCH_INDEX_URL= \
+            --build-arg MODEL_PACKAGES= \
+            --build-arg INSTALL_EXAMPLE=true \
+            -t pixano-inference:smoke .
+
+      - name: Run container and smoke-test /v1/ready
+        run: |
+          docker run -d --name pi -p 7463:7463 --shm-size=2g \
+            -v "$PWD/docker/models.numpy.py:/config/models.py:ro" \
+            pixano-inference:smoke --host 0.0.0.0 --port 7463 --config /config/models.py
+          for i in $(seq 1 40); do
+            if curl -fsS http://localhost:7463/health >/dev/null 2>&1; then echo "healthy"; break; fi
+            sleep 3
+          done
+          curl -fsS http://localhost:7463/v1/ready \
+            | python3 -c "import sys, json; d = json.load(sys.stdin); print(d); sys.exit(0 if d['ready'] else 1)" \
+            || (docker logs pi; exit 1)
+          docker rm -f pi
+
+  openapi:
+    name: OpenAPI schema in sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Generate the schema in the LOCKED environment (uv.lock) so the check is deterministic:
+      # a fresh `pip install` resolves newer FastAPI/pydantic that emit a subtly different schema
+      # than the committed docs/openapi.json (which is generated against the lockfile).
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check the committed OpenAPI schema is in sync
+        run: |
+          uv sync --no-default-groups --extra server
+          uv run python scripts/gen_openapi.py --check
+
+  light_install:
+    name: Light install (client and schemas, no server stack)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The base install (no extra) is what an application calling a server gets: the wire
+      # contract, the model API and the client, on httpx/pydantic/numpy.
+      - name: Install the core without any extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest
+
+      - name: Assert the server stack is not installed
+        run: |
+          python - <<'PY'
+          import importlib.util
+          server_only = ["ray", "fastapi", "starlette", "uvicorn", "typer", "pydantic_settings", "torch", "PIL", "pycocotools"]
+          present = [m for m in server_only if importlib.util.find_spec(m) is not None]
+          assert not present, f"the base install must not pull the server stack: {present}"
+          import pixano_inference.client, pixano_inference.schemas, pixano_inference.models
+          import pixano_inference.configs, pixano_inference.plugins, pixano_inference.utils
+          print("light install OK:", pixano_inference.client.PixanoInferenceClient)
+          PY
+
+      # Without the server extra the command explains what to install instead of crashing.
+      - name: Check the server command reports the missing extra
+        run: |
+          set +e
+          output=$(pixano-inference 2>&1); status=$?
+          set -e
+          echo "$output"
+          test "$status" -eq 1
+          echo "$output" | grep -q 'pixano-inference\[server\]'
+          ! echo "$output" | grep -q Traceback
+
+      - name: Run the light-install tests
+        run: |
+          pytest tests/test_light_install.py tests/test_light_imports.py -v
+
+      # The deprecated pixano-inference-client alias re-exports the core and adds no dependency.
+      # Plain pip ignores uv sources, so it resolves the core already installed above.
+      - name: Install the client alias and run its tests
+        run: |
+          python -m pip install -e packages/pixano-inference-client
+          pytest packages/pixano-inference-client/tests -v
+          python -c "import importlib.util as u; assert u.find_spec('ray') is None and u.find_spec('fastapi') is None"
+
+      - name: Install the mask codecs and run the RLE tests
+        run: |
+          python -m pip install ".[masks]"
+          pytest tests/schemas/test_rle.py -v
+
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Format Markdown and YAML files with Prettier
+        uses: creyD/prettier_action@v4.3
+        with:
+          dry: True
+          prettier_options: --check ./packages/pixano-inference/*.{md,yml} ./packages/pixano-inference/docs/**/*.md
+          # Prettier 3.0 not yet available in VSCode extension
+          prettier_version: 2.8.8
+
+  # One check that sums up the workflow, as in the others. List every job above in `needs`. It
+  # runs even when one of them fails, because a skipped job would count as a pass.
+  result:
+    name: Inference
+    if: always()
+    needs:
+      [
+        core,
+        integration,
+        model_packages,
+        install_from_source,
+        docker_smoke,
+        openapi,
+        light_install,
+        format,
+      ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every job passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        working-directory: .
+        run: exit 1

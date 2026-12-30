@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from pixano.api.models import PaginatedResponse
 from pixano.api.query import RecordQuery
 from pixano.api.service import MAX_QUERY_LIMIT, BaseService
+from pixano.api.storage_errors import said_to_a_client
 from pixano.datasets import Dataset
 from pixano.datasets.queries.computed_columns import (
     InvalidRecordFilter,
@@ -64,7 +65,7 @@ def read_page(
     try:
         record_ids, total = ordered_record_ids(dataset, query.where, query.computed_filter, query.order, limit, offset)
     except InvalidRecordFilter as error:
-        raise refused(error, raw_where) from None
+        raise refused(error, raw_where, dataset) from None
     return PaginatedResponse(items=service.get_many(record_ids), total=total, limit=limit, offset=offset)
 
 
@@ -81,7 +82,7 @@ def read_neighbors(dataset: Dataset, query: RecordQuery, record_id: str, raw_whe
         try:
             return record_neighbors(dataset, query.where, query.computed_filter, query.order, record_id)
         except InvalidRecordFilter as error:
-            raise refused(error, raw_where) from None
+            raise refused(error, raw_where, dataset) from None
     try:
         return dataset.get_neighbors(
             record_id=record_id,
@@ -91,7 +92,7 @@ def read_neighbors(dataset: Dataset, query: RecordQuery, record_id: str, raw_whe
             order=query.order.direction,
         )
     except RuntimeError as error:
-        raise refused(error, raw_where) from None
+        raise refused(error, raw_where, dataset) from None
 
 
 def read_matching_ids(dataset: Dataset, query: RecordQuery, raw_where: bool) -> list[str]:
@@ -100,24 +101,25 @@ def read_matching_ids(dataset: Dataset, query: RecordQuery, raw_where: bool) -> 
         try:
             return matching_record_ids(dataset, query.where, query.computed_filter)
         except InvalidRecordFilter as error:
-            raise refused(error, raw_where) from None
+            raise refused(error, raw_where, dataset) from None
     try:
         matches = dataset.get_data(_RECORDS_TABLE, where=query.where, limit=None)
     except RuntimeError as error:
-        raise refused(error, raw_where) from None
+        raise refused(error, raw_where, dataset) from None
     return [record.id for record in (matches or [])]
 
 
-def refused(error: Exception, raw_where: bool) -> Exception:
+def refused(error: Exception, raw_where: bool, dataset: Dataset) -> Exception:
     """A failure of a read as answered: bad input when a raw clause may be to blame, as it is.
 
     Args:
         error: Why the read failed.
         raw_where: Whether the request carried a raw clause, which may be malformed.
+        dataset: The dataset that was read.
 
     Returns:
         A 400 naming the failure when a raw clause may be to blame, else the failure itself.
     """
     if raw_where:
-        return HTTPException(status_code=400, detail=f"Invalid filter. {error}")
+        return HTTPException(status_code=400, detail=f"Invalid filter. {said_to_a_client(error, dataset)}")
     return error

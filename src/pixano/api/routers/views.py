@@ -26,7 +26,7 @@ from pixano.api.models import (
 from pixano.api.routers._deps import PaginationParams, get_dataset_dep
 from pixano.datasets import Dataset
 from pixano.datasets.utils import DatasetPaginationError
-from pixano.datasets.utils.errors import DatasetAccessError
+from pixano.datasets.utils.errors import DatasetAccessError, TableMissingError
 from pixano.schemas.schema_group import SchemaGroup
 
 
@@ -563,7 +563,7 @@ def get_record_sframe_batch(
             start_frame=start_frame,
             batch_size=batch_size,
         )
-    except DatasetAccessError as err:
+    except (DatasetAccessError, TableMissingError) as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
 
     if not frames:

@@ -21,11 +21,14 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, SecretStr
 
+from pixano.api.routers._deps import catalogue_dep, get_dataset_dep
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets import Dataset
 from pixano.datasets.utils.errors import DatasetAccessError
+from pixano.db import Catalogue
 from pixano.inference.exceptions import InferenceRequestError, ProviderConnectionError, ProviderNotFoundError
 from pixano.inference.media import detect_image_mime
 from pixano.inference.provider import InferenceProvider
@@ -334,13 +337,6 @@ def _get_provider_name(settings: Settings, provider_name: str | None = None) -> 
     return settings.default_inference_provider
 
 
-def _get_dataset(dataset_id: str, settings: Settings) -> Dataset:
-    try:
-        return Dataset.find(dataset_id, settings.library_dir)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found.") from exc
-
-
 def _resolve_view_binary(dataset: Dataset, view_id: str) -> bytes:
     for table_name in (IMAGE_TABLE, SFRAME_TABLE):
         try:
@@ -584,7 +580,7 @@ def _raise_http_from_request_error(exc: InferenceRequestError) -> None:
 
 
 def _build_video_mask_generation_input(
-    request: VideoMaskGenerationRequest, settings: Settings
+    request: VideoMaskGenerationRequest, catalogue: Catalogue
 ) -> tuple[VideoMaskGenerationInput, list[int]]:
     if request.frame_count > MAX_TRACKING_FRAMES:
         raise HTTPException(
@@ -594,7 +590,7 @@ def _build_video_mask_generation_input(
                 f"(requested {request.frame_count})."
             ),
         )
-    dataset = _get_dataset(request.dataset_id, settings)
+    dataset = get_dataset_dep(request.dataset_id, catalogue)
     resolved_frames = _resolve_tracking_frames(
         dataset,
         record_id=request.record_id,
@@ -633,9 +629,9 @@ def _build_video_mask_generation_input(
     return input_data, resolved_frame_indexes
 
 
-def _resolve_dataset_images(dataset_id: str, image_ids: list[str], settings: Settings) -> list[str | Path]:
+def _resolve_dataset_images(dataset_id: str, image_ids: list[str], catalogue: Catalogue) -> list[str | Path]:
     """Read image blobs from the dataset and encode them as base64 data URIs."""
-    dataset = _get_dataset(dataset_id, settings)
+    dataset = get_dataset_dep(dataset_id, catalogue)
     result: list[str | Path] = []
     for image_id in image_ids:
         blob_data = _resolve_view_binary(dataset, image_id)
@@ -774,12 +770,18 @@ async def get_inference_server_info(settings: Annotated[Settings, Depends(get_se
 
 
 @router.post("/vlm", operation_id="vlm")
-async def vlm(request: VLMRequest, settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, Any]:
+async def vlm(
+    request: VLMRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> dict[str, Any]:
     """Run vision-language model inference."""
     provider = _get_provider(settings, request.provider_name)
     resolved_images: list[str | Path] | None = None
     if request.dataset_id and request.image_ids:
-        resolved_images = _resolve_dataset_images(request.dataset_id, request.image_ids, settings)
+        resolved_images = await run_in_threadpool(
+            _resolve_dataset_images, request.dataset_id, request.image_ids, catalogue
+        )
     input_data = VLMInput(
         model=request.model,
         prompt=request.prompt,
@@ -835,13 +837,15 @@ async def embedding(request: EmbeddingRequest, settings: Annotated[Settings, Dep
 
 @router.post("/image_mask_generation", operation_id="image_mask_generation")
 async def image_mask_generation(
-    request: ImageMaskGenerationRequest, settings: Annotated[Settings, Depends(get_settings)]
+    request: ImageMaskGenerationRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> dict[str, Any]:
     """Run image mask generation inference."""
     provider = _get_provider(settings, request.provider_name)
     await _ensure_model_task(provider, request.model, InferenceTask.MASK_GENERATION)
-    dataset = _get_dataset(request.dataset_id, settings)
-    image_bytes = _resolve_view_binary(dataset, request.view_id)
+    dataset = await run_in_threadpool(get_dataset_dep, request.dataset_id, catalogue)
+    image_bytes = await run_in_threadpool(_resolve_view_binary, dataset, request.view_id)
     input_data = ImageMaskGenerationInput(
         model=request.model,
         image=image_bytes,
@@ -866,12 +870,16 @@ async def image_mask_generation(
 
 @router.post("/video_mask_generation", operation_id="video_mask_generation")
 async def video_mask_generation(
-    request: VideoMaskGenerationRequest, settings: Annotated[Settings, Depends(get_settings)]
+    request: VideoMaskGenerationRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> dict[str, Any]:
     """Run video mask generation inference."""
     provider = _get_provider(settings, request.provider_name)
     await _ensure_model_task(provider, request.model, InferenceTask.VIDEO_MASK_GENERATION)
-    input_data, resolved_frame_indexes = _build_video_mask_generation_input(request, settings)
+    input_data, resolved_frame_indexes = await run_in_threadpool(
+        _build_video_mask_generation_input, request, catalogue
+    )
     try:
         result = await provider.video_mask_generation(input_data=input_data)
     except InferenceRequestError as exc:
@@ -885,13 +893,17 @@ async def video_mask_generation(
     operation_id="submit_video_mask_generation_job",
 )
 async def submit_video_mask_generation_job(
-    request: VideoMaskGenerationRequest, settings: Annotated[Settings, Depends(get_settings)]
+    request: VideoMaskGenerationRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
 ) -> dict[str, Any]:
     """Submit a new video mask generation job."""
     provider_name = _get_provider_name(settings, request.provider_name)
     provider = _get_provider(settings, provider_name)
     await _ensure_model_task(provider, request.model, InferenceTask.VIDEO_MASK_GENERATION)
-    input_data, resolved_frame_indexes = _build_video_mask_generation_input(request, settings)
+    input_data, resolved_frame_indexes = await run_in_threadpool(
+        _build_video_mask_generation_input, request, catalogue
+    )
     try:
         provider_status = await provider.submit_video_mask_generation_job(input_data=input_data)
     except InferenceRequestError as exc:

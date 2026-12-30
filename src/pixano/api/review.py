@@ -164,9 +164,7 @@ def acceptances_of_entity_edit(dataset: Dataset, entity_id: str) -> dict[str, li
     person's, and the queue and the export by status would read the row as never reviewed. An
     accepted row is already a person's work and is not rewritten.
 
-    Every table of entity annotations is searched, whatever its kind. A table that lacks the
-    status column is skipped: a dataset whose migration to the review layout failed, a read-only
-    library for instance, has nowhere to store a decision in it. Nothing is written: the caller
+    Every table of entity annotations is searched, whatever its kind. Nothing is written: the caller
     stores the rows with the entity's edit.
 
     Args:
@@ -184,8 +182,6 @@ def acceptances_of_entity_edit(dataset: Dataset, entity_id: str) -> dict[str, li
     acceptances: dict[str, list[LanceModel]] = {}
     for table_name, schema in dataset.info.tables.items():
         if not is_entity_annotation(schema):
-            continue
-        if _STATUS_COLUMN not in dataset.open_table(table_name).schema.names:
             continue
         rows = dataset.get_data(table_name, where=where, limit=None)
         for row in rows:
@@ -225,9 +221,7 @@ def records_at(dataset: Dataset, status: ReviewStatus) -> list[str]:
     can review would keep its records in the queue for good, and so would a row drawn on a view
     no interface can show for review (`pixano.schemas.is_reviewable_view`): a frame of a video,
     where the legacy interface's video tools store a model's boxes and masks. Such a row is left
-    out and keeps its status; a record holding nothing else is not proposed. The scan uses the
-    tables the dataset has. It never goes through `BaseService.resolve_table`, which creates a
-    missing annotation table: a review must not change the dataset's tables.
+    out and keeps its status; a record holding nothing else is not proposed.
 
     Args:
         dataset: The dataset under review.
@@ -255,18 +249,10 @@ def records_at(dataset: Dataset, status: ReviewStatus) -> list[str]:
 
 
 def _tables_under_review(dataset: Dataset) -> Iterator[LanceTable]:
-    """The dataset's tables of a kind a person can review, where a decision can be stored."""
+    """The dataset's tables of a kind a person can review."""
     for table_name, schema in dataset.info.tables.items():
-        if not is_reviewable_annotation(schema):
-            continue
-        table = dataset.open_table(table_name)
-        # A dataset whose migration to the review layout failed, a read-only library for
-        # instance, has tables without the column. A decision could not be stored in them, so
-        # their rows are outside the review, like a kind no interface can review: the queue
-        # does not wait for them.
-        if _STATUS_COLUMN not in table.schema.names:
-            continue
-        yield table
+        if is_reviewable_annotation(schema):
+            yield dataset.open_table(table_name)
 
 
 @dataclass(frozen=True)
