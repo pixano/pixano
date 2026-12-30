@@ -123,8 +123,8 @@ def analyze(
     return plan
 
 
-# A plan compares no more files with what the dataset holds. The import compares the others before it writes.
-_FILES_COMPARED = 100
+# A plan compares no more rows with the files of its source. The import compares the others before it writes.
+_ROWS_COMPARED = 100
 
 
 def _report_former_views(
@@ -136,7 +136,7 @@ def _report_former_views(
     try:
         dataset = catalogue.open(catalogue.resolve(name))
         read_with = spec_to_read_with(importer, spec, dataset.info)
-        added = why_added_already(dataset, importer, source, spec, read_with, compared=_FILES_COMPARED)
+        added = why_added_already(dataset, importer, source, spec, read_with, compared=_ROWS_COMPARED)
     except Exception as error:  # noqa: BLE001 - the import looks again, and says it when it starts
         logger.warning("Could not look for an earlier import of %s in '%s': %s", source.location(), name, error)
         return

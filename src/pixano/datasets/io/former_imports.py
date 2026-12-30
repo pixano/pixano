@@ -9,15 +9,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any
-from urllib.parse import unquote
 
 import pyarrow as pa
 
 from pixano.datasets.dataset import Dataset
 from pixano.schemas import is_view
-from pixano.utils.python import to_sql_list
+from pixano.utils.python import IDS_PER_QUERY, to_sql_list
 
 from .ids import namespace_prefix
 from .importer import DatasetImporter, SourceRef
@@ -26,7 +23,7 @@ from .spec import ImportSpec, kind_of_view
 
 # What tells the medium of a view.
 _MEDIA_COLUMNS = ("record_id", "logical_name", "frame_index", "uri", "raw_bytes", "content")
-_MEDIA_PER_QUERY = 16
+_MEDIA_PER_BATCH = 16
 _ROWS_PER_BATCH = 100_000
 
 
@@ -54,13 +51,23 @@ def _schema_of(views: dict[str, str]) -> str:
     return json.dumps({"views": dict(sorted(views.items()))}, ensure_ascii=False)
 
 
-def _file_not_held(dataset: Dataset, folder: Path, files: dict[str, tuple[str, str]]) -> str:
+def _file_not_held(
+    dataset: Dataset,
+    importer: DatasetImporter,
+    source: SourceRef,
+    spec: ImportSpec,
+    files: dict[str, tuple[str, str]],
+    compared: int | None,
+) -> str:
     """The first of these files that is not what its view holds in the dataset. Empty when each is.
 
     Args:
         dataset: The dataset.
-        folder: The folder of the source.
+        importer: The importer.
+        source: The source.
+        spec: The spec of the import.
         files: The files to look at, by their path in the source: the record of each, and its view.
+        compared: The most rows to compare. None for all.
     """
     paths = {of_file: path for path, of_file in files.items()}
     ids = sorted({record_id for record_id, _ in paths})
@@ -68,29 +75,20 @@ def _file_not_held(dataset: Dataset, folder: Path, files: dict[str, tuple[str, s
         if not is_view(schema):
             continue
         columns = [column for column in _MEDIA_COLUMNS if column in schema.model_fields]
-        first_frame = " AND frame_index = 0" if "frame_index" in columns else ""
-        for start in range(0, len(ids), _MEDIA_PER_QUERY):
-            of_records = f"record_id IN {to_sql_list(ids[start : start + _MEDIA_PER_QUERY])}{first_frame}"
-            rows = dataset.open_table(name).search(None).select(columns).where(of_records).limit(None).to_arrow()
-            for row in rows.to_pylist():
-                path = paths.get((row["record_id"], row["logical_name"]))
-                if path is not None and not _holds(row, folder / path, path):
-                    return path
+        for start in range(0, len(ids), IDS_PER_QUERY):
+            of_records = f"record_id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
+            rows = dataset.open_table(name).search(None).select(columns).where(of_records).limit(None)
+            for batch in rows.to_batches(_MEDIA_PER_BATCH):
+                for row in batch.to_pylist():
+                    path = paths.get((row["record_id"], row["logical_name"]))
+                    if path is None:
+                        continue
+                    if compared == 0:
+                        return ""
+                    compared = None if compared is None else compared - 1
+                    if not importer.is_stored(source, spec, path, row):
+                        return path
     return ""
-
-
-def _holds(row: dict[str, Any], file: Path, path: str) -> bool:
-    """Whether the row of a view holds a file, or a folder of frames, as far as it can be told without a decoder."""
-    if row.get("uri"):
-        # An import did not always write the folder of the split.
-        ends = tuple(f"/{end}" for end in (path, path.partition("/")[2]) if end)
-        return f"/{row['uri']}".endswith(ends) or f"/{unquote(row['uri'])}".endswith(ends)
-    if row.get("content") is not None:
-        return file.read_text(encoding="utf-8") == row["content"]
-    if file.is_dir():
-        return any(frame.is_file() and frame.read_bytes() == row["raw_bytes"] for frame in sorted(file.iterdir()))
-    # The frames of a video would have to be extracted again.
-    return "frame_index" in row or file.read_bytes() == row["raw_bytes"]
 
 
 def why_added_already(
@@ -115,7 +113,7 @@ def why_added_already(
         source: The source.
         spec: The spec of the import.
         read_with: The same, with the schema of the dataset: how the import reads its source.
-        compared: The most files to compare with what the dataset holds. None for all that need it.
+        compared: The most rows of the dataset to compare with the files. None for all that need it.
 
     Returns:
         What to tell the person. Empty when nothing would be added a second time or replaced.
@@ -160,19 +158,18 @@ def why_added_already(
         """The first file that would replace another one, read like this. Empty when none does."""
         if source.path is None:
             return ""
-        unsure = {}
-        for path, (id, view) in files.items():
-            id_by_folder, folder = (by_folders or {}).get(path, (id, ""))
-            # Another folder of the split may have given the image, unless this one has the name of the view.
-            if view in stored.get(id, ()) and id_by_folder == id and folder != view:
-                unsure[path] = (id, view)
-        return _file_not_held(dataset, source.path, dict(list(unsure.items())[:compared]))
+        # Read by folders, such a file has another record or another view: the dataset can hold another file there.
+        unsure = {
+            path: (id, view)
+            for path, (id, view) in files.items()
+            if view in stored.get(id, ()) and (by_folders or {}).get(path) != (id, view)
+        }
+        return _file_not_held(dataset, importer, source, spec, unsure, compared)
 
     if len(as_now) < len(now):
         of_folders = importer.view_names(source, spec) & set(kinds)
         of_its_records = {name for id, _ in now.values() for name in stored.get(id, ())}
         is_readable = True
-        moved: set[str] = set()
         # A folder tells its view, and the source may have got files since. Records tell theirs when all are there:
         # two sources can share the id of one.
         for names, is_former in ((of_folders, any), (of_its_records, all)):
@@ -181,15 +178,16 @@ def why_added_already(
             before = importer.files_read(source, spec.with_views({name: kinds[name] for name in sorted(names)}))
             if before is None:
                 is_readable = False
-            elif before and is_former(
+                continue
+            is_of_source = is_former(
                 id in otherwise and view in stored[id] and now.get(path) != (id, view)
                 for path, (id, view) in before.items()
-            ):
-                if not replaced_by(before):
-                    return added_with(names)
-                moved |= names  # declared again, these views would replace the images of the files that moved
-        if moved or not as_now or not is_readable:
-            missing = moved or (of_folders | of_its_records) - own
+            )
+            # Declared again, one view would replace the images of the files that moved to another folder since.
+            if before and is_of_source and not replaced_by(before):
+                return added_with(names)
+        if not as_now or not is_readable:
+            missing = (of_folders | of_its_records) - own
             if missing:
                 pass
             elif by_folders is None:
@@ -209,9 +207,9 @@ def why_added_already(
         record_id, view = now[other]
         views = {name: kind_of_view(schema) or schema.__name__ for name, schema in dataset.info.views.items()}
         return (
-            f"A source with the id namespace '{namespace}' was added already, and the record '{record_id}' holds "
-            f"another file than '{other}' in its view '{view}': the import would replace it, under what people "
-            f"annotated. If '{other}' is a new version of it, declare the views to replace it: `schema` is "
-            f"{_schema_of(views)}. If not, import what is new alone, with another `ids.namespace`."
+            f"A source with the id namespace '{namespace}' was added already, and the view '{view}' of the record "
+            f"'{record_id}' does not hold '{other}' as it is now: the import would replace what it holds, under what "
+            f"people annotated. If '{other}' is a new version of the same file, declare the views to replace it: "
+            f"`schema` is {_schema_of(views)}. If not, import what is new alone, with another `ids.namespace`."
         )
     return ""

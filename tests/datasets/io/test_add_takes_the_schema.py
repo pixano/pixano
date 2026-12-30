@@ -8,6 +8,7 @@
 
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -691,7 +692,8 @@ class TestARepeatedImport:
         errors = _analyze(catalogue, source).report.errors
 
         if is_another:
-            assert "holds another file than 'train/cats/a.png' in its view 'image'" in errors[0].suggestion
+            assert "the view 'image' of the record " in errors[0].suggestion
+            assert "does not hold 'train/cats/a.png' as it is now" in errors[0].suggestion
             with pytest.raises(SpecValidationError):
                 _import(catalogue, source)
         else:
@@ -731,7 +733,112 @@ class TestARepeatedImport:
         write(split / moved, 101)
 
         errors = _analyze(catalogue, source, _spec(**options)).report.errors
-        assert "holds another file than 'train/" in errors[0].suggestion
+        assert "does not hold 'train/" in errors[0].suggestion
+
+    @pytest.mark.parametrize(
+        "new",
+        [{"train__cats__b": 20, "train__dogs__a": 21}, {"train__cats__b": 20, "train__dogs__c": 21}, {"train__b": 20}],
+        ids=["names in another order", "names in order", "no folder"],
+    )
+    @pytest.mark.parametrize("media", [{"mode": "embed"}, TestTheStorageOfTheMedia.URI], ids=["images", "addresses"])
+    def test_a_file_that_comes_does_not_replace_one_that_is_gone(
+        self, catalogue: Catalogue, tmp_path: Path, new: dict[str, int], media: dict[str, str]
+    ) -> None:
+        """Read by folders, the files beside it can move its rank, and so its id."""
+        _dataset_with_views(catalogue, tmp_path, "photo")
+        source = _pictures(tmp_path / "batch", train__photo__b=11)
+        _import(catalogue, source, _spec(media=media))
+        shutil.rmtree(source / "train" / "photo")
+        _pictures(source, **new)
+
+        reason = _analyze(catalogue, source, _spec(media=media)).report.errors[0].suggestion
+
+        assert "as it is now: the import would replace what it holds" in reason
+
+    def test_each_file_of_several_folders_is_compared(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """The names are in no order across the folders, as those of a dataset of classes."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", train__cats__b=11, train__cats__c=12, train__dogs__a=13)
+        before = _widths(_import(catalogue, source))
+        assert _widths(_import(catalogue, source)) == before
+        _pictures(source, train__cats__b=20)
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "does not hold 'train/cats/b.png' as it is now" in reason
+
+    @pytest.mark.parametrize("media", [{"mode": "embed"}, TestTheStorageOfTheMedia.URI], ids=["images", "addresses"])
+    def test_each_frame_of_a_folder_is_compared(
+        self, catalogue: Catalogue, tmp_path: Path, media: dict[str, str]
+    ) -> None:
+        spec = {"media": media, "options": {"frames": "folders"}}
+        source = _pictures(tmp_path / "batch", clip__1=11, clip__2=12)
+        views = {"views": {"front": "sequence_frames"}}
+        _import(catalogue, source, _spec("create", schema=views, **spec))
+        assert _import(catalogue, source, _spec(**spec)).open_table("sequence_frames").count_rows() == 2
+        _pictures(source, clip__3=13)  # after the others, it replaces none
+        assert _import(catalogue, source, _spec(**spec)).open_table("sequence_frames").count_rows() == 3
+        (source / "clip" / "2.png").rename(source / "clip" / "20.png")
+
+        assert _analyze(catalogue, source, _spec(**spec)).report.is_valid != (media["mode"] == "uri")
+        _pictures(source, clip__0=10)
+        assert "does not hold 'clip'" in _analyze(catalogue, source, _spec(**spec)).report.errors[0].suggestion
+
+    def test_the_first_frame_of_a_video_is_compared(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        source = _folder(tmp_path / "batch", "train/cam/clip.mp4")
+        _import(catalogue, source, _spec("create", schema={"views": {"front": "sequence_frames"}}))
+        assert _analyze(catalogue, source).report.is_valid
+        clip = source / "train" / "cam" / "clip.mp4"
+        command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:size=64x64:rate=5:duration=1", "-y"]
+        subprocess.run([*command, str(clip)], check=True)
+
+        reason = _analyze(catalogue, source).report.errors[0].suggestion
+
+        assert "does not hold 'train/cam/clip.mp4' as it is now" in reason
+
+    @pytest.mark.parametrize("added_by", ["this release", "one that left out the split"])
+    def test_the_address_of_a_file_tells_that_it_did_not_change(
+        self, catalogue: Catalogue, tmp_path: Path, added_by: str
+    ) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "train/cats/a é.jpg")
+        spec = _spec(media=TestTheStorageOfTheMedia.URI)
+        dataset = _import(catalogue, source, spec)
+        if added_by != "this release":
+            image = dataset.get_data("images")[0]
+            image.uri = image.uri.replace("/train/", "/")
+            dataset.update_data("images", [image])
+
+        dataset = _import(catalogue, source, spec)
+
+        assert [image.uri for image in dataset.get_data("images")] == [
+            "https://media.example.com/train/cats/a%20%C3%A9.jpg"
+        ]
+
+    def test_a_new_version_of_a_file_in_the_folder_of_its_view_replaces_it(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """Nothing else can have given the image (IO-54)."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", train__image__a=640)
+        (id,) = _widths(_import(catalogue, source))
+        _pictures(source, train__image__a=586)
+
+        assert _widths(_import(catalogue, source)) == {id: 586}
+
+    def test_a_second_view_can_come_after_the_first(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Even without the files of the first one, which are other images of the same names."""
+        _dataset_with_views(catalogue, tmp_path, "left", "right")
+        source = _pictures(tmp_path / "batch", train__left__a=100, train__left__b=101)
+        before = _widths(_import(catalogue, source, _spec(schema={"views": {"left": "image"}})))
+        for file in (source / "train" / "left").iterdir():
+            file.unlink()
+        _pictures(source, train__right__a=102, train__right__b=103)
+
+        dataset = _import(catalogue, source)
+
+        assert before.items() < _widths(dataset).items()
+        assert sorted(_widths(dataset).values()) == [8, 8, 100, 101, 102, 103]
 
     def test_a_new_version_of_a_file_replaces_it_once_the_views_are_declared(
         self, catalogue: Catalogue, tmp_path: Path
@@ -757,11 +864,11 @@ class TestARepeatedImport:
         before = _widths(_import(catalogue, source))
         shutil.rmtree(source / "train" / "image")
         _pictures(source, train__cats__a=640, train__cats__b=586)
-        monkeypatch.setattr("pixano.datasets.io.api._FILES_COMPARED", 1)
+        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", 1)
         plan = _analyze(catalogue, source)
         assert plan.report.is_valid
 
-        with pytest.raises(PlanMismatchError, match="another file than 'train/cats/b.png'"):
+        with pytest.raises(PlanMismatchError, match="does not hold 'train/cats/b.png' as it is now"):
             _import(catalogue, source, plan=plan)
 
         assert _widths(catalogue.open(catalogue.resolve("pets"))) == before

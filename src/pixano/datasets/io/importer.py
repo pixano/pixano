@@ -177,6 +177,19 @@ class DatasetImporter(ABC):
         """
         return None
 
+    def is_stored(self, source: SourceRef, spec: "ImportSpec", path: str, row: dict[str, Any]) -> bool:
+        """Whether a row of a view holds already what an import with this spec would write in it.
+
+        An `add` import asks it for the files that `files_read` names, and that may replace another one.
+
+        Args:
+            source: The source.
+            spec: The spec of the import.
+            path: The path of the file or folder of frames, as `files_read` gives it.
+            row: The columns `uri`, `raw_bytes`, `content` and `frame_index` of the row that the table has.
+        """
+        return True
+
     def view_names(self, source: SourceRef, spec: "ImportSpec") -> set[str]:
         """The names that the layout of a source can have given to views, when its spec declared none."""
         return set()

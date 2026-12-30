@@ -810,15 +810,17 @@ def _warn_root_files(source_dir: Path, report: PreflightReport) -> None:
 # ---------------------------------------------------------------------------
 
 
-def decode_video_frames(video: Path, tmp_dir: str, fps: float | None = None) -> list[Path]:
+def decode_video_frames(video: Path, tmp_dir: str, fps: float | None = None, frames: int | None = None) -> list[Path]:
     """Decode a video's frames to JPEG files.
 
     Without ``fps``, every encoded frame is decoded (LeRobot's passthrough
     recipe). With ``fps``, ffmpeg resamples onto a constant-rate grid — frame
     N of the output sits at media time ``N / fps``, which is exactly what
-    ingest stamps as the frame timestamp.
+    ingest stamps as the frame timestamp. ``frames`` stops after that many.
     """
     command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(video)]
+    if frames:
+        command += ["-frames:v", str(frames)]
     if fps:
         command += ["-vf", f"fps={fps}", "-q:v", "2", f"{tmp_dir}/%06d.jpg"]
     else:

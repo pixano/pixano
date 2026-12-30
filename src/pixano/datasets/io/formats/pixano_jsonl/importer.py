@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
+from urllib.parse import unquote
 
 from lancedb.pydantic import LanceModel
 from pydantic import ValidationError
@@ -33,6 +34,7 @@ from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, Samp
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 from .media_only import (
+    classify_media,
     decode_video_frames,
     discover_layout,
     frame_folder_files,
@@ -630,6 +632,32 @@ class PixanoJsonlImporter(DatasetImporter):
         if not report.is_valid:
             return None
         return {file.relative_to(source.path).as_posix(): of_file for file, of_file in given.items()}
+
+    def is_stored(self, source: SourceRef, spec: ImportSpec, path: str, row: dict[str, Any]) -> bool:
+        """An address tells its file by its path, and the frames of a video by the first one alone."""
+        assert source.path is not None
+        file = source.path / path
+        index = row.get("frame_index") or 0
+        if file.is_dir():
+            frames = frame_folder_files(file)
+            if index >= len(frames):
+                return True  # the import writes nothing in this row
+            file = frames[index]
+            path = f"{path}/{file.name}"
+        if uri := row.get("uri"):
+            prefix = (spec.media.uri_prefix or "").rstrip("/")
+            # An import left the folder of the split out, before 1.1.0, and encoded nothing.
+            addresses = {f"{prefix}/{end}" for end in (path, path.partition("/")[2]) if end}
+            return uri in addresses or unquote(uri) in addresses
+        if row.get("content") is not None:
+            return file.read_text(encoding="utf-8") == row["content"]
+        if "frame_index" not in row or classify_media(file) == "image":
+            return file.read_bytes() == row["raw_bytes"]
+        if index:
+            return True
+        with tempfile.TemporaryDirectory(prefix="pixano-first-frame-") as folder:
+            first = decode_video_frames(file, folder, fps=frames_fps(spec) or None, frames=1)
+            return bool(first) and first[0].read_bytes() == row["raw_bytes"]
 
     def view_names(self, source: SourceRef, spec: ImportSpec) -> set[str]:
         """Those of its folders, or of its kind of files. None for a source with metadata, whose lines name views."""
