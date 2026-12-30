@@ -11,7 +11,7 @@ process, no memory, no file system — everything goes through PostgreSQL. This 
 it run on a different machine than the application, which is the normal situation as soon
 as we leave local mode.
 
-Startup is synchronous — waiting for dependencies, installing the schema and declaring its
+Startup is synchronous — waiting for dependencies, installing the schemas and declaring its
 kinds happens once and in order. Only the work loop is asynchronous.
 """
 
@@ -32,6 +32,7 @@ from pixano.db import Catalogue, Database, ProductionDatabaseError, check_schema
 
 from . import queue, runner
 from .config import MAX_HEARTBEAT_AGE_S, MissingConfigurationError, WorkerConfig
+from .history import HistoryVersionError, migrate_history
 from .kinds import Registry, default_registry
 from .media import MediaResolver
 from .schema import SchemaVersionError, ensure_schema
@@ -122,7 +123,9 @@ def main() -> int:
     # The schemas are checked before waiting for the inference: an incompatible schema is fatal,
     # and the operator must learn it in two seconds, not after five minutes of politely
     # waiting for a server this worker will never use. That of the application first, which
-    # `pixano init` alone migrates (ARCH-7): the catalogue of the datasets is there.
+    # `pixano init` alone migrates (ARCH-7): the catalogue of the datasets is there. Then the
+    # queue's is installed, then the history of the runs' migrations (JOB-28, JOB-164). A wait
+    # for another worker's migrations beats the heartbeat.
     try:
         database = Database(config.database_url)
         check_schema(database)
@@ -132,11 +135,12 @@ def main() -> int:
     try:
         with psycopg.connect(config.database_url, connect_timeout=CONNECT_TIMEOUT_S) as conn:
             ensure_schema(conn)
-    except SchemaVersionError as exc:
+            migrate_history(conn, alive)
+    except (SchemaVersionError, HistoryVersionError) as exc:
         log.error("%s", exc)
         return 1
     except psycopg.Error as exc:
-        log.error("cannot install the schema: %s", exc)
+        log.error("cannot install the schemas: %s", exc)
         return 1
 
     alive()

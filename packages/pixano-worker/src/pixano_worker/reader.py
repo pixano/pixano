@@ -26,6 +26,7 @@ from PIL import Image, UnidentifiedImageError
 from pixano.datasets.utils.errors import TableMissingError
 from pixano.schemas import MEDIA_TYPES, MediaType, media_type_of
 
+from .history import DatasetKey
 from .media import MediaResolver, ResolvedMedia
 from .progress import ChunkProgress
 from .writer import DatasetReadSource
@@ -82,6 +83,14 @@ class JobReader:
         except TableMissingError:
             return False
         return True
+
+    @property
+    def dataset_key(self) -> DatasetKey | None:
+        """The dataset as the history of the runs names it (`history.DatasetKey`); None while it was never opened.
+
+        A job's run records the dataset as its planning read it, and no date when the planning never opened it.
+        """
+        return None if self._dataset is None else DatasetKey.of(self._dataset)
 
     def count(self, table_name: str, where: str | None = None) -> int:
         """How many rows a table contains, without materialising it."""
