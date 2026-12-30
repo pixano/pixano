@@ -45,11 +45,15 @@ Cursor = dict[str, Any]
 
 @dataclass(frozen=True)
 class SourceRef:
-    """A reference to an import source."""
+    """A reference to an import source.
+
+    ``revision`` pins a Hub source to the commit an import reads; ``None`` reads its latest commit.
+    """
 
     kind: Literal["local_dir", "local_file", "hf_hub"]
     path: Path | None = None
     url: str | None = None
+    revision: str | None = None
 
     @classmethod
     def from_string(cls, source: str) -> "SourceRef":
@@ -140,6 +144,8 @@ class DatasetImporter(ABC):
 
         Custom importers must opt in with an identity covering their dependencies.
         Built-in formats fingerprint local files or an immutable Hub revision.
+        ``analyze`` calls it before it reads the source (IO-128), so it must not depend on
+        state that ``analyze`` sets.
         """
         return ""
 

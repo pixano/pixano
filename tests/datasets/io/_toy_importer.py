@@ -48,7 +48,8 @@ class ToyImporter(DatasetImporter):
         )
 
     def iter_batches(self, source, spec, plan, cursor=None) -> Iterator[BatchBundle]:
-        namespace = spec.ids.namespace or "toy"
+        # Built from the namespace the engine records, as every built-in importer does (IO-127).
+        namespace = self.effective_namespace(spec, source)
         start = int(cursor["ordinal"]) if cursor else 0
         for begin in range(start, self.num_records, self.batch_size):
             tables: dict = {"records": [], "images": [], "entities": []}
