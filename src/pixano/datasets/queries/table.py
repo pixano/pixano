@@ -60,8 +60,9 @@ _WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"
 
 # The words that mean something else than a column, unless they are in backticks.
 _OF_SQL = frozenset(
-    "and array as between boolean case cast date double else end escape false float ilike in int integer interval is "
-    "like not null or string then timestamp true when".split()
+    "and array as between bigint binary boolean case cast current_date current_timestamp date datetime double else "
+    "end escape false float ilike in int integer interval is like not null or smallint string then timestamp tinyint "
+    "true unsigned when".split()
 )
 
 

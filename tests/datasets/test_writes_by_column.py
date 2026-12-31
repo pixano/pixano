@@ -264,7 +264,7 @@ class TestAnArrayWithoutAValue:
         for where in ("vec IS NULL", "VEC IS NULL", "`Vec` IS NULL"):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ["none"]
 
-    @pytest.mark.parametrize("name", ["or", "null", "Is", "double"])
+    @pytest.mark.parametrize("name", ["or", "null", "Is", "double", "bigint"])
     def test_an_array_can_have_the_name_of_a_word_of_sql(self, tmp_path: Path, name: str) -> None:
         """As in LanceDB, the backticks tell that it is the column."""
         pet = create_model("Pet", __base__=Entity, size=(float | None, None), **{name: (NDArrayFloat | None, None)})
@@ -276,6 +276,7 @@ class TestAnArrayWithoutAValue:
             ("id = 'e0' or id = 'e1'", ["e0", "e1"]),
             ("size is null", ["e0"]),
             ("cast(size as double) = 2", ["e1"]),
+            ("cast(size as bigint) = 2", ["e1"]),
             (f"`{name}` IS NULL", ["e0"]),
         ):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ids

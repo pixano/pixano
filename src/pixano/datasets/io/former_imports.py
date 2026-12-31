@@ -149,8 +149,9 @@ def why_added_already(
             f"{added}, read with other views: {', '.join(sorted(names))}. Read with those of the dataset, its records "
             "could be added a second time, or get the image of another view. Import what is new alone, with another "
             "`ids.namespace`: another source of the same name needs one too. An import whose `schema` declares the "
-            "views that the source was added with reads it as before, and replaces what the dataset holds of each "
-            "file that changed since, under what people annotated."
+            "attributes of the dataset, and the views that the source was added with, reads it as before. It replaces "
+            "what the dataset holds of each file that changed since, under what people annotated, and adds again each "
+            "file whose rank in its folder changed."
         )
 
     now = importer.files_read(source, read_with)
