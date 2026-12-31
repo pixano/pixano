@@ -1814,9 +1814,7 @@ class Dataset:
             if table_name in row_payloads:
                 rows = row_payloads[table_name]
                 self._stamp_upsert_timestamps(table, rows)
-                if keep_attributes:
-                    self._keep_stored_attributes(table, rows)
-                self._upsert(table_name, table, rows)
+                self._upsert(table_name, table, self._with_stored_attributes(table, rows) if keep_attributes else rows)
                 self.wrote(table_name, rows)
                 counts[table_name] = len(rows)
             else:
@@ -2011,22 +2009,44 @@ class Dataset:
                 existing = stored_created_at.get(row.id)
                 row.created_at = existing if existing is not None else now
 
-    def _keep_stored_attributes(self, table: LanceTable, rows: list[LanceModel]) -> None:
-        """Give the rows that are stored already the attributes that they were built without, as they are stored."""
+    def _with_stored_attributes(self, table: LanceTable, rows: list[LanceModel]) -> list[LanceModel] | pa.Table:
+        """Rows to write, where those that are stored already keep each attribute that they were built without.
+
+        It is kept as the table holds it: the class of the rows can give it another type.
+        """
         base = canonical_base_schema_for_schema(type(rows[0]))
         # A person sets the status and the comment of a record too.
         attributes = type(rows[0]).model_fields.keys() - (set() if base is Record else base.model_fields.keys())
         unset = {row.id: attributes - row.model_fields_set for row in rows if row.id}
         columns = sorted(set().union(*unset.values()) & set(table.schema.names))
         if not columns:
-            return
-        by_id = {row.id: row for row in rows}
+            return rows
         ids = list(unset)
-        for start in range(0, len(ids), IDS_PER_QUERY):
-            of_ids = f"id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
-            for stored in table.search(None).select(["id", *columns]).where(of_ids).limit(None).to_list():
-                for name in unset[stored["id"]].intersection(columns):
-                    setattr(by_id[stored["id"]], name, stored[name])
+        found = [
+            table.search(None)
+            .select(["id", *columns])
+            .where(f"id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}")
+            .limit(None)
+            .to_arrow()
+            for start in range(0, len(ids), IDS_PER_QUERY)
+        ]
+        stored = pa.concat_tables(found)
+        if not stored.num_rows:
+            return rows
+        position = {id: index for index, id in enumerate(stored.column("id").to_pylist())}
+        data = self._as_arrow(rows, list(type(rows[0]).model_fields))
+        for name in columns:
+            field = table.schema.field(name)
+            kept = [position.get(row.id) if name in unset.get(row.id, ()) else None for row in rows]
+            # The value that a row does not write may have no place in the table.
+            written = pa.array(
+                [index if of_table is None else None for index, of_table in enumerate(kept)], pa.int64()
+            )
+            values = data.column(name).take(written).cast(field.type)
+            both = pa.chunked_array([*values.chunks, *stored.column(name).chunks])
+            taken = [index if of_table is None else len(rows) + of_table for index, of_table in enumerate(kept)]
+            data = data.set_column(data.schema.get_field_index(name), field, both.take(pa.array(taken, pa.int64())))
+        return data
 
     def _with_timestamp_columns(self, table: LanceTable, arrow_table: pa.Table) -> pa.Table:
         """Append missing ``created_at``/``updated_at`` columns to an Arrow payload."""
