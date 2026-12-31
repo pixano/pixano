@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
@@ -70,7 +71,7 @@ from .errors import JobStateError, PlanMismatchError, ResumeError, SpecValidatio
 from .former_imports import why_added_already
 from .ids import IdLedger
 from .importer import Cursor, DatasetImporter, SourceRef
-from .plan import ImportPlan, fingerprint
+from .plan import AnalyzeLimits, ImportPlan, fingerprint
 from .progress import ProgressEvent, ProgressSink
 from .source_fingerprint import verify_import_source
 from .spec import ImportSpec
@@ -788,7 +789,8 @@ class ImportEngine:
             if read_with is not spec:  # again, now that nobody else writes
                 _require_schema_of_plan(_schema_of(importer, source, read_with), plan)
                 # The plan may be older than the import that added this source.
-                if added := why_added_already(dataset, importer, source, spec, read_with):
+                every_file = AnalyzeLimits(max_media_probes=sys.maxsize)
+                if added := why_added_already(dataset, importer, source, spec, read_with, every_file):
                     raise PlanMismatchError(added)
             before = self.catalogue.find_import(dataset.incarnation, job_id)
             if before is not None:

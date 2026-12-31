@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator
 
 import pyarrow as pa
 
@@ -19,6 +19,7 @@ from pixano.utils.python import IDS_PER_QUERY, to_sql_list
 
 from .ids import namespace_prefix
 from .importer import DatasetImporter, SourceRef
+from .plan import AnalyzeLimits
 from .spec import ImportSpec, kind_of_view
 
 
@@ -47,24 +48,15 @@ def _views_stored(dataset: Dataset, namespace: str) -> tuple[dict[str, str], dic
     return kinds, of_records
 
 
-class _Comparison(NamedTuple):
-    """What the files of a source are, beside what their views hold in the dataset."""
-
-    #: The first file that is not what its view holds. Empty when there is none.
-    different: str = ""
-    #: Whether a file is what its view holds.
-    is_any_held: bool = False
-
-
 def _compare(
     dataset: Dataset,
     importer: DatasetImporter,
     source: SourceRef,
     spec: ImportSpec,
     files: dict[str, tuple[str, str]],
-    most: int | None,
-) -> _Comparison:
-    """Compare files with what their views hold, until one is the same and another one is not.
+    limits: AnalyzeLimits,
+) -> Iterator[tuple[str, bool]]:
+    """Compare files with what their views hold.
 
     Args:
         dataset: The dataset.
@@ -72,12 +64,14 @@ def _compare(
         source: The source.
         spec: The spec of the import.
         files: The files to look at, by their path in the source: the record of each, and its view.
-        most: The most rows to compare. None for all.
+        limits: How many media can still be read. Each comparison takes one.
+
+    Yields:
+        The path of a file, and whether it is what its view holds: once per row of the view.
     """
     paths = {of_file: path for path, of_file in files.items()}
     ids = sorted({record_id for record_id, _ in paths})
     comparisons: dict[str, Callable[[dict[str, Any]], bool]] = {}
-    found = _Comparison()
     assert source.path is not None
     for name, schema in dataset.info.tables.items():
         if not is_view(schema):
@@ -96,18 +90,12 @@ def _compare(
                     path = paths.get((row["record_id"], row["logical_name"]))
                     if path is None:
                         continue
-                    if most == 0:
-                        return found
-                    most = None if most is None else most - 1
+                    if limits.max_media_probes < 1:
+                        return
+                    limits.max_media_probes -= 1
                     if path not in comparisons:
                         comparisons[path] = importer.comparison_with(source, spec, path)
-                    if comparisons[path](row):
-                        found = found._replace(is_any_held=True)
-                    else:
-                        found = found._replace(different=found.different or path)
-                    if found.is_any_held and found.different:
-                        return found
-    return found
+                    yield path, comparisons[path](row)
 
 
 def why_added_already(
@@ -116,7 +104,7 @@ def why_added_already(
     source: SourceRef,
     spec: ImportSpec,
     read_with: ImportSpec,
-    compared: int | None = None,
+    limits: AnalyzeLimits,
 ) -> str:
     """Why a source cannot be read as its dataset is: a former import read it with other views (IO-54).
 
@@ -132,7 +120,8 @@ def why_added_already(
         source: The source.
         spec: The spec of the import.
         read_with: The same, with the schema of the dataset: how the import reads its source.
-        compared: The most rows of the dataset to compare with the files. None for all that need it.
+        limits: How many media the comparisons can read, all together: what they read is taken off it. A plan that
+            does not compare every file can accept a source that the import refuses, since it compares them all.
 
     Returns:
         What to tell the person. Empty when nothing would be added a second time or replaced.
@@ -158,10 +147,10 @@ def why_added_already(
     if now is None:
         return read_otherwise(set(kinds)) if set(kinds) - own else ""
 
-    def compare(files: dict[str, tuple[str, str]]) -> _Comparison:
+    def compare(files: dict[str, tuple[str, str]]) -> Iterator[tuple[str, bool]]:
         """Compare the files, read like this, with those that they would replace."""
         held = {path: (id, view) for path, (id, view) in files.items() if view in stored.get(id, ())}
-        return _compare(dataset, importer, source, spec, held, compared) if source.path else _Comparison()
+        return _compare(dataset, importer, source, spec, held, limits)
 
     if any(view not in stored.get(id, ()) for id, view in now.values()):
         given: dict[str, set[str]] = {}
@@ -184,10 +173,9 @@ def why_added_already(
                 id in otherwise and view in stored[id] and now.get(path) != (id, view)
                 for path, (id, view) in before.items()
             ):
-                found = compare(before)
                 # When each one differs, they are all other images, such as those of a second view, which comes after
                 # the first one: they are added.
-                if found.is_any_held or not found.different:
+                if any(is_held for _, is_held in compare(before)):
                     return read_otherwise(names)
         is_any_as_now = any(id not in otherwise and view in stored.get(id, ()) for id, view in now.values())
         if not is_any_as_now or not is_readable:
@@ -202,7 +190,7 @@ def why_added_already(
             if missing:
                 return read_otherwise(missing)
 
-    if other := compare(now).different:
+    if other := next((path for path, is_held in compare(now) if not is_held), None):
         record_id, view = now[other]
         return (
             f"{added}, and '{other}' is not what the view '{view}' of its record '{record_id}' holds. The import "

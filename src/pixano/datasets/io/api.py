@@ -38,7 +38,7 @@ from .engine import (
 from .errors import SpecValidationError
 from .former_imports import why_added_already
 from .importer import DatasetImporter, SourceRef
-from .plan import AnalyzeLimits, ImportPlan, fingerprint
+from .plan import AnalyzeLimits, ImportPlan, Provenance, fingerprint
 from .progress import ProgressSink
 from .registry import FORMATS
 from .spec import ExportSpec, ImportSpec
@@ -91,7 +91,14 @@ def analyze(
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
     read_with = _spec_to_read_with(source, spec, resolved, catalogue, info)
-    plan = resolved.analyze(source_ref, read_with, limits or AnalyzeLimits())
+    limits = limits or AnalyzeLimits()
+    probes, added = limits.max_media_probes, ""
+    if catalogue is not None and read_with is not spec:
+        # At most half of the media that an analysis reads are for this. The importer probes the others (IO-18).
+        compared = limits.model_copy(update={"max_media_probes": probes // 2})
+        added = _why_added_already(catalogue, name_of_import(source, spec, info), resolved, source_ref, spec, compared)
+        probes -= probes // 2 - compared.max_media_probes
+    plan = resolved.analyze(source_ref, read_with, limits.model_copy(update={"max_media_probes": probes}))
     # A plug-in may leave them out, or name others.
     plan.format, plan.importer_version = importer_identity(resolved)
     plan.spec_fingerprint = spec.fingerprint()
@@ -106,14 +113,12 @@ def analyze(
             pass
     if plan.inferred_schema is not None:
         plan.schema_fingerprint = fingerprint(plan.inferred_schema)
-    if catalogue is not None and read_with is not spec and plan.report.is_valid:
-        _report_former_views(catalogue, name_of_import(source, spec, info), resolved, source_ref, spec, plan)
+    if added and plan.report.is_valid:
+        plan.report.add("source_added_with_other_views", Provenance(file=source_ref.location()), suggestion=added)
     if plan.totals.records == 0 and plan.report.is_valid:
         # A source that yields nothing to import is never a success: surface it
         # loudly (a stray metadata.jsonl next to bare media, a wrong layout, an
         # empty folder) instead of building a 0-record dataset silently.
-        from .plan import Provenance
-
         plan.report.add(
             "empty_source",
             Provenance(file=source_ref.location()),
@@ -123,25 +128,22 @@ def analyze(
     return plan
 
 
-# A plan compares no more rows with the files of its source. The import compares the others before it writes.
-_ROWS_COMPARED = 100
-
-
-def _report_former_views(
-    catalogue: Catalogue, name: str, importer: DatasetImporter, source: SourceRef, spec: ImportSpec, plan: ImportPlan
-) -> None:
-    """Refuse a source that its dataset holds already, read with other views (IO-54)."""
-    from .plan import Provenance
-
+def _why_added_already(
+    catalogue: Catalogue,
+    name: str,
+    importer: DatasetImporter,
+    source: SourceRef,
+    spec: ImportSpec,
+    limits: AnalyzeLimits,
+) -> str:
+    """Why the dataset of this name cannot take a source: it holds it already, read with other views (IO-54)."""
     try:
         dataset = catalogue.open(catalogue.resolve(name))
         read_with = spec_to_read_with(importer, spec, dataset.info)
-        added = why_added_already(dataset, importer, source, spec, read_with, compared=_ROWS_COMPARED)
+        return why_added_already(dataset, importer, source, spec, read_with, limits)
     except Exception as error:  # noqa: BLE001 - the import looks again, and says it when it starts
         logger.warning("Could not look for an earlier import of %s in '%s': %s", source.location(), name, error)
-        return
-    if added:
-        plan.report.add("source_added_with_other_views", Provenance(file=source.location()), suggestion=added)
+        return ""
 
 
 def name_of_import(source: str | Path, spec: ImportSpec, info: DatasetInfo | None = None) -> str:

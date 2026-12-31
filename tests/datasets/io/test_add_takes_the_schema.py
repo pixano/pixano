@@ -22,6 +22,7 @@ from pixano.datasets.creation import create_dataset_of_images
 from pixano.datasets.dataset_info import LAYOUT_VERSION
 from pixano.datasets.entity_attributes import EntityAttribute
 from pixano.datasets.io import (
+    AnalyzeLimits,
     ImportPlan,
     ImportSpec,
     PlanMismatchError,
@@ -77,6 +78,11 @@ def _widths(dataset: Dataset) -> dict[str, int]:
     return {image.id: image.width for image in dataset.get_data("images", limit=None)}
 
 
+def _frames_or_images(dataset: Dataset) -> dict[str, int]:
+    tables = [table for table in ("images", "sequence_frames") if table in dataset.info.tables]
+    return {row.id: row.width for table in tables for row in dataset.get_data(table, limit=None)}
+
+
 def _dataset_with_views(catalogue: Catalogue, tmp_path: Path, *views: str) -> None:
     first = _pictures(tmp_path / "first", **{f"{view}__first": 8 for view in views})
     _import(catalogue, first, _spec("create", schema={"views": dict.fromkeys(views, "image")}))
@@ -88,6 +94,36 @@ def _spec(mode: str = "add", **fields: Any) -> ImportSpec:
 
 def _analyze(catalogue: Catalogue, source: Path, spec: ImportSpec | None = None) -> ImportPlan:
     return analyze(source, spec or _spec(), catalogue=catalogue)
+
+
+@pytest.fixture
+def media_read(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """How many media the last analysis compared with the dataset, and how many its importer could still probe."""
+    read = {"compared": 0, "left": 0}
+    comparison_with, analyze_with = PixanoJsonlImporter.comparison_with, PixanoJsonlImporter.analyze
+
+    def compare(self: PixanoJsonlImporter, *args: Any) -> Any:
+        is_stored = comparison_with(self, *args)
+
+        def count(row: dict[str, Any]) -> bool:
+            read["compared"] += 1
+            return is_stored(row)
+
+        return count
+
+    def probe(self: PixanoJsonlImporter, source: SourceRef, spec: ImportSpec, limits: AnalyzeLimits) -> ImportPlan:
+        read["left"] = limits.max_media_probes
+        return analyze_with(self, source, spec, limits)
+
+    monkeypatch.setattr(PixanoJsonlImporter, "comparison_with", compare)
+    monkeypatch.setattr(PixanoJsonlImporter, "analyze", probe)
+    return read
+
+
+def _analyze_reading(catalogue: Catalogue, source: Path, probes: int) -> ImportPlan:
+    """A plan that reads so many media at most, half of them to compare them with the dataset."""
+    limits = AnalyzeLimits(max_media_probes=probes, max_previews=0)
+    return analyze(source, _spec(), limits, catalogue=catalogue)
 
 
 def _views_before(reason: str) -> list[str]:
@@ -399,6 +435,63 @@ class TestARepeatedImport:
         (first,) = [row for row in records if row.id == record.id]
         assert {name: getattr(first, name) for name in given} == given and first.created_at == record.created_at
         assert [(row.status, row.comment, row.place) for row in records if row.id != record.id] == [("new", "", "")]
+
+    @pytest.mark.parametrize("table", ["records", "entities", "images"])
+    @pytest.mark.parametrize(
+        ("stored", "declared", "value", "of_a_new_row"),
+        [
+            ("float", "int", 7.5, 0.0),
+            ("str", "int", "Paris", "0"),
+            ("int", "float", 7, 0),
+            ("str", "bool", "Paris", "false"),
+        ],
+    )
+    def test_a_value_is_kept_as_the_dataset_holds_it(
+        self,
+        catalogue: Catalogue,
+        tmp_path: Path,
+        table: str,
+        stored: str,
+        declared: str,
+        value: Any,
+        of_a_new_row: Any,
+    ) -> None:
+        """Whatever the type that the import declares for the attribute, whose values its source does not give."""
+
+        def schema(type_: str) -> dict[str, Any]:
+            attribute = {"attrs": {"score": {"type": type_, "nullable": False}}}
+            if table == "images":
+                return {"views": {"image": {"kind": "image", **attribute}}}
+            return {"views": {"image": "image"}, "record" if table == "records" else "entity": attribute}
+
+        source = _pictures(tmp_path / "batch", train__a=10)
+        lines = [{"views": {"image": "a.png"}, "entities": [{"id": f"e{number}"}]} for number in range(2)]
+        (source / "train" / "metadata.jsonl").write_text(json.dumps(lines[0]))
+        dataset = _import(catalogue, source, _spec("create", schema=schema(stored)))
+        (row,) = dataset.get_data(table)
+        dataset.update_data(table, [row.model_copy(update={"score": value})])
+        (source / "train" / "metadata.jsonl").write_text("\n".join(map(json.dumps, lines)))
+
+        rows = _import(catalogue, source, _spec(schema=schema(declared))).get_data(table)
+
+        assert {held.id == row.id: held.score for held in rows} == {True: value, False: of_a_new_row}
+
+    def test_a_value_is_kept_when_the_declared_type_has_no_room_for_it(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """The empty text of the rows of the import is not a number, and no row writes it."""
+
+        def spec(mode: str, type_: str) -> ImportSpec:
+            return _spec(mode, schema={"views": {"image": "image"}, "record": {"attrs": {"score": type_}}})
+
+        source = _pictures(tmp_path / "batch", a=10)
+        dataset = _import(catalogue, source, spec("create", "float"))
+        (record,) = dataset.get_data("records")
+        dataset.update_data("records", [record.model_copy(update={"score": 7.5})])
+
+        (record,) = _import(catalogue, source, spec("add", "str")).get_data("records")
+
+        assert record.score == 7.5
 
     @pytest.mark.parametrize("files", [["cats/a.jpg", "dogs/a.jpg", "dogs/b.jpg"], ["photos/a.jpg", "photos/b.jpg"]])
     def test_a_source_that_was_added_with_the_views_of_its_folders_is_refused(
@@ -945,42 +1038,70 @@ class TestARepeatedImport:
         assert _widths(catalogue.open(catalogue.resolve("pets"))) == widths
 
     @pytest.mark.parametrize("folder", ["left", "right"], ids=["in place", "moved"])
-    @pytest.mark.parametrize("compared", [0, 1, 2, 3])
+    @pytest.mark.parametrize("probes", [0, 2, 4, 6])
     def test_a_source_of_other_views_is_refused_however_many_files_the_plan_compares(
-        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, compared: int
+        self, catalogue: Catalogue, tmp_path: Path, folder: str, probes: int
     ) -> None:
-        """It gives no schema to import the source with: one file changed, and would replace another one."""
-        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", compared)
+        """By the plan, or by the import. It gives no schema: one file changed, and would replace another one."""
         create_dataset_of_images(catalogue, "pets")
         source = _pictures(tmp_path / "batch", train__left__a=20, train__left__b=21, train__left__c=22)
         _import(catalogue, source, _spec(schema={"views": {"left": "image"}}))
         assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["left"]
         (source / "train" / "left").rename(source / "train" / folder)
         _pictures(source, **{f"train__{folder}__c": 50})
+        before = _widths(catalogue.open(catalogue.resolve("pets")))
 
-        reason = _analyze(catalogue, source).report.errors[0].suggestion
+        with pytest.raises((SpecValidationError, PlanMismatchError)) as refused:
+            _import(catalogue, source, plan=_analyze_reading(catalogue, source, probes))
 
+        reason = str(refused.value)
         assert _views_before(reason) == ["left"] and "{" not in reason
         assert "replaces what the dataset holds of each file that changed since" in reason
+        assert _widths(catalogue.open(catalogue.resolve("pets"))) == before
 
-    def test_a_plan_compares_a_bounded_number_of_files(
-        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("probes", [0, 1, 7, 32])
+    def test_a_plan_reads_a_bounded_number_of_media(
+        self, catalogue: Catalogue, tmp_path: Path, media_read: dict[str, int], probes: int
     ) -> None:
-        """IO-18."""
-        compared = []
+        """IO-18: whatever the number of ways to read the source. Its importer probes what the comparison leaves."""
         create_dataset_of_images(catalogue, "pets")
-        source = _pictures(tmp_path / "batch", a=20, b=21, c=22)
-        _import(catalogue, source)
-        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", 2)
-        comparison_with = PixanoJsonlImporter.comparison_with
+        views = [f"v{number}" for number in range(3)]
+        files = [f"{view}__{number:02}" for view in views for number in range(8)]
+        source = _pictures(tmp_path / "batch", **dict.fromkeys(files, 20))
+        _analyze_reading(catalogue, source, probes)
+        assert media_read == {"compared": 0, "left": probes}
+        _import(catalogue, source, _spec(schema={"views": dict.fromkeys(views, "image")}))
+        _pictures(source, **dict.fromkeys(files, 50))  # none is what the dataset holds, so one way is not enough
+        media_read["compared"] = 0
 
-        def count(self: PixanoJsonlImporter, *args: Any) -> Any:
-            compared.append(args[-1])
-            return comparison_with(self, *args)
+        _analyze_reading(catalogue, source, probes)
 
-        monkeypatch.setattr(PixanoJsonlImporter, "comparison_with", count)
+        assert media_read == {"compared": probes // 2, "left": probes - probes // 2}
 
-        assert _analyze(catalogue, source).report.is_valid and len(compared) == 2
+    @pytest.mark.parametrize("options", [{}, {"frames": "folders"}], ids=["images", "frames"])
+    def test_a_folder_that_two_views_can_take_is_refused(
+        self, catalogue: Catalogue, tmp_path: Path, options: dict[str, str]
+    ) -> None:
+        """Each view would get its files, and one of them holds another image, under what people annotated."""
+        kind, file = ("sequence_frames", "clip__a") if options else ("image", "a")
+        both = _pictures(tmp_path / "first", front__clip__z=8)
+        held = {"frames": [{"uri": "z.png"}]} if options else "z.png"
+        line = {"views": {"Left Cam": held, "left_cam": held}}
+        (both / "front" / "clip" / "metadata.jsonl").write_text(json.dumps(line))
+        views = {"Left Cam": kind, "left_cam": kind}
+        _import(catalogue, both / "front", _spec("create", schema={"views": views}))
+        source = _pictures(tmp_path / "batch", **{f"train__Left Cam__{file}": 640})
+        alone = _spec(schema={"views": {"Left Cam": kind}}, options=options)
+        before = _frames_or_images(_import(catalogue, source, alone))
+        _pictures(source, **{f"train__Left Cam__{file}": 586})
+
+        errors = _analyze(catalogue, source, _spec(options=options)).report.errors
+
+        assert [error.code for error in errors] == ["view_name_collision"]
+        assert "'Left Cam' matches the declared views 'Left Cam', 'left_cam'" in errors[0].suggestion
+        with pytest.raises(SpecValidationError, match="view_name_collision"):
+            _import(catalogue, source, _spec(options=options))
+        assert _frames_or_images(catalogue.open(catalogue.resolve("pets"))) == before
 
     def test_a_source_that_would_write_what_is_there_is_accepted(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """It was added in both ways: read as the dataset is, each file has its record."""
@@ -1001,12 +1122,8 @@ class TestARepeatedImport:
 
         assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["photo"]
 
-    @pytest.mark.parametrize("compared", [0, 100])
-    def test_a_source_that_changed_in_part_is_not_added_twice(
-        self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compared: int
-    ) -> None:
+    def test_a_source_that_changed_in_part_is_not_added_twice(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """With its views again, an image would be replaced. Without them, the other one would get a second record."""
-        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", compared)
         create_dataset_of_images(catalogue, "pets")
         source = _pictures(tmp_path / "batch", train__a=10)
         _import(catalogue, source)
@@ -1123,19 +1240,41 @@ class TestARepeatedImport:
     def test_an_import_compares_the_files_that_its_plan_left_out(
         self, catalogue: Catalogue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """All of them, whatever an analysis can read: the one that changed comes last."""
+        compared: list[str] = []
+        comparison_with = PixanoJsonlImporter.comparison_with
+
+        def note(self: PixanoJsonlImporter, *args: Any) -> Any:
+            compared.append(args[-1])
+            return comparison_with(self, *args)
+
         create_dataset_of_images(catalogue, "pets")
-        source = _pictures(tmp_path / "batch", train__image__a=640, train__image__b=641)
+        source = _pictures(tmp_path / "batch", **{f"n{number}": 640 for number in range(40)})
+        _import(catalogue, source)
+        monkeypatch.setattr(PixanoJsonlImporter, "comparison_with", note)
         before = _widths(_import(catalogue, source))
-        shutil.rmtree(source / "train" / "image")
-        _pictures(source, train__cats__a=640, train__cats__b=586)
-        monkeypatch.setattr("pixano.datasets.io.api._ROWS_COMPARED", 0)
-        plan = _analyze(catalogue, source)
+        assert len(set(compared[-40:])) == 40
+        _pictures(source, **{compared[-1].removesuffix(".png"): 586})
+        plan = _analyze_reading(catalogue, source, 0)
         assert plan.report.is_valid
 
-        with pytest.raises(PlanMismatchError, match="'train/cats/b.png' is not what the view 'image' of its record"):
+        with pytest.raises(PlanMismatchError, match=f"'{compared[-1]}' is not what the view 'image' of its record"):
             _import(catalogue, source, plan=plan)
 
         assert _widths(catalogue.open(catalogue.resolve("pets"))) == before
+
+    def test_a_source_that_cannot_be_read_is_refused_for_that_alone(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        """Its files cannot tell what the import before did of them."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", cats__a=10)
+        _import(catalogue, source, _spec(schema={"views": {"cats": "image"}}))
+        _pictures(source, train__b=11, image__c=12)
+
+        errors = _analyze(catalogue, source).report.errors
+
+        assert [error.code for error in errors] == ["ambiguous_media_layout"]
 
     @pytest.mark.parametrize(
         "widths",
