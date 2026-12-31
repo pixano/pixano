@@ -58,12 +58,11 @@ def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
 # a number, and any other character.
 _WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\w+|.""", re.DOTALL)
 
-# The words that mean something else than a column, unless they are in backticks.
-_OF_SQL = frozenset(
-    "and array as between bigint binary boolean case cast current_date current_timestamp date datetime double else "
-    "end escape false float ilike in int integer interval is like not null or smallint string then timestamp tinyint "
-    "true unsigned when".split()
-)
+# After one of these, a condition goes on with a value. After any other word, it does not.
+_SIGNS = frozenset("([,=<>!+-*/%|&^")
+_OPERATORS = frozenset("and or like ilike between in when then else".split())
+# Where a value is expected, these are not a column, unless they are in backticks.
+_NOT_A_COLUMN = frozenset("not null true false current_date current_time current_timestamp".split())
 
 
 def where_as_read(where: str, schema: pa.Schema) -> str:
@@ -71,6 +70,9 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
 
     LanceDB tests what is stored. So the name of an array becomes an expression that is null for what stands for no
     value, wherever the condition has it. Nothing else is changed.
+
+    A column can have the name of a type or of an operator, such as `double` or `or`. As for LanceDB, its place tells
+    it: where the condition expects a value.
 
     Args:
         where: The condition, as LanceDB reads it.
@@ -82,24 +84,28 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
     # LanceDB takes the name of a column in any case, unless it is in backticks.
     names = {field.name.lower(): field for field in schema}
     names |= {field.name: field for field in schema}
-    names = {name: field for name, field in names.items() if name.lower() not in _OF_SQL}
     names |= {f"`{field.name}`": field for field in schema}
     if not any(_is_array(field.type) for field in schema):
         return where
     words = [match for match in _WORD.finditer(where) if match["gap"] is None]
     said = [match[0] for match in words]
     rewritten, done = [], 0
+    is_value_next = True
     for at, word in enumerate(said):
+        is_value, after = is_value_next, "".join(said[at + 1 : at + 2]).lower()
+        is_value_next = word in _SIGNS or word.lower() in (("not",) if is_value else _OPERATORS)
+        if not is_value or word.lower() in _NOT_A_COLUMN:
+            continue
         column = names.get(word) or names.get(word.lower() if word[0] != "`" else "")
-        before, after = said[at - 1 : at], said[at + 1 : at + 2]
-        if column is None or not _is_array(column.type) or before == ["."] or after == ["("]:
+        # Before a bracket, it is a function. Before a text, it is its type.
+        if column is None or not _is_array(column.type) or after == "when" or after[:1] in ("(", "'", '"'):
             continue
         array = f"`{column.name}`"
         # LanceDB takes a CASE in a function only.
         value = f"CASE WHEN {array}.shape[1] IS NULL AND {array}.values[1] IS NULL THEN NULL ELSE {array} END"
         rewritten += [where[done : words[at].start()], f"coalesce({value})"]
         done = words[at].end()
-        if after == ["."] and at + 2 < len(said):
+        if after == "." and at + 2 < len(said):
             # In a function, it takes a part of an expression in brackets only.
             rewritten.append(f"['{said[at + 2].strip('`')}']")
             done = words[at + 2].end()

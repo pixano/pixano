@@ -264,9 +264,20 @@ class TestAnArrayWithoutAValue:
         for where in ("vec IS NULL", "VEC IS NULL", "`Vec` IS NULL"):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ["none"]
 
-    @pytest.mark.parametrize("name", ["or", "null", "Is", "double", "bigint"])
+    @staticmethod
+    def _where_a_column_is(name: str) -> list[tuple[str, list[str]]]:
+        return [
+            (f"{name} IS NULL", ["e0"]),
+            (f"{name.upper()} is not null", ["e1"]),
+            (f"not {name} is null", ["e1"]),
+            (f"not ({name} is null) or size is null and {name} is null", ["e0", "e1"]),
+            (f"size >= 2 and array_length({name}.values) = 2", ["e1"]),
+            (f"coalesce(case when {name} is null then true else {name}.shape[1] = 3 end, false)", ["e0"]),
+        ]
+
+    @pytest.mark.parametrize("name", ["or", "null", "Is", "double", "bigint", "date", "case", "unsigned", "in"])
     def test_an_array_can_have_the_name_of_a_word_of_sql(self, tmp_path: Path, name: str) -> None:
-        """As in LanceDB, the backticks tell that it is the column."""
+        """As in LanceDB, its place tells the column from the word. For `null`, only the backticks do."""
         pet = create_model("Pet", __base__=Entity, size=(float | None, None), **{name: (NDArrayFloat | None, None)})
         dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
         rows = [pet(id="e0", record_id="r"), pet(id="e1", record_id="r", size=2.0, **{name: self.ARRAY})]
@@ -276,8 +287,15 @@ class TestAnArrayWithoutAValue:
             ("id = 'e0' or id = 'e1'", ["e0", "e1"]),
             ("size is null", ["e0"]),
             ("cast(size as double) = 2", ["e1"]),
-            ("cast(size as bigint) = 2", ["e1"]),
+            ("cast(size as bigint unsigned) = 2", ["e1"]),
+            ("size::bigint = 2", ["e1"]),
+            ("size in (2) and size != -1 and not size is null", ["e1"]),
+            ("coalesce(case when size is null then id = 'e0' else false end, false)", ["e0"]),
+            ("date '2020-01-02' > date '2020-01-01'", ["e0", "e1"]),
+            (f"id = '{name}' or id = \"{name}\"", []),
+            ("coalesce(size, null) is null", ["e0"]),
             (f"`{name}` IS NULL", ["e0"]),
+            *([] if name == "null" else self._where_a_column_is(name)),
         ):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ids
 
