@@ -329,7 +329,8 @@ def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightRe
     A folder with nothing to read claims a name only when no other does: it makes no view when they are inferred. A
     declared name claimed by more than one folder (e.g. ``Left Cam/`` and
     ``left_cam/`` both snake-casing to ``left_cam``) is reported as an error
-    and returns ``None`` — never a silent first-match pick.
+    and returns ``None`` — never a silent first-match pick. So is a folder that
+    claims two declared names: each view would get its files.
     """
     claims: dict[str, list[Path]] = {}
     for subdir in _subdirs(root):
@@ -350,7 +351,16 @@ def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightRe
             )
             collided = True
             continue
-        if candidates:
+        if candidates and candidates[0] in matched.values():
+            names = ", ".join(repr(other) for other in view_kinds if candidates[0] in claims.get(other, []))
+            report.add(
+                "view_name_collision",
+                Provenance(file=str(candidates[0])),
+                suggestion=f"Folder '{candidates[0].name}' matches the declared views {names}. Declare only the one "
+                "that it holds, or name the view of each file in a metadata.jsonl.",
+            )
+            collided = True
+        elif candidates:
             matched[name] = candidates[0]
     return None if collided else matched
 
