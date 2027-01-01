@@ -268,6 +268,26 @@ class TestAnArrayWithoutAValue:
         for where in ("vec IS NULL", "VEC IS NULL", "`Vec` IS NULL"):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ["none"]
 
+    def test_it_is_kept_where_the_files_of_the_table_lack_it(self, dataset: Dataset) -> None:
+        """An import of an earlier release wrote the columns of its rows only."""
+        table, kind = dataset.open_table("entities"), dataset.info.entity
+        others = [name for name in table.schema.names if name != "embedding"]
+        row = table.search(None).select(others).limit(1).to_arrow()
+        row = row.set_column(row.schema.get_field_index("id"), table.schema.field("id"), [["e2"]])
+        table.merge_insert("id").when_not_matched_insert_all().execute(row)
+        assert table.to_arrow().column("embedding").null_count == 1
+        record_id = row.column("record_id")[0].as_py()
+
+        dataset.merge_records(
+            {"entities": [kind(id=id, record_id=record_id) for id in ("e1", "e2")]}, keep_attributes=True
+        )
+
+        assert {row.id: row.embedding for row in dataset.get_data("entities")} == {
+            "e0": None,
+            "e1": self.ARRAY,
+            "e2": None,
+        }
+
     @staticmethod
     def _where_a_column_is(name: str) -> list[tuple[str, list[str]]]:
         return [

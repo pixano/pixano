@@ -2044,7 +2044,10 @@ class Dataset:
             both = pa.chunked_array([*values.chunks, *stored.column(name).chunks])
             rank = iter(range(len(written)))
             taken = [next(rank) if of_table is None else len(written) + of_table for of_table in kept]
-            data = data.set_column(data.schema.get_field_index(name), field, both.take(pa.array(taken, pa.int64())))
+            column = both.take(pa.array(taken, pa.int64()))
+            if field.nullable:  # a file of the table can lack the column, which is then null
+                column = as_stored(column)
+            data = data.set_column(data.schema.get_field_index(name), field, column)
         return data
 
     def _with_timestamp_columns(self, table: LanceTable, arrow_table: pa.Table) -> pa.Table:

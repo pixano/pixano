@@ -397,7 +397,10 @@ class PixanoJsonlImporter(DatasetImporter):
     def _extract_size_estimate(
         layout: Any, probed: dict[Path, VideoProbe], max_frames: int, sampling_fps: float = 0.0
     ) -> int:
-        """Rough JPEG bytes for frame extraction: the mean of the probed videos of each view, scaled by count."""
+        """Rough JPEG bytes for frame extraction: the mean of the probed videos of each view, scaled by count.
+
+        Those past the limit of the analysis can differ: to read them all would take as long as the source is large.
+        """
         estimate = 0.0
         for view in layout.view_kinds:
             groups = [group for split in layout.splits for group in split.records]
