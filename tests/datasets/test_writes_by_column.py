@@ -211,6 +211,42 @@ class TestAnArrayWithoutAValue:
         assert [row["embedding"] for row in query().order_by("id", descending=True).to_list()] == [array, None]
         assert query().select(["embedding"]).to_arrow().column("embedding").null_count == 1
 
+    @pytest.mark.parametrize("write", ["add_data", "add_records", "merge_records", "update_data", "arrow", "no type"])
+    def test_every_write_takes_it(self, dataset: Dataset, write: str) -> None:
+        """LanceDB refuses a null array in the format of its files."""
+        assert dataset.info.entity is not None
+        rows = [dataset.info.entity(id="e1", record_id="r1"), dataset.info.entity(id="e2", record_id="r1")]
+        if write in ("add_data", "add_records"):
+            del rows[0]  # it is stored
+        if write in ("add_data", "update_data"):
+            getattr(dataset, write)("entities", rows)
+        elif write in ("arrow", "no type"):
+            schema = dataset.open_table("entities").schema if write == "arrow" else None
+            data = pa.Table.from_pylist([row.model_dump() for row in rows], schema)
+            dataset.merge_records({"entities": data}, check_integrity="none")
+        else:
+            getattr(dataset, write)({"entities": rows})
+
+        of_first = self.ARRAY if write in ("add_data", "add_records") else None
+        assert {row.id: row.embedding for row in dataset.get_data("entities")} == {
+            "e0": None,
+            "e1": of_first,
+            "e2": None,
+        }
+
+    @pytest.mark.parametrize("attribute", ["embedding", "vector"])
+    def test_rows_with_a_field_that_the_table_lacks_are_refused(self, tmp_path: Path, attribute: str) -> None:
+        kind = NDArrayFloat | None if attribute == "embedding" else list[float] | None
+        pet = create_model("Pet", __base__=Entity, **{attribute: (kind, None)})
+        dataset = create_dataset(tmp_path / "other", DatasetInfo(name="other", record=Record, entity=pet))
+        row = create_model("More", __base__=pet, extra=(str, "x"))(id="e", record_id="r")
+
+        for write in (dataset.add_records, dataset.merge_records):
+            with pytest.raises(ValueError, match="extra"):
+                write({"entities": [row]}, check_integrity="none")
+
+        assert dataset.count_rows_where("entities") == 0
+
     @pytest.mark.parametrize(
         ("where", "ids"),
         [

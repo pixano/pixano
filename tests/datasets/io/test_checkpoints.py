@@ -8,11 +8,15 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
+from pydantic import create_model
 
+from pixano.datasets import DatasetInfo
 from pixano.datasets.io import BatchBundle, ImportSpec
 from pixano.datasets.io.engine import ImportEngine, state_dir
 from pixano.datasets.io.errors import JobStateError
 from pixano.datasets.io.testing import catalogue_of, import_dataset, import_engine, open_dataset
+from pixano.features import NDArrayFloat
+from pixano.schemas import Entity, Image, Record
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.storage import count_stored
 
@@ -64,6 +68,24 @@ def test_arrow_checkpoints_cover_every_table_in_each_bundle(tmp_path: Path, mixe
         job_id="arrowjob",
     )
     assert checkpoints == [{"ordinal": 1}, {"ordinal": 2}, {"ordinal": 3}]
+
+
+def test_arrow_rows_of_a_first_import_can_lack_a_value_for_an_array(tmp_path: Path):
+    """LanceDB refuses a null array in the format of its files (DATA-80)."""
+    pet = create_model("Pet", __base__=Entity, embedding=(NDArrayFloat | None, None))
+
+    class WithoutValue(ToyImporter):
+        def iter_batches(self, *args, **kwargs):
+            for bundle in super().iter_batches(*args, **kwargs):
+                rows = [{**row.model_dump(), "embedding": None} for row in bundle.tables["entities"]]
+                bundle.tables["entities"] = pa.Table.from_pylist(rows, schema=pet.to_arrow_schema())
+                yield bundle
+
+    info = DatasetInfo(name="ds", record=Record, entity=pet, views={"image": Image})
+
+    report = import_dataset("unused-source", tmp_path, _spec().with_schema_of(info), importer=WithoutValue(3))
+
+    assert [row.embedding for row in open_dataset(report.dataset_path).get_data("entities")] == [None] * 3
 
 
 def test_failure_inside_mixed_bundle_replays_from_last_complete_bundle(tmp_path: Path):
