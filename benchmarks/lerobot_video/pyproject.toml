@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lerobot-video-bench"
+version = "0.1.0"
+description = "Benchmark of LeRobot v3 import and video annotation in Pixano (PM-101)."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # Imported in process: the benchmark measures the code that ships, by timing its functions from
+    # the outside, without changing it.
+    "pixano",
+    # The memory of the process tree, ffmpeg included.
+    "psutil>=5.9",
+    "numpy>=1.26",
+]
+
+[tool.uv.sources]
+# Editable for the worker's reason (packages/pixano-worker/pyproject.toml): a non-editable install
+# builds pixano's wheel, and with it both frontends.
+pixano = { path = "../..", editable = true }
+
+[project.scripts]
+pixano-bench = "lerobot_video_bench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lerobot_video_bench"]
+
+[dependency-groups]
+test = ["pytest"]
+
+[tool.uv]
+default-groups = ["test"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+faulthandler_timeout = 300
