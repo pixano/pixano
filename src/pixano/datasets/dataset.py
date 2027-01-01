@@ -1300,7 +1300,7 @@ class Dataset:
             .limit(None)
             .to_arrow()
         )
-        return {row["id"] for row in rows.to_pylist() if row["playback_bytes"] is not None}
+        return {row["id"] for row in rows.to_pylist() if row["playback_bytes"] and row["playback_bytes"]["size"]}
 
     def get_temporal_view_batch(
         self,

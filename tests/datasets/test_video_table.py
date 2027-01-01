@@ -65,7 +65,7 @@ def test_only_the_videos_are_stored_as_blobs(dataset: Dataset) -> None:
 def test_every_way_to_write_a_video_keeps_its_bytes(dataset: Dataset, write: str) -> None:
     rows = [
         video_row("v0", raw_bytes=make_video(), playback_bytes=b"copy", timestamps_ns=[0, 40_000_000]),
-        video_row("v1", uri="https://example.com/v1.mp4"),
+        video_row("v1", uri="https://example.com/v1.mp4", playback_bytes=b""),
     ]
     match write:
         case "add_data" | "update_data":
@@ -178,6 +178,17 @@ class TestImport:
         assert self._stored(dataset) == videos
         assert sum(blob.stat().st_size for blob in _blobs(dataset)) < 1.1 * sum(map(len, videos))
         assert dataset.open_table("videos").index_stats("id_idx").num_unindexed_rows == 0
+
+    def test_its_source_is_imported_again_with_one_video_more(self, tmp_path: Path) -> None:
+        """Those that the dataset holds are compared with their files, and found the same."""
+        source, data_dir = self._source(tmp_path / "source", range(2)), tmp_path / "data"
+        import_dataset(source, data_dir, self._spec())
+        (source / "v2.mp4").write_bytes(make_video(2))
+
+        # Without a schema, the import takes that of the dataset.
+        done = import_dataset(source, data_dir, self._spec("add", namespace="create", schema=None))
+
+        assert self._stored(open_dataset(done.dataset_path)) == sorted(make_video(seed) for seed in range(3))
 
     def test_an_add_is_rolled_back(self, tmp_path: Path) -> None:
         data_dir = tmp_path / "data"

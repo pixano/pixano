@@ -92,7 +92,7 @@ def _compare(
             of_files += " AND frame_index = 0" if of_videos else ""
             rows = dataset.open_table(name).search(None).select(columns).where(of_files)
             left = min(limits.max_media_probes, 2**32 - 1)  # LanceDB takes no larger limit
-            for batch in rows.limit(left).to_batches(_MEDIA_PER_BATCH):
+            for batch in rows.limit(left).to_batches(_MEDIA_PER_BATCH, blob_mode="bytes"):
                 limits.max_media_probes -= batch.num_rows
                 for row in batch.to_pylist():
                     path = paths.get((row["record_id"], row["logical_name"]))
