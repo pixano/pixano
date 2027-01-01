@@ -45,7 +45,7 @@ export function commitNormalizedWorkspaceRuntime(
 
 /**
  * Takes off the screen an annotation the dataset no longer holds, as a save found it: deleted
- * since the record opened, or replaced by a model's run. Nothing is staged: it is gone already.
+ * since the record opened. Nothing is staged: it is gone already.
  */
 export function forgetGoneAnnotation(id: string): void {
   const kept = annotations.value.filter((annotation) => annotation.id !== id);

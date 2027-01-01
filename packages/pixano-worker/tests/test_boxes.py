@@ -4,26 +4,15 @@
 # License: CECILL-C
 # =====================================
 
-"""The geometry of detected boxes, on its own."""
+"""The geometry of boxes, on its own."""
 
 from types import SimpleNamespace
 
 import pytest
-from pixano_worker.kinds.boxes import covered, iou, normalized_corners, placed
+from pixano_worker.kinds.boxes import normalized_corners, placed
 
 
 SIZE = (200, 100)
-
-
-class TestIou:
-    def test_the_same_box(self) -> None:
-        assert iou((0, 0, 1, 1), (0, 0, 1, 1)) == 1
-
-    def test_disjoint_boxes(self) -> None:
-        assert iou((0, 0, 0.1, 0.1), (0.5, 0.5, 1, 1)) == 0
-
-    def test_half_a_box(self) -> None:
-        assert iou((0, 0, 1, 1), (0, 0, 0.5, 1)) == 0.5
 
 
 class TestPlaced:
@@ -58,19 +47,3 @@ class TestNormalizedCorners:
         row = SimpleNamespace(coords=coords, format=layout, is_normalized=normalised)
 
         assert normalized_corners(row, *SIZE) == pytest.approx((0.1, 0.1, 0.6, 0.6))
-
-
-class TestCovered:
-    PERSON = ((0.0, 0.0, 0.5, 1.0), "car")
-
-    def test_the_same_object_of_the_same_class_is_covered(self) -> None:
-        assert covered([0.0, 0.0, 0.5, 1.0], "Car", [self.PERSON], 0.5)
-
-    def test_another_class_is_not(self) -> None:
-        assert not covered([0.0, 0.0, 0.5, 1.0], "dog", [self.PERSON], 0.5)
-
-    def test_a_box_without_a_class_covers_any(self) -> None:
-        assert covered([0.0, 0.0, 0.5, 1.0], "dog", [((0.0, 0.0, 0.5, 1.0), "")], 0.5)
-
-    def test_below_the_threshold_it_is_not(self) -> None:
-        assert not covered([0.0, 0.0, 0.5, 1.0], "car", [((0.0, 0.0, 0.25, 1.0), "car")], 0.6)

@@ -29,7 +29,7 @@ NOT_REVIEWED_STATUSES: tuple[str, ...] = (ReviewStatus.PENDING.value, "")
 without one: re-imported from JSONL, whose grammar does not carry the status, or written by a
 client that sets none, as the legacy interface's smart tracking does. Nobody reviewed either, so
 both read as ``pending``: for the API's rules, for its queue, for the export by status, and for the
-worker's writer.
+worker, whose tracking follows what a person drew or accepted.
 """
 
 _SCORE_DECLARATION = "MODEL_SCORE_FIELDS"

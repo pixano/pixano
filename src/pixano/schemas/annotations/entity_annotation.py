@@ -39,7 +39,7 @@ class ReviewStatus(Enum):
     model's output arrives ``pending``. It becomes ``accepted`` when a person accepts it, as it
     is or by saving an edit of it; the row keeps ``source_type = model``, the model's provenance
     and its score. A person who rejects it deletes it: no row is left, so no status says so. A
-    rerun replaces ``pending`` rows only: accepted rows are frozen for that kind.
+    later run of a model leaves every row as it is, and adds its own beside.
 
     Attributes:
         PENDING: Produced by a model, not yet reviewed.
