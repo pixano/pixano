@@ -71,7 +71,7 @@ class TestWritesNamingAColumnTheTableLacks:
 
         assert dataset.get_data("bboxes", ids=["box1"])[0].coords == [0, 0, 1, 1]
 
-    def test_an_upsert_leaves_a_column_its_rows_lack_as_stored(self, tmp_path: Path):
+    def test_an_upsert_refuses_rows_that_lack_a_column_which_holds_no_null(self, tmp_path: Path):
         """A handle that read the entities before another process gave their table a column does not erase it."""
         dataset_path = tmp_path / "entity_ds"
         stale = create_dataset(dataset_path, DatasetInfo(name="entity_ds", record=Record, entity=Entity))
@@ -83,10 +83,11 @@ class TestWritesNamingAColumnTheTableLacks:
         )
         open_dataset(dataset_path).open_table("entities").add_columns({"category": "'car'"})
 
-        stale.merge_records({"entities": [Entity(id="ent1", record_id="rec1", parent_id="ent0")]})
+        with pytest.raises(ValueError, match="category"):
+            stale.merge_records({"entities": [Entity(id="ent1", record_id="rec1", parent_id="ent0")]})
 
         stored = open_dataset(dataset_path).open_table("entities").to_arrow().to_pylist()
         assert {(row["id"], row["parent_id"], row["category"]) for row in stored} == {
             ("ent0", "", "car"),
-            ("ent1", "ent0", "car"),
+            ("ent1", "", "car"),
         }

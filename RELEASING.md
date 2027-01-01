@@ -37,7 +37,7 @@ The model only works if `main` can be released on any day, including by someone 
 
 | Workflow         | What it verifies                                                                                                               |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `Backend`        | pre-commit (Ruff, mypy, license headers), `pytest` on Python 3.10 to 3.13, the `pixano-worker` tests, and the wheel smoke test |
+| `Backend`        | pre-commit (Ruff, mypy, license headers), `pytest` on Python 3.11 to 3.14, the `pixano-worker` tests, and the wheel smoke test |
 | `Frontend`       | ESLint, Prettier, `svelte-check`, Vitest, and the production build                                                             |
 | `Docker`         | The application and worker images build, the running container is ready (`/health/ready`), and the compose files resolve       |
 | `Documentation`  | The Astro site builds, including the generated API reference                                                                   |

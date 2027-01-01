@@ -2,7 +2,7 @@
 name = "pixano-inference-grounding-dino"
 version = "0.2.1"
 description = "Grounding DINO zero-shot detection (Hugging Face Transformers), packaged as a Pixano Inference plugin."
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.15"
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [

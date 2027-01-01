@@ -217,13 +217,13 @@ class TestBootGc:
         """It was there when the server started to look, and what is left may be all that there is of a dataset."""
         (tmp_path / "library").mkdir()
         *of_datasets, _ = self._left_behind(tmp_path)
-        is_there = os.path.isdir
+        is_there, first = os.path.isdir, iter([True])
 
         with monkeypatch.context() as patched:
 
             def then_lost(path):
                 found = is_there(path)
-                if Path(path) == tmp_path / "library":
+                if Path(path) == tmp_path / "library" and next(first, False):
                     if lost == "cut":
                         cut(patched, tmp_path / "library")
                     else:

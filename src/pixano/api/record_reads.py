@@ -91,7 +91,7 @@ def read_neighbors(dataset: Dataset, query: RecordQuery, record_id: str, raw_whe
             sortcol=query.order.column,
             order=query.order.direction,
         )
-    except RuntimeError as error:
+    except (ValueError, RuntimeError) as error:
         raise refused(error, raw_where, dataset) from None
 
 
@@ -104,7 +104,7 @@ def read_matching_ids(dataset: Dataset, query: RecordQuery, raw_where: bool) -> 
             raise refused(error, raw_where, dataset) from None
     try:
         matches = dataset.get_data(_RECORDS_TABLE, where=query.where, limit=None)
-    except RuntimeError as error:
+    except (ValueError, RuntimeError) as error:
         raise refused(error, raw_where, dataset) from None
     return [record.id for record in (matches or [])]
 

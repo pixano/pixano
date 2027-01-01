@@ -38,7 +38,7 @@ Each model lives in its own Python package. Install the ones you need and the se
 
 ## Quickstart
 
-This runs SAM2 and segments an object from a single click. You need Python 3.10 to 3.13.
+This runs SAM2 and segments an object from a single click. You need Python 3.11 to 3.14.
 
 ```bash
 pip install "pixano-inference[sam]"

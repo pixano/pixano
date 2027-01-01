@@ -21,8 +21,8 @@ from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.deployment import catalogue_of
 
 
-# How many tables LanceDB's `table_names()` lists unless told otherwise.
-LISTING_PAGE = 10
+# How many tables LanceDB lists at a time.
+LISTING_PAGE = 100
 # The vectors' dimension of the embeddings models a test gives a dataset: any, they hold none.
 EMBEDDING_DIM = 4
 

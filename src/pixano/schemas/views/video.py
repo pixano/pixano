@@ -4,14 +4,8 @@
 # License: CECILL-C
 # =====================================
 
-import sys
 from pathlib import Path
-
-
-if sys.version_info >= (3, 11):
-    from typing import Self
-else:
-    from typing_extensions import Self
+from typing import Self
 
 import shortuuid
 from pydantic import model_validator

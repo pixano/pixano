@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import re
 import threading
 from collections import defaultdict
@@ -32,9 +33,12 @@ from pixano.datasets.description import Description, Draft, Registration
 from pixano.datasets.queries import TableQueryBuilder
 from pixano.datasets.utils.errors import (
     DatasetAccessError,
+    DatasetFilesMissingError,
     DatasetPaginationError,
     DatasetReplacedError,
+    LibraryMissingError,
     TableMissingError,
+    require_library,
     unless_library_lost,
 )
 from pixano.datasets.utils.integrity import (
@@ -44,7 +48,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.lance import connect_in_library, connect_to, folder_of
+from pixano.datasets.utils.storage import connect
 from pixano.schemas import (
     Conversation,
     Message,
@@ -173,14 +177,12 @@ class _Writing(NamedTuple):
 
     Attributes:
         thread: The thread.
-        connection: Its connection, to the folder of the database itself.
         tables: The tables that it opened.
         rows: The rows that it wrote or deleted, for what the library shows of them.
         changes: Whether it changed a table, for whoever else holds the dataset.
     """
 
     thread: int
-    connection: lancedb.DBConnection
     tables: dict[str, LanceTable]
     rows: WrittenRows
     changes: _Changes
@@ -235,7 +237,7 @@ class Dataset:
         # Read before any table is opened: a handle is never older than the revision that this instance says.
         description, self._content_revision = registration.read()
         self._hold(description)
-        self._reading = self._connect()
+        self._db_connection = self._connect()
 
     @property
     def info(self) -> DatasetInfo:
@@ -292,7 +294,7 @@ class Dataset:
         self._registration = registration
         self._db_path = path / self._DB_PATH
         if moved:
-            self._reading = self._connect()
+            self._db_connection = self._connect()
             self._tables = {}
 
     def open_again(self) -> "Dataset":
@@ -379,21 +381,14 @@ class Dataset:
 
     @contextmanager
     def _write_alone(self) -> Iterator[None]:
-        """Write in the folder of the database itself, from the state that others left, and tell the catalogue.
-
-        By its name, LanceDB would make again the folder of a library that is lost meanwhile (ARCH-63).
-        """
+        """Write from the state that others left, and tell the catalogue."""
         shown = self._refresh()
-        remote = isinstance(self.path, S3Path)
-        connection = self._reading if remote else self._connect_to_database()
-        writing = _Writing(threading.get_ident(), connection, {}, WrittenRows(shown), _Changes())
+        self._require_files()
+        writing = _Writing(threading.get_ident(), {}, WrittenRows(shown), _Changes())
         self._writing, self._write_depth = writing, 1
         try:
             yield
-        except BaseException as error:
-            if isinstance(error, Exception) and not remote and not self._db_path.is_dir():
-                # Whatever it failed with, once its files are deleted.
-                raise self._gone() from error
+        except BaseException:
             # What it wrote before it failed is written: the library shows it. Why it failed says more than this.
             try:
                 self._tell_catalogue(writing)
@@ -423,17 +418,19 @@ class Dataset:
         with self._forgotten_if_replaced():
             self._registration.begin_write(self.description.revision)
 
-    def _connect_to_database(self) -> lancedb.DBConnection:
-        """Connect to the folder of the database itself."""
-        try:
-            return connect_to(self._db_path)
-        except FileNotFoundError as error:
-            raise self._gone() from error
+    def _require_files(self) -> None:
+        """Refuse a dataset whose files are not there: LanceDB makes the folders that a write lacks (ARCH-63).
 
-    def _gone(self) -> DatasetReplacedError:
-        """What to refuse with a dataset whose files are not there any more. Its holder is to open it again."""
-        self.invalidate_caches(self.info.id)
-        return DatasetReplacedError()
+        Raises:
+            LibraryMissingError: The folder of the library is missing.
+            DatasetReplacedError: The dataset was replaced or deleted, and its files with it.
+            DatasetFilesMissingError: The library is there, without the files of this dataset.
+        """
+        if self._has_database():
+            return
+        require_library(self.path.parent)
+        self._require_current()
+        raise DatasetFilesMissingError(self.id)
 
     def _tell_catalogue(self, writing: _Writing) -> None:
         """Say in the row of the dataset that a write changed its tables, and what the library shows of them."""
@@ -470,12 +467,6 @@ class Dataset:
         """What this thread writes with, when it is the one that writes."""
         writing = self._writing
         return writing if writing and writing.thread == threading.get_ident() else None
-
-    @property
-    def _db_connection(self) -> lancedb.DBConnection:
-        """The connection of this thread: the one that all read by, or that of its own write."""
-        writing = self._own_write()
-        return writing.connection if writing else self._reading
 
     @property
     def _table_handles(self) -> dict[str, LanceTable]:
@@ -788,7 +779,7 @@ class Dataset:
         path.mkdir()
 
         # Create LanceDB database and tables
-        db = cls._connect_to(path, create=True)
+        db = connect(path / cls._DB_PATH)
 
         for table_name, schema in info.tables.items():
             # Override blob/raw_bytes columns to large_binary
@@ -825,7 +816,7 @@ class Dataset:
             FileNotFoundError: The directory, or a table that the dataset declares, is missing.
         """
         dataset = cls(path, Draft(Description(cls._as_created(info))))
-        if missing := dataset.info.tables.keys() - set(dataset._db_connection.list_tables().tables):
+        if missing := dataset.info.tables.keys() - set(dataset._db_connection.list_tables()):
             raise FileNotFoundError(f"The dataset being built lacks the tables {sorted(missing)}.")
         return dataset
 
@@ -890,27 +881,20 @@ class Dataset:
             result.append(SplitStatusCount(split=split, status=status, count=count))
         return result
 
-    def _connect(self) -> lancedb.db.DBConnection:
-        """Connect to dataset with LanceDB.
-
-        Returns:
-            Dataset LanceDB connection.
-        """
-        return self._connect_to(self.path)
-
-    @classmethod
-    def _connect_to(cls, path: Path, *, create: bool = False) -> lancedb.db.DBConnection:
-        """Connect to the database of the dataset of this folder, in the folder that holds it: its library.
+    def _connect(self) -> lancedb.DBConnection:
+        """Connect to the database of the dataset, which must be there: LanceDB makes the folder that it opens.
 
         Raises:
-            FileNotFoundError: The database is missing, and not to be created.
+            FileNotFoundError: Its folder is missing.
         """
-        if not isinstance(path, S3Path):
-            # Not `resolve`: a dataset that is a link is reached through the library that holds the link.
-            path = Path(path).absolute()
-            if path.name == "..":  # no name in the folder above it
-                path = path.resolve()
-        return connect_in_library(path.parent, f"{path.name}/{cls._DB_PATH}", create=create)
+        if not self._has_database():
+            raise FileNotFoundError(f"there is no database {self._db_path}")
+        return connect(self._db_path)
+
+    def _has_database(self) -> bool:
+        """Whether the folder of the database is there. One on S3 is not a folder, and is believed."""
+        # Not `Path.is_dir`, which raises when the storage does not answer.
+        return isinstance(self.path, S3Path) or os.path.isdir(self._db_path)
 
     def _get_blob_columns(self, table_name: str, schema: type[LanceModel] | None = None) -> set[str]:
         """Get blob column names for a table.
@@ -953,8 +937,6 @@ class Dataset:
 
         Hold :meth:`write_lock` when mutating the returned LanceDB handle so
         local imports and rollback cannot run concurrently with that mutation.
-        Open it under the lock too: its rows then go to this dataset, or nowhere,
-        when another one takes its place.
 
         Args:
             name: Name of the table to open.
@@ -965,7 +947,8 @@ class Dataset:
         Raises:
             DatasetAccessError: The dataset declares no such table.
             TableMissingError: It declares the table, whose files are missing.
-            DatasetReplacedError: The files of the whole dataset are gone.
+            LibraryMissingError: The files of the whole dataset are missing, or the library is.
+            DatasetReplacedError: The dataset was replaced or deleted, and its files with it.
         """
         if name not in self.info.tables:
             raise DatasetAccessError(f"Table {name} not found in dataset")
@@ -1016,20 +999,20 @@ class Dataset:
         """Whether a table that is open still has its files. On S3, which would be asked each time, it is believed."""
         if isinstance(self.path, S3Path):
             return True
-        return (folder_of(self._db_connection) / f"{name}.lance").is_dir()
+        return os.path.isdir(self._db_path / f"{name}.lance")
 
     def _open(self, name: str) -> LanceTable:
-        """Open a table by the connection of this thread.
+        """Open a table.
 
         Raises:
-            DatasetReplacedError: The files of the dataset are gone, which is why the table cannot be opened.
-            TableMissingError: Those of the table alone are.
+            LibraryMissingError: The files of the dataset are missing, which is why the table cannot be opened.
+            DatasetReplacedError: They went away with the dataset, which was replaced or deleted.
+            TableMissingError: Those of the table alone are missing.
         """
         try:
             return self._db_connection.open_table(name)
         except Exception as error:
-            if not isinstance(self.path, S3Path) and not self._db_path.is_dir():
-                raise self._gone() from error
+            self._require_files()
             if isinstance(error, ValueError):  # what LanceDB raises of a table that is not there, and of no other
                 raise TableMissingError(self.id, name) from error
             raise
@@ -1037,9 +1020,6 @@ class Dataset:
     @contextmanager
     def table_to_maintain(self, name: str) -> Iterator[LanceTable]:
         """Open a dataset table to compact it or to index it without the write lock, through a handle of its own.
-
-        It leads to the folder of the database itself: if the dataset is replaced or its library lost meanwhile,
-        nothing is made again under the name of its folder.
 
         Args:
             name: Name of the table to open.
@@ -1049,21 +1029,19 @@ class Dataset:
 
         Raises:
             DatasetAccessError: The dataset has no such table.
-            DatasetReplacedError: The dataset was replaced. If it was meanwhile, what was done went away with it.
+            LibraryMissingError: Its files are missing, or the library is.
+            DatasetReplacedError: The dataset was replaced, before or meanwhile.
         """
-        if name not in self.info.tables:
-            raise DatasetAccessError(f"Table {name} not found in dataset")
         self._require_current()
-        if isinstance(self.path, S3Path):
-            yield self.open_latest_table(name)
-        else:
+        self._require_files()
+        try:
             with unless_library_lost(self.path.parent):
-                try:
-                    yield self._connect_to_database().open_table(name)
-                except Exception as error:
-                    if not self._db_path.is_dir():
-                        raise self._gone() from error
-                    raise
+                yield self.open_latest_table(name)
+        except LibraryMissingError:
+            raise
+        except Exception:
+            self._require_current()  # if it was replaced meanwhile, that is why the block failed
+            raise
         self._require_current()
 
     @overload
@@ -1826,8 +1804,8 @@ class Dataset:
         Only data holding exactly the table's columns is reordered. Rebuilding rows against
         the table's schema would drop every field the table lacks and null every column the
         rows lack: the write would be answered as stored, and lose them. Any other set of columns
-        reaches Lance as it came, which refuses a column the table does not store and leaves
-        alone a column the rows do not carry.
+        reaches Lance as it came. Lance refuses a column that the table does not store, and rows
+        without a column that holds no null; it leaves alone one that can, when they do not carry it.
         """
         names = table.schema.names
         if isinstance(data, pa.Table):
@@ -2234,7 +2212,7 @@ class Dataset:
         base.update(id=space.id, model_id=space.model_id, checkpoint=space.checkpoint, dim=space.dim)
 
         try:
-            if space.table not in self._db_connection.list_tables().tables:
+            if space.table not in self._db_connection:
                 return {**base, "status": "missing_table", "detail": "The embeddings table is missing."}
             table = self.open_table(space.table)
         except Exception as exc:  # noqa: BLE001 - corrupt storage must degrade, not raise
@@ -2311,7 +2289,7 @@ class Dataset:
             ValueError: The id is empty: every model's is None, not an empty name.
         """
         if space_id is None:
-            listed = set(self._db_connection.list_tables().tables)
+            listed = set(self._db_connection.list_tables())
             if self._embedding_spaces.spaces:
                 self._redescribe(spaces=EmbeddingSpaces())
             self._drop_embedding_tables({name for name in listed if is_embeddings_table(name)})
@@ -2441,7 +2419,7 @@ class Dataset:
             spaces = spaces.with_checkpoint(space, checkpoint)
             space = spaces.get(space.id) or space
             self._redescribe(spaces=spaces)
-        if space.table not in self._db_connection.list_tables().tables:
+        if space.table not in self._db_connection:
             self._create_embedding_table(space, mode="create")
         return space.as_document()
 

@@ -996,7 +996,7 @@ class ImportEngine:
         if (
             set(imported.versions_before) != expected_tables
             or set(dataset.info.tables) != expected_tables
-            or set(dataset._db_connection.list_tables().tables) != expected_tables
+            or set(dataset._db_connection.list_tables()) != expected_tables
             or dataset.description.revision != imported.revision_after
         ):
             raise JobStateError(f"Dataset changed since job '{job_id}'; rollback refused without changing any data.")

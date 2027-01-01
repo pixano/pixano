@@ -327,7 +327,7 @@ def test_only_a_name_that_is_taken_is_said_to_be(catalogue: Catalogue) -> None:
 
 
 def test_a_date_that_ends_with_z_is_read(catalogue: Catalogue) -> None:
-    """RFC 3339 writes UTC so, which Python 3.10 does not read."""
+    """RFC 3339 writes UTC so."""
     entry = _add(catalogue, "pets", "one", creation_date="2026-12-25T10:00:00Z")
 
     assert entry.created_at == datetime(2026, 12, 25, 10, tzinfo=timezone.utc)

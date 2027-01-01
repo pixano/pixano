@@ -35,7 +35,7 @@ examples/numpy_detector/
 **1.1 One distribution per model.** A model package MUST be an installable Python
 distribution with its own `pyproject.toml`. It MAY contain several models of one family (the
 SAM2 package registers an image and a video model). Its `requires-python` MUST overlap the
-core's (`>=3.10,<3.14`).
+core's (`>=3.11,<3.15`).
 
 **1.2 Dependencies.** The package MUST declare `pixano-inference` and every library it
 imports, its ML framework included. It MUST NOT rely on a dependency another package happens
@@ -58,7 +58,7 @@ In the example (`pyproject.toml`):
 ```toml
 [project]
 name = "pixano-numpy-detector"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.15"
 dependencies = ["pixano-inference[server] >= 0.7.1, < 0.8.0", "numpy >= 1.26.0, < 3.0.0", "Pillow >= 9.0.0", "pydantic >= 2.0.0, < 3.0.0"]
 
 [project.entry-points."pixano_inference.models"]

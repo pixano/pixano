@@ -10,8 +10,10 @@
 with a role that needs no right to create anything.
 """
 
+import os
 import shlex
 import sqlite3
+import stat
 import time
 from collections.abc import Callable
 from functools import lru_cache
@@ -122,7 +124,10 @@ def check_schema(
     expected = expected_version(migrations)
     path = database.sqlite_path
     try:
-        is_there = path is None or path.is_file()
+        # Not `Path.is_file`: from Python 3.14, it says of a file that cannot be reached that it is not there.
+        is_there = path is None or stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        is_there = False
     except OSError as error:  # a folder that this user may not read, a mount that died
         raise DatabaseUnreachableError(f"the production database does not answer: {error}") from error
     if not is_there:
