@@ -4,17 +4,26 @@
 # License: CECILL-C
 # =====================================
 
+import io
 import json
 from pathlib import Path
 
+import numpy as np
+import PIL.Image
 import pytest
 
-from pixano.datasets import Dataset, DatasetInfo, io
-from pixano.datasets.io import ImportSpec, JobStateError, SpecValidationError
-from pixano.datasets.io.engine import replay_journals, state_dir
+from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.io import ImportSpec, JobStateError, SpecValidationError, analyze
+from pixano.datasets.io.engine import _stamp_image_previews, replay_journals, state_dir
+from pixano.datasets.io.errors import MediaResolutionError
 from pixano.datasets.io.testing import catalogue_of, create_dataset, import_dataset, import_engine, open_dataset
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.utils.errors import DatasetIntegrityError, DatasetNotFoundError, NameTakenError
 from pixano.datasets.workspaces import WorkspaceType
+from pixano.schemas import Image, Record
+from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
+from tests.datasets._today_pictures import stored_preview
+from tests.datasets._value_image_files import pixels_of, save_npy, write_tiff
 from tests.datasets.io._toy_importer import ToyImporter
 
 
@@ -128,6 +137,96 @@ class TestAddMode:
             _import(tmp_path, ToyImporter(num_records=2), _spec(mode="add"))
 
 
+def _depth_source(root: Path, dtype: str, stems: tuple[str, ...]) -> Path:
+    """A JSONL source of one view of depth, each image a `.npy` of the type given."""
+    split = root / "train"
+    split.mkdir(parents=True)
+    for stem in stems:
+        save_npy(split / f"{stem}.npy", pixels_of(dtype))
+    lines = "".join(json.dumps({"id": stem, "views": {"depth": f"{stem}.npy"}}) + "\n" for stem in stems)
+    (split / "metadata.jsonl").write_text(lines, encoding="utf-8")
+    return root
+
+
+def _depth_spec(mode: str, pixel_values: dict | None) -> ImportSpec:
+    view: dict = {"kind": "image"}
+    if pixel_values is not None:
+        view["pixel_values"] = pixel_values
+    return ImportSpec.model_validate(
+        {
+            "format": "pixano_jsonl",
+            "mode": mode,
+            "dataset": {"name": "depth", "workspace": "image"},
+            "schema": {"views": {"depth": view}},
+        }
+    )
+
+
+class TestAddChecksImagesAgainstTheDataset:
+    """An add import that declares no pixel values checks its images against the dataset's (IO-126, IO-145)."""
+
+    DEPTH = {"modality": "depth", "dtype": "uint16"}
+
+    def test_another_type_is_refused_at_analyze(self, tmp_path: Path):
+        import_dataset(
+            _depth_source(tmp_path / "first", "uint16", ("a",)), tmp_path / "data", _depth_spec("create", self.DEPTH)
+        )
+        source = _depth_source(tmp_path / "second", "float32", ("b",))
+
+        plan = analyze(source, _depth_spec("add", None), catalogue=catalogue_of(tmp_path / "data" / "library"))
+
+        finding = plan.report.findings["pixel_type_mismatch"]
+        assert finding.suggestion == (
+            "'b.npy' holds float32 numbers, and its view declares uint16: the import refuses it. Save it as uint16 "
+            "numbers, since a dataset keeps the pixel values of its views."
+        )
+
+    def test_another_type_is_refused_with_the_same_advice_when_it_declares_the_datasets_pixel_values(
+        self, tmp_path: Path
+    ):
+        """An add import that declares the dataset's pixel values cannot declare others either (IO-126)."""
+        import_dataset(
+            _depth_source(tmp_path / "first", "uint16", ("a",)), tmp_path / "data", _depth_spec("create", self.DEPTH)
+        )
+        source = _depth_source(tmp_path / "second", "float32", ("b",))
+
+        plan = analyze(source, _depth_spec("add", self.DEPTH), catalogue=catalogue_of(tmp_path / "data" / "library"))
+
+        assert plan.report.findings["pixel_type_mismatch"].suggestion == (
+            "'b.npy' holds float32 numbers, and its view declares uint16: the import refuses it. Save it as uint16 "
+            "numbers, since a dataset keeps the pixel values of its views."
+        )
+
+    def test_another_type_is_refused_at_ingest(self, tmp_path: Path):
+        """The engine gives the importer the dataset's pixel values, whatever the plan saw."""
+        import_dataset(
+            _depth_source(tmp_path / "first", "uint16", ("a",)), tmp_path / "data", _depth_spec("create", self.DEPTH)
+        )
+        source = _depth_source(tmp_path / "second", "float32", ("b",))
+        plan = analyze(source, _depth_spec("add", None))  # without the catalogue, it knows no dataset
+        assert plan.report.is_valid, plan.report.findings
+
+        with pytest.raises(
+            MediaResolutionError,
+            match=r"^'b\.npy' holds float32 numbers, and its view declares uint16: save it as uint16 numbers, since a "
+            r"dataset keeps the pixel values of its views\.$",
+        ):
+            import_dataset(source, tmp_path / "data", _depth_spec("add", None), plan=plan)
+
+    def test_images_of_the_declared_type_are_added(self, tmp_path: Path):
+        import_dataset(
+            _depth_source(tmp_path / "first", "uint16", ("a",)), tmp_path / "data", _depth_spec("create", self.DEPTH)
+        )
+
+        result = import_dataset(
+            _depth_source(tmp_path / "second", "uint16", ("b",)), tmp_path / "data", _depth_spec("add", None)
+        )
+
+        dataset = open_dataset(result.dataset_path)
+        assert dataset.open_table("images").count_rows() == 2
+        assert dataset.info.pixel_values["depth"].dtype == "uint16"
+
+
 class TestLibraryGlobHardening:
     def test_workspace_flows_through(self, tmp_path: Path):
         result = _import(tmp_path, ToyImporter(num_records=2), _spec())
@@ -178,3 +277,113 @@ class TestConcurrencyOptimizations:
         _stamp_image_previews(dataset, "sequence_frames", rows)
         assert rows[0].preview  # the grid's poster frame
         assert all(not row.preview for row in rows[1:])  # no per-frame GIL burn
+
+
+# 2 rows of 3 uint16 numbers, 1 to 6.
+SMALL_DEPTH = Path(__file__).parents[2] / "assets" / "depth_images" / "000934.png"
+
+
+def _preview_grays(preview: bytes) -> list[list[int]]:
+    thumb = PIL.Image.open(io.BytesIO(preview))
+    assert thumb.format == "PNG" and thumb.mode == "L"
+    return np.asarray(thumb).tolist()
+
+
+def _npy_bytes(pixels: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    np.save(buffer, pixels)
+    return buffer.getvalue()
+
+
+class TestPreviewsOfValueImages:
+    """The import paints the preview of a value image in gray, on the range of its view (DATA-61, DATA-63)."""
+
+    DECLARED = PixelValueSpec(modality="depth", dtype="uint16", default_display_range=(2, 4), invalid_values=(6,))
+
+    def _stamp(self, tmp_path: Path, rows: list[tuple[str, bytes]]) -> list[Image]:
+        info = DatasetInfo(
+            name="depth", record=Record, views={"depth": Image, "rgb": Image}, pixel_values={"depth": self.DECLARED}
+        )
+        dataset = create_dataset(tmp_path / "depth", info)
+        images = [
+            Image(id=f"i{index}", record_id="r", logical_name=view, raw_bytes=raw_bytes, format="PNG")
+            for index, (view, raw_bytes) in enumerate(rows)
+        ]
+        _stamp_image_previews(dataset, "images", images)
+        return images
+
+    def test_on_the_display_range_of_its_view(self, tmp_path: Path):
+        raw_bytes = SMALL_DEPTH.read_bytes()
+
+        depth, rgb = self._stamp(tmp_path, [("depth", raw_bytes), ("rgb", raw_bytes)])
+
+        # 2 and below black, 4 and above white, the invalid value 6 black.
+        assert _preview_grays(depth.preview) == [[0, 0, 128], [255, 255, 0]]
+        # In a view that declares none: on its automatic range, 1 to 6.
+        assert _preview_grays(rgb.preview) == [[0, 51, 102], [153, 204, 255]]
+        assert depth.preview_format == rgb.preview_format == "png"
+
+    def test_a_file_of_another_type_takes_its_automatic_range(self, tmp_path: Path):
+        float_pixels = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32)
+
+        (depth,) = self._stamp(tmp_path, [("depth", _npy_bytes(float_pixels))])
+
+        # Neither the display range nor the invalid value 6 of the uint16 view applies (DATA-64).
+        assert _preview_grays(depth.preview) == [[0, 51, 102], [153, 204, 255]]
+
+    def test_a_value_image_that_cannot_be_decoded_gets_no_preview(self, tmp_path: Path):
+        raw_bytes = write_tiff(tmp_path / "a.tif", pixels_of("uint32"), compression=5).read_bytes()
+
+        (rgb,) = self._stamp(tmp_path, [("rgb", raw_bytes)])
+
+        assert (rgb.preview, rgb.preview_format) == (b"", "")
+
+    def test_an_ordinary_image_keeps_its_preview(self, tmp_path: Path):
+        raw_bytes = IMAGE_JPG_ASSET_URL.read_bytes()
+        with PIL.Image.open(io.BytesIO(raw_bytes)) as pil_image:
+            expected = stored_preview(pil_image)
+
+        rows = self._stamp(tmp_path, [("depth", raw_bytes), ("rgb", raw_bytes)])
+
+        assert [row.preview for row in rows] == [expected, expected]
+
+
+def _npy_source(root: Path, stems: tuple[str, ...], pixels: np.ndarray) -> Path:
+    """A JSONL source of one view of depth, each image a `.npy` of these pixels."""
+    split = root / "train"
+    split.mkdir(parents=True)
+    for stem in stems:
+        np.save(split / f"{stem}.npy", pixels)
+    lines = "".join(json.dumps({"id": stem, "views": {"depth": f"{stem}.npy"}}) + "\n" for stem in stems)
+    (split / "metadata.jsonl").write_text(lines, encoding="utf-8")
+    return root
+
+
+class TestAnImportPaintsItsPreviews:
+    """The previews that an import stamps take the pixel values that their view has in the dataset."""
+
+    DEPTH = {"modality": "depth", "dtype": "uint16", "default_display_range": [0, 400]}
+    PIXELS = np.array([[100, 200, 300], [400, 500, 0]], dtype=np.uint16)
+    # On 0 to 400. On its automatic range, 0 to 500, it would be [[51, 102, 153], [204, 255, 0]].
+    GRAYS = [[64, 128, 191], [255, 255, 0]]
+
+    def test_on_the_pixel_values_that_it_declares(self, tmp_path: Path):
+        result = import_dataset(
+            _npy_source(tmp_path / "first", ("a",), self.PIXELS), tmp_path / "data", _depth_spec("create", self.DEPTH)
+        )
+
+        (row,) = open_dataset(result.dataset_path).get_data("images", limit=10)
+        assert row.format == "NPY" and _preview_grays(row.preview) == self.GRAYS
+
+    def test_an_add_import_that_declares_none_paints_on_the_datasets(self, tmp_path: Path):
+        import_dataset(
+            _npy_source(tmp_path / "first", ("a",), self.PIXELS), tmp_path / "data", _depth_spec("create", self.DEPTH)
+        )
+
+        result = import_dataset(
+            _npy_source(tmp_path / "second", ("b",), self.PIXELS), tmp_path / "data", _depth_spec("add", None)
+        )
+
+        rows = open_dataset(result.dataset_path).get_data("images", limit=10)
+        assert len(rows) == 2
+        assert [_preview_grays(row.preview) for row in rows] == [self.GRAYS, self.GRAYS]

@@ -39,6 +39,14 @@ class SpecValidationError(PixanoDataError):
     """The declarative import/export spec is invalid."""
 
 
+class InvalidPixelValuesError(SpecValidationError):
+    """The pixel values that a view declares are not allowed (DATA-62): analyze reports them (IO-144)."""
+
+
+class UnknownSchemaKeysError(SpecValidationError):
+    """An entry of the schema holds a key that the import does not read: analyze reports it (IO-133)."""
+
+
 class MetadataError(PixanoDataError):
     """A metadata file or line does not conform to the declared format."""
 

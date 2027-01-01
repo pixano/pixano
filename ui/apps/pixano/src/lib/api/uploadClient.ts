@@ -52,17 +52,18 @@ export function splitFolderSelection(files: readonly File[]): FolderSelection {
 }
 
 /**
- * Keep only the entries whose file name passes `keep`.
+ * Keep only the entries that pass `keep`, given the file's name and its path in the folder.
  *
  * Raw-media imports upload just the media matching the chosen kind, so stray
  * files (a leftover `metadata.jsonl`, `.DS_Store`, a README) never reach the
  * server — where a `metadata.jsonl` would silently disable media-only mode.
+ * Nor do the `.npy` and TIFF files that the import leaves out (IO-143).
  */
 export function filterSelection(
   selection: FolderSelection,
-  keep: (name: string) => boolean,
+  keep: (name: string, relPath: string) => boolean,
 ): FolderSelection {
-  const entries = selection.entries.filter((entry) => keep(entry.file.name));
+  const entries = selection.entries.filter((entry) => keep(entry.file.name, entry.relPath));
   return {
     folderName: selection.folderName,
     entries,

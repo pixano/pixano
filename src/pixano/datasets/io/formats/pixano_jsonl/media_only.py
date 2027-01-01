@@ -11,25 +11,36 @@ every media file becomes one record (grouped across view folders by stem).
 Discovery is a single deterministic function shared by analyze, resolve_info,
 and ingest, so the schema the user confirms at plan time is exactly what
 ingest builds.
+
+A ``.npy`` or a TIFF is an image (IO-141). In a source that also holds other
+media, the discovery leaves out the arrays that would change how those import
+(IO-143), on the judgment of probes that it makes within the bound of IO-18,
+the same at analyze and at ingest.
 """
 
 from __future__ import annotations
 
 import base64
 import subprocess
+from collections.abc import Callable, Collection
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
+from pixano.datasets.pixel_values import PixelValueSpec
+from pixano.datasets.value_images import ARRAY_SUFFIXES, ImageFileError, NotAnImageError
 from pixano.utils import to_snake_case
 
 from ...errors import MediaResolutionError, SpecValidationError
-from ...media import VIDEO_EXTENSIONS
-from ...plan import PreflightReport, Provenance
+from ...media import VIDEO_EXTENSIONS, MediaProbes
+from ...plan import Finding, PreflightReport, Provenance
 from ...spec import ImportSpec
 
 
-_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tiff", ".webp"})
+# The images of other formats: an array whose folder holds one of them is left out (IO-143).
+_ORDINARY_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"})
+_IMAGE_SUFFIXES = _ORDINARY_IMAGE_SUFFIXES | ARRAY_SUFFIXES
 _TEXT_SUFFIXES = frozenset({".txt", ".md"})
 _VIDEO_SUFFIXES = frozenset(VIDEO_EXTENSIONS)
 
@@ -52,6 +63,11 @@ _FILE_KIND_OF_VIEW_KIND: dict[str, str] = {
 _SPLIT_DIR_NAMES = frozenset({"train", "training", "val", "valid", "validation", "test", "testing"})
 
 METADATA_FILENAME = "metadata.jsonl"
+
+# The arrays that the discovery under way leaves out (IO-143): no function of the discovery sees them.
+# The discovery tries several sets of them, and its functions are nested: the set is set and reset
+# around each try rather than passed down to each of them.
+_left_out: ContextVar[frozenset[Path]] = ContextVar("left_out_arrays", default=frozenset())
 
 
 @dataclass
@@ -87,7 +103,9 @@ class MediaLayout:
 
 
 def classify_media(path: Path) -> str | None:
-    """Return the file kind (image/video/text) of a path, or None."""
+    """Return the file kind (image/video/text) of a path, or None, for a file that the discovery leaves out too."""
+    if path in _left_out.get():
+        return None
     suffix = path.suffix.lower()
     for kind, suffixes in _KIND_SUFFIXES.items():
         if suffix in suffixes:
@@ -132,13 +150,15 @@ def frame_folder_files(folder: Path) -> list[Path]:
     Mirrors the JSONL ``frame_pattern`` rule (spec §5): frames sort by plain
     string order, and ``frame_index`` is the position in this list. Every
     consumer (media size, probes, previews, ingest) must go through here so
-    analyze and ingest cannot disagree.
+    analyze and ingest cannot disagree. A folder that holds images of another
+    format leaves out its ``.npy`` and TIFF files (IO-143): a source often keeps
+    each frame twice, its values in an array beside a picture of them.
     """
-    return sorted(
-        p
-        for p in folder.iterdir()
-        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _IMAGE_SUFFIXES
+    images = sorted(
+        p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".") and classify_media(p) == "image"
     )
+    ordinary = [p for p in images if p.suffix.lower() in _ORDINARY_IMAGE_SUFFIXES]
+    return ordinary or images
 
 
 def is_media_only_source(source_dir: Path) -> bool:
@@ -161,6 +181,8 @@ def discover_layout(
     report: PreflightReport,
     *,
     folder_frames: bool = False,
+    probes: MediaProbes | None = None,
+    pixel_value_views: Collection[str] = (),
 ) -> MediaLayout:
     """Discover a media-only source's splits, views, and record groups.
 
@@ -172,7 +194,36 @@ def discover_layout(
     indistinguishable from multi-view images. Layout problems land in
     ``report`` as findings; the returned layout holds whatever was
     unambiguously discovered.
+
+    In a source that also holds other media, the ``.npy`` and TIFF files that
+    IO-143 leaves out are left out with a warning. The discovery judges the
+    arrays of a folder on the header of the first one that reads, a broken
+    file saying nothing of the others, within the bound of ``probes``: the
+    default bound of IO-18 when omitted, as resolve_info and ingest have it.
+    Analyze gives probes of that same bound (``MediaProbes.for_discovery``),
+    whatever its own limits, whose reads count among its probes: the plan,
+    its schema and the import then see one layout.
+    The discovery judges first the folders of the views named in
+    ``pixel_value_views``, those that declare pixel values, then the folders
+    of the other declared views, then the others, so that a bound spent on
+    folders that are no views leaves no view that declares pixel values
+    unjudged (IO-145).
     """
+    probes = probes if probes is not None else MediaProbes()
+    first = _judging_order(source_dir, declared_views, pixel_value_views)
+    trial = _layout_trial(source_dir, declared_views, folder_frames)
+    left_out = _arrays_left_out(source_dir, report, probes, trial, judged_first=first)
+    token = _left_out.set(left_out)
+    try:
+        return _discover(source_dir, declared_views, report, folder_frames)
+    finally:
+        _left_out.reset(token)
+
+
+def _discover(
+    source_dir: Path, declared_views: dict[str, str] | None, report: PreflightReport, folder_frames: bool
+) -> MediaLayout:
+    """`discover_layout` without the arrays that the discovery under way leaves out."""
     layout = MediaLayout()
     if folder_frames:
         if declared_views and any(kind != "sequence_frames" for kind in declared_views.values()):
@@ -215,6 +266,241 @@ def _media_path_bytes(path: Path) -> int:
     if path.is_dir():
         return sum(f.stat().st_size for f in frame_folder_files(path))
     return path.stat().st_size
+
+
+# ---------------------------------------------------------------------------
+# The arrays of a source of other media (IO-143)
+# ---------------------------------------------------------------------------
+
+# How a layout reads the media: (split, record, view, file or folder of frames).
+_Reading = frozenset[tuple[str, str, str, Path]]
+# Discovers the layout without the arrays given: how it reads the media, and the errors that it finds.
+_LayoutTrial = Callable[[frozenset[Path]], tuple[_Reading, list[Finding]]]
+# The rank of a folder of arrays in the order in which the discovery judges them: the lowest first.
+_JudgingOrder = Callable[[Path], int]
+
+
+def split_folder_images(split_dir: Path, report: PreflightReport, probes: MediaProbes) -> list[Path]:
+    """The images of a split folder without metadata.jsonl, which a JSONL source imports as media (IO-32).
+
+    Every image under the folder, but the ``.npy`` and TIFF files that IO-143 leaves out, as in a
+    folder of media. A ``.npy`` and a TIFF of one name in one folder are an error, as there
+    (``duplicate_view_stem``): the import would take them as two records.
+
+    Args:
+        split_dir: The split folder.
+        report: Where the findings go.
+        probes: The probes that judge the arrays of a folder: of the default bound, at analyze
+            (``MediaProbes.for_discovery``) as at ingest.
+
+    Returns:
+        The images, sorted.
+    """
+    images = sorted(p for p in split_dir.rglob("*") if p.is_file() and classify_media(p) == "image")
+    left_out = _arrays_left_out(split_dir, report, probes, trial=None, media=images)
+    kept = [image for image in images if image not in left_out]
+    seen: set[tuple[Path, str]] = set()
+    for image in kept:
+        if image.suffix.lower() not in ARRAY_SUFFIXES:
+            continue  # images of other formats keep their records as before
+        if (image.parent, image.stem) in seen:
+            report.add(
+                "duplicate_view_stem",
+                Provenance(file=str(image)),
+                suggestion=f"'{image.stem}' appears with several extensions among the .npy and TIFF files of "
+                f"'{image.parent.name}/'; stems must be unique.",
+            )
+        seen.add((image.parent, image.stem))
+    return kept
+
+
+def _judging_order(
+    source_dir: Path, declared_views: dict[str, str] | None, pixel_value_views: Collection[str]
+) -> _JudgingOrder:
+    """The order in which the discovery judges the folders of arrays (IO-143, IO-145).
+
+    First the folders of the views that declare pixel values, then those of the other declared views,
+    then the others. A folder is a view's when one of the folders of its path below the source names
+    the view, as a view folder does, by its name or its name in snake_case.
+    """
+    declared = frozenset(declared_views or ())
+    valued = frozenset(view for view in pixel_value_views if declared_views is None or view in declared)
+
+    def rank(folder: Path) -> int:
+        names = {name for part in folder.relative_to(source_dir).parts for name in (part, to_snake_case(part))}
+        if names & valued:
+            return 0
+        return 1 if names & declared else 2
+
+    return rank
+
+
+def _arrays_left_out(
+    root: Path,
+    report: PreflightReport,
+    probes: MediaProbes,
+    trial: _LayoutTrial | None,
+    media: list[Path] | None = None,
+    judged_first: _JudgingOrder | None = None,
+) -> frozenset[Path]:
+    """The ``.npy`` and TIFF files that a source of other media leaves out, each with a warning (IO-143).
+
+    An array whose folder holds images of another format is left out. So is the whole folder of the
+    others when the first of its arrays whose header reads, within the bound of the probes, is not an
+    image (IO-142), or when the layout of the other media, clear without it, is not with it or reads
+    them otherwise. A broken array, one that cannot be read or that is cut short, says nothing of the
+    others: the folder keeps it, and the import refuses it.
+
+    Args:
+        root: The source, or the split folder of a JSONL source.
+        report: Where the warnings go.
+        probes: The probes that judge the arrays of a folder.
+        trial: Tries the layout without some arrays, or None where no layout is found.
+        media: The media files under ``root``, every one when omitted.
+        judged_first: The order in which the folders are judged, within the bound of the probes; the
+            order of their paths when omitted, and within each rank.
+
+    Returns:
+        The arrays left out: none when the source holds arrays alone.
+    """
+    if media is None:
+        media = sorted(p for p in root.rglob("*") if p.is_file() and classify_media(p) is not None)
+    arrays = frozenset(p for p in media if p.suffix.lower() in ARRAY_SUFFIXES)
+    if not arrays or len(arrays) == len(media):
+        return frozenset()
+
+    folders_of_images = {p.parent for p in media if p.suffix.lower() in _ORDINARY_IMAGE_SUFFIXES}
+    beside_images = sorted(array for array in arrays if array.parent in folders_of_images)
+    for array in beside_images:
+        report.add(
+            "array_beside_images",
+            Provenance(file=str(array)),
+            severity="warning",
+            suggestion=f"'{array.name}' is left out: its folder holds images of another format. Give the .npy "
+            "and TIFF files a folder of their own to import them as a view.",
+        )
+
+    folders: list[tuple[Path, frozenset[Path]]] = []
+    candidates = _array_folders(root, media, sorted(arrays - set(beside_images)))
+    if judged_first is not None:
+        candidates.sort(key=lambda candidate: judged_first(candidate[0]))  # stable: by path within a rank
+    for folder, files in candidates:
+        why = _not_images(files, probes)
+        if why is not None:
+            report.add(
+                "arrays_not_images",
+                Provenance(file=str(folder)),
+                severity="warning",
+                suggestion=f"The .npy and TIFF files of '{folder.name}' are left out: they are not images ({why}).",
+            )
+            continue
+        folders.append((folder, files))
+    folders.sort(key=lambda kept: kept[0])  # the layout tries them by path, whatever the order of their judgment
+    if trial is not None:
+        folders = _arrays_keeping_the_layout(arrays, folders, trial, report)
+    return arrays - frozenset().union(*(files for _, files in folders))
+
+
+def _not_images(files: frozenset[Path], probes: MediaProbes) -> NotAnImageError | None:
+    """Why the arrays of a folder are not images, judged on the first of them whose header reads (IO-142, IO-143).
+
+    The files are read in the order of their paths, each first read counting a probe, until one reads
+    or the bound of the probes is spent. A file that cannot be read, or that is cut short, is broken:
+    it says nothing of the others, and the next one is read.
+
+    Returns:
+        Why the first file whose header reads is not an image; None when it is one, or when no file
+        reads before the bound is spent: the folder is then kept, and the import refuses each broken
+        file (IO-142).
+    """
+    for file in sorted(files):
+        if probes.exhausted:
+            return None
+        try:
+            probes.header(file)
+        except NotAnImageError as error:
+            return error
+        except ImageFileError:
+            continue  # broken
+        return None
+    return None
+
+
+def _arrays_keeping_the_layout(
+    arrays: frozenset[Path], folders: list[tuple[Path, frozenset[Path]]], trial: _LayoutTrial, report: PreflightReport
+) -> list[tuple[Path, frozenset[Path]]]:
+    """The folders of arrays that do not change how the other media import, the others with a warning (IO-143).
+
+    The folders are tried together first, then, when the layout changes with them, one at a time.
+    """
+    reading, errors = trial(arrays)
+    if errors:
+        return folders  # the other media do not import without the arrays either
+
+    def changes(kept: list[frozenset[Path]]) -> str | None:
+        # A .npy and a TIFF of one name in one folder are an error of their own (duplicate_view_stem), not a
+        # change of the layout: the trials keep one of each name.
+        by_name: dict[tuple[Path, str], Path] = {}
+        for file in sorted(frozenset().union(*kept)):
+            by_name.setdefault((file.parent, file.stem), file)
+        with_them, errors = trial(arrays - frozenset(by_name.values()))
+        if errors:
+            return errors[0].suggestion
+        return None if reading <= with_them else "some of them would be read otherwise, or not at all"
+
+    if changes([files for _, files in folders]) is None:
+        return folders
+    kept: list[tuple[Path, frozenset[Path]]] = []
+    for folder, files in folders:
+        why = changes([taken for _, taken in kept] + [files])
+        if why is None:
+            kept.append((folder, files))
+            continue
+        report.add(
+            "arrays_change_layout",
+            Provenance(file=str(folder)),
+            severity="warning",
+            suggestion=f"The .npy and TIFF files of '{folder.name}' are left out: they would change how the other "
+            f"media import ({why}). Move them, or import them on their own.",
+        )
+    return kept
+
+
+def _array_folders(root: Path, media: list[Path], arrays: list[Path]) -> list[tuple[Path, frozenset[Path]]]:
+    """Group arrays by the folder that IO-143 leaves out whole.
+
+    That is the highest folder below ``root`` that holds arrays alone, else the folder that holds
+    them, with its arrays alone: such as the arrays of a folder that also holds videos.
+    """
+    holding_others = {folder for p in media if p.suffix.lower() not in ARRAY_SUFFIXES for folder in p.parents}
+    folders: dict[Path, set[Path]] = {}
+    for array in arrays:
+        folder = array.parent
+        while folder not in holding_others and folder.parent not in holding_others and folder.parent != root:
+            folder = folder.parent
+        folders.setdefault(folder, set()).add(array)
+    return sorted((folder, frozenset(files)) for folder, files in folders.items())
+
+
+def _layout_trial(source_dir: Path, declared_views: dict[str, str] | None, folder_frames: bool) -> _LayoutTrial:
+    """Try the layout of a folder of media without some of its arrays, with findings of its own (IO-143)."""
+
+    def trial(left_out: frozenset[Path]) -> tuple[_Reading, list[Finding]]:
+        report = PreflightReport()
+        token = _left_out.set(left_out)
+        try:
+            layout = _discover(source_dir, declared_views, report, folder_frames)
+        finally:
+            _left_out.reset(token)
+        reading = frozenset(
+            (split.name, group.key, view, path)
+            for split in layout.splits
+            for group in split.records
+            for view, path in group.files.items()
+        )
+        return reading, report.errors
+
+    return trial
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +759,7 @@ def _frames_layout(
         per_view = _frames_split_views(split_root, declared, report)
         if per_view is None:
             return
+        _report_duplicate_frames(per_view, report)
         view_kinds = {name: "frames" for name in per_view}
         if layout.splits and view_kinds != layout.view_kinds:
             report.add(
@@ -576,6 +863,24 @@ def _video_folders_of(view_dir: Path) -> dict[str, Path]:
     return {d.name: d for d in _subdirs(view_dir) if frame_folder_files(d)}
 
 
+def _report_duplicate_frames(per_view: dict[str, dict[str, Path]], report: PreflightReport) -> None:
+    """A ``.npy`` and a TIFF of one name in a folder of frames would make one frame twice (IO-143)."""
+    for folders in per_view.values():
+        for folder in folders.values():
+            seen: set[str] = set()
+            for frame in frame_folder_files(folder):
+                if frame.suffix.lower() not in ARRAY_SUFFIXES:
+                    continue  # a folder of frames of other formats keeps its frames as before
+                if frame.stem in seen:
+                    report.add(
+                        "duplicate_view_stem",
+                        Provenance(file=str(frame)),
+                        suggestion=f"'{frame.stem}' appears with several extensions among the frames of "
+                        f"'{folder.name}/'; stems must be unique.",
+                    )
+                seen.add(frame.stem)
+
+
 def _split_media_files(split_root: Path) -> list[Path]:
     """Every media file under the split root, skipping dot segments (mirrors the client preflight)."""
     return sorted(
@@ -601,8 +906,7 @@ def _has_media(directory: Path) -> bool:
 
 
 def _scan_files(root: Path, file_kind: str) -> list[Path]:
-    suffixes = _KIND_SUFFIXES[file_kind]
-    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in suffixes)
+    return sorted(p for p in root.rglob("*") if p.is_file() and classify_media(p) == file_kind)
 
 
 def _keyed_files(view_dir: Path, file_kind: str, report: PreflightReport) -> dict[str, Path]:
@@ -711,12 +1015,25 @@ def decode_video_frames(video: Path, tmp_dir: str, fps: float | None = None) -> 
     return sorted(Path(tmp_dir).glob("*.jpg"))
 
 
-def thumbnail_data_url(path: Path, size: int = 64) -> str | None:
-    """A small data-URL JPEG thumbnail of an image file (plan previews); None on failure."""
+def thumbnail_data_url(path: Path, size: int = 64, pixel_values: PixelValueSpec | None = None) -> str | None:
+    """A small data-URL JPEG thumbnail of an image file (plan previews); None on failure.
+
+    A value image is painted in gray on the default display range of its view, else on its automatic
+    range, the view's pixel values applying only to a file of the declared type (DATA-61, DATA-63,
+    DATA-64). An ordinary image is reduced as it is.
+
+    Args:
+        path: The image file.
+        size: The side of the square the thumbnail fits in.
+        pixel_values: The pixel values of the file's view, None when it declares none.
+    """
     try:
         import PIL.Image
 
-        with PIL.Image.open(path) as image:
+        from pixano.datasets.value_ranges import gray_picture
+
+        picture = gray_picture(path, pixel_values)
+        with PIL.Image.open(path) if picture is None else picture as image:
             image.thumbnail((size, size))
             buffer = BytesIO()
             image.convert("RGB").save(buffer, format="JPEG")

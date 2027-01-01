@@ -1,0 +1,668 @@
+{
+  "rule": "DATA-60",
+  "about": "The automatic range of a value image, for every Pixano component that computes one: the server, the browser and the model server. Each case gives the type of an image, its pixels, the pixel values that its view declares, and its automatic range, from its minimum to its maximum.",
+  "numbers": "As DATA-66 writes them. A whole number of an integer type above 9007199254740991 (2^53 - 1), or below -9007199254740991, is the string of its decimal digits; every other whole number is a JSON number. A floating-point number is a JSON number that reads back as the same 64-bit float; NaN and the infinities, which JSON has no number for, are the strings \"NaN\", \"Infinity\" and \"-Infinity\". A pixel of float16 or float32 is the number of that type nearest to the one written. The range of an image of whole numbers is two whole numbers; that of an image of floating-point numbers is two 64-bit floats. The pixel values are those that info.json writes, where a whole number beyond those bounds is the string of its digits in a view of any type.",
+  "cases": [
+    {
+      "name": "empty: no finite value",
+      "about": "No pixel holds a finite value: the range goes from 0 to 1.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        ["NaN", "Infinity"],
+        ["-Infinity", "NaN"]
+      ],
+      "range": [0.0, 1.0]
+    },
+    {
+      "name": "empty: every value invalid",
+      "about": "Every number is one of the invalid values that the view declares: the range goes from 0 to 1.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "invalid_values": [0, 65535]},
+      "pixels": [
+        [0, 65535],
+        [65535, 0]
+      ],
+      "range": [0, 1]
+    },
+    {
+      "name": "constant",
+      "about": "Every value is v: the range goes from v to v + 1.",
+      "dtype": "uint8",
+      "pixel_values": null,
+      "pixels": [
+        [7, 7],
+        [7, 7]
+      ],
+      "range": [7, 8]
+    },
+    {
+      "name": "constant among invalid values",
+      "about": "Every valid value is v, beside invalid ones: the range goes from v to v + 1.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "invalid_values": [0, 65535]},
+      "pixels": [
+        [0, 300, 300],
+        [65535, 300, 300]
+      ],
+      "range": [300, 301]
+    },
+    {
+      "name": "constant floating-point numbers",
+      "about": "Every value is v: the range goes from v to v + 1, in 64-bit floating-point numbers.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        [0.5, 0.5],
+        [0.5, 0.5]
+      ],
+      "range": [0.5, 1.5]
+    },
+    {
+      "name": "constant at 1e17, float64",
+      "about": "Adding 1 to 1e17 gives 1e17 again in 64-bit floats: the range ends at the next 64-bit float above it.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        [1e+17, 1e+17]
+      ],
+      "range": [1e+17, 1.0000000000000002e+17]
+    },
+    {
+      "name": "constant at 1e17, int64",
+      "about": "Whole numbers: the range goes from v to v + 1 exactly, beyond 2^53 too.",
+      "dtype": "int64",
+      "pixel_values": null,
+      "pixels": [
+        ["100000000000000000", "100000000000000000"]
+      ],
+      "range": ["100000000000000000", "100000000000000001"]
+    },
+    {
+      "name": "constant float32 above 2^24",
+      "about": "In float32, 2^25 + 1 gives 2^25 again; in 64-bit floats it does not: the range ends at v + 1.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        [33554432.0, 33554432.0]
+      ],
+      "range": [33554432.0, 33554433.0]
+    },
+    {
+      "name": "constant float16 at its largest number",
+      "about": "Computed in 64-bit floats, the range may end at a number that the image's type cannot hold.",
+      "dtype": "float16",
+      "pixel_values": null,
+      "pixels": [
+        [65504.0]
+      ],
+      "range": [65504.0, 65505.0]
+    },
+    {
+      "name": "constant uint64 above 2^53",
+      "about": "2^53 + 1 is not a 64-bit float: the range is computed with whole numbers.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "pixels": [
+        ["9007199254740993", "9007199254740993"]
+      ],
+      "range": ["9007199254740993", "9007199254740994"]
+    },
+    {
+      "name": "constant uint64 at 2^64 - 1",
+      "about": "The range of the largest uint64 ends at 2^64, which no uint64 holds.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "pixels": [
+        ["18446744073709551615", "18446744073709551615"]
+      ],
+      "range": ["18446744073709551615", "18446744073709551616"]
+    },
+    {
+      "name": "constant int64 at its largest number",
+      "about": "The range of the largest int64 ends at 2^63, which no int64 holds.",
+      "dtype": "int64",
+      "pixel_values": null,
+      "pixels": [
+        ["9223372036854775807"]
+      ],
+      "range": ["9223372036854775807", "9223372036854775808"]
+    },
+    {
+      "name": "constant at the largest finite float64",
+      "about": "No finite 64-bit float lies above it: the range goes from the next one below it to it.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        [1.7976931348623157e+308, 1.7976931348623157e+308]
+      ],
+      "range": [1.7976931348623155e+308, 1.7976931348623157e+308]
+    },
+    {
+      "name": "constant at the most negative finite float64",
+      "about": "Adding 1 gives v again, and the next 64-bit float above v is finite: the range ends there.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        [-1.7976931348623157e+308]
+      ],
+      "range": [-1.7976931348623157e+308, -1.7976931348623155e+308]
+    },
+    {
+      "name": "equal 1st and 99th percentiles",
+      "about": "Of 200 values, the 2nd and the 198th are 50: the range goes from the smallest value to the largest.",
+      "dtype": "uint8",
+      "pixel_values": null,
+      "pixels": [
+        [0, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 255]
+      ],
+      "range": [0, 255]
+    },
+    {
+      "name": "nearest rank",
+      "about": "Of the 101 values 0 to 100, the ranks are ceil(101/100) = 2 and ceil(9999/100) = 100.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "pixels": [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
+      ],
+      "range": [1, 99]
+    },
+    {
+      "name": "nearest rank of whole numbers above 2^53",
+      "about": "The ends are values of the image, exact: 2^53 + 1 and 2^53 + 3 are not 64-bit floats.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "pixels": [
+        ["9007199254740993", "9007199254740994", "9007199254740995"]
+      ],
+      "range": ["9007199254740993", "9007199254740995"]
+    },
+    {
+      "name": "negative whole numbers",
+      "about": "Signed whole numbers keep their sign.",
+      "dtype": "int16",
+      "pixel_values": null,
+      "pixels": [
+        [-300, -2],
+        [0, 7]
+      ],
+      "range": [-300, 7]
+    },
+    {
+      "name": "NaN",
+      "about": "A NaN holds no value.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        ["NaN", 1.0, 2.0],
+        [3.0, "NaN", 4.0]
+      ],
+      "range": [1.0, 4.0]
+    },
+    {
+      "name": "infinities",
+      "about": "An infinity is not finite, and the range counts only finite values.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        ["-Infinity", 1.0, 2.0],
+        [3.0, 4.0, "Infinity"]
+      ],
+      "range": [1.0, 4.0]
+    },
+    {
+      "name": "invalid values",
+      "about": "The invalid values that the view declares hold no value.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "invalid_values": [0, 65535]},
+      "pixels": [
+        [0, 100, 200],
+        [300, 65535, 400]
+      ],
+      "range": [100, 400]
+    },
+    {
+      "name": "valid range",
+      "about": "A number outside the valid range holds no value; its ends are valid.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "valid_range": [200, 10000]},
+      "pixels": [
+        [150, 200, 5000],
+        [10000, 10001, 0]
+      ],
+      "range": [200, 10000]
+    },
+    {
+      "name": "valid range of floating-point numbers",
+      "about": "An infinity is outside every valid range.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "thermal", "dtype": "float32", "valid_range": [0, 10]},
+      "pixels": [
+        ["-Infinity", 0.0, 5.0],
+        [10.0, "Infinity", 11.0]
+      ],
+      "range": [0.0, 10.0]
+    },
+    {
+      "name": "uint64 invalid value beside a valid one",
+      "about": "2^64 - 1 is invalid and 2^64 - 2 is not: as 64-bit floats, both would be 2^64.",
+      "dtype": "uint64",
+      "pixel_values": {"modality": "depth", "dtype": "uint64", "invalid_values": ["18446744073709551615"]},
+      "pixels": [
+        ["18446744073709551614", "18446744073709551615"],
+        [5, 6]
+      ],
+      "range": [5, "18446744073709551614"]
+    },
+    {
+      "name": "uint64 valid range near 2^64",
+      "about": "The valid range ends at 2^64 - 2: 2^64 - 1 is outside it.",
+      "dtype": "uint64",
+      "pixel_values": {"modality": "depth", "dtype": "uint64", "valid_range": [0, "18446744073709551614"]},
+      "pixels": [
+        ["18446744073709551615", "18446744073709551614"],
+        [0, 1]
+      ],
+      "range": [0, "18446744073709551614"]
+    },
+    {
+      "name": "invalid values compare in the image's type",
+      "about": "The invalid value 0.1 of a float32 view is float32's 0.1, which no 64-bit float 0.1 equals.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "thermal", "dtype": "float32", "invalid_values": [0.1]},
+      "pixels": [
+        [0.1, 0.5],
+        [2.0, 0.5]
+      ],
+      "range": [0.5, 2.0]
+    },
+    {
+      "name": "another type than the declared one",
+      "about": "The pixel values of the view do not apply to a file of another type: every finite value counts.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "valid_range": [1, 2], "invalid_values": [0]},
+      "pixels": [
+        [0.0, 1.0],
+        [2.0, 3.0]
+      ],
+      "range": [0.0, 3.0]
+    },
+    {
+      "name": "six whole numbers: ranks 1 and 6",
+      "about": "Six values: by the nearest rank, the 1st percentile is the smallest and the 99th the largest.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "pixels": [
+        [1, 2, 3, 4, 5, 6]
+      ],
+      "range": [1, 6]
+    },
+    {
+      "name": "200 whole numbers: ranks 2 and 198",
+      "about": "Of 200 values, the nearest ranks are the 2nd and the 198th.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "pixels": [
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+        [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+        [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60],
+        [61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80],
+        [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100],
+        [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120],
+        [121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140],
+        [141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160],
+        [161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180],
+        [181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200]
+      ],
+      "range": [2, 198]
+    },
+    {
+      "name": "three numbers: nearest rank, not interpolated",
+      "about": "Each end is one of the values, never one between two of them.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        [0.0, 10.0, 20.0]
+      ],
+      "range": [0.0, 20.0]
+    },
+    {
+      "name": "0.3 % of the pixels at 900, the others from 30 to 50",
+      "about": "A few extreme pixels do not take the colors of all the others.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "pixels": [
+        [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49],
+        [50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48],
+        [49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
+        [48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46],
+        [47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45],
+        [46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44],
+        [45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43],
+        [44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42],
+        [43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41],
+        [42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+        [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
+        [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38],
+        [39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37],
+        [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36],
+        [37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35],
+        [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34],
+        [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33],
+        [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32],
+        [33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31],
+        [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30],
+        [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50],
+        [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49],
+        [50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48],
+        [49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
+        [48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46],
+        [47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45],
+        [46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44],
+        [45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43],
+        [44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42],
+        [43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41],
+        [42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+        [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
+        [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38],
+        [39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37],
+        [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36],
+        [37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35],
+        [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34],
+        [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33],
+        [34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31, 32],
+        [33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30, 31],
+        [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 30],
+        [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50],
+        [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49],
+        [50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48],
+        [49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
+        [48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46],
+        [47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45],
+        [46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44],
+        [45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43],
+        [44, 45, 46, 47, 48, 49, 50, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 900, 900, 900]
+      ],
+      "range": [30, 50]
+    },
+    {
+      "name": "5 % at 0 and 5 % at 65535, declared invalid",
+      "about": "The codes that a sensor writes for a bad measure, declared invalid, are left out.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "invalid_values": [0, 65535]},
+      "pixels": [
+        [0, 0, 0, 0, 0, 1000, 1002, 1004, 1006, 1008, 1011, 1013, 1015, 1017, 1020, 1022, 1024, 1026, 1029, 1031],
+        [1033, 1035, 1038, 1040, 1042, 1044, 1047, 1049, 1051, 1053, 1056, 1058, 1060, 1062, 1065, 1067, 1069, 1071, 1074, 1076],
+        [1078, 1080, 1083, 1085, 1087, 1089, 1092, 1094, 1096, 1098, 1101, 1103, 1105, 1107, 1110, 1112, 1114, 1116, 1119, 1121],
+        [1123, 1125, 1128, 1130, 1132, 1134, 1137, 1139, 1141, 1143, 1146, 1148, 1150, 1152, 1155, 1157, 1159, 1161, 1164, 1166],
+        [1168, 1170, 1173, 1175, 1177, 1179, 1182, 1184, 1186, 1188, 1191, 1193, 1195, 1197, 1200, 65535, 65535, 65535, 65535, 65535]
+      ],
+      "range": [1000, 1200]
+    },
+    {
+      "name": "5 % at 0 and 5 % at 65535, not declared",
+      "about": "Not declared, these codes fill more than 1 % at each end, and the range runs from one to the other.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "pixels": [
+        [0, 0, 0, 0, 0, 1000, 1002, 1004, 1006, 1008, 1011, 1013, 1015, 1017, 1020, 1022, 1024, 1026, 1029, 1031],
+        [1033, 1035, 1038, 1040, 1042, 1044, 1047, 1049, 1051, 1053, 1056, 1058, 1060, 1062, 1065, 1067, 1069, 1071, 1074, 1076],
+        [1078, 1080, 1083, 1085, 1087, 1089, 1092, 1094, 1096, 1098, 1101, 1103, 1105, 1107, 1110, 1112, 1114, 1116, 1119, 1121],
+        [1123, 1125, 1128, 1130, 1132, 1134, 1137, 1139, 1141, 1143, 1146, 1148, 1150, 1152, 1155, 1157, 1159, 1161, 1164, 1166],
+        [1168, 1170, 1173, 1175, 1177, 1179, 1182, 1184, 1186, 1188, 1191, 1193, 1195, 1197, 1200, 65535, 65535, 65535, 65535, 65535]
+      ],
+      "range": [0, 65535]
+    },
+    {
+      "name": "outside the valid range, both ends of which are valid",
+      "about": "The ends of the valid range are valid, and the numbers outside it are left out.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "valid_range": [200, 10000]},
+      "pixels": [
+        [100, 200, 5000, 10000, 20000]
+      ],
+      "range": [200, 10000]
+    },
+    {
+      "name": "equal percentiles: from the smallest to the largest",
+      "about": "The two percentiles are equal: the range goes from the smallest value to the largest.",
+      "dtype": "uint8",
+      "pixel_values": null,
+      "pixels": [
+        [10, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50],
+        [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 90]
+      ],
+      "range": [10, 90]
+    },
+    {
+      "name": "one whole number",
+      "about": "Every value is v: the range goes from v to v + 1.",
+      "dtype": "uint16",
+      "pixel_values": null,
+      "pixels": [
+        [7, 7, 7, 7]
+      ],
+      "range": [7, 8]
+    },
+    {
+      "name": "one uint8 at its largest: v + 1 beyond the type",
+      "about": "v + 1 is computed exactly, even beyond what the type holds.",
+      "dtype": "uint8",
+      "pixel_values": null,
+      "pixels": [
+        [255, 255]
+      ],
+      "range": [255, 256]
+    },
+    {
+      "name": "one uint64 above 2^53",
+      "about": "v + 1 is computed exactly above 2^53.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "pixels": [
+        ["9007199254740993", "9007199254740993", "9007199254740993", "9007199254740993"]
+      ],
+      "range": ["9007199254740993", "9007199254740994"]
+    },
+    {
+      "name": "one int64 at its smallest",
+      "about": "The smallest int64 plus 1, exactly.",
+      "dtype": "int64",
+      "pixel_values": null,
+      "pixels": [
+        ["-9223372036854775808", "-9223372036854775808", "-9223372036854775808"]
+      ],
+      "range": ["-9223372036854775808", "-9223372036854775807"]
+    },
+    {
+      "name": "one floating-point number",
+      "about": "Every value is v: the range goes from v to v + 1.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        [2.5, 2.5, 2.5]
+      ],
+      "range": [2.5, 3.5]
+    },
+    {
+      "name": "one float64 at the largest finite number",
+      "about": "No finite 64-bit float lies above v: the range goes from the one below v to v.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        [1.7976931348623157e+308]
+      ],
+      "range": [1.7976931348623155e+308, 1.7976931348623157e+308]
+    },
+    {
+      "name": "one float32 where adding 1 in 64 bits gives it back",
+      "about": "Adding 1 in 64 bits gives the float32 value back: the range goes to the next 64-bit float, not to the next float32.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        [1e+20, 1e+20]
+      ],
+      "range": [1.0000000200408773e+20, 1.0000000200408775e+20]
+    },
+    {
+      "name": "one float16",
+      "about": "A float16 value: v + 1 is computed in 64 bits.",
+      "dtype": "float16",
+      "pixel_values": null,
+      "pixels": [
+        [0.1, 0.1]
+      ],
+      "range": [0.0999755859375, 1.0999755859375]
+    },
+    {
+      "name": "two uint64 numbers that a float64 makes one",
+      "about": "Two whole numbers that one 64-bit float would make equal stay two.",
+      "dtype": "uint64",
+      "pixel_values": null,
+      "pixels": [
+        ["18446744073709551614", "18446744073709551615"]
+      ],
+      "range": ["18446744073709551614", "18446744073709551615"]
+    },
+    {
+      "name": "a uint64 invalid value compared exactly",
+      "about": "A uint64 invalid value is compared exactly, not through a 64-bit float.",
+      "dtype": "uint64",
+      "pixel_values": {"modality": "depth", "dtype": "uint64", "invalid_values": ["18446744073709551615"]},
+      "pixels": [
+        ["18446744073709551614", "18446744073709551615", "18446744073709551615"]
+      ],
+      "range": ["18446744073709551614", "18446744073709551615"]
+    },
+    {
+      "name": "a uint64 valid range compared exactly",
+      "about": "A uint64 valid range is compared exactly, not through a 64-bit float.",
+      "dtype": "uint64",
+      "pixel_values": {"modality": "depth", "dtype": "uint64", "valid_range": ["18446744073709551614", "18446744073709551615"]},
+      "pixels": [
+        ["18446744073709551613", "18446744073709551614", "18446744073709551615"]
+      ],
+      "range": ["18446744073709551614", "18446744073709551615"]
+    },
+    {
+      "name": "two int64 numbers below -(2^53 - 1)",
+      "about": "Whole numbers below -(2^53 - 1) stay exact.",
+      "dtype": "int64",
+      "pixel_values": null,
+      "pixels": [
+        ["-9007199254740995", "-9007199254740993"]
+      ],
+      "range": ["-9007199254740995", "-9007199254740993"]
+    },
+    {
+      "name": "a float64 valid range of whole numbers beyond 2^53, compared exactly",
+      "about": "In a float64 view, a valid range of whole numbers beyond 2^53 is compared exactly: 9007199254740992.0 lies below 9007199254740993.",
+      "dtype": "float64",
+      "pixel_values": {"modality": "depth", "dtype": "float64", "valid_range": ["9007199254740993", "9007199254740995"]},
+      "pixels": [
+        [9007199254740992.0, 9007199254740994.0]
+      ],
+      "range": [9007199254740994.0, 9007199254740996.0]
+    },
+    {
+      "name": "signed 8-bit numbers",
+      "about": "Signed 8-bit numbers keep their sign.",
+      "dtype": "int8",
+      "pixel_values": null,
+      "pixels": [
+        [-128, -1, 0, 127]
+      ],
+      "range": [-128, 127]
+    },
+    {
+      "name": "signed 16-bit numbers",
+      "about": "Signed 16-bit numbers keep their sign.",
+      "dtype": "int16",
+      "pixel_values": null,
+      "pixels": [
+        [-500, -100, 0, 100]
+      ],
+      "range": [-500, 100]
+    },
+    {
+      "name": "unsigned 32-bit numbers above 2^31 - 1",
+      "about": "Unsigned 32-bit numbers above 2^31 - 1 stay positive.",
+      "dtype": "uint32",
+      "pixel_values": null,
+      "pixels": [
+        [3000000000, 4000000000]
+      ],
+      "range": [3000000000, 4000000000]
+    },
+    {
+      "name": "a float32 invalid value compared as a float32",
+      "about": "The invalid value 0.1 of a float32 view is float32's 0.1, which no 64-bit float 0.1 equals.",
+      "dtype": "float32",
+      "pixel_values": {"modality": "depth", "dtype": "float32", "invalid_values": [0.1]},
+      "pixels": [
+        [0.1, 0.2, 0.3]
+      ],
+      "range": [0.20000000298023224, 0.30000001192092896]
+    },
+    {
+      "name": "NaN and infinities left out",
+      "about": "NaN and the infinities are left out.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        ["NaN", "Infinity", "-Infinity", 0.5, 1.5, 2.5]
+      ],
+      "range": [0.5, 2.5]
+    },
+    {
+      "name": "no valid value: NaN only",
+      "about": "NaN only: the range goes from 0 to 1.",
+      "dtype": "float32",
+      "pixel_values": null,
+      "pixels": [
+        ["NaN", "NaN"]
+      ],
+      "range": [0.0, 1.0]
+    },
+    {
+      "name": "no valid value: infinities only",
+      "about": "Infinities only: the range goes from 0 to 1.",
+      "dtype": "float64",
+      "pixel_values": null,
+      "pixels": [
+        ["Infinity", "-Infinity"]
+      ],
+      "range": [0.0, 1.0]
+    },
+    {
+      "name": "no valid value: every number invalid",
+      "about": "Every number is invalid: the range goes from 0 to 1.",
+      "dtype": "uint16",
+      "pixel_values": {"modality": "depth", "dtype": "uint16", "invalid_values": [0]},
+      "pixels": [
+        [0, 0, 0]
+      ],
+      "range": [0, 1]
+    },
+    {
+      "name": "no valid value: every number outside the valid range",
+      "about": "Every number lies outside the valid range: the range goes from 0 to 1.",
+      "dtype": "int16",
+      "pixel_values": {"modality": "depth", "dtype": "int16", "valid_range": [0, 100]},
+      "pixels": [
+        [-5, 300]
+      ],
+      "range": [0, 1]
+    }
+  ]
+}

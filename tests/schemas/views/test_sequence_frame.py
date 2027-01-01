@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+import numpy as np
 import PIL.Image
 import pytest
 
@@ -224,3 +225,44 @@ class TestIsSequenceFrame:
 
         assert is_sequence_frame(CustomFrame) is True
         assert is_sequence_frame(CustomFrame, strict=True) is False
+
+
+# ===================================================================
+# A .npy, as Image takes it (DATA-59)
+# ===================================================================
+class TestNpy:
+    @staticmethod
+    def _npy(tmp_path: Path) -> Path:
+        path = tmp_path / "depth.npy"
+        np.save(path, np.zeros((5, 7), dtype=np.float32))
+        return path
+
+    def test_from_uri(self, tmp_path: Path) -> None:
+        path = self._npy(tmp_path)
+        frame = SequenceFrame.from_uri(
+            record_id="rec-1", logical_name="depth", uri=str(path), timestamp=0.5, frame_index=2
+        )
+
+        assert (frame.width, frame.height, frame.format) == (7, 5, "NPY")
+        assert (frame.timestamp, frame.frame_index) == (0.5, 2)
+
+    def test_from_bytes(self, tmp_path: Path) -> None:
+        raw = self._npy(tmp_path).read_bytes()
+        frame = SequenceFrame.from_bytes(
+            record_id="rec-1", logical_name="depth", raw_bytes=raw, timestamp=0.0, frame_index=0
+        )
+
+        assert (frame.width, frame.height, frame.format) == (7, 5, "NPY")
+        assert frame.raw_bytes == raw
+
+    def test_its_preview_is_painted_on_its_automatic_range(self, tmp_path: Path) -> None:
+        # Of the 6 values 1 to 6, the automatic range goes from 1 to 6 (DATA-60, DATA-61).
+        path = tmp_path / "depth.npy"
+        np.save(path, np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32))
+
+        frame = SequenceFrame.from_bytes(
+            record_id="rec-1", logical_name="depth", raw_bytes=path.read_bytes(), timestamp=0.0, frame_index=0
+        )
+
+        assert frame.preview_format == "png"
+        assert np.asarray(PIL.Image.open(io.BytesIO(frame.preview))).tolist() == [[0, 51, 102], [153, 204, 255]]

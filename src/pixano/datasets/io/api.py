@@ -13,6 +13,7 @@ tqdm sink; the REST layer does the same with a job-store sink.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -24,6 +25,8 @@ from pixano.datasets.utils.errors import unless_library_lost
 
 if TYPE_CHECKING:
     from pixano.datasets.dataset import Dataset
+    from pixano.datasets.pixel_values import PixelValueSpec
+    from pixano.db import Catalogue
 
 from .engine import ImportEngine, ImportResult, is_same_folder
 from .errors import SpecValidationError
@@ -46,31 +49,142 @@ def _resolve_importer(source: SourceRef, spec: ImportSpec, importer: DatasetImpo
     return data_format.importer_cls()
 
 
+def _report_schema_error(plan: ImportPlan, source_ref: SourceRef, error: Exception) -> None:
+    """Make an error finding of a schema that the import spec declares and that does not resolve.
+
+    Pixel values that DATA-62 does not allow are `invalid_pixel_values` (IO-144); any other error,
+    such as a key that the import does not read (IO-133), is `invalid_schema`. An importer whose own
+    analyze reported the same error already keeps its finding.
+    """
+    from .errors import InvalidPixelValuesError
+    from .plan import Provenance
+
+    if any(finding.suggestion == str(error) for finding in plan.report.findings.values()):
+        return
+    code = "invalid_pixel_values" if isinstance(error, InvalidPixelValuesError) else "invalid_schema"
+    plan.report.add(code, Provenance(file=source_ref.location()), suggestion=str(error))
+
+
+def _held_pixel_values(
+    source: str | Path, spec: ImportSpec, info: DatasetInfo, catalogue: Catalogue
+) -> dict[str, PixelValueSpec] | None:
+    """Read the pixel values of the dataset that an `add` import adds to (IO-126).
+
+    The dataset is read from the catalogue, and not opened.
+
+    Returns:
+        Its pixel values, by view; None when there is no dataset to read: one that is missing, of another layout
+        version or whose description does not read, which the import refuses, as any `add` (`find_target`).
+    """
+    entry = catalogue.find_by_name(name_of_import(source, spec, info))
+    if entry is None:
+        return None
+    try:
+        listed = catalogue.describe(entry.id)
+    except Exception:  # noqa: BLE001 - the import that opens it says why
+        return None
+    if listed is None:
+        return None  # deleted meanwhile
+    return dict(listed.info.pixel_values)
+
+
+def _compare_pixel_values(
+    plan: ImportPlan,
+    source: str | Path,
+    spec: ImportSpec,
+    info: DatasetInfo,
+    held: Mapping[str, PixelValueSpec] | None,
+) -> None:
+    """Make an error finding of each view whose pixel values an `add` import declares otherwise (IO-126).
+
+    A field left out counts as its default, and a view that declares none takes the dataset's.
+    """
+    from pixano.datasets.pixel_values import describe_mismatch, mismatched_pixel_values
+
+    from .plan import Provenance
+
+    if not info.pixel_values or held is None:
+        return  # nothing declared, or no dataset to compare with
+    # resolve_dataset_info reads schema_manifest first, when the spec gives one (IO-8).
+    declared_in = "/schema_manifest" if spec.schema_manifest is not None else "/schema"
+    # One finding keeps one suggestion: it names every view and what differs.
+    suggestion = describe_mismatch(held, info.pixel_values)
+    for logical_name in mismatched_pixel_values(held, info.pixel_values):
+        pointer = logical_name.replace("~", "~0").replace("/", "~1")
+        plan.report.add(
+            "pixel_values_mismatch",
+            Provenance(
+                file=SourceRef.from_string(str(source)).location(),
+                json_pointer=f"{declared_in}/views/{pointer}/pixel_values",
+            ),
+            suggestion=suggestion,
+        )
+
+
 def analyze(
     source: str | Path,
     spec: ImportSpec | None = None,
     limits: AnalyzeLimits | None = None,
     importer: DatasetImporter | None = None,
+    catalogue: Catalogue | None = None,
 ) -> ImportPlan:
-    """Analyze a source without side effects and return its import plan."""
+    """Analyze a source without side effects and return its import plan.
+
+    Args:
+        source: Source directory/file, or ``hub://org/repo``.
+        spec: Declarative import spec; defaults apply when omitted.
+        limits: Bounds of the analysis.
+        importer: Explicit importer instance (advanced; bypasses the registry).
+        catalogue: The catalogue of the library the import will write to. Given, the analysis of an ``add``
+            import compares the pixel values that it declares with its dataset's (IO-126), and checks the images
+            of a view that declares none against the dataset's (IO-145). It is only read.
+
+    Returns:
+        The import plan.
+    """
     from pixano.datasets.dataset_schema import serialize_dataset_info_schema
 
-    from .errors import PixanoDataError
+    from .errors import InvalidPixelValuesError, PixanoDataError, UnknownSchemaKeysError
 
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
-    plan = resolved.analyze(source_ref, spec, limits or AnalyzeLimits())
+    # The schema the import would create, shown for confirmation (IO-15).
+    info: DatasetInfo | None = None
+    schema_error: SpecValidationError | None = None
+    try:
+        info = resolved.resolve_info(spec, source_ref)
+    except SpecValidationError as error:
+        # A schema that the person wrote must resolve: some importers, such as COCO's, do not read
+        # it in their own analyze. A spec that declares none, as for an `--info-py` import, may
+        # not resolve: the import then takes its schema from elsewhere.
+        if spec.schema_ is not None or spec.schema_manifest is not None:
+            schema_error = error
+    except PixanoDataError:
+        pass  # the plan's findings already explain why
+    held = None
+    if info is not None and catalogue is not None and spec.mode == "add":
+        held = _held_pixel_values(source, spec, info, catalogue)
+        if held:
+            # Read before the analysis: the images of a view that the import declares nothing for are
+            # checked against the dataset's pixel values, which importers do not see (IO-126, IO-145).
+            spec = spec.adding_to(held)
+    try:
+        plan = resolved.analyze(source_ref, spec, limits or AnalyzeLimits())
+    except (InvalidPixelValuesError, UnknownSchemaKeysError) as error:
+        # An error finding of the plan, not a failed analysis (IO-133, IO-144): an importer that reads the
+        # schema in its own analyze, such as that of a source with its own dataset.yaml, raises it.
+        plan = ImportPlan(format=resolved.format_name, importer_version=resolved.importer_version)
+        _report_schema_error(plan, source_ref, error)
+    if schema_error is not None:
+        _report_schema_error(plan, source_ref, schema_error)
+    if plan.inferred_schema is None and info is not None:
+        plan.inferred_schema = serialize_dataset_info_schema(info)
+    if info is not None and catalogue is not None and spec.mode == "add":
+        _compare_pixel_values(plan, source, spec, info, held)
     plan.spec_fingerprint = spec.fingerprint()
     if plan.report.is_valid:
         plan.source_fingerprint = resolved.source_fingerprint(source_ref, spec)
-    if plan.inferred_schema is None:
-        # The schema the import would create, shown for confirmation (spec §4);
-        # when it cannot resolve, the plan's findings already explain why.
-        try:
-            plan.inferred_schema = serialize_dataset_info_schema(resolved.resolve_info(spec, source_ref))
-        except PixanoDataError:
-            pass
     if plan.totals.records == 0 and plan.report.is_valid:
         # A source that yields nothing to import is never a success: surface it
         # loudly (a stray metadata.jsonl next to bare media, a wrong layout, an
@@ -148,7 +262,7 @@ def import_dataset(
     resolved = _resolve_importer(source_ref, spec, importer)
 
     if plan is None:
-        plan = analyze(source, spec, importer=resolved)
+        plan = analyze(source, spec, importer=resolved, catalogue=engine.catalogue)
     if not plan.report.is_valid:
         first = plan.report.errors[0]
         raise SpecValidationError(
