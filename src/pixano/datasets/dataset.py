@@ -2039,12 +2039,11 @@ class Dataset:
             field = table.schema.field(name)
             kept = [position.get(row.id) if name in unset.get(row.id, ()) else None for row in rows]
             # The value that a row does not write may have no place in the table.
-            written = pa.array(
-                [index if of_table is None else None for index, of_table in enumerate(kept)], pa.int64()
-            )
-            values = data.column(name).take(written).cast(field.type)
+            written = [index for index, of_table in enumerate(kept) if of_table is None]
+            values = data.column(name).take(pa.array(written, pa.int64())).cast(field.type)
             both = pa.chunked_array([*values.chunks, *stored.column(name).chunks])
-            taken = [index if of_table is None else len(rows) + of_table for index, of_table in enumerate(kept)]
+            rank = iter(range(len(written)))
+            taken = [next(rank) if of_table is None else len(written) + of_table for of_table in kept]
             data = data.set_column(data.schema.get_field_index(name), field, both.take(pa.array(taken, pa.int64())))
         return data
 

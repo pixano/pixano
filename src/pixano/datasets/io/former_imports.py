@@ -72,7 +72,8 @@ def _compare(
     paths = {of_file: path for path, of_file in files.items()}
     ids = sorted({record_id for record_id, _ in paths})
     comparisons: dict[str, Callable[[dict[str, Any]], bool]] = {}
-    assert source.path is not None
+    if source.path is None:
+        return
     for name, schema in dataset.info.tables.items():
         if not is_view(schema):
             continue

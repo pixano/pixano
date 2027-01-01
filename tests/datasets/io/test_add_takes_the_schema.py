@@ -16,6 +16,7 @@ from typing import Any
 import pyarrow as pa
 import pytest
 from PIL import Image as PILImage
+from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.creation import create_dataset_of_images
@@ -32,9 +33,11 @@ from pixano.datasets.io import (
     engine,
 )
 from pixano.datasets.io.formats.pixano_jsonl.importer import PixanoJsonlImporter
+from pixano.datasets.io.ids import stable_id
 from pixano.datasets.io.testing import import_dataset, import_engine
 from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.db import Catalogue
+from pixano.features import NDArrayFloat
 from pixano.schemas import CompressedRLE, Entity, Image, Record
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, VIDEO_MP4_ASSET_URL
 from tests.datasets.io._toy_importer import ToyImporter
@@ -475,6 +478,31 @@ class TestARepeatedImport:
         rows = _import(catalogue, source, _spec(schema=schema(declared))).get_data(table)
 
         assert {held.id == row.id: held.score for held in rows} == {True: value, False: of_a_new_row}
+
+    @pytest.mark.parametrize("default", [None, NDArrayFloat(values=[0.0], shape=[1])], ids=["null", "an array"])
+    @pytest.mark.parametrize("table", ["records", "entities", "images"])
+    def test_an_array_is_kept(self, catalogue: Catalogue, tmp_path: Path, table: str, default: Any) -> None:
+        """Arrow does not read the null of an array as it reads the others."""
+        optional = (NDArrayFloat | None, default)
+        bases = {"records": Record, "entities": Entity, "images": Image}
+        bases[table] = create_model("WithArray", __base__=bases[table], embedding=optional)
+        info = DatasetInfo(
+            name="pets", record=bases["records"], entity=bases["entities"], views={"image": bases["images"]}
+        )
+        source = _pictures(tmp_path / "batch", train__a=10)
+        lines = [{"views": {"image": "a.png"}, "entities": [{"id": f"e{number}"}]} for number in range(3)]
+        (source / "train" / "metadata.jsonl").write_text("\n".join(map(json.dumps, lines[:2])))
+        dataset = _import(catalogue, source, _spec("create").with_schema_of(info))
+        (first, second) = dataset.get_data(table)
+        given = NDArrayFloat(values=[1.0, 2.0], shape=[2])
+        dataset.update_data(table, [first.model_copy(update={"embedding": given})])
+        (source / "train" / "metadata.jsonl").write_text("\n".join(map(json.dumps, lines)))
+
+        for _ in range(2):
+            rows = {row.id: row.embedding for row in _import(catalogue, source).get_data(table)}
+
+            assert rows.pop(first.id) == given
+            assert list(rows.values()) == [default, default] and second.id in rows
 
     def test_a_value_is_kept_when_the_declared_type_has_no_room_for_it(
         self, catalogue: Catalogue, tmp_path: Path
@@ -1616,6 +1644,20 @@ class TestAnImporterOfAPlugIn:
         assert dataset.num_rows == 2
         assert set(given[0].views) == {"image"}
         assert "category" in given[0].entity.model_fields
+
+    def test_one_without_a_local_folder_adds_its_source_again(self, catalogue: Catalogue) -> None:
+        """There is no file to compare, even when it says which records its files give."""
+
+        class Importer(ToyImporter):
+            def files_read(self, source: SourceRef, spec: ImportSpec) -> dict[str, tuple[str, str]]:
+                return {f"{number}.png": (stable_id("toy", "record", number), "image") for number in range(2)}
+
+        create_dataset_of_images(catalogue, "pets")
+        again = _spec(ids={"namespace": "toy"})
+        for _ in range(2):
+            import_dataset("hub://org/repo", catalogue.library_dir.parent, again, importer=Importer(num_records=2))
+
+        assert len(_images(catalogue.open(catalogue.resolve("pets")))) == 2
 
     def test_one_that_extends_a_format_of_pixano_keeps_the_schema_it_supplies(
         self, catalogue: Catalogue, tmp_path: Path

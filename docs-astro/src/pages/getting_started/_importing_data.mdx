@@ -230,7 +230,8 @@ identity of their records: they would be added a second time.
 An import of images, videos or texts without metadata, whose `dataset.yaml` declares no schema, replaces none that
 the dataset holds. It is refused if a file differs from the one whose place it would take, such as that of another
 source of the same name. An import that declares the schema of the dataset replaces it, under what people annotated.
-Of a video cut into images, only the first image is compared.
+The plan compares some of the files. The import compares them all before it writes, so it can refuse a source that the
+plan accepted. Of a video cut into images, only the first image is compared.
 
 An import that was interrupted resumes only if the dataset still has the schema that the import began with.
 Otherwise, start it again: records that it wrote already are not added twice.
