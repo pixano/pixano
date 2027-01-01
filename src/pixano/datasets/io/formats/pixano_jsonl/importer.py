@@ -31,7 +31,7 @@ from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_image, probe_video
+from ...media import MediaResolver, VideoProbe, ffmpeg_available, ffprobe_available, probe_image, probe_video
 from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
@@ -271,13 +271,11 @@ class PixanoJsonlImporter(DatasetImporter):
         if plan.report.is_valid:
             report_files_left_out(source.path, layout, plan.report)
         self._check_media_only_record_attrs(spec, source, plan.report)
-        self._probe_media_only_files(layout, limits, plan.report)
+        probed = self._probe_media_only_files(layout, limits, plan.report)
         max_frames = self._max_frames_per_video(spec)
-        estimate = 0
+        estimate = self._extract_size_estimate(layout, probed, max_frames, sampling_fps) if extracts_frames else 0
         for split in layout.splits:
             plan.splits[split.name] = len(split.records)
-            if extracts_frames and ffprobe_available():
-                estimate += self._extract_size_estimate(split, layout, max_frames, sampling_fps)
             for group in split.records:
                 if len(plan.previews) >= limits.max_previews:
                     continue
@@ -332,8 +330,9 @@ class PixanoJsonlImporter(DatasetImporter):
             )
 
     @staticmethod
-    def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> None:
-        """Bounded readability probes so bad media fails analyze, not mid-ingest."""
+    def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> dict[Path, VideoProbe]:
+        """Bounded readability probes so bad media fails analyze, not mid-ingest. Returns what the videos are."""
+        videos: dict[Path, VideoProbe] = {}
         window = 64 * 1024
         probes = 0
         can_probe_video = ffprobe_available()
@@ -341,7 +340,7 @@ class PixanoJsonlImporter(DatasetImporter):
             for group in split.records:
                 for view, media_file in sorted(group.files.items()):
                     if probes >= limits.max_media_probes:
-                        return
+                        return videos
                     kind = layout.view_kinds.get(view)
                     if kind == "text":
                         probes += 1
@@ -359,7 +358,7 @@ class PixanoJsonlImporter(DatasetImporter):
                     elif kind == "video" and can_probe_video:
                         probes += 1
                         try:
-                            probe = probe_video(media_file)
+                            probe = videos[media_file] = probe_video(media_file)
                         except PixanoDataError as error:
                             report.add(
                                 "unreadable_video",
@@ -388,29 +387,27 @@ class PixanoJsonlImporter(DatasetImporter):
                                 suggestion=f"'{media_file.name}/{frames[0].name}' cannot be read as an image "
                                 f"({error}); re-encode it or remove it.",
                             )
+        return videos
 
     @staticmethod
     def _max_frames_per_video(spec: ImportSpec) -> int:
         return int(spec.options.get("max_frames_per_video", 0) or 0)
 
     @staticmethod
-    def _extract_size_estimate(split: Any, layout: Any, max_frames: int, sampling_fps: float = 0.0) -> int:
-        """Rough JPEG bytes for frame extraction: probe one video per view, scale by count."""
+    def _extract_size_estimate(
+        layout: Any, probed: dict[Path, VideoProbe], max_frames: int, sampling_fps: float = 0.0
+    ) -> int:
+        """Rough JPEG bytes for frame extraction: the mean of the probed videos of each view, scaled by count."""
         estimate = 0.0
-        for view, kind in layout.view_kinds.items():
-            if kind != "video":
-                continue
-            videos = [group.files[view] for group in split.records if view in group.files]
-            if not videos:
-                continue
-            try:
-                probe = probe_video(videos[0])
-            except PixanoDataError:
-                continue
-            frames = int(probe.duration * sampling_fps) if sampling_fps else probe.num_frames
-            if max_frames:
-                frames = min(frames, max_frames)
-            estimate += len(videos) * frames * probe.width * probe.height * 0.12
+        for view in layout.view_kinds:
+            groups = [group for split in layout.splits for group in split.records]
+            videos = [group.files[view] for group in groups if view in group.files]
+            sizes = []
+            for probe in (probed[video] for video in videos if video in probed):
+                frames = int(probe.duration * sampling_fps) if sampling_fps else probe.num_frames
+                sizes.append((min(frames, max_frames) if max_frames else frames) * probe.width * probe.height * 0.12)
+            if sizes:
+                estimate += len(videos) * sum(sizes) / len(sizes)
         return int(estimate)
 
     def _media_only_files(

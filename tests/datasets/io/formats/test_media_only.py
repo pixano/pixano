@@ -7,6 +7,7 @@
 import json
 import shutil
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import PIL.Image
@@ -16,7 +17,8 @@ from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, analyze, ffmpeg_a
 from pixano.datasets.io.errors import MetadataError
 from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter, media_only
 from pixano.datasets.io.formats.pixano_jsonl.media_only import discover_layout, is_media_only_source
-from pixano.datasets.io.plan import PreflightReport
+from pixano.datasets.io.media import probe_video
+from pixano.datasets.io.plan import AnalyzeLimits, PreflightReport
 from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset, open_dataset
 from pixano.schemas import BBox, Entity
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, IMAGE_PNG_ASSET_URL, VIDEO_MP4_ASSET_URL
@@ -521,6 +523,33 @@ class TestRawVideos:
         case.assert_idempotent_rerun(dataset, tmp_path / "data")
         frames = dataset.open_table("sequence_frames").search().select(["frame_index", "timestamp"]).to_list()
         assert all(row["timestamp"] >= 0 for row in frames)
+
+    @needs_ffmpeg
+    def test_the_size_estimate_reads_no_video_past_the_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """IO-18: it takes the videos that the analysis probed for a sample of them all."""
+        source = tmp_path / "vids"
+        for split in ("train", "val", "test"):
+            (source / split).mkdir(parents=True)
+            shutil.copy(VIDEO_MP4_ASSET_URL, source / split / f"{split}.mp4")
+        probed: list[Path] = []
+
+        def probe(path: Path) -> Any:
+            probed.append(path)
+            return probe_video(path)
+
+        monkeypatch.setattr("pixano.datasets.io.formats.pixano_jsonl.importer.probe_video", probe)
+        estimates = {}
+        for most in (0, 1, 32):
+            probed.clear()
+            plan = analyze(source, _spec({"dataset": {"name": "vids"}}), AnalyzeLimits(max_media_probes=most))
+            assert plan.report.is_valid and len(probed) == min(most, 3)
+            estimates[most] = plan.media_size_estimate_bytes
+
+        assert estimates[0] is None and estimates[1] == estimates[32] > 0
+        capped = analyze(source, _spec({"dataset": {"name": "vids"}, "options": {"max_frames_per_video": 4}}))
+        assert 0 < capped.media_size_estimate_bytes < estimates[32]
 
     @needs_ffmpeg
     def test_extract_resamples_at_requested_fps(self, tmp_path: Path):
