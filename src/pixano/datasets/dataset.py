@@ -24,7 +24,7 @@ import polars as pl
 import pyarrow as pa
 import shortuuid
 from lancedb.pydantic import LanceModel
-from lancedb.table import LanceTable
+from lancedb.table import BlobFile, LanceTable
 from pydantic import create_model
 from s3path import S3Path
 
@@ -48,7 +48,7 @@ from pixano.datasets.utils.integrity import (
     validate_arrow_batch,
     validate_batch,
 )
-from pixano.datasets.utils.storage import connect
+from pixano.datasets.utils.storage import connect, create_video_table
 from pixano.schemas import (
     Conversation,
     Message,
@@ -57,6 +57,7 @@ from pixano.schemas import (
     ViewEmbedding,
     build_record_embedding_schema,
     canonical_table_name_for_slot,
+    is_video,
     is_view_embedding,
     media_type_of,
     statistics_slot,
@@ -118,6 +119,20 @@ def _validate_raise_or_warn(raise_or_warn: str) -> None:
     """Validate the raise_or_warn argument."""
     if raise_or_warn not in ("raise", "warn", "none"):
         raise ValueError(f"raise_or_warn must be 'raise', 'warn' or 'none', got '{raise_or_warn}'")
+
+
+class VideoFile(NamedTuple):
+    """A file of a video, open to read any part of it.
+
+    Attributes:
+        file: The file. Nothing of it is read before it is asked for.
+        format: The format of the original, which a playback copy does not have.
+        tag: What tells these bytes from those that the video held before, or holds later.
+    """
+
+    file: BlobFile
+    format: str
+    tag: str
 
 
 class _Held(NamedTuple):
@@ -782,6 +797,9 @@ class Dataset:
         db = connect(path / cls._DB_PATH)
 
         for table_name, schema in info.tables.items():
+            if is_video(schema):
+                create_video_table(db, table_name, schema)
+                continue
             # Override blob/raw_bytes columns to large_binary
             arrow_schema = schema.to_arrow_schema()
             modified = False
@@ -910,7 +928,7 @@ class Dataset:
             schema = self.info.tables.get(table_name)
         if schema is None:
             return set()
-        return {column for column in ("blob", "raw_bytes") if column in schema.model_fields}
+        return {column for column in ("blob", "raw_bytes", "playback_bytes") if column in schema.model_fields}
 
     def open_tables(self, names: list[str] | None = None, exclude_embeddings: bool = True) -> dict[str, LanceTable]:
         """Open the dataset tables with LanceDB.
@@ -1207,6 +1225,61 @@ class Dataset:
             return None
         fmt = row.get("format", "")
         return blob, fmt
+
+    def open_video_file(
+        self, table_name: str, video_id: str, column: Literal["raw_bytes", "playback_bytes"] = "raw_bytes"
+    ) -> VideoFile | None:
+        """Open a file that a video holds, to read any part of it without the rest (DATA-23).
+
+        Args:
+            table_name: The table of the videos.
+            video_id: The ID of the video.
+            column: The original, or its playback copy (DATA-82).
+
+        Returns:
+            The file, for the caller to close. None when there is no such video, or when it holds no such file.
+        """
+        table = self.open_table(table_name)
+        rows = (
+            table.search(None)
+            .select(["format"])
+            .where(f"id IN {to_sql_list(video_id)}")
+            .with_row_id(True)
+            .limit(None)
+            .to_arrow()
+        )
+        if not rows.num_rows:
+            return None
+        row = rows.slice(0, 1).to_pylist()[0]
+        # No read-ahead: what is read is what is asked for.
+        [file] = table.fetch_blob_files(column, [row["_rowid"]], buffer_size=0)
+        if file is None or not file.size():
+            return None
+        # Each write of a row gives it an address that no row had before.
+        return VideoFile(file, row["format"], f"{row['_rowid']:x}-{file.size():x}")
+
+    def videos_with_a_playback_copy(self, table_name: str, video_ids: list[str]) -> set[str]:
+        """Those of these videos that have a playback copy (DATA-82), without reading one.
+
+        Args:
+            table_name: The table of the videos.
+            video_ids: The IDs of the videos.
+
+        Returns:
+            Their IDs.
+        """
+        if not video_ids:
+            return set()
+        # Where Lance keeps each copy, and not its bytes.
+        rows = (
+            self.open_table(table_name)
+            .search(None)
+            .select(["id", "playback_bytes"])
+            .where(f"id IN {to_sql_list(video_ids)}")
+            .limit(None)
+            .to_arrow()
+        )
+        return {row["id"] for row in rows.to_pylist() if row["playback_bytes"] is not None}
 
     def get_temporal_view_batch(
         self,

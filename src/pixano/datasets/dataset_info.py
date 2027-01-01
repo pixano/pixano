@@ -46,7 +46,7 @@ from pixano.statistics.computed import ComputedStatistic
 
 BOOKMARK_TYPES: tuple[str, ...] = ("TODO", "NEW", "FAVORITE")
 
-LAYOUT_VERSION = 6
+LAYOUT_VERSION = 7
 """The version of the layout that this release makes, and the only one that it opens (DATA-51, DATA-65)."""
 
 

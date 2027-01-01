@@ -40,6 +40,13 @@ class Video(View):
         duration: The video window duration.
         from_timestamp: Window start inside the media, in seconds.
         to_timestamp: Window end inside the media, in seconds, or None while the duration is unknown.
+        codec: The codec of the video, such as "h264". None while nobody read it.
+        keyframe_distance: The largest number of images from one keyframe to the next, or to the last image of the
+            window (DATA-81). None while nobody read it.
+        timestamps_ns: The time of each image, in nanoseconds from the start of the window (DATA-76). None when
+            number / `fps` gives the times.
+        clock_domain: The clock of `timestamps_ns` (DATA-11).
+        playback_bytes: The playback copy of an embedded video that is slow to seek (DATA-82). None without one.
     """
 
     num_frames: int
@@ -50,6 +57,11 @@ class Video(View):
     duration: float
     from_timestamp: float = 0.0
     to_timestamp: float | None = None
+    codec: str | None = None
+    keyframe_distance: int | None = None
+    timestamps_ns: list[int] | None = None
+    clock_domain: str = "episode_relative"
+    playback_bytes: bytes | None = None
 
     @model_validator(mode="after")
     def _resolve_window_end(self) -> Self:

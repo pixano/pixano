@@ -90,6 +90,26 @@ def _resolve_view_previews(
 ) -> dict[str, dict[str, PreviewDescriptor]]:
     previews_by_record: dict[str, dict[str, PreviewDescriptor]] = {record_id: {} for record_id in record_ids}
 
+    def add_stored_previews(table_name: str, resource: str) -> None:
+        """The views whose preview was made when they were written: the poster of a video, the bird's-eye view of a
+        point cloud. `kind="image"`, since each is an image that the UI shows as any other.
+        """
+        for row in _query_preview_rows(dataset, table_name, ["id", "record_id", "logical_name"], record_ids):
+            record_id = str(row.get("record_id", "") or "")
+            logical_name = str(row.get("logical_name", "") or "")
+            row_id = str(row.get("id", "") or "")
+            if not record_id or not logical_name or not row_id:
+                continue
+            logical_previews = previews_by_record.setdefault(record_id, {})
+            if logical_name in logical_previews:
+                continue
+            logical_previews[logical_name] = PreviewDescriptor(
+                resource=resource,
+                id=row_id,
+                kind="image",
+                preview_url=f"/datasets/{dataset_id}/{resource}/{row_id}/preview",
+            )
+
     # Image-family views live in either the `images` table (plain Image) or the
     # `calibrated_images` table (CalibratedImage, e.g. nuScenes cameras). Both are
     # served through the `/images/{id}/preview` route (see views._resolve_image_table),
@@ -139,6 +159,8 @@ def _resolve_view_previews(
             preview_url=_preview_url(dataset_id, "sframes", row_id, row.get("uri"), size=_PREVIEW_THUMBNAIL_SIZE),
         )
 
+    add_stored_previews("videos", "videos")
+
     # Text views: no thumbnail, but an excerpt lets multi-modal cards (e.g. MEL image+text)
     # show real content. Excerpting in Python is fine at page sizes ≤ 100.
     if "texts" in dataset.info.tables:
@@ -161,24 +183,7 @@ def _resolve_view_previews(
                 excerpt=content[:_TEXT_EXCERPT_LENGTH],
             )
 
-    # Point clouds render a bird's-eye-view PNG at ingestion, served through
-    # `/point-clouds/{id}/preview`. `kind="image"` so the same UI preview path
-    # (an <img> tag) displays it — it is a raster after all.
-    for row in _query_preview_rows(dataset, "point_clouds", ["id", "record_id", "logical_name"], record_ids):
-        record_id = str(row.get("record_id", "") or "")
-        logical_name = str(row.get("logical_name", "") or "")
-        row_id = str(row.get("id", "") or "")
-        if not record_id or not logical_name or not row_id:
-            continue
-        logical_previews = previews_by_record.setdefault(record_id, {})
-        if logical_name in logical_previews:
-            continue
-        logical_previews[logical_name] = PreviewDescriptor(
-            resource="point-clouds",
-            id=row_id,
-            kind="image",
-            preview_url=f"/datasets/{dataset_id}/point-clouds/{row_id}/preview",
-        )
+    add_stored_previews("point_clouds", "point-clouds")
 
     return previews_by_record
 

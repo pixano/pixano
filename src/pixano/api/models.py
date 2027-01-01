@@ -334,6 +334,38 @@ class SFrameResponse(ResponseModel):
     src: str
 
 
+class VideoItemResponse(ResponseModel):
+    """Response model for a video in the list of the videos of a dataset: all but the times of its images.
+
+    Beside these fields, it carries those that the dataset adds to its videos.
+    """
+
+    id: str
+    record_id: str
+    logical_name: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    src: str
+    format: str = ""
+    codec: str | None = None
+    width: int = 0
+    height: int = 0
+    fps: float = 0
+    num_frames: int = 0
+    duration: float = 0
+    clock_domain: str
+    from_timestamp_ns: int
+    to_timestamp_ns: int | None = None
+
+
+class VideoResponse(VideoItemResponse):
+    """Response model for a video. In the file of `src`, the image `n` is at `from_timestamp_ns` + `timestamps_ns[n]`
+    or, when that is null, at `from_timestamp_ns` + round(`n` * 1,000,000,000 / `fps`).
+    """
+
+    timestamps_ns: list[int] | None = None
+
+
 class PointCloudResponse(ResponseModel):
     """Response model for a point-cloud view row.
 
@@ -655,6 +687,8 @@ __all__ = [
     "TrackletResponse",
     "TrackletUpdate",
     "TransportModel",
+    "VideoItemResponse",
+    "VideoResponse",
     "merge_update_payload",
     "serialize_row",
 ]
