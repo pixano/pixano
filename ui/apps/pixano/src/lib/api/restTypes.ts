@@ -133,6 +133,46 @@ export interface SchemaDescriptor {
   base?: string;
   name?: string;
   fields?: Record<string, SchemaFieldDescriptor>;
+  /**
+   * The pixel values that a view declares, `null` when it declares none (IO-144, API-95). Only the
+   * descriptor of a view, in `views`, carries them.
+   */
+  pixel_values?: PixelValues | null;
+}
+
+/**
+ * A number of the pixel values of a view, as JSON writes it (DATA-66): a JSON number, or a whole
+ * number beyond ±(2⁵³ − 1) written as the string of its decimal digits, a minus sign before them or
+ * not. Such a string is the exact number: read it as a `bigint`, never as a `number`, which would
+ * round it.
+ */
+export type PixelValueNumber = number | string;
+
+/** A range of the numbers of the files: its minimum and its maximum, both included. */
+export type PixelValueRange = [PixelValueNumber, PixelValueNumber];
+
+/**
+ * The pixel values that a view of images or frames declares (DATA-62), with every field, the
+ * defaults included (API-95). The ranges and the invalid values are numbers as the files hold
+ * them, before the conversion `number × scale + offset`.
+ */
+export interface PixelValues {
+  /** What the numbers measure, such as `depth`, `thermal` or `intensity`. */
+  modality: string;
+  /** The type of the numbers in the files: numpy's name, such as `uint16` or `float32`. */
+  dtype: string;
+  /** The unit of the converted values, such as `m` or `°C`. */
+  unit: string | null;
+  /** The factor of the conversion, never 0: 1 when the view declares none. */
+  scale: PixelValueNumber;
+  /** The term of the conversion: 0 when the view declares none. */
+  offset: PixelValueNumber;
+  /** The smallest and the largest valid numbers. */
+  valid_range: PixelValueRange | null;
+  /** The numbers that stand for a missing or a bad measure. */
+  invalid_values: PixelValueNumber[];
+  /** The range to read the view on when nobody chose one. */
+  default_display_range: PixelValueRange | null;
 }
 
 export interface RecordResponse {

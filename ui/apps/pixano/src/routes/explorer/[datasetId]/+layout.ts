@@ -27,6 +27,7 @@ export const load: LayoutLoad = async ({ params, parent, depends }) => {
     dataset,
     schema: ds.schema,
     featureValues: ds.featureValues,
+    pixelValues: ds.pixelValues,
     filterSchema,
     splitCounts,
   };

@@ -25,8 +25,10 @@ from pixano.api.models import (
 )
 from pixano.api.routers._deps import PaginationParams, get_dataset_dep
 from pixano.datasets import Dataset
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.datasets.utils import DatasetPaginationError
 from pixano.datasets.utils.errors import DatasetAccessError, TableMissingError
+from pixano.datasets.value_ranges import gray_picture
 from pixano.schemas.schema_group import SchemaGroup
 
 
@@ -126,8 +128,25 @@ def _stream_blob(dataset: Dataset, table_name: str, row_id: str) -> Response:
 PREVIEW_SIZES = (128, 256, 512)
 
 
-def _resize_from_blob(dataset: Dataset, table_name: str, row_id: str, size: int) -> tuple[bytes, str] | None:
-    """Produce a `size`-bounded JPEG thumbnail from the row's full embedded blob, if any."""
+def _resize_from_blob(
+    dataset: Dataset, table_name: str, row_id: str, size: int, pixel_values: PixelValueSpec | None = None
+) -> tuple[bytes, str] | None:
+    """Produce a `size`-bounded JPEG thumbnail from the row's full embedded blob, if any.
+
+    A value image is painted in gray on the default display range of its view, else on its automatic
+    range, its view's pixel values applying only to a file of the declared type (DATA-61, DATA-63,
+    DATA-64). An ordinary image is reduced as it is.
+
+    Args:
+        dataset: The dataset.
+        table_name: The view table of the row.
+        row_id: The row's ID.
+        size: The side of the square the thumbnail fits in.
+        pixel_values: The pixel values of the row's view, None when it declares none.
+
+    Returns:
+        The JPEG bytes and their format, or None when the row embeds no image that can be read.
+    """
     try:
         result = dataset.get_view_binary(table_name, row_id)
     except DatasetAccessError:
@@ -138,7 +157,8 @@ def _resize_from_blob(dataset: Dataset, table_name: str, row_id: str, size: int)
     if not blob:
         return None
     try:
-        image = PIL.Image.open(io.BytesIO(blob))
+        picture = gray_picture(blob, pixel_values)
+        image = PIL.Image.open(io.BytesIO(blob)) if picture is None else picture
         image.thumbnail((size, size))
         buffer = io.BytesIO()
         image.convert("RGB").save(buffer, format="JPEG", quality=85)
@@ -153,8 +173,10 @@ def _stream_preview(dataset: Dataset, table_name: str, row_id: str, size: int | 
     content: bytes | None = None
     content_format = ""
     if size is not None:
-        # Larger-than-stored thumbnail, resized on demand from the full blob (cacheable).
-        resized = _resize_from_blob(dataset, table_name, row_id, size)
+        # Larger-than-stored thumbnail, resized on demand from the full blob (cacheable), a value image
+        # painted on the range of its view (DATA-61).
+        pixel_values = dataset.info.pixel_values.get(getattr(row, "logical_name", ""))
+        resized = _resize_from_blob(dataset, table_name, row_id, size, pixel_values)
         if resized is not None:
             content, content_format = resized
 

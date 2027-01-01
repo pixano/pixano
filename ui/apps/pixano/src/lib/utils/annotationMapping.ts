@@ -10,20 +10,25 @@ import {
   NOT_ANNOTATION_ITEM_OPACITY,
   PRE_ANNOTATION,
 } from "$lib/constants/workspaceConstants";
+import { shownViewImageOf } from "$lib/stores/valueImageStores.svelte";
 import {
   BaseSchema,
   WorkspaceType,
   type BBox,
   type Entity,
+  type Image,
   type Keypoints,
   type Mask,
+  type ShownViewImage,
 } from "$lib/types/dataset";
 import type { Annotation } from "$lib/types/dataset";
+import type { Size2D } from "$lib/types/geometry";
 import type { KeypointAnnotation } from "$lib/types/shapeTypes";
 import type { EntityProperties, MView } from "$lib/types/workspace";
 import { tryGetTopEntity } from "$lib/utils/entityLookupUtils";
 import { templates } from "$lib/utils/keyPointsTemplates";
 import { getDefaultDisplayFeat } from "$lib/utils/workspaceDefaultFeatures";
+import { recordedSizeOf } from "$lib/valueImages/shownValueImage";
 
 type HighlightState = "all" | "self" | "none";
 type MappedMaskCacheEntry = {
@@ -87,10 +92,34 @@ const defineTooltip = (bbox: BBox, entity: Entity): string | null => {
       : "";
 };
 
+/** The image that the Workspace shows for a view, if it shows one. */
+type ShownImageOf = (view: string) => ShownViewImage | undefined;
+
+/**
+ * The size, in pixels, by which the normalized coordinates of the shapes of a view are placed: a
+ * box is placed by the size of its image (DATA-64), and a new shape is saved by the size of the
+ * file shown. A value image takes the size of its file, which may differ from the one that the
+ * dataset records, and so does an image whose dataset records no size (0 × 0). An ordinary image
+ * that records a size keeps it, and so does a view that shows no file, 1 for a side not recorded.
+ */
+function placementSizeOf(viewName: string, image: Image, imageOf: ShownImageOf): Size2D {
+  const recorded = recordedSizeOf(image.data.width, image.data.height);
+  const shown = imageOf(viewName);
+  if (shown && (shown.kind === "value" || recorded === null))
+    return { width: shown.width, height: shown.height };
+  return recorded ?? { width: image.data.width || 1, height: image.data.height || 1 };
+}
+
+/**
+ * A box as Canvas2D draws it: in pixels, in the `xywh` format.
+ *
+ * @param imageOf - The image that the Workspace shows for a view: the store's by default.
+ */
 export const mapBBoxForDisplay = (
   bbox: BBox,
   views: MView,
   highlightedOverride?: HighlightState,
+  imageOf: ShownImageOf = shownViewImageOf,
 ): BBox | undefined => {
   if (!bbox) return;
   if (!bbox.is_type(BaseSchema.BBox)) return;
@@ -111,8 +140,11 @@ export const mapBBoxForDisplay = (
     const view = views[bbox.data.view_name];
     if (!view) return;
     const image = Array.isArray(view) ? view[0] : view;
-    const imageHeight = image.data.height || 1;
-    const imageWidth = image.data.width || 1;
+    const { width: imageWidth, height: imageHeight } = placementSizeOf(
+      bbox.data.view_name,
+      image,
+      imageOf,
+    );
     //TODO: manage correctly format -- here we will change user format if save
     bbox_ui_coords = [
       bbox_ui_coords[0] * imageWidth,
@@ -141,10 +173,16 @@ export const mapBBoxForDisplay = (
   } as BBox;
 };
 
+/**
+ * Keypoints as Canvas2D draws them: in pixels, placed as a box is (`placementSizeOf`).
+ *
+ * @param imageOf - The image that the Workspace shows for a view: the store's by default.
+ */
 export const mapKeypointsForDisplay = (
   keypoints: Keypoints,
   views: MView,
   highlightedOverride?: HighlightState,
+  imageOf: ShownImageOf = shownViewImageOf,
 ): KeypointAnnotation | undefined => {
   if (
     !keypoints ||
@@ -158,8 +196,11 @@ export const mapKeypointsForDisplay = (
   const view = views[keypoints.data.view_name];
   if (!view) return;
   const image = Array.isArray(view) ? view[0] : view;
-  const imageHeight = image.data.height || 1;
-  const imageWidth = image.data.width || 1;
+  const { width: imageWidth, height: imageHeight } = placementSizeOf(
+    keypoints.data.view_name,
+    image,
+    imageOf,
+  );
   const effectiveHighlight = highlightedOverride ?? keypoints.ui.displayControl.highlighted;
   const displayControl = { ...keypoints.ui.displayControl, highlighted: effectiveHighlight };
   const vertices: Array<{ x: number; y: number }> = [];

@@ -6,6 +6,7 @@ License: CECILL-C
 
 import type Konva from "konva";
 
+import type { LoadedImageElement } from "$lib/types/dataset";
 import type { SaveMaskShape, Shape } from "$lib/types/shapeTypes";
 
 export type ViewGroupKind = "background" | "static" | "active";
@@ -110,7 +111,7 @@ export class ViewRefManager {
     containerEl: HTMLElement,
     gridSize: { rows: number; cols: number },
     imagesPerView: Record<string, unknown[]>,
-    getCurrentImage: (name: string) => HTMLImageElement | ImageBitmap | undefined,
+    getCurrentImage: (name: string) => LoadedImageElement | undefined,
   ): number | null {
     const hasAnyLayer =
       !!this.getViewGroup(view_name, "background") ||

@@ -6,11 +6,12 @@ License: CECILL-C
 
 import { describe, expect, it } from "vitest";
 
-import { toDatasetBrowser, toDatasetSchema } from "../adapters";
+import { toDataset, toDatasetBrowser, toDatasetSchema } from "../adapters";
 import type { DatasetResponse, PaginatedResponse, RecordResponse } from "../restTypes";
 import { BaseSchema, WorkspaceType } from "$lib/types/dataset";
 import { getEntityProperties, getValidationSchemaAndFormInputs } from "$lib/utils/featureMapping";
 import { validateEntityForm } from "$lib/utils/featureValidationSchemas";
+import { pixelValuesErrorOfView, pixelValuesOfView } from "$lib/valueImages/pixelValues";
 import { buildWorkspaceManifest } from "$lib/workspace/manifest";
 
 const paginated = (items: RecordResponse[]): PaginatedResponse<RecordResponse> => ({
@@ -218,5 +219,86 @@ describe("toDatasetBrowser without statistics", () => {
       "computed_values",
     );
     expect(browser.table_data.columns.some((column) => column.type === "statistic")).toBe(false);
+  });
+});
+
+describe("toDataset pixel values (DATA-62, DATA-66, API-95)", () => {
+  /** `GET /datasets/{id}` as the browser reads it, with `response.json()`, its views given. */
+  const datasetAnswer = (views: string): DatasetResponse =>
+    JSON.parse(`{
+      "id": "ds", "path": "/data/library/ds", "previews_path": "", "thumbnail": "",
+      "tables": {"records": "Record", "images": "Image"}, "feature_values": {},
+      "info": {
+        "id": "ds", "name": "Depths", "description": "", "size": "", "preview": "",
+        "creation_date": "", "bookmarks": [], "workspace": "image", "storage_mode": "embedded",
+        "num_records": 1, "views": ${views}
+      }
+    }`) as DatasetResponse;
+
+  it("gives the workspace the pixel values of each view, by its logical name", () => {
+    const dataset = toDataset(
+      datasetAnswer(`{
+        "rgb": {"type": "image", "pixel_values": null},
+        "depth": {"type": "image", "pixel_values": {
+          "modality": "depth", "dtype": "uint16", "unit": "m", "scale": 0.001, "offset": 0,
+          "valid_range": [200, 10000], "invalid_values": [0, 65535],
+          "default_display_range": [500, 4000]
+        }}
+      }`),
+    );
+    expect(pixelValuesOfView(dataset.pixelValues, "rgb")).toBeNull();
+    expect(pixelValuesOfView(dataset.pixelValues, "depth")).toEqual({
+      modality: "depth",
+      dtype: "uint16",
+      unit: "m",
+      scale: 0.001,
+      offset: 0,
+      validRange: { min: 200, max: 10000 },
+      invalidValues: [0, 65535],
+      defaultDisplayRange: { min: 500, max: 4000 },
+    });
+    expect(dataset.pixelValues.errors).toEqual({});
+  });
+
+  it("keeps exact a whole number that JSON writes as the string of its digits", () => {
+    const dataset = toDataset(
+      datasetAnswer(`{
+        "deep": {"type": "image", "pixel_values": {
+          "modality": "depth", "dtype": "uint64", "unit": null, "scale": 1, "offset": 0,
+          "valid_range": [1, "18446744073709551614"],
+          "invalid_values": [0, "18446744073709551615"],
+          "default_display_range": ["9007199254740993", "18446744073709551614"]
+        }}
+      }`),
+    );
+    const deep = pixelValuesOfView(dataset.pixelValues, "deep");
+    // Two numbers that a 64-bit float would make one, 2^64, stay two (DATA-66).
+    expect(deep?.invalidValues).toEqual([0, 18446744073709551615n]);
+    expect(deep?.validRange).toEqual({ min: 1, max: 18446744073709551614n });
+    expect(deep?.defaultDisplayRange).toEqual({
+      min: 9007199254740993n,
+      max: 18446744073709551614n,
+    });
+  });
+
+  it("opens a dataset whose view declares pixel values that cannot be read, and says why", () => {
+    const dataset = toDataset(
+      datasetAnswer(`{
+        "thermal": {"type": "image", "pixel_values": {
+          "modality": "thermal", "dtype": "uint16", "unit": "°C", "scale": 0, "offset": 0,
+          "valid_range": null, "invalid_values": [], "default_display_range": null
+        }}
+      }`),
+    );
+    expect(pixelValuesOfView(dataset.pixelValues, "thermal")).toBeNull();
+    expect(pixelValuesErrorOfView(dataset.pixelValues, "thermal")).toBe(
+      "The pixel values of the view 'thermal' cannot be read: the scale of a conversion must not be 0",
+    );
+  });
+
+  it("gives none for a dataset whose description lists no view", () => {
+    const dto = datasetAnswer("{}");
+    delete dto.info.views;
+    expect(toDataset(dto).pixelValues).toEqual({ views: {}, errors: {} });
   });
 });

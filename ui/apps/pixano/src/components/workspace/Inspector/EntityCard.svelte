@@ -25,6 +25,7 @@ License: CECILL-C
   import { cubicOut } from "svelte/easing";
   import { slide } from "svelte/transition";
 
+  import ImageCrop from "../canvas2d/ImageCrop.svelte";
   import UpdateFeatureInputs from "../Features/UpdateFeatureInputs.svelte";
   import ReviewStatusStrip from "../Review/ReviewStatusStrip.svelte";
   import ChildCard from "./ChildCard.svelte";
@@ -69,6 +70,7 @@ License: CECILL-C
   import { defineAnnotationThumbnail, sortChilds } from "$lib/utils/entityLookupUtils";
   import { createFeature } from "$lib/utils/featureMapping";
   import { highlightEntity } from "$lib/utils/highlightOperations";
+  import { fitInSquare } from "$lib/utils/imageCrops";
   import {
     acceptAnnotations,
     canTakeReviewDecision,
@@ -417,16 +419,6 @@ License: CECILL-C
         {#if thumbnails.length > 0}
           {@const thumb = thumbnails[0]}
           {@const innerSize = 36}
-          {@const cropW = thumb.coords[2] * thumb.baseImageDimensions.width}
-          {@const cropH = thumb.coords[3] * thumb.baseImageDimensions.height}
-          {@const cropAspect = cropW / cropH}
-          {@const fitW = cropAspect >= 1 ? innerSize : innerSize * cropAspect}
-          {@const fitH = cropAspect >= 1 ? innerSize / cropAspect : innerSize}
-          {@const imgScale = fitW / cropW}
-          {@const imgW = thumb.baseImageDimensions.width * imgScale}
-          {@const imgH = thumb.baseImageDimensions.height * imgScale}
-          {@const offX = -thumb.coords[0] * thumb.baseImageDimensions.width * imgScale}
-          {@const offY = -thumb.coords[1] * thumb.baseImageDimensions.height * imgScale}
           <Tooltip.Root>
             <Tooltip.Trigger
               type="button"
@@ -434,14 +426,34 @@ License: CECILL-C
               style="width: 40px; height: 40px; border: 2px solid {color}; background: hsl(var(--muted) / 0.8);"
               onclick={onColoredDotClick}
             >
-              <div class="relative overflow-hidden" style="width: {fitW}px; height: {fitH}px;">
-                <img
-                  src="/{thumb.uri}"
-                  alt=""
-                  class="absolute max-w-none"
-                  style="width: {imgW}px; height: {imgH}px; left: {offX}px; top: {offY}px;"
+              {#if thumb.kind === "still"}
+                {@const fit = fitInSquare(thumb.rect, innerSize)}
+                <ImageCrop
+                  image={thumb.image}
+                  crop={thumb.rect}
+                  width={fit.width}
+                  height={fit.height}
                 />
-              </div>
+              {:else}
+                {@const cropW = thumb.coords[2] * thumb.baseImageDimensions.width}
+                {@const cropH = thumb.coords[3] * thumb.baseImageDimensions.height}
+                {@const cropAspect = cropW / cropH}
+                {@const fitW = cropAspect >= 1 ? innerSize : innerSize * cropAspect}
+                {@const fitH = cropAspect >= 1 ? innerSize / cropAspect : innerSize}
+                {@const imgScale = fitW / cropW}
+                {@const imgW = thumb.baseImageDimensions.width * imgScale}
+                {@const imgH = thumb.baseImageDimensions.height * imgScale}
+                {@const offX = -thumb.coords[0] * thumb.baseImageDimensions.width * imgScale}
+                {@const offY = -thumb.coords[1] * thumb.baseImageDimensions.height * imgScale}
+                <div class="relative overflow-hidden" style="width: {fitW}px; height: {fitH}px;">
+                  <img
+                    src="/{thumb.uri}"
+                    alt=""
+                    class="absolute max-w-none"
+                    style="width: {imgW}px; height: {imgH}px; left: {offX}px; top: {offY}px;"
+                  />
+                </div>
+              {/if}
             </Tooltip.Trigger>
             <TooltipContent>
               <p>Highlight entity</p>

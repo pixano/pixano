@@ -4,11 +4,14 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
+import type { BoundingBox } from "$lib/types/geometry";
 import {
   createTypedAnnotation,
   createTypedEntity,
   createTypedView,
 } from "$lib/utils/domainFactories";
+import type { ViewsPixelValues } from "$lib/valueImages/pixelValues";
+import type { ShownValueImage } from "$lib/valueImages/shownValueImage";
 
 // ─── BaseSchema ────────────────────────────────────────────────────────────────
 
@@ -226,21 +229,87 @@ export const initDisplayControl: Readonly<DisplayControl> = Object.freeze({
   highlighted: "all",
 });
 
-export interface AnnotationThumbnail {
+/**
+ * A crop of the image of a view around a shape, as the inspector's preview, the entity cards and
+ * the relink menu show it.
+ */
+export type AnnotationThumbnail = FileThumbnail | StillThumbnail;
+
+/**
+ * The crop of an image that the browser decodes from its file: a frame of a video, or an image in
+ * the 3D workspace, whose viewers do not show their images through the Workspace's store.
+ */
+export interface FileThumbnail {
+  kind: "file";
   uri: string;
   view: string;
   baseImageDimensions: {
     width: number;
     height: number;
   };
+  /** The rectangle of the shape, in fractions of the size that the dataset records. */
   coords: Array<number>;
+}
+
+/**
+ * The crop of a still image, drawn from the image that the Workspace shows for its view (UI-93):
+ * an ordinary image as the Workspace decoded it, a TIFF's included, or a value image as it paints
+ * it, on the range and the palette of its view.
+ */
+export interface StillThumbnail {
+  kind: "still";
+  view: string;
+  image: ShownViewImage;
+  /**
+   * The rectangle of the shape, in the pixels of the file, whatever size the dataset records for
+   * it (DATA-64). It may reach past the image, where the crop shows nothing.
+   */
+  rect: BoundingBox;
 }
 
 // ─── Item Data Types ───────────────────────────────────────────────────────────
 
+/** What Canvas2D draws for the image of a view: a decoded image, or the canvas of a value image. */
+export type LoadedImageElement = HTMLImageElement | ImageBitmap | HTMLCanvasElement;
+
+/**
+ * The image that the Workspace shows for a view of a still record, of the size of its file
+ * (DATA-64), from which the crops of the view's shapes are drawn (UI-93).
+ */
+export type ShownViewImage = OrdinaryViewImage | PaintedViewImage;
+
+/** An ordinary image, as the Workspace decoded it (UI-103). */
+export interface OrdinaryViewImage {
+  readonly kind: "ordinary";
+  readonly view: string;
+  readonly element: LoadedImageElement;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * A value image, painted on the range and the palette of its view (UI-93): its colors, row by row,
+ * four bytes per pixel, a pixel that holds no value fully transparent (UI-102). They are painted
+ * again in place at each change of the range or of the palette, after which `valuePaintRevision`
+ * changes (UI-99).
+ */
+export interface PaintedViewImage {
+  readonly kind: "value";
+  readonly view: string;
+  readonly width: number;
+  readonly height: number;
+  readonly rgba: Uint8ClampedArray;
+}
+
 export type LoadedImage = {
   id: string;
-  element: HTMLImageElement | ImageBitmap;
+  element: LoadedImageElement;
+  /**
+   * The numbers of a value image (UI-93), which `element` shows painted on its range and its
+   * palette: Canvas2D draws it never cached, filtered nor smoothed, and reads the number of the
+   * pixel under the pointer from them (UI-101). Absent for an ordinary image.
+   */
+  value?: ShownValueImage;
 };
 export type LoadedImagesPerView = Record<string, LoadedImage[]>;
 
@@ -1016,6 +1085,8 @@ export interface Dataset {
   schema: DatasetSchema;
   featureValues: object; //not used right now, maybe we will make a real type if needed
   info: DatasetInfo;
+  /** The pixel values that its views declare (DATA-62, API-95), by the view's logical name. */
+  pixelValues: ViewsPixelValues;
 }
 
 // ─── SplitStatusCount ────────────────────────────────────────────────────────

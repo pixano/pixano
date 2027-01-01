@@ -9,6 +9,7 @@ import Konva from "konva";
 import { FILTER_DEBOUNCE_MS } from "./konvaConstants";
 import { FilterManager } from "./workers/filterManager";
 import type { FilterParams } from "./workers/filterWorker";
+import type { LoadedImageElement } from "$lib/types/dataset";
 import type { ImageFilters } from "$lib/types/shapeTypes";
 import { equalizeHistogram } from "$lib/utils/imageLoadUtils";
 
@@ -20,7 +21,7 @@ export class CanvasFilterPipeline {
 
   constructor(
     private getImageNode: (viewName: string) => Konva.Image | undefined,
-    private getCurrentImage: (viewName: string) => HTMLImageElement | ImageBitmap | undefined,
+    private getCurrentImage: (viewName: string) => LoadedImageElement | undefined,
   ) {}
 
   init(): void {
