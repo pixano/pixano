@@ -8,6 +8,7 @@
 
 import struct
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pytest
@@ -95,6 +96,31 @@ def test_an_update_replaces_the_bytes(dataset: Dataset) -> None:
     assert dataset.count_rows_where("videos") == 1
 
 
+@pytest.mark.parametrize(
+    ("given", "original", "copy"),
+    [
+        ({"width": 9}, b"original", b"copy"),
+        ({"width": 9, "raw_bytes": b"another"}, b"another", None),
+        ({"width": 9, "playback_bytes": b"new copy"}, b"original", b"new copy"),
+    ],
+    ids=["neither file", "another original", "another copy"],
+)
+def test_a_write_keeps_the_files_that_it_does_not_give(
+    dataset: Dataset, given: dict[str, Any], original: bytes, copy: bytes | None
+) -> None:
+    """But the copy of another original, which goes with it (DATA-82)."""
+    row = video_row("v0", raw_bytes=b"original", playback_bytes=b"copy")
+    dataset.add_records({"videos": [row]})
+    lacking = {"raw_bytes", "playback_bytes"} - given.keys()
+    schema = pa.schema([field for field in Video.to_arrow_schema() if field.name not in lacking])
+    rows = pa.Table.from_pylist([{**row.model_dump(exclude=lacking), **given}], schema=schema)
+
+    dataset.merge_records({"videos": rows}, check_integrity="none")
+
+    assert (_read(dataset, "v0"), _read(dataset, "v0", "playback_bytes")) == (original, copy)
+    assert dataset.get_data("videos", ids="v0").width == 9
+
+
 def test_the_command_that_compacts_a_dataset_leaves_the_videos(dataset: Dataset, tmp_path: Path) -> None:
     for index in range(4):
         dataset.add_records(
@@ -128,16 +154,15 @@ class TestImport:
         return folder
 
     @staticmethod
-    def _spec(mode: str = "create") -> ImportSpec:
-        return ImportSpec.model_validate(
-            {
-                "dataset": {"name": "episodes", "workspace": "video"},
-                "mode": mode,
-                "schema": {"views": {"front": {"kind": "video"}}},
-                "options": {"frames": "reference"},
-                "ids": {"namespace": mode},
-            }
-        )
+    def _spec(mode: str = "create", **changes: Any) -> ImportSpec:
+        spec = {
+            "dataset": {"name": "episodes", "workspace": "video"},
+            "mode": mode,
+            "schema": {"views": {"front": {"kind": "video"}}},
+            "options": {"frames": "reference"},
+            "ids": {"namespace": changes.pop("namespace", mode)},
+        }
+        return ImportSpec.model_validate({**spec, **changes})
 
     @staticmethod
     def _stored(dataset: Dataset) -> list[bytes | None]:

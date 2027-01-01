@@ -1983,9 +1983,11 @@ class Dataset:
         """Add columns to rows: the values that the table stores for their ids, and null for the ids it lacks.
 
         The rows come back as they were when one of these columns cannot be null: Lance then says that they lack it.
+        A video that gets other bytes loses the playback copy of those that it had (DATA-82).
         """
         if not columns:
             return data
+        blobs = table.blob_columns()
         ids = data.column("id").to_pylist()
         known = unique_list([id for id in ids if id is not None])
         found = [
@@ -1993,7 +1995,7 @@ class Dataset:
             .select(["id", *columns])
             .where(f"id IN {to_sql_list(known[start : start + IDS_PER_QUERY])}")
             .limit(None)
-            .to_arrow()
+            .to_arrow(blob_mode="bytes")
             for start in range(0, len(known), IDS_PER_QUERY)
         ]
         stored = pa.concat_tables(found) if found else table.schema.empty_table()
@@ -2004,6 +2006,10 @@ class Dataset:
             field, values = table.schema.field(name), stored.column(name).take(rows)
             if values.null_count and not field.nullable:
                 return data
+            if name in blobs:
+                if name == "playback_bytes" and "raw_bytes" in data.schema.names:
+                    values = pa.nulls(len(ids), pa.large_binary())
+                field = pa.field(name, values.type)  # Lance makes a blob of the bytes
             whole = whole.append_column(field, values)
         return whole
 
