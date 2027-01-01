@@ -10,6 +10,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -1233,6 +1234,16 @@ class TestARepeatedImport:
         _analyze_reading(catalogue, source, probes)
 
         assert media_read == {"compared": probes // 2, "fetched": probes // 2, "left": probes - probes // 2}
+
+    def test_a_plan_without_a_limit_compares_every_file(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", a=20, b=30)
+        _import(catalogue, source)
+        _pictures(source, b=40)
+
+        errors = _analyze_reading(catalogue, source, sys.maxsize).report.errors
+
+        assert [error.code for error in errors] == ["source_added_with_other_views"]
 
     def test_the_images_of_another_view_do_not_count(
         self, catalogue: Catalogue, tmp_path: Path, media_read: dict[str, int]

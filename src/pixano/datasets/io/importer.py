@@ -189,7 +189,8 @@ class DatasetImporter(ABC):
 
         Returns:
             A function that takes the columns `uri`, `raw_bytes`, `content` and `frame_index` of a row, those that its
-            table has. It gets each frame of a folder of frames or of a remote source, and the first one of a video.
+            table has. It gets each frame stored for a folder of frames or a remote source, also one that the source
+            has no more, and the first one of a video.
         """
         return lambda row: True
 
