@@ -12,7 +12,7 @@ import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from lancedb.pydantic import LanceModel
+from lancedb.pydantic import LanceModel, Vector
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
@@ -349,9 +349,29 @@ class TestAListNamedVector:
         stored = {row.id: row.vector for row in dataset.get_data("entities", limit=None)}
         assert repr(stored) == repr({id: self.ROWS[id] for id in stored}) and set(stored) == set(self.ROWS)
 
+    @pytest.mark.parametrize(("name", "length"), [("feat", 12), ("feat", 3), ("vector", 3), ("embedding", 3)])
+    def test_a_vector_of_a_fixed_length_can_have_no_value(self, tmp_path: Path, name: str, length: int) -> None:
+        pet = create_model("Pet", __base__=Entity, **{name: (Vector(length) | None, None)})
+        dataset = create_dataset(tmp_path / "ds", DatasetInfo(name="ds", record=Record, entity=pet))
+        value = [0.5 * number for number in range(length)]
+        rows = [pet(id="some", record_id="r", **{name: value}), pet(id="none", record_id="r")]
+        dataset.add_records({"records": Record(id="r"), "entities": rows})
+
+        # Rows that lack the column, as those of a source that does not give the attribute, then an edit.
+        lacking = [Entity(id=id, record_id="r", parent_id="p") for id in ("some", "none", "new")]
+        dataset.merge_records({"entities": lacking}, check_integrity="none")
+        dataset.update_data("entities", dataset.get_data("entities"), raise_or_warn="none")
+
+        stored = dataset.open_table("entities").to_arrow().to_pylist()
+        assert {row["id"]: (row["parent_id"], row[name]) for row in stored} == {
+            "some": ("p", value),
+            "none": ("p", None),
+            "new": ("p", None),
+        }
+
     def test_an_embedding_is_still_checked(self, tmp_path: Path) -> None:
         """Its vectors all have the length of its table."""
         table = lancedb.connect(tmp_path).create_table("e", schema=pa.schema([("vector", pa.list_(pa.float32(), 2))]))
         rows = pa.table({"vector": pa.array([[1.0]], pa.list_(pa.float32()))})
 
-        assert Dataset._as_plain_list(table, rows) is rows
+        assert Dataset._as_plain_lists(table, rows) is rows

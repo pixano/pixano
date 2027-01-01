@@ -1810,7 +1810,7 @@ class Dataset:
     def _upsert(self, table: LanceTable, data: list[LanceModel] | pa.Table) -> None:
         """Write rows over those that have their ids, and add the others."""
         data = self.with_empty_arrays(table, self._in_table_order(table, data))
-        data = self._as_plain_list(table, data)
+        data = self._as_plain_lists(table, data)
         table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(data)
 
     @staticmethod
@@ -1837,27 +1837,33 @@ class Dataset:
         return data
 
     @staticmethod
-    def _as_plain_list(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
-        """Have a merge take a list of decimal numbers named `vector` as any other list, as a plain write does.
+    def _as_plain_lists(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
+        """Have a merge take lists of decimal numbers as a plain write does, where it takes them for embeddings.
 
-        A merge takes a list of this name for an embedding: it refuses lists that differ in length, hold a NaN or are
-        all null. An attribute can have this name (DATA-80). LanceDB does not look into a list view, which it casts to
-        the list of the table: no value changes. A `vector` of a fixed length is an embedding, and is left alone.
+        It refuses lists named `vector` that differ in length, hold a NaN or are all null, and a null among lists of a
+        fixed length (`Vector`). An attribute can be either (DATA-80). LanceDB does not look into a list view, which it
+        casts to the type of the table: no value changes. Vectors of a fixed length without a null are left alone.
         """
-        if VECTOR_COLUMN_NAME not in table.schema.names or not data:
-            return data
-        list_type = table.schema.field(VECTOR_COLUMN_NAME).type
-        if not pa.types.is_list(list_type) or not pa.types.is_floating(list_type.value_type):
+        vectors = [
+            field
+            for field in table.schema
+            if (pa.types.is_list(field.type) and field.name == VECTOR_COLUMN_NAME)
+            or pa.types.is_fixed_size_list(field.type)
+            if pa.types.is_floating(field.type.value_type)
+        ]
+        if not vectors or not data:
             return data
         if not isinstance(data, pa.Table):
             data = Dataset._as_arrow(data, list(type(data[0]).model_fields))
-        position = data.schema.get_field_index(VECTOR_COLUMN_NAME)
-        if position < 0:
-            return data
-        lists = pa.concat_arrays(data.column(position).cast(list_type).chunks)
-        sizes = pc.fill_null(pc.list_value_length(lists), 0)
-        view = pa.ListViewArray.from_arrays(lists.offsets[:-1], sizes, lists.values, mask=lists.is_null())
-        return data.set_column(position, VECTOR_COLUMN_NAME, view)
+        for field in vectors:
+            position = data.schema.get_field_index(field.name)
+            if position < 0 or (pa.types.is_fixed_size_list(field.type) and not data.column(position).null_count):
+                continue
+            lists = pa.concat_arrays(data.column(position).cast(pa.list_(field.type.value_type)).chunks)
+            sizes = pc.fill_null(pc.list_value_length(lists), 0)
+            view = pa.ListViewArray.from_arrays(lists.offsets[:-1], sizes, lists.values, mask=lists.is_null())
+            data = data.set_column(position, field.name, view)
+        return data
 
     @staticmethod
     def _in_table_order(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
@@ -1902,7 +1908,7 @@ class Dataset:
     def _with_stored_columns(table: LanceTable, data: pa.Table, columns: list[str]) -> pa.Table:
         """Add columns to rows: the values that the table stores for their ids, and null for the ids it lacks.
 
-        Lance refuses the null of a column that cannot be null.
+        The rows come back as they were when one of these columns cannot be null: Lance then says that they lack it.
         """
         if not columns:
             return data
@@ -1919,9 +1925,13 @@ class Dataset:
         stored = pa.concat_tables(found) if found else table.schema.empty_table()
         position = {id: index for index, id in enumerate(stored.column("id").to_pylist())}
         rows = pa.array([position.get(id) for id in ids], pa.int64())
+        whole = data
         for name in columns:
-            data = data.append_column(table.schema.field(name), stored.column(name).take(rows))
-        return data
+            field, values = table.schema.field(name), stored.column(name).take(rows)
+            if values.null_count and not field.nullable:
+                return data
+            whole = whole.append_column(field, values)
+        return whole
 
     def _in_time_order(self, table_name: str, rows: list[LanceModel]) -> list[LanceModel]:
         """Sort the rows of a table that has a time by it, so that it stores together what is read together."""

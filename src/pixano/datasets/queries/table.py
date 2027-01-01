@@ -56,7 +56,7 @@ def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
 
 # The words of a condition: a space or a comment, a text, a name in either kind of quotes, a name or a number, and any
 # other character.
-_WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\w+|.""", re.DOTALL)
+_WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\d+|\w+|.""", re.DOTALL)
 
 # Those of a name.
 _QUOTES = '`"'

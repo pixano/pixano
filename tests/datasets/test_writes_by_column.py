@@ -156,7 +156,7 @@ class TestUpsertsOfRowsThatLackAColumn:
         dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", trait=value)})
 
         dataset.merge_records({"entities": [Entity(id="e0", record_id="r", parent_id="p")]}, check_integrity="none")
-        with pytest.raises(Exception, match="trait"):
+        with pytest.raises(Exception, match="trait.*not provided by the source"):
             dataset.merge_records({"entities": [Entity(id="e1", record_id="r")]}, check_integrity="none")
 
         assert [(row.id, row.parent_id, row.trait) for row in dataset.get_data("entities")] == [("e0", "p", value)]
@@ -274,6 +274,7 @@ class TestAnArrayWithoutAValue:
             ),
             ("embedding.shape[1] = 2 AND embedding.values[2] > 1.5", ["1"]),
             ("2 IN (embedding.shape[1], 9)", ["1"]),
+            ("embedding.shape[1]=2or embedding IS NULL", ["0", "1"]),
             ("array_contains(ARRAY[embedding.values[2], 9], embedding.values[2])", ["1"]),
             ("id != 'embedding IS NULL'", ["0", "1"]),
             ("id = 'it''s' OR embedding IS NULL", ["0"]),
