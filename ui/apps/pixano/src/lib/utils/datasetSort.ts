@@ -17,9 +17,8 @@ interface SortableDataset {
  * Sort datasets for the library grid.
  *
  * Name mode: alphabetical. Date mode: NEWEST first (ISO strings compare
- * chronologically); datasets without a creation_date (imported before the
- * field existed and not yet backfilled by `pixano dataset
- * fix-creation-dates`) sort LAST, alphabetically among themselves.
+ * chronologically); datasets without a creation_date sort LAST,
+ * alphabetically among themselves.
  */
 export function sortDatasets<T extends SortableDataset>(list: T[], mode: DatasetSortMode): T[] {
   return [...list].sort((a, b) => {
