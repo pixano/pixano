@@ -103,8 +103,8 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
         if (word.lower(), after) in (("case", "when"), ("array", "[")) or after[:1] in ("(", "'", '"'):
             continue
         array = f"`{column.name}`"
-        # LanceDB takes a CASE in a function only.
-        value = f"CASE WHEN {array}.shape[1] IS NULL AND {array}.values[1] IS NULL THEN NULL ELSE {array} END"
+        # LanceDB takes a CASE in a function only. When its first value is NULL, a part of it in a list is null too.
+        value = f"CASE WHEN {array}.shape[1] IS NOT NULL OR {array}.values[1] IS NOT NULL THEN {array} END"
         rewritten += [where[done : words[at].start()], f"coalesce({value})"]
         done = words[at].end()
         if after == "." and at + 2 < len(said):

@@ -235,6 +235,8 @@ class TestAnArrayWithoutAValue:
                 ["0"],
             ),
             ("embedding.shape[1] = 2 AND embedding.values[2] > 1.5", ["1"]),
+            ("2 IN (embedding.shape[1], 9)", ["1"]),
+            ("array_contains(ARRAY[embedding.values[2], 9], embedding.values[2])", ["1"]),
             ("id != 'embedding IS NULL'", ["0", "1"]),
             ("id = 'it''s' OR embedding IS NULL", ["0"]),
         ],
