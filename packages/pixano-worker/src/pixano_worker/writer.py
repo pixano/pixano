@@ -40,7 +40,8 @@ from pixano.schemas import (
     NOT_REVIEWED_STATUSES,
     AnnotationSourceKind,
     ReviewStatus,
-    is_statistics,
+    is_entity_annotation,
+    is_entity_dynamic_state,
     label_field_of,
     statistics_slot,
 )
@@ -677,19 +678,20 @@ class JobWriter:
     def _attached_work(self, entity_ids: set[str], own_table: str) -> _AttachedWork:
         """What the rest of the dataset attaches to these entities, sorted by who did it.
 
-        Every row of any table that names one of them — an annotation, a tracklet, a dynamic
-        state — apart from the row of `own_table` sharing its identifier, and every entity whose
-        parent one of them is. A person's work and a child entity hold the entity; a model's
-        unreviewed row is derived from it.
+        Every annotation, a tracklet included, and every dynamic state that names one of them, apart
+        from the row of `own_table` sharing its identifier, and every entity whose parent one of them
+        is. A person's work and a child entity hold the entity; a model's unreviewed row is derived
+        from it.
         """
         held: set[str] = set()
         derived: defaultdict[str, dict[str, str]] = defaultdict(dict)
         for batch in _batched(entity_ids):
             listed = to_sql_list(batch)
             for name, schema in self.dataset.info.tables.items():
-                # A statistic is nobody's work: computed from the records, it neither holds an
-                # object nor goes with one — the statistics job drops the rows of objects gone.
-                if is_statistics(schema) or "entity_id" not in getattr(schema, "model_fields", {}):
+                # Elsewhere, `entity_id` is an attribute of the dataset, or names the object of a
+                # statistic. A statistic is nobody's work: computed from the records, it neither holds
+                # an object nor goes with one — the statistics job drops the rows of objects gone.
+                if not (is_entity_annotation(schema) or is_entity_dynamic_state(schema)):
                     continue
                 for row in self.dataset.get_data(name, where=f"entity_id IN {listed}"):
                     if name == own_table and row.id == row.entity_id:
