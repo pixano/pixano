@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pixano-worker"
 version = "0.1.0"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 dependencies = [
     # The pool gives each chunk in flight a connection of its own: an asynchronous connection
     # serves one query at a time, and the worker runs several chunks at once.

@@ -5,7 +5,7 @@
 # =====================================
 
 import re
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import duckdb
 import lancedb
@@ -15,7 +15,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from lancedb.db import LanceTable
 from lancedb.pydantic import LanceModel as _LanceModel
-from lancedb.query import LanceEmptyQueryBuilder
 from typing_extensions import Self
 
 
@@ -27,7 +26,8 @@ T = TypeVar("T", bound=_LanceModel)
 _NO_ARRAY: dict[str, list] = {"values": [], "shape": []}
 
 
-def _is_array(type_: pa.DataType) -> bool:
+def is_array(type_: pa.DataType) -> bool:
+    """Whether a column of this type holds arrays (`NDArray`)."""
     if not pa.types.is_struct(type_) or {part.name for part in type_} != set(_NO_ARRAY):
         return False
     return all(pa.types.is_list(part.type) or pa.types.is_large_list(part.type) for part in type_)
@@ -36,7 +36,7 @@ def _is_array(type_: pa.DataType) -> bool:
 def as_read(rows: pa.Table) -> pa.Table:
     """Rows of a table, with null for each array that has no value."""
     for index, field in enumerate(rows.schema):
-        if _is_array(field.type):
+        if is_array(field.type):
             column = rows.column(index)
             parts = [pc.list_value_length(pc.struct_field(column, name)) for name in _NO_ARRAY]
             empty = pc.and_(*(pc.equal(part, 0) for part in parts))
@@ -48,20 +48,23 @@ def as_read(rows: pa.Table) -> pa.Table:
 
 def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
     """A column to write whole: each null of an array is what LanceDB stores for it, since it takes no such null."""
-    if not column.null_count or not _is_array(column.type):
+    if not column.null_count or not is_array(column.type):
         return column
     with_empty = pa.chunked_array([*column.chunks, pa.array([_NO_ARRAY], column.type)])
     return with_empty.take(pc.if_else(column.is_null(), len(column), pa.array(range(len(column)), pa.int64())))
 
 
-# The words of a condition: a space or a comment, a text in either kind of quotes for LanceDB, a quoted name, a name or
-# a number, and any other character.
+# The words of a condition: a space or a comment, a text, a name in either kind of quotes, a name or a number, and any
+# other character.
 _WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\w+|.""", re.DOTALL)
+
+# Those of a name.
+_QUOTES = '`"'
 
 # After one of these, a condition goes on with a value. After any other word, it does not.
 _SIGNS = frozenset("([,=<>!+-*/%|&^")
-_OPERATORS = frozenset("and or like ilike between in when then else".split())
-# Where a value is expected, these are not a column, unless they are in backticks.
+_OPERATORS = frozenset("and or like ilike between in when then else from".split())
+# Where a value is expected, these are not a column, unless they are in quotes.
 _NOT_A_COLUMN = frozenset("not null true false current_date current_time current_timestamp".split())
 
 
@@ -81,11 +84,11 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
     Returns:
         The condition to give to LanceDB.
     """
-    # LanceDB takes the name of a column in any case, unless it is in backticks.
+    # LanceDB takes the name of a column in any case, unless it is in backticks or double quotes.
     names = {field.name.lower(): field for field in schema}
     names |= {field.name: field for field in schema}
-    names |= {f"`{field.name}`": field for field in schema}
-    if not any(_is_array(field.type) for field in schema):
+    names |= {f"{quote}{field.name}{quote}": field for field in schema for quote in _QUOTES}
+    if not any(is_array(field.type) for field in schema):
         return where
     words = [match for match in _WORD.finditer(where) if match["gap"] is None]
     said = [match[0] for match in words]
@@ -96,30 +99,22 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
         is_value_next = word in _SIGNS or word.lower() in (("not",) if is_value else _OPERATORS)
         if not is_value or word.lower() in _NOT_A_COLUMN:
             continue
-        column = names.get(word) or names.get(word.lower() if word[0] != "`" else "")
-        if column is None or not _is_array(column.type):
+        column = names.get(word) or names.get(word.lower() if word[0] not in _QUOTES else "")
+        if column is None or not is_array(column.type):
             continue
         # Before a bracket, it is a function. Before a text, it is its type. `ARRAY[1, 2]` is a list.
-        if (word.lower(), after) in (("case", "when"), ("array", "[")) or after[:1] in ("(", "'", '"'):
+        if (word.lower(), after) in (("case", "when"), ("array", "[")) or after[:1] in ("(", "'"):
             continue
         array = f"`{column.name}`"
-        # LanceDB takes a CASE in a function only. When its first value is NULL, a part of it in a list is null too.
+        # LanceDB takes a CASE in a function only. Without the NULL beside it, it takes no part of the array for null.
         value = f"CASE WHEN {array}.shape[1] IS NOT NULL OR {array}.values[1] IS NOT NULL THEN {array} END"
-        rewritten += [where[done : words[at].start()], f"coalesce({value})"]
+        rewritten += [where[done : words[at].start()], f"coalesce({value}, NULL)"]
         done = words[at].end()
         if after == "." and at + 2 < len(said):
             # In a function, it takes a part of an expression in brackets only.
-            rewritten.append(f"['{said[at + 2].strip('`')}']")
+            rewritten.append(f"['{said[at + 2].strip(_QUOTES)}']")
             done = words[at + 2].end()
     return "".join([*rewritten, where[done:]])
-
-
-class _PixanoEmptyQueryBuilder(LanceEmptyQueryBuilder):
-    def __init__(self, arrow_table):
-        self._arrow_table = arrow_table
-
-    def to_arrow(self, **kwargs) -> pa.Table:
-        return self._arrow_table
 
 
 class TableQueryBuilder:
@@ -236,8 +231,8 @@ class TableQueryBuilder:
         columns a filter references, not which operators it uses. Some operators
         (`!=`, `NOT IN`, `LIKE`, `array_contains`) are not served correctly by a
         scalar index, so a filter using them on an indexed column would wrongly
-        take the native fast path and, under the lancedb 0.29 limit-before-filter
-        caveat, silently under-return. Callers that build such a filter set this
+        take the native fast path and, under the limit-before-filter caveat of
+        `_execute`, silently under-return. Callers that build such a filter set this
         so the whole table is scanned and sliced afterwards.
 
         Args:
@@ -379,7 +374,7 @@ class TableQueryBuilder:
             needs_duckdb = False
 
         if not needs_duckdb:
-            # LanceDB native path. CAUTION: in lancedb 0.29 plain scans apply
+            # LanceDB native path. CAUTION: plain scans were seen, in lancedb 0.29, to apply
             # `limit` BEFORE any non-index-covered part of the `where` filter —
             # a filtered query whose matches are not at the head of the table
             # silently under-returns. When every predicate column carries a
@@ -453,7 +448,7 @@ class TableQueryBuilder:
             # The table's own connection: `lancedb.connect` would make a folder that was lost again (ARCH-63).
             db = self._db_connection if self._db_connection is not None else self.table._conn
             count_name = self._order_by[0][1:]
-            if count_name in db.list_tables().tables:
+            if count_name in db:
                 count_tbl = db.open_table(count_name)
                 count_table = (
                     count_tbl.search(None)
@@ -515,7 +510,7 @@ class TableQueryBuilder:
         Returns:
             The result as a pandas DataFrame.
         """
-        return _PixanoEmptyQueryBuilder(self._execute()).to_pandas()
+        return self._execute().to_pandas()
 
     def to_list(self) -> list[dict[str, Any]]:
         """Builds the query and returns the result as a list of dictionaries.
@@ -523,7 +518,7 @@ class TableQueryBuilder:
         Returns:
             The result as a list of dictionaries.
         """
-        return _PixanoEmptyQueryBuilder(self._execute()).to_list()
+        return self._execute().to_pylist()
 
     def to_pydantic(self, model: type[T]) -> list[T]:
         """Builds the query and returns the result as a list of Pydantic models.
@@ -538,7 +533,7 @@ class TableQueryBuilder:
                 if blob_col not in result.column_names:
                     null_col = pa.array([b""] * result.num_rows, type=pa.binary())
                     result = result.append_column(blob_col, null_col)
-        return _PixanoEmptyQueryBuilder(result).to_pydantic(model)
+        return [model(**row) for row in result.to_pylist()]
 
     def to_polars(self) -> pl.DataFrame:
         """Builds the query and returns the result as a polars DataFrame.
@@ -546,4 +541,4 @@ class TableQueryBuilder:
         Returns:
             The result as a polars DataFrame.
         """
-        return _PixanoEmptyQueryBuilder(self._execute()).to_polars()
+        return cast(pl.DataFrame, pl.from_arrow(self._execute()))

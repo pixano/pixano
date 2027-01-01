@@ -10,6 +10,7 @@ from pathlib import Path
 
 import lancedb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from lancedb.pydantic import LanceModel
 from pydantic import create_model
@@ -91,54 +92,22 @@ class TestMergeRecords:
         assert record.created_at == record_created_at_before
         assert record.updated_at >= record_created_at_before
 
-    @pytest.mark.parametrize("as_arrow", [False, True], ids=["rows", "arrow"])
-    def test_large_rows_are_written_in_parts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_arrow: bool
-    ) -> None:
-        """LanceDB cannot merge more than 100 MB at once."""
-
-        sizes = {name: 900 if name == "c" else 400 for name in "abcdefgh"}
-
-        def images(names: str, content: bytes) -> list[Image]:
-            of_record = {"record_id": "rec1", "logical_name": "image"}
-            return [Image(id=name, raw_bytes=content * sizes[name], **of_record) for name in names]
-
-        monkeypatch.setattr(Dataset, "_MERGED_AT_ONCE", 1000)
-        dataset = _make_dataset(tmp_path / "ds")
-        dataset.merge_records({"records": Record(id="rec1"), "images": images("acdf", b"1")})
-
-        for rows in (images("abcdef", b"2"), images("gh", b"2"), images("a", b"3")):
-            data = pa.Table.from_pylist([row.model_dump() for row in rows], Image.to_arrow_schema())
-            assert dataset.merge_records({"images": data if as_arrow else rows}, check_integrity="none") == {
-                "images": len(rows)
-            }
-
-        rows = dataset.open_table("images").to_arrow().select(["id", "raw_bytes"]).to_pylist()
-        stored = {row["id"]: row["raw_bytes"] for row in rows}
-        assert stored == {name: (b"3" if name == "a" else b"2") * size for name, size in sizes.items()}
-        assert len(rows) == len(sizes)
-
-    def test_two_rows_of_one_id_are_refused_in_parts_too(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(Dataset, "_MERGED_AT_ONCE", 100)
-        dataset = _make_dataset(tmp_path / "ds")
-        image = Image(id="img1", record_id="rec1", logical_name="image", raw_bytes=bytes(400))
-
-        with pytest.raises(ValueError, match="have the same id"):
-            dataset.merge_records({"images": [image, image]}, check_integrity="none")
-
-        assert dataset.count_rows_where("images") == 0
-
-    def test_a_row_larger_than_a_merge_can_be_is_added(self, tmp_path: Path) -> None:
+    def test_more_than_100_mb_are_written_at_once(self, tmp_path: Path) -> None:
+        """LanceDB 0.29 refused them: a few dozen photos."""
         dataset = _make_dataset(tmp_path / "ds")
         dataset.merge_records(_payload())
         dataset.create_scalar_indexes()  # as an import does at its end: LanceDB merges otherwise without them
-        image = Image(id="img2", record_id="rec1", logical_name="image", raw_bytes=bytes(110_000_000))
+        of_record = {"record_id": "rec1", "logical_name": "image", "raw_bytes": bytes(55_000_000)}
 
-        dataset.merge_records({"images": image}, check_integrity="none")
+        dataset.merge_records(
+            {"images": [Image(id=id, **of_record) for id in ("img1", "img2")]}, check_integrity="none"
+        )
 
-        assert sorted(dataset.get_all_ids("images")) == ["img1", "img2"]
+        rows = dataset.open_table("images").to_arrow()
+        assert dict(zip(rows["id"].to_pylist(), pc.binary_length(rows["raw_bytes"]).to_pylist())) == {
+            "img1": 55_000_000,
+            "img2": 55_000_000,
+        }
 
     def test_dangling_fk_raises(self, tmp_path: Path):
         dataset = _make_dataset(tmp_path / "ds")
@@ -385,4 +354,4 @@ class TestAListNamedVector:
         table = lancedb.connect(tmp_path).create_table("e", schema=pa.schema([("vector", pa.list_(pa.float32(), 2))]))
         rows = pa.table({"vector": pa.array([[1.0]], pa.list_(pa.float32()))})
 
-        assert Dataset.as_plain_lists(table, rows) is rows
+        assert Dataset._as_plain_list(table, rows) is rows

@@ -36,4 +36,3 @@ def cut(monkeypatch: pytest.MonkeyPatch, folder: Path) -> None:
 
     monkeypatch.setattr(os, "stat", dead(os.stat))
     monkeypatch.setattr(os, "open", dead(os.open))
-    monkeypatch.setattr(Path, "stat", dead(Path.stat))  # Python 3.10 does not call `os.stat` by its name

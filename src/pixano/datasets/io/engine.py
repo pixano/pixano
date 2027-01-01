@@ -1012,7 +1012,7 @@ class ImportEngine:
             dataset.merge_records({table_name: arrow_table}, check_integrity="none")
         else:
             table = dataset.open_table(table_name)
-            table.add(dataset.as_plain_lists(table, dataset._with_timestamp_columns(table, arrow_table)))
+            table.add(dataset.with_empty_arrays(table, dataset._with_timestamp_columns(table, arrow_table)))
         ledger.add(table_name, ids)
         table_counts[table_name] = table_counts.get(table_name, 0) + arrow_table.num_rows
 
@@ -1095,7 +1095,7 @@ class ImportEngine:
         if (
             set(imported.versions_before) != expected_tables
             or set(dataset.info.tables) != expected_tables
-            or set(dataset._db_connection.list_tables().tables) != expected_tables
+            or set(dataset._db_connection.list_tables()) != expected_tables
             or dataset.description.revision != imported.revision_after
         ):
             raise JobStateError(f"Dataset changed since job '{job_id}'; rollback refused without changing any data.")

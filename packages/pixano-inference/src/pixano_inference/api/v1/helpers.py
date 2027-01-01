@@ -70,7 +70,7 @@ async def run_inference(
     response = handle.predict.remote(input_data)
     try:
         result = await asyncio.wait_for(_await_response(response), timeout=timeout_s)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         try:
             response.cancel()
         except Exception:

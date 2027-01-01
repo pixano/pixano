@@ -391,7 +391,7 @@ def _record_rows(dataset: Dataset, columns: list[str] | dict[str, str], where: s
     """
     try:
         return _read(dataset.open_table(_RECORDS_TABLE), columns, where)
-    except RuntimeError as error:
+    except (ValueError, RuntimeError) as error:
         # The compiled conditions are allowlisted and cannot be malformed: only a raw clause is.
         raise InvalidRecordFilter(str(error)) from error
 

@@ -156,7 +156,7 @@ class TestUpsertsOfRowsThatLackAColumn:
         dataset.add_records({"records": Record(id="r"), "entities": pet(id="e0", record_id="r", trait=value)})
 
         dataset.merge_records({"entities": [Entity(id="e0", record_id="r", parent_id="p")]}, check_integrity="none")
-        with pytest.raises(Exception, match="missing=.trait"):
+        with pytest.raises(Exception, match="trait"):
             dataset.merge_records({"entities": [Entity(id="e1", record_id="r")]}, check_integrity="none")
 
         assert [(row.id, row.parent_id, row.trait) for row in dataset.get_data("entities")] == [("e0", "p", value)]
@@ -223,7 +223,9 @@ class TestAnArrayWithoutAValue:
             ("(embedding.shape) IS NULL", ["0"]),
             ("embedding['values'] IS NOT NULL", ["1"]),
             ("NOT ((EMBEDDING).values) IS NULL", ["1"]),
-            ('embedding["shape"] IS NULL', ["0"]),
+            ('"embedding" IS NULL', ["0"]),
+            ('embedding."shape" IS NULL', ["0"]),
+            ("NULL IS DISTINCT FROM embedding", ["1"]),
             ("embedding.`shape` IS NULL", ["0"]),
             ("array_length(embedding.values) IS NULL", ["0"]),
             ("array_length( embedding . values ) = 2", ["1"]),
@@ -276,7 +278,7 @@ class TestAnArrayWithoutAValue:
         others = [name for name in table.schema.names if name != "embedding"]
         row = table.search(None).select(others).limit(1).to_arrow()
         row = row.set_column(row.schema.get_field_index("id"), table.schema.field("id"), [["e2"]])
-        table.merge_insert("id").when_not_matched_insert_all().execute(row)
+        table.add(row)
         assert table.to_arrow().column("embedding").null_count == 1
         record_id = row.column("record_id")[0].as_py()
 
@@ -305,7 +307,7 @@ class TestAnArrayWithoutAValue:
         "name", ["or", "null", "Is", "double", "bigint", "date", "case", "unsigned", "in", "Array"]
     )
     def test_an_array_can_have_the_name_of_a_word_of_sql(self, tmp_path: Path, name: str) -> None:
-        """As in LanceDB, its place tells the column from the word. For `null`, only the backticks do."""
+        """As in LanceDB, its place tells the column from the word. For `null`, only the quotes do."""
         pet = create_model("Pet", __base__=Entity, size=(float | None, None), **{name: (NDArrayFloat | None, None)})
         dataset = create_dataset(tmp_path / "pets", DatasetInfo(name="pets", record=Record, entity=pet))
         rows = [pet(id="e0", record_id="r"), pet(id="e1", record_id="r", size=2.0, **{name: self.ARRAY})]
@@ -320,10 +322,11 @@ class TestAnArrayWithoutAValue:
             ("size in (2) and size != -1 and not size is null", ["e1"]),
             ("coalesce(case when size is null then id = 'e0' else false end, false)", ["e0"]),
             ("date '2020-01-02' > date '2020-01-01'", ["e0", "e1"]),
-            (f"id = '{name}' or id = \"{name}\"", []),
+            (f"id = '{name}'", []),
             ("coalesce(size, null) is null", ["e0"]),
             ("array_contains(ARRAY['e0', 'e2'], id) and array_length(array[1, 2]) = 2", ["e0"]),
             (f"`{name}` IS NULL", ["e0"]),
+            (f'"{name}" IS NULL', ["e0"]),
             *([] if name == "null" else self._where_a_column_is(name)),
         ):
             assert [row.id for row in dataset.get_data("entities", where=where)] == ids
@@ -343,11 +346,12 @@ class TestAnArrayWithoutAValue:
         "where",
         [
             "id IS NULL",
-            "id = 'embedding' OR id = \"embedding\" -- embedding",
+            "id = 'embedding' -- embedding",
             "other.embedding IS NULL",
             "embedding(id) IS NULL",
             "shape IS NULL",
             "`Embedding` IS NULL",
+            '"Embedding" IS NULL',
             "IS NULL",
         ],
     )

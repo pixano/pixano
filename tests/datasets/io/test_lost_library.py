@@ -13,8 +13,6 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from lancedb.merge import LanceMergeInsertBuilder
-from lancedb.table import LanceTable
 from typer.testing import CliRunner
 
 from pixano.cli import app as cli
@@ -23,7 +21,6 @@ from pixano.datasets.contents import Incarnation
 from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.io import engine, export_dataset
 from pixano.datasets.io.engine import ImportEngine
-from pixano.datasets.io.errors import SpecValidationError
 from pixano.datasets.io.formats.coco import exporter as coco
 from pixano.datasets.io.formats.pixano_jsonl import exporter as jsonl
 from pixano.datasets.io.jobs import JobRunner, JobStore
@@ -48,9 +45,6 @@ STEPS: dict[str, tuple[object, str, int]] = {
     "before the import is recorded": (Catalogue, "save_import", 1),
     "before the indexes": (Dataset, "create_scalar_indexes", 1),
     "before the rows": (ImportEngine, "_flush_rows", 1),
-    "as the first rows are written": (LanceMergeInsertBuilder, "execute", 1),
-    "as the last rows are written": (LanceMergeInsertBuilder, "execute", 3),
-    "as the tables are compacted": (LanceTable, "optimize", 1),
     "before the end": (ImportEngine, "_finalize", 1),
     "as the storage mode changes": (Dataset, "set_storage_mode", 1),
 }
@@ -111,7 +105,6 @@ def test_an_add_import_says_so_and_makes_nothing(data_dir: Path, tmp_path: Path,
         (engine, "verify_import_source"),
         (engine, "replay_journals"),
         (ImportEngine, "_flush_rows"),
-        (LanceTable, "add"),
         (ImportEngine, "_finalize"),
     ],
     ids=lambda step: step[1],
@@ -152,7 +145,6 @@ def test_so_does_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     [
         (Dataset, "write_lock"),
         (Catalogue, "find_import"),
-        (LanceTable, "restore"),
         (ImportEngine, "_restamp_storage_mode"),
     ],
     ids=lambda step: step[1],

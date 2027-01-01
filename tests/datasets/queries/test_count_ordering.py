@@ -14,15 +14,15 @@ import pyarrow as pa
 from pixano.datasets.queries import TableQueryBuilder
 
 
-# How many tables LanceDB's `table_names()` lists unless told otherwise.
-LISTING_PAGE = 10
+# How many tables LanceDB lists at a time.
+LISTING_PAGE = 100
 
 
-def test_orders_by_the_count_of_a_table_listed_after_the_first_ten(tmp_path: Path) -> None:
+def test_orders_by_the_count_of_a_table_listed_after_the_first_page(tmp_path: Path) -> None:
     db = lancedb.connect(tmp_path)
-    # Tables named to sort before the counted one, so that it is not among the first ten listed.
+    # Tables named to sort before the counted one, so that it is not in the first page.
     for index in range(LISTING_PAGE):
-        db.create_table(f"a{index:02d}", schema=pa.schema([pa.field("id", pa.string())]))
+        db.create_table(f"a{index:03d}", schema=pa.schema([pa.field("id", pa.string())]))
     records = db.create_table("records", data=[{"id": "r1"}, {"id": "r2"}, {"id": "r3"}])
     db.create_table(
         "texts",

@@ -169,6 +169,9 @@ def create_view_embedding_function(
 ) -> type[EmbeddingFunction]:
     """Create a `ViewEmbeddingFunction` based on an
     [EmbeddingFunction][lancedb.embeddings.base.EmbeddingFunction].
+
+    Raises:
+        KeyError: LanceDB has a function of this name.
     """
 
     @register(name)

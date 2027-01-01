@@ -23,7 +23,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import threading
 from pathlib import Path
 
@@ -32,8 +31,8 @@ import pyarrow as pa
 from pydantic import ValidationError
 from s3path import S3Path
 
-from pixano.datasets.utils.errors import LIBRARY_LOST, LibraryMissingError, unless_library_lost
-from pixano.datasets.utils.lance import connect_in_library, folder_of
+from pixano.datasets.utils.errors import unless_library_lost
+from pixano.datasets.utils.storage import connect
 
 from .definitions import MAX_COLUMN_NAME_LENGTH, StatisticChoices, StatisticDefinition, StatisticLevel
 
@@ -147,13 +146,10 @@ class StatisticRegistry:
             The library's statistic, and whether it was added now.
 
         Raises:
-            LibraryMissingError: The library's folder is missing, or was lost before the statistic was added: another
-                library may have its place, and does not hold it.
+            LibraryMissingError: The library's folder is missing, or was lost before the statistic was added.
         """
         # The library is required in the lock, not before: it may go while another request adds.
         with self._adding, unless_library_lost(self._library_dir, required=True):
-            # One connection for all of it, and a table that is there before its rows are read: another library
-            # may take the place of this one, and hold a statistic of the same name.
             connection = self._connection()
             table = self._table(connection)
             if table is None:
@@ -174,23 +170,20 @@ class StatisticRegistry:
             if definition.name in taken:
                 definition = definition.model_copy(update={"name": _distinct_name(definition, taken)})
             table.add(pa.Table.from_pylist([_row_of(definition)], schema=_SCHEMA))
-            if self._db is None and not os.path.samefile(folder_of(connection), self._store_dir):
-                raise LibraryMissingError(LIBRARY_LOST)
             return definition, True
 
     def _connection(self) -> lancedb.DBConnection:
-        """A connection to the registry's folder, which is made if it is missing, in the library that is there."""
+        """A connection to the registry's folder. LanceDB makes it if it is missing: the caller checks the library."""
         if not isinstance(self._store_dir, S3Path):
-            # Not kept: it would stay with a library that was replaced since.
-            return connect_in_library(self._library_dir, LIBRARY_STORE_DIR, create=True)
+            return connect(self._store_dir)
         if self._db is None:
-            self._db = lancedb.connect(self._store_dir.as_uri())
+            self._db = connect(self._store_dir)
         return self._db
 
     @staticmethod
     def _table(connection: lancedb.DBConnection) -> lancedb.table.Table | None:
         """The registry's table, or None while nobody has added a statistic to the library."""
-        if DEFINITIONS_TABLE not in connection.list_tables().tables:
+        if DEFINITIONS_TABLE not in connection:
             return None
         return connection.open_table(DEFINITIONS_TABLE)
 

@@ -13,7 +13,7 @@ inference requests.
 
 ## Prerequisites
 
-- Python 3.10+
+- Python 3.11 to 3.14
 - A GPU is recommended for production use but not required for testing
 
 ## Installation

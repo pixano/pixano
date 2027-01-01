@@ -257,9 +257,11 @@ class BaseService:
             )
         except DatasetPaginationError as err:
             raise HTTPException(status_code=400, detail=f"Invalid query parameters. {err}")
-        except RuntimeError as err:
-            # A malformed user-supplied `where` reaches LanceDB as a query-engine
-            # error (a bare RuntimeError). Report it as bad input, not a server
+        except DatasetAccessError as err:
+            raise HTTPException(status_code=500, detail=f"Internal server error. {err}")
+        except (ValueError, RuntimeError) as err:
+            # LanceDB refuses a malformed user-supplied `where` with a ValueError,
+            # and fails in a query with a RuntimeError. Report it as bad input, not a server
             # fault — but only when a raw clause was actually supplied; the
             # compiled filter path is allowlisted and can't be malformed.
             if raw_where:
@@ -267,8 +269,6 @@ class BaseService:
             raise HTTPException(
                 status_code=500, detail=f"Internal server error. {said_to_a_client(err, self.dataset)}"
             )
-        except DatasetAccessError as err:
-            raise HTTPException(status_code=500, detail=f"Internal server error. {err}")
 
         items = [self._response(row) for row in (rows or [])]
         return PaginatedResponse(items=items, total=total, limit=limit, offset=offset)

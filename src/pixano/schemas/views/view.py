@@ -4,13 +4,7 @@
 # License: CECILL-C
 # =====================================
 
-import sys
-
-
-if sys.version_info >= (3, 11):
-    from typing import Self
-else:
-    from typing_extensions import Self
+from typing import Self
 
 from pydantic import model_validator
 
