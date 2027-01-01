@@ -462,6 +462,45 @@ class TestAgainstRealLance:
         assert sorted(self._boxes(scene).values(), key=str) == [("cat", "model"), (None, "human")]
         assert list(scene.info.entity.model_fields) == fields
 
+    @staticmethod
+    def _scene_with_attributes(tmp_path, *names: str) -> Any:
+        """A dataset that a person made, whose objects have these texts as attributes (DATA-80)."""
+        (tmp_path / "library").mkdir()
+        catalogue = catalogue_of(tmp_path / "library")
+        attributes = [EntityAttribute(name=name, type="str") for name in names]
+        scene: Any = catalogue.open(create_dataset_of_images(catalogue, "pets", attributes=attributes))
+        scene.add_records({"records": [Record(id="r1")]})
+        return scene
+
+    def test_a_persons_object_whose_attributes_name_a_detected_one_is_kept(self, tmp_path) -> None:
+        """Its attributes have the names of fields of the annotations: it is no model's annotation for all that."""
+        scene = self._scene_with_attributes(tmp_path, "category", "entity_id", "source_type")
+        self._detect(scene, [([0.1, 0.1, 0.2, 0.2], "car")])
+        (box,) = scene.get_data("bboxes", limit=None)
+        mine = scene.info.entity(
+            id="mine", record_id="r1", category="cat", entity_id=box.entity_id, source_type="model"
+        )
+        scene.add_data("entities", [mine])
+
+        self._detect(scene, [([0.1, 0.1, 0.2, 0.2], "car")])
+
+        assert {entity.id for entity in scene.get_data("entities", limit=None)} == {"mine", box.entity_id}
+
+    def test_a_detected_object_that_an_attribute_names_is_still_replaced(self, tmp_path) -> None:
+        """An attribute `entity_id` of another object is no work of a person on the one it names."""
+        scene = self._scene_with_attributes(tmp_path, "category", "entity_id")
+        self._detect(scene, [([0.1, 0.1, 0.2, 0.2], "car")])
+        (box,) = scene.get_data("bboxes", limit=None)
+        scene.add_data(
+            "entities", [scene.info.entity(id="mine", record_id="r1", category="cat", entity_id=box.entity_id)]
+        )
+
+        self._detect(scene, [([0.7, 0.7, 0.2, 0.2], "truck")])
+
+        assert list(self._boxes(scene).values()) == [("truck", "model")]
+        classes = {entity.category for entity in scene.get_data("entities", limit=None)}
+        assert classes == {"cat", "truck"}
+
     def test_a_detection_of_another_class_is_written(self, scene) -> None:
         self._detect(scene, [])
         self._person_draws(scene, "h1", self.PERSON, "person")

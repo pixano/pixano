@@ -677,7 +677,7 @@ class JobWriter:
     def _attached_work(self, entity_ids: set[str], own_table: str) -> _AttachedWork:
         """What the rest of the dataset attaches to these entities, sorted by who did it.
 
-        Every row of any table that names one of them — an annotation, a tracklet, a dynamic
+        Every row of any other table that names one of them — an annotation, a tracklet, a dynamic
         state — apart from the row of `own_table` sharing its identifier, and every entity whose
         parent one of them is. A person's work and a child entity hold the entity; a model's
         unreviewed row is derived from it.
@@ -687,6 +687,9 @@ class JobWriter:
         for batch in _batched(entity_ids):
             listed = to_sql_list(batch)
             for name, schema in self.dataset.info.tables.items():
+                # An object is no annotation of another: its `entity_id` is an attribute of the dataset.
+                if name == ENTITY_TABLE:
+                    continue
                 # A statistic is nobody's work: computed from the records, it neither holds an
                 # object nor goes with one — the statistics job drops the rows of objects gone.
                 if is_statistics(schema) or "entity_id" not in getattr(schema, "model_fields", {}):
