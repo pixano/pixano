@@ -15,7 +15,8 @@ from typer.testing import CliRunner
 
 from pixano.cli import app as command_line
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io.testing import create_dataset
+from pixano.datasets.io import ImportSpec
+from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
 from pixano.schemas import BBox, Image, Record, Video
 from tests.fixtures.videos import make_video, needs_ffmpeg, video_row
 
@@ -114,3 +115,72 @@ def test_the_command_that_compacts_a_dataset_leaves_the_videos(dataset: Dataset,
     assert records.stats()["fragment_stats"]["num_fragments"] == 1
     assert videos.index_stats("id_idx").num_unindexed_rows == 0
     assert _read(dataset, "late") == make_video()
+
+
+class TestImport:
+    """An import that embeds its videos."""
+
+    @staticmethod
+    def _source(folder: Path, seeds: range) -> Path:
+        folder.mkdir()
+        for seed in seeds:
+            (folder / f"v{seed}.mp4").write_bytes(make_video(seed))
+        return folder
+
+    @staticmethod
+    def _spec(mode: str = "create") -> ImportSpec:
+        return ImportSpec.model_validate(
+            {
+                "dataset": {"name": "episodes", "workspace": "video"},
+                "mode": mode,
+                "schema": {"views": {"front": {"kind": "video"}}},
+                "options": {"frames": "reference"},
+                "ids": {"namespace": mode},
+            }
+        )
+
+    @staticmethod
+    def _stored(dataset: Dataset) -> list[bytes | None]:
+        return sorted(_read(dataset, video.id) or b"" for video in dataset.get_data("videos"))
+
+    def test_its_end_does_not_write_the_videos_again(self, tmp_path: Path) -> None:
+        source, data_dir = self._source(tmp_path / "source", range(3)), tmp_path / "data"
+
+        done = import_dataset(source, data_dir, self._spec(), engine=import_engine(data_dir, flush_rows=1))
+
+        dataset = open_dataset(done.dataset_path)
+        videos = sorted(make_video(seed) for seed in range(3))
+        assert self._stored(dataset) == videos
+        assert sum(blob.stat().st_size for blob in _blobs(dataset)) < 1.1 * sum(map(len, videos))
+        assert dataset.open_table("videos").index_stats("id_idx").num_unindexed_rows == 0
+
+    def test_an_add_is_rolled_back(self, tmp_path: Path) -> None:
+        data_dir = tmp_path / "data"
+        import_dataset(self._source(tmp_path / "first", range(1)), data_dir, self._spec())
+        more = self._source(tmp_path / "more", range(1, 3))
+        done = import_dataset(more, data_dir, self._spec("add"), job_id="add")
+        assert len(self._stored(open_dataset(done.dataset_path))) == 3
+
+        import_engine(data_dir).rollback(open_dataset(done.dataset_path), "add")
+
+        dataset = open_dataset(done.dataset_path)
+        assert self._stored(dataset) == [make_video(0)]
+        assert dataset.info.storage_mode == "embedded"
+
+    def test_it_is_resumed(self, tmp_path: Path) -> None:
+        source, data_dir = self._source(tmp_path / "source", range(3)), tmp_path / "data"
+        cursors: list[dict] = []
+
+        def cut(cursor: dict, _: dict) -> None:
+            cursors.append(dict(cursor))
+            if len(cursors) == 2:
+                raise RuntimeError("cut")
+
+        with pytest.raises(RuntimeError, match="cut"):
+            engine = import_engine(data_dir, flush_rows=1, checkpoint=cut)
+            import_dataset(source, data_dir, self._spec(), engine=engine, job_id="job")
+        done = import_dataset(source, data_dir, self._spec(), job_id="job", resume_cursor=cursors[-1])
+
+        dataset = open_dataset(done.dataset_path)
+        assert self._stored(dataset) == sorted(make_video(seed) for seed in range(3))
+        assert done.storage_mode == dataset.info.storage_mode == "embedded"

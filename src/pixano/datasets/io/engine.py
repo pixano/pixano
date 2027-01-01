@@ -62,6 +62,7 @@ from pixano.datasets.utils.errors import (
     unless_library_lost,
 )
 from pixano.datasets.utils.integrity import validate_arrow_batch, validate_batch
+from pixano.datasets.utils.storage import optimize
 from pixano.schemas import SchemaGroup, is_image, is_sequence_frame, is_view, schema_to_group
 from pixano.schemas.views.image import _generate_preview
 from pixano.utils import to_snake_case
@@ -936,7 +937,7 @@ class ImportEngine:
         with dataset.write_lock():
             for table_name in dataset.info.tables:
                 try:
-                    dataset.open_table(table_name).optimize()
+                    optimize(dataset.open_table(table_name))
                 except Exception as exc:
                     logger.warning("optimize() failed on table '%s': %s", table_name, exc)
 
@@ -1127,6 +1128,8 @@ class _MediaCensus:
     @staticmethod
     def _embeds_media(table: LanceTable) -> bool:
         """Whether a table of views holds the bytes of a medium. A view has a URI, or bytes, or neither."""
+        if table.blob_columns():
+            return table.count_rows("uri = '' AND raw_bytes.size > 0") > 0  # a blob has its size beside it
         # Not a condition on the bytes, which reads those of the whole table: a few rows at a time, up to the first
         # that has some. Those before it have none, and cost nothing.
         batches = table.search().where("uri = ''").select(["raw_bytes"]).to_batches(_CENSUS_BATCH)

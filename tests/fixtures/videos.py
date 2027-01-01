@@ -14,11 +14,13 @@ from typing import Any
 
 import pytest
 
-from pixano.datasets.io import ffmpeg_available
+from pixano.datasets.io import ffmpeg_available, ffprobe_available
 from pixano.schemas import Video
 
 
-needs_ffmpeg = pytest.mark.skipif(not ffmpeg_available(), reason="ffmpeg not installed")
+needs_ffmpeg = pytest.mark.skipif(
+    not (ffmpeg_available() and ffprobe_available()), reason="ffmpeg/ffprobe not installed"
+)
 
 FPS = 25
 NUM_FRAMES = 50
