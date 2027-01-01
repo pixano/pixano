@@ -27,6 +27,7 @@ from .spec import ImportSpec, kind_of_view
 _MEDIA_COLUMNS = ("record_id", "logical_name", "frame_index", "uri", "raw_bytes", "content")
 _MEDIA_PER_BATCH = 16
 _ROWS_PER_BATCH = 100_000
+_LARGEST_LIMIT = 2**32 - 1  # LanceDB refuses a larger one
 
 
 def _views_stored(dataset: Dataset, namespace: str) -> tuple[dict[str, str], dict[str, set[str]]]:
@@ -64,16 +65,16 @@ def _compare(
         source: The source.
         spec: The spec of the import.
         files: The files to look at, by their path in the source: the record of each, and its view.
-        limits: How many media can still be read. Each comparison takes one.
+        limits: How many media of the dataset can still be read. What is read is taken off it.
 
     Yields:
         The path of a file, and whether it is what its view holds: once per row of the view.
     """
     paths = {of_file: path for path, of_file in files.items()}
     ids = sorted({record_id for record_id, _ in paths})
+    views = to_sql_list(sorted({view for _, view in paths}))
     comparisons: dict[str, Callable[[dict[str, Any]], bool]] = {}
-    if source.path is None:
-        return
+    folder = source.path  # a remote source has none
     for name, schema in dataset.info.tables.items():
         if not is_view(schema):
             continue
@@ -81,19 +82,20 @@ def _compare(
         of_medium = canonical_base_schema_for_schema(schema).model_fields
         columns = [column for column in _MEDIA_COLUMNS if column in of_medium]
         # The frames of a video are not files: only the first one is compared.
-        of_videos = is_sequence_frame(schema) and not any((source.path / path).is_dir() for path in files)
+        of_videos = is_sequence_frame(schema) and not (folder and any((folder / path).is_dir() for path in files))
         for start in range(0, len(ids), IDS_PER_QUERY):
-            of_records = f"record_id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
-            of_records += " AND frame_index = 0" if of_videos else ""
-            rows = dataset.open_table(name).search(None).select(columns).where(of_records).limit(None)
-            for batch in rows.to_batches(_MEDIA_PER_BATCH):
+            if limits.max_media_probes < 1:
+                return
+            of_files = f"record_id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])} AND logical_name IN {views}"
+            of_files += " AND frame_index = 0" if of_videos else ""
+            rows = dataset.open_table(name).search(None).select(columns).where(of_files)
+            left = min(limits.max_media_probes, _LARGEST_LIMIT)
+            for batch in rows.limit(left).to_batches(_MEDIA_PER_BATCH):
+                limits.max_media_probes -= batch.num_rows
                 for row in batch.to_pylist():
                     path = paths.get((row["record_id"], row["logical_name"]))
                     if path is None:
                         continue
-                    if limits.max_media_probes < 1:
-                        return
-                    limits.max_media_probes -= 1
                     if path not in comparisons:
                         comparisons[path] = importer.comparison_with(source, spec, path)
                     yield path, comparisons[path](row)

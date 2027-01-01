@@ -11,10 +11,11 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pyarrow as pa
 import pytest
+from lancedb.query import LanceEmptyQueryBuilder
 from PIL import Image as PILImage
 from pydantic import create_model
 
@@ -101,9 +102,23 @@ def _analyze(catalogue: Catalogue, source: Path, spec: ImportSpec | None = None)
 
 @pytest.fixture
 def media_read(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    """How many media the last analysis compared with the dataset, and how many its importer could still probe."""
-    read = {"compared": 0, "left": 0}
+    """How many media the last analysis compared with the dataset, and how many its importer could still probe.
+
+    And how many it took from the dataset to compare them.
+    """
+    read = {"compared": 0, "fetched": 0, "left": 0}
     comparison_with, analyze_with = PixanoJsonlImporter.comparison_with, PixanoJsonlImporter.analyze
+    to_batches = LanceEmptyQueryBuilder.to_batches
+
+    def fetch(self: LanceEmptyQueryBuilder, *args: Any, **options: Any) -> pa.RecordBatchReader:
+        rows = to_batches(self, *args, **options)
+
+        def count() -> Iterator[pa.RecordBatch]:
+            for batch in rows:
+                read["fetched"] += batch.num_rows if "raw_bytes" in batch.schema.names else 0
+                yield batch
+
+        return pa.RecordBatchReader.from_batches(rows.schema, count())
 
     def compare(self: PixanoJsonlImporter, *args: Any) -> Any:
         is_stored = comparison_with(self, *args)
@@ -118,6 +133,7 @@ def media_read(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         read["left"] = limits.max_media_probes
         return analyze_with(self, source, spec, limits)
 
+    monkeypatch.setattr(LanceEmptyQueryBuilder, "to_batches", fetch)
     monkeypatch.setattr(PixanoJsonlImporter, "comparison_with", compare)
     monkeypatch.setattr(PixanoJsonlImporter, "analyze", probe)
     return read
@@ -373,22 +389,6 @@ class TestTheStorageOfTheMedia:
         assert dataset.info.storage_mode == "mixed"
 
 
-class TestARepeatedImport:
-    """The same `add` again, once people worked in the dataset, or after a release that read its source otherwise."""
-
-    def test_it_leaves_the_values_of_the_records_that_its_source_does_not_give(
-        self, catalogue: Catalogue, tmp_path: Path
-    ) -> None:
-        source = _folder(tmp_path / "source", "a.jpg", "b.jpg")
-        attributes = {"site": "str", "tags": {"type": "str", "collection": True}, "vector": "float"}
-        dataset = _import(catalogue, source, _spec("create", schema={"record": {"attrs": attributes}}))
-        records = dataset.get_data("records", limit=None)
-        for record in records:
-            record.site, record.tags, record.vector = "paris", ["rain", "night"], 1.5
-        dataset.update_data("records", records)
-        _folder(source, "c.jpg")
-
-        dataset = _import(catalogue, source)
 class TestTheSizeOfAnImage:
     """A repeated import never loses it: the boxes of a COCO export are in pixels."""
 
@@ -454,6 +454,22 @@ class TestTheSizeOfAnImage:
         assert [(bool(frame.uri), frame.width, frame.height) for frame in frames] == [(True, 64, 8), (True, 65, 8)]
 
 
+class TestARepeatedImport:
+    """The same `add` again, once people worked in the dataset, or after a release that read its source otherwise."""
+
+    def test_it_leaves_the_values_of_the_records_that_its_source_does_not_give(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        source = _folder(tmp_path / "source", "a.jpg", "b.jpg")
+        attributes = {"site": "str", "tags": {"type": "str", "collection": True}, "vector": "float"}
+        dataset = _import(catalogue, source, _spec("create", schema={"record": {"attrs": attributes}}))
+        records = dataset.get_data("records", limit=None)
+        for record in records:
+            record.site, record.tags, record.vector = "paris", ["rain", "night"], 1.5
+        dataset.update_data("records", records)
+        _folder(source, "c.jpg")
+
+        dataset = _import(catalogue, source)
 
         values = [(record.site, record.tags, record.vector) for record in dataset.get_data("records", limit=None)]
         assert values.count(("paris", ["rain", "night"], 1.5)) == 2
@@ -667,13 +683,36 @@ class TestTheSizeOfAnImage:
         assert _images(_import(catalogue, source, _spec(schema={"views": views}))) == before
 
     def test_a_source_that_would_add_nothing_is_not_refused(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """Beside the folder of the view of the dataset, `cats/` is not read."""
+        """It was added with one more view, whose folder is no longer there."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
+        views = {"cats": "image", "image": "image"}
+        before = _images(_import(catalogue, source, _spec(schema={"views": views})))
+        shutil.rmtree(source / "cats")
+
+        assert _images(_import(catalogue, source)) == before
+
+    def test_a_view_that_would_become_a_split_is_not_added_again(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Beside the folder of the view of the dataset, `cats/` is a split (IO-152)."""
         create_dataset_of_images(catalogue, "pets")
         source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
         views = {"cats": "image", "image": "image"}
         before = _images(_import(catalogue, source, _spec(schema={"views": views})))
 
-        assert _images(_import(catalogue, source)) == before
+        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["cats", "image"]
+        assert _images(_import(catalogue, source, _spec(schema={"views": views}))) == before
+
+    def test_a_folder_that_was_left_out_is_added(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Releases before read the folder of the view alone. Its records keep their ids."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", image__a=20, image__b=30)
+        before = _widths(_import(catalogue, source))
+        _pictures(source, cats__a=40)
+
+        after = _widths(_import(catalogue, source))
+
+        assert sorted(after.values()) == [20, 30, 40]
+        assert {id: after[id] for id in before} == before
 
     def test_two_sources_of_one_name_are_told_apart(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Their records have one id namespace: a camera names each month's folder alike.
@@ -753,31 +792,8 @@ class TestTheSizeOfAnImage:
         """Its ids are those of the format, as long as it reads the source in the same way."""
         create_dataset_of_images(catalogue, "pets")
 
-        shutil.rmtree(source / "cats")
         class Importer(PixanoJsonlImporter):
             format_name = "mine"
-
-    def test_a_view_that_would_become_a_split_is_not_added_again(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """Beside the folder of the view of the dataset, `cats/` is a split (IO-152)."""
-        create_dataset_of_images(catalogue, "pets")
-        source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
-        views = {"cats": "image", "image": "image"}
-        before = _images(_import(catalogue, source, _spec(schema={"views": views})))
-
-        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["cats", "image"]
-        assert _images(_import(catalogue, source, _spec(schema={"views": views}))) == before
-
-    def test_a_folder_that_was_left_out_is_added(self, catalogue: Catalogue, tmp_path: Path) -> None:
-        """Releases before read the folder of the view alone. Its records keep their ids."""
-        create_dataset_of_images(catalogue, "pets")
-        source = _pictures(tmp_path / "batch", image__a=20, image__b=30)
-        before = _widths(_import(catalogue, source))
-        _pictures(source, cats__a=40)
-
-        after = _widths(_import(catalogue, source))
-
-        assert sorted(after.values()) == [20, 30, 40]
-        assert {id: after[id] for id in before} == before
 
         flat = _folder(tmp_path / "may" / "photos", "m1.jpg")
         _import(catalogue, flat, importer=Importer())
@@ -1185,14 +1201,14 @@ class TestTheSizeOfAnImage:
         files = [f"{view}__{number:02}" for view in views for number in range(8)]
         source = _pictures(tmp_path / "batch", **dict.fromkeys(files, 20))
         _analyze_reading(catalogue, source, probes)
-        assert media_read == {"compared": 0, "left": probes}
+        assert media_read == {"compared": 0, "fetched": 0, "left": probes}
         _import(catalogue, source, _spec(schema={"views": dict.fromkeys(views, "image")}))
         _pictures(source, **dict.fromkeys(files, 50))  # none is what the dataset holds, so one way is not enough
-        media_read["compared"] = 0
+        media_read.update(compared=0, fetched=0)
 
         _analyze_reading(catalogue, source, probes)
 
-        assert media_read == {"compared": probes // 2, "left": probes - probes // 2}
+        assert media_read == {"compared": probes // 2, "fetched": probes // 2, "left": probes - probes // 2}
 
     @pytest.mark.parametrize("options", [{}, {"frames": "folders"}], ids=["images", "frames"])
     def test_a_folder_that_two_views_can_take_is_refused(
@@ -1733,19 +1749,33 @@ class TestAnImporterOfAPlugIn:
         assert set(given[0].views) == {"image"}
         assert "category" in given[0].entity.model_fields
 
-    def test_one_without_a_local_folder_adds_its_source_again(self, catalogue: Catalogue) -> None:
-        """There is no file to compare, even when it says which records its files give."""
+    @pytest.mark.parametrize("is_remote", [True, False], ids=["remote", "local"])
+    def test_one_that_compares_its_files_replaces_no_image(
+        self, catalogue: Catalogue, tmp_path: Path, is_remote: bool
+    ) -> None:
+        """A source without a local folder too: the importer knows how to read its files."""
 
         class Importer(ToyImporter):
             def files_read(self, source: SourceRef, spec: ImportSpec) -> dict[str, tuple[str, str]]:
                 return {f"{number}.png": (stable_id("toy", "record", number), "image") for number in range(2)}
 
-        create_dataset_of_images(catalogue, "pets")
-        again = _spec(ids={"namespace": "toy"})
-        for _ in range(2):
-            import_dataset("hub://org/repo", catalogue.library_dir.parent, again, importer=Importer(num_records=2))
+            def comparison_with(self, source: SourceRef, spec: ImportSpec, path: str) -> Any:
+                return lambda row: row["raw_bytes"] == self.image_bytes
 
-        assert len(_images(catalogue.open(catalogue.resolve("pets")))) == 2
+        create_dataset_of_images(catalogue, "pets")
+        source = "hub://org/repo" if is_remote else str(_folder(tmp_path / "toy", "notes.txt"))
+
+        def add(image: bytes) -> None:
+            importer = Importer(num_records=2, image_bytes=image)
+            import_dataset(source, catalogue.library_dir.parent, _spec(ids={"namespace": "toy"}), importer=importer)
+
+        add(b"red")
+        add(b"red")
+        with pytest.raises(SpecValidationError, match="source_added_with_other_views"):
+            add(b"blue")
+
+        images = catalogue.open(catalogue.resolve("pets")).open_table("images").to_arrow()
+        assert images.column("raw_bytes").to_pylist() == [b"red", b"red"]
 
     def test_one_that_extends_a_format_of_pixano_keeps_the_schema_it_supplies(
         self, catalogue: Catalogue, tmp_path: Path
