@@ -217,8 +217,9 @@ pixano data import /path/to/data_dir ./more_pets --name pets --mode add
 Unless a `dataset.yaml` declares a schema, the import takes the one of the dataset: its views, its
 attributes and every annotation type. The folders of your source do not add a view. In a dataset whose
 one view is `image`, a source that holds `cats/` and `dogs/` gives two splits, `cats` and `dogs`, of images
-in that view. In a dataset with several views, the files of each view are read from the folder that has its
-name. The plan shows the schema, and for a source without metadata it counts the images, videos and texts
+in that view. An `image/` folder is read as the view itself, in the split `default`, and the folders beside it
+are still splits, except that one named `default` has to be renamed. In a dataset with several views, the files
+of each view are read from the folder that has its name. The plan shows the schema, and for a source without metadata it counts the images, videos and texts
 that give no record. It is refused when one folder mixes kinds of files, such as a video or a `README.md`
 among images, and when `train/` or another split folder is beside the folder of a view. A COCO or LeRobot
 source keeps its own schema.

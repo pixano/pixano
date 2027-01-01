@@ -251,14 +251,14 @@ class TestAnEmptyDatasetOfImages:
 
     def test_the_files_that_give_no_record_are_counted(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Read by its folders alone, such a source was refused, or brought more views: nothing hid them."""
-        source = _folder(tmp_path / "source", "image/a.jpg", "dogs/b.jpg", "c.jpg", "clip.mp4", "README.md")
+        source = _folder(tmp_path / "source", "image/a.jpg", "c.jpg", "clip.mp4", "README.md")
 
         plan = _analyze(catalogue, source)
 
         assert plan.report.is_valid
         assert plan.totals.records == 1
         counted = {code: finding.count for code, finding in plan.report.findings.items()}
-        assert counted == {"files_outside_views": 2, "files_of_no_view": 2}
+        assert counted == {"files_outside_views": 1, "files_of_no_view": 2}
 
     def test_a_folder_without_any_media_is_still_an_error(self, catalogue: Catalogue, tmp_path: Path) -> None:
         (tmp_path / "source").mkdir()
@@ -688,8 +688,31 @@ class TestARepeatedImport:
         """Its ids are those of the format, as long as it reads the source in the same way."""
         create_dataset_of_images(catalogue, "pets")
 
+        shutil.rmtree(source / "cats")
         class Importer(PixanoJsonlImporter):
             format_name = "mine"
+
+    def test_a_view_that_would_become_a_split_is_not_added_again(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Beside the folder of the view of the dataset, `cats/` is a split (IO-152)."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "batch", "image/a.jpg", "cats/b.jpg")
+        views = {"cats": "image", "image": "image"}
+        before = _images(_import(catalogue, source, _spec(schema={"views": views})))
+
+        assert _views_before(_analyze(catalogue, source).report.errors[0].suggestion) == ["cats", "image"]
+        assert _images(_import(catalogue, source, _spec(schema={"views": views}))) == before
+
+    def test_a_folder_that_was_left_out_is_added(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Releases before read the folder of the view alone. Its records keep their ids."""
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "batch", image__a=20, image__b=30)
+        before = _widths(_import(catalogue, source))
+        _pictures(source, cats__a=40)
+
+        after = _widths(_import(catalogue, source))
+
+        assert sorted(after.values()) == [20, 30, 40]
+        assert {id: after[id] for id in before} == before
 
         flat = _folder(tmp_path / "may" / "photos", "m1.jpg")
         _import(catalogue, flat, importer=Importer())

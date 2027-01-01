@@ -98,7 +98,9 @@ class TestDiscovery:
             ({"views": {"image": "image"}}, ["cats/a.jpg", "dogs/deep/b.jpg"], {}),
             ({"views": {"image": "image"}}, ["cats/a.jpg", "cats/clips/b.mp4"], {"files_of_no_view": 1}),
             ({"views": {"image": "image"}}, ["image/a.jpg", "README.md", "clip.mp4"], {"files_of_no_view": 2}),
-            ({"views": {"image": "image"}}, ["image/a.jpg", "dogs/b.jpg", "c.jpg"], {"files_outside_views": 2}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "dogs/b.jpg", "c.jpg"], {"files_outside_splits": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "c.jpg"], {"files_outside_views": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "clips/b.mp4"], {"files_of_no_view": 1}),
             ({"views": {"image": "image"}}, ["cats/a.jpg", "b.jpg"], {"files_outside_splits": 1}),
             (
                 {"views": {"left": "image", "right": "image"}},
@@ -123,6 +125,40 @@ class TestDiscovery:
         findings = {finding.code: finding.count for finding in plan.report.warnings}
         assert {code: count for code, count in findings.items() if code.startswith("files_")} == left_out
 
+    def test_a_folder_beside_the_one_of_the_only_view_is_a_split(self, tmp_path: Path) -> None:
+        """IO-152: nothing beside the folder of the view changes how it is read, nor the ids of its records."""
+        _seed_images(tmp_path / "image", ("a", "b"))
+        alone = discover_layout(tmp_path, {"image": "image"}, PreflightReport())
+        _seed_images(tmp_path / "cats" / "image", ("a",))
+        _seed_images(tmp_path / "dogs" / "deep", ("a",))
+        (tmp_path / "default").mkdir()
+        shutil.copy(VIDEO_MP4_ASSET_URL, tmp_path / "default" / "clip.mp4")  # no file that the view takes
+        report = PreflightReport()
+
+        layout = discover_layout(tmp_path, {"image": "image"}, report)
+
+        assert report.is_valid
+        assert {code: finding.count for code, finding in report.findings.items()} == {"subdirs_treated_as_splits": 2}
+        assert [(split.name, len(split.records)) for split in layout.splits] == [
+            ("cats", 1),
+            ("default", 2),
+            ("dogs", 1),
+        ]
+        assert layout.splits[1] == alone.splits[0]
+
+    def test_an_interrupted_import_of_such_folders_resumes(self, tmp_path: Path) -> None:
+        for folder in ("image", "cats", "dogs"):
+            _seed_images(tmp_path / folder, ("a", "b"))
+        source, spec = SourceRef.from_string(str(tmp_path)), _spec({"schema": {"views": {"image": "image"}}})
+        importer = PixanoJsonlImporter()
+        plan = importer.analyze(source, spec, AnalyzeLimits())
+        records = [bundle.tables["records"][0].id for bundle in importer.iter_batches(source, spec, plan)]
+        assert len(set(records)) == 6
+
+        for done, bundle in enumerate(importer.iter_batches(source, spec, plan), start=1):
+            resumed = importer.iter_batches(source, spec, plan, bundle.cursor)
+            assert [other.tables["records"][0].id for other in resumed] == records[done:]
+
     def test_the_frames_of_a_folder_are_not_said_to_be_left_out(self, tmp_path: Path) -> None:
         _seed_frames(tmp_path / "clip1", ("0.jpg", "1.jpg"))
 
@@ -137,6 +173,7 @@ class TestDiscovery:
             ({"image": "image"}, ["cats/a.jpg", "cats/clip.mp4", "dogs/b.jpg"], "mixed_media_kinds", 1),
             ({"image": "image", "text": "text"}, ["image/a.jpg", "image/b.txt", "text/a.txt"], "mixed_media_kinds", 1),
             ({"image": "image"}, ["image/a.jpg", "train/b.jpg"], "ambiguous_media_layout", 1),
+            ({"image": "image"}, ["image/a.jpg", "default/b.jpg", "dogs/c.jpg"], "ambiguous_media_layout", 1),
             ({"image": "image"}, ["image/a.jpg", "train/image/b.jpg"], "ambiguous_media_layout", 1),
             (
                 {"left": "image", "right": "image"},
@@ -402,14 +439,15 @@ class TestDiscovery:
 
     def test_single_declared_view_with_odd_subdirs_warns(self, tmp_path: Path):
         """The legacy every-subdir-is-a-split behavior stays, but stops being silent."""
-        _seed_images(tmp_path / "day1", ("a",))
-        _seed_images(tmp_path / "day2", ("b",))
+        for folder in ("day1", "day2", "train"):
+            _seed_images(tmp_path / folder, ("a",))
         report = PreflightReport()
         layout = discover_layout(tmp_path, {"image": "image"}, report)
-        assert report.findings["subdirs_treated_as_splits"].severity == "warning"
+        finding = report.findings["subdirs_treated_as_splits"]
+        assert (finding.severity, finding.count) == ("warning", 2)  # `train` is a name of split
         assert report.is_valid  # a warning, not an error: the layout still imports
-        assert {split.name for split in layout.splits} == {"day1", "day2"}
-        assert layout.total_records == 2
+        assert {split.name for split in layout.splits} == {"day1", "day2", "train"}
+        assert layout.total_records == 3
 
     def test_flat_declared_view_duplicate_stems_are_reported(self, tmp_path: Path):
         """The legacy stem-keyed path detects a.jpg + a.png like inference does."""

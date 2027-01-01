@@ -286,25 +286,39 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
     matched = _match_view_dirs(source_dir, view_kinds, report)
     if matched is None:
         return []
-    if matched.get(view_name) in subdirs:
-        # <source>/<view>/ at the root: one 'default' split (mirrors inference).
-        per_view = {view_name: _keyed_files(matched[view_name], file_kind, report)}
-        return [SplitLayout(name="default", root=source_dir, records=_group_by_key(per_view, report))]
+    splits = []
+    of_the_view = matched.get(view_name)
+    if of_the_view is not None and of_the_view in subdirs:
+        # <source>/<view>/ at the root: the split 'default', as when the views are inferred, whatever lies beside it.
+        per_view = {view_name: _keyed_files(of_the_view, file_kind, report)}
+        splits = [SplitLayout(name="default", root=source_dir, records=_group_by_key(per_view, report))]
+        subdirs = [d for d in subdirs if d != of_the_view and ranked_media_files(d, file_kind)]
     if subdirs:
-        # Legacy layout: every subdir is a split, scanned recursively.
         _warn_root_files(source_dir, report)
-        for subdir in subdirs:
-            if subdir.name.lower() not in _SPLIT_DIR_NAMES:
-                report.add(
-                    "subdirs_treated_as_splits",
-                    Provenance(file=str(subdir)),
-                    severity="warning",
-                    suggestion=f"Folder '{subdir.name}' becomes a split because the schema declares the single "
-                    f"view '{view_name}' and no folder matches it; use split names (train/val/test) or a "
-                    f"'{view_name}/' folder if this is not intended.",
-                )
-        return [_flat_split(d.name, d, view_name, file_kind, report) for d in subdirs]
-    return [_flat_split("default", source_dir, view_name, file_kind, report)]
+    for subdir in subdirs:
+        # Another folder is a split of its name, scanned recursively.
+        if splits and subdir.name == "default":
+            report.add(
+                "ambiguous_media_layout",
+                Provenance(file=str(subdir)),
+                suggestion=f"Folder 'default' sits beside the one of the view '{view_name}', whose files are in "
+                "the split 'default' already. Rename it.",
+            )
+            return []
+        if subdir.name.lower() not in _SPLIT_DIR_NAMES:
+            report.add(
+                "subdirs_treated_as_splits",
+                Provenance(file=str(subdir)),
+                severity="warning",
+                suggestion=f"Folder '{subdir.name}' becomes a split of its name, since the schema has one view, "
+                f"'{view_name}', which is not the name of the folder. If this is not intended, move its files into "
+                f"'{view_name}/'.",
+            )
+    splits += [_flat_split(d.name, d, view_name, file_kind, report) for d in subdirs]
+    # An interrupted import finds where it was by the order of the names.
+    return sorted(splits, key=lambda split: split.name) or [
+        _flat_split("default", source_dir, view_name, file_kind, report)
+    ]
 
 
 def _mixes_splits_and_views(source_dir: Path, view_kinds: dict[str, str], report: PreflightReport) -> bool:
