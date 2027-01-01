@@ -10,6 +10,8 @@ License: CECILL-C
 
   import ConnectToServerModal from "../inference/ConnectToServerModal.svelte";
   import JobsModal from "../jobs/JobsModal.svelte";
+  import ImportWizard from "../library/import-wizard/ImportWizard.svelte";
+  import { isFilling } from "../library/import-wizard/wizardUtils";
   import DatasetOverview from "../overview/DatasetOverview.svelte";
   import DatasetPagination from "./DatasetPagination.svelte";
   import ExplorerEmptyState from "./ExplorerEmptyState.svelte";
@@ -32,6 +34,7 @@ License: CECILL-C
   import type { DatasetOverview as Overview, OverviewCard } from "$lib/api/overviewApi";
   import type { FilterSchemaResponse, IoJobResponse, NextRecordToReview } from "$lib/api/restTypes";
   import { DEFAULT_DATASET_GRID_SIZE, DEFAULT_DATASET_TABLE_SIZE } from "$lib/constants";
+  import { importJobsStore } from "$lib/stores/importJobsStore.svelte";
   import { jobsStore } from "$lib/stores/jobsStore.svelte";
   import type { SplitStatusCount } from "$lib/types/dataset";
   import { MultimodalImageNLPTask } from "$lib/types/inference";
@@ -61,6 +64,8 @@ License: CECILL-C
     selectedDataset: DatasetBrowser;
     /** The dataset's display name: `selectedDataset.name` holds its id. */
     datasetName: string;
+    /** Whether the dataset holds still images and no other media: a person can add images to it. */
+    holdsImagesOnly?: boolean;
     filterSchema: FilterSchemaResponse;
     splitCounts?: SplitStatusCount[];
     semanticActive?: boolean;
@@ -99,6 +104,7 @@ License: CECILL-C
   let {
     selectedDataset,
     datasetName,
+    holdsImagesOnly = false,
     filterSchema,
     splitCounts = [],
     semanticActive = false,
@@ -161,6 +167,8 @@ License: CECILL-C
   let computing = $state(false);
   let showConnectModal = $state(false);
   let showJobsModal = $state(false);
+  let showAddImages = $state(false);
+  const openAddImages = $derived(holdsImagesOnly ? () => (showAddImages = true) : undefined);
   let computeJob = $state<IoJobResponse | null>(null);
   let settingDefault = $state(false);
   // The force a computation was asked with while no inference was connected: kept for after.
@@ -502,6 +510,7 @@ License: CECILL-C
         {recordsToReview}
         onReview={onOpenReview && firstRecordToReview ? openReview : undefined}
         onOpenJobs={() => (showJobsModal = true)}
+        onAddImages={openAddImages}
       />
     </div>
 
@@ -538,6 +547,8 @@ License: CECILL-C
         <ExplorerEmptyState
           {hasActiveQuery}
           onClear={hasActiveQuery ? handleClearAllForEmptyState : undefined}
+          filling={isFilling(importJobsStore.value, datasetName)}
+          onAddImages={openAddImages}
         />
       {:else if view === "grid"}
         <RecordGrid
@@ -579,6 +590,13 @@ License: CECILL-C
 
 {#if showConnectModal}
   <ConnectToServerModal onClose={() => (showConnectModal = false)} onConnected={handleConnected} />
+{/if}
+
+{#if showAddImages}
+  <ImportWizard
+    target={{ id: datasetId, name: datasetName }}
+    onClose={() => (showAddImages = false)}
+  />
 {/if}
 
 {#if showJobsModal}

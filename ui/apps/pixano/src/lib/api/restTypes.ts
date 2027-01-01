@@ -34,6 +34,13 @@ export interface DatasetInfoResponse {
   views?: Record<string, SchemaDescriptor>;
 }
 
+/** An attribute that the objects of a new dataset take. An object that nobody gave a value holds none. */
+export interface EntityAttributeRequest {
+  name: string;
+  type: "str" | "int" | "float" | "bool";
+  collection: boolean;
+}
+
 export interface DatasetResponse {
   id: string;
   tables: Record<string, string>;

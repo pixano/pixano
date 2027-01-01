@@ -74,6 +74,18 @@ export function serverDetail(error: unknown): string | null {
   return typeof message === "string" && message ? message : null;
 }
 
+/** The code of a coded refusal, such as `name_taken` (API-4). Null when the error carries none. */
+export function serverErrorCode(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  try {
+    const parsed = JSON.parse(error.body) as { detail?: { code?: unknown } } | null;
+    const code = parsed?.detail?.code;
+    return typeof code === "string" ? code : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The error a response that is not ok stands for, logged. */
 async function failureOf(response: Response, label: string): Promise<ApiError> {
   const body = await response.text();

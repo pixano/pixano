@@ -39,8 +39,7 @@ selected files.
    such as `category` (String) if required by the annotation schema.
 4. In **Source**, click **Choose a folder** and select `my_images_dataset`. After upload,
    **Detected layout** reports 3 records, each with one `image` view.
-5. Leave **Dataset name** empty to use the folder name. Keep **Overwrite existing dataset**
-   unchecked for a new dataset, then click **Review import**.
+5. Leave **Dataset name** empty to use the folder name, then click **Review import**.
 
 <Figure src="getting_started/quickstart/02-wizard-source-detected-layout.webp"
   alt="Setup with Source on the left and Annotation setup on the right: my_images_dataset is uploaded, 3 records are detected, and bounding boxes and masks are selected."
@@ -67,6 +66,14 @@ The same **Setup → Review** flow supports video, Visual Q&A, and image–text 
 plus existing Pixano, MS COCO, and LeRobot datasets. Select the data format in **Source** and
 configure applicable tools and attributes in **Annotation setup**. In a raw media directory,
 `train/`, `val/`, and `test/` subdirectories become splits.
+
+</Callout>
+
+<Callout type="note">
+
+You can also start from an empty dataset: click **New dataset** in the Library and name it. The dataset
+opens empty: click **With existing images** and choose a folder. To add another folder later, click **Add
+images** in the dataset.
 
 </Callout>
 

@@ -15,7 +15,12 @@ License: CECILL-C
   } from "phosphor-svelte";
   import { onDestroy } from "svelte";
 
-  import { matchesUpload, preflightLayout } from "./layoutPreflight";
+  import {
+    classifyMediaName,
+    FILE_KIND_EXTENSIONS,
+    matchesUpload,
+    preflightLayout,
+  } from "./layoutPreflight";
   import LayoutPreviewPanel from "./LayoutPreviewPanel.svelte";
   import { TASK_CARDS } from "./rawSchema";
   import RawVideoOptions from "./RawVideoOptions.svelte";
@@ -35,14 +40,20 @@ License: CECILL-C
     fields: WizardFields;
     sourceState: WizardSourceState;
     notice?: string;
-    onChangeTask: () => void;
+    /** The import fills a dataset of images: a folder is all it needs. */
+    filling?: boolean;
+    onChangeTask?: () => void;
   }
   let {
     fields = $bindable(),
     sourceState = $bindable(),
     notice = $bindable(""),
+    filling = false,
     onChangeTask,
   }: Props = $props();
+
+  const FILL_LAYOUT_HINT =
+    "photos/\n├─ a.jpg  b.jpg …        (images)\n└─ or cats/ dogs/ …     (folders of images, one split each)";
 
   let fileInput = $state<HTMLInputElement | null>(null);
   let abortController: AbortController | null = null;
@@ -53,9 +64,11 @@ License: CECILL-C
   const episodesError = $derived(parseEpisodeSelection(fields.episodes).error);
   const offersHub = $derived(fields.intent === "lerobot" || fields.intent === "auto");
   const layoutHint = $derived(
-    fields.intent === "raw"
-      ? (TASK_CARDS.find((card) => card.task === fields.raw.task)?.layoutHint ?? "")
-      : "",
+    filling
+      ? FILL_LAYOUT_HINT
+      : fields.intent === "raw"
+        ? (TASK_CARDS.find((card) => card.task === fields.raw.task)?.layoutHint ?? "")
+        : "",
   );
   const progressPercent = $derived(
     sourceState.progress && sourceState.progress.totalBytes > 0
@@ -98,7 +111,20 @@ License: CECILL-C
     resetSource("upload");
     const token = uploadToken;
     let picked = splitFolderSelection(files);
-    if (fields.intent === "raw") {
+    if (filling) {
+      // The plan says how the folder is read, with the views of the dataset: nothing is guessed here.
+      const images = filterSelection(picked, (name) => classifyMediaName(name) === "image");
+      const leftOut = picked.entries.length - images.entries.length;
+      if (!images.entries.length) {
+        sourceState.status = "error";
+        sourceState.error = `The folder “${picked.folderName}” holds no image that Pixano reads (${FILE_KIND_EXTENSIONS.image.join(" ")}).`;
+        return;
+      }
+      if (leftOut) {
+        notice = `${leftOut} file${leftOut === 1 ? " is not an image and is" : "s are not images and are"} left out.`;
+      }
+      picked = images;
+    } else if (fields.intent === "raw") {
       const layout = preflightLayout(picked.entries, fields.raw.task);
       fields.raw.layout = layout;
       if (!layout.ok) return;
@@ -168,7 +194,7 @@ License: CECILL-C
   <div class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class={labelClass}>Data location</p>
-      {#if fields.intent === "raw"}<button
+      {#if fields.intent === "raw" && onChangeTask}<button
           type="button"
           class="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onclick={onChangeTask}
@@ -248,7 +274,9 @@ License: CECILL-C
           <span class="min-w-0 flex-1">
             <span class="block text-sm font-medium text-foreground">Choose a folder</span>
             <span class="mt-1 block text-xs text-muted-foreground">
-              Upload a local dataset directory.
+              {filling
+                ? "Its images are uploaded from your computer."
+                : "Upload a local dataset directory."}
             </span>
           </span>
         </button>
@@ -331,18 +359,18 @@ License: CECILL-C
       />{/if}
   </div>
 
-  <div class="space-y-2">
-    <label class={labelClass} for="wizard-name">
-      Dataset name <span class="font-normal text-muted-foreground">(optional)</span>
-    </label>
-    <input
-      id="wizard-name"
-      type="text"
-      class={inputClass}
-      placeholder={fields.sourceLabel || "Source name"}
-      bind:value={fields.name}
-    />
-  </div>
+  {#if !filling}<div class="space-y-2">
+      <label class={labelClass} for="wizard-name">
+        Dataset name <span class="font-normal text-muted-foreground">(optional)</span>
+      </label>
+      <input
+        id="wizard-name"
+        type="text"
+        class={inputClass}
+        placeholder={fields.sourceLabel || "Source name"}
+        bind:value={fields.name}
+      />
+    </div>{/if}
 
   {#if fields.intent === "raw" && fields.raw.task === "video"}<RawVideoOptions
       bind:raw={fields.raw}
@@ -395,18 +423,4 @@ License: CECILL-C
         </p>{/if}
     </fieldset>
   {/if}
-  <div class="border-t border-border/60 pt-4">
-    <label class="inline-flex cursor-pointer items-center gap-2 text-sm text-foreground">
-      <input
-        id="wizard-overwrite"
-        type="checkbox"
-        class="size-4 accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-        checked={fields.mode === "overwrite"}
-        onchange={(event) => {
-          fields.mode = event.currentTarget.checked ? "overwrite" : "create";
-        }}
-      />
-      Overwrite existing dataset
-    </label>
-  </div>
 </div>

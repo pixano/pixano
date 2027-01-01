@@ -22,7 +22,24 @@ Pixano 0.8 imports and exports datasets as plain files — no Python required. T
 
 ## Import from the app
 
-The Library's **Import** button (on an empty Library, **Import dataset**) opens a large
+### New dataset: make it empty, then fill it
+
+To annotate your own images, click **New dataset** in the Library. Give the dataset a name and,
+if you want, a description and attributes for its objects, such as a `category`. Pixano asks for
+no annotation type: every tool that works on an image works in the dataset. A dataset made this way
+holds images.
+
+The dataset opens empty. Click **With existing images**, choose a folder, then **Review import** and
+**Start import**. Only the images of the folder are uploaded, and the window says how many other files
+it left out. If the folder holds other folders, each one becomes a split, and the images beside them are
+left out: Review says so.
+
+To add another folder later, open the dataset and click **Add images** in its toolbar. The dataset keeps
+its images and its annotations. Choosing the same folder twice adds its images twice.
+
+### Import dataset: bring one that exists elsewhere
+
+The Library's **Import dataset** button opens a large
 **Setup** screen, followed by **Review**. Starting an import hands it over to the background
 jobs tray. On a wide screen, **Source** is on the left and **Annotation** is on the right,
 each with its own scroll area. On a smaller screen the panels stack. You can choose the data
@@ -54,8 +71,10 @@ blank to import all episodes.
 Source settings also include:
 
 - An optional dataset name, which defaults to the folder name.
-- **Overwrite existing dataset** checkbox. Unchecked, duplicate dataset names are rejected.
-  To append records, use `--mode add` or `{"mode": "add"}` in Advanced JSON.
+  A name that the library already holds is refused: an import from the app never replaces a dataset,
+  even when the `dataset.yaml` of the source says `mode: overwrite`. To add images to a dataset, use
+  **Add images** in that dataset. For other data, use `--mode add`, or `{"mode": "add"}` in Advanced
+  JSON.
 - For raw video files, frame extraction with an optional frame cap and sampling FPS, or clip
   references for metadata-only imports. Folders of pre-extracted frames import directly,
   with an optional frame cap and FPS for timestamps.

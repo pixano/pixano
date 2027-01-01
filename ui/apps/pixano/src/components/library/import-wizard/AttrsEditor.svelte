@@ -22,9 +22,11 @@ License: CECILL-C
     hint: string;
     /** Imported records have no custom values yet, so their attrs must be optional. */
     allowRequired?: boolean;
+    /** A new dataset takes no default: an object that nobody gave a value holds none. */
+    allowDefault?: boolean;
   }
 
-  let { rows = $bindable(), hint, allowRequired = true }: Props = $props();
+  let { rows = $bindable(), hint, allowRequired = true, allowDefault = true }: Props = $props();
   let editorElement = $state<HTMLDivElement | null>(null);
   let addButton = $state<HTMLButtonElement | null>(null);
   let expandedRows = $state<AttrRow[]>([]);
@@ -69,7 +71,7 @@ License: CECILL-C
     return [
       row.required ? "Required" : "Optional",
       row.list ? "Multiple values" : "Single value",
-      row.defaultValue.trim() ? "Default: " + row.defaultValue : "",
+      allowDefault && row.defaultValue.trim() ? "Default: " + row.defaultValue : "",
     ]
       .filter(Boolean)
       .join(" · ");
@@ -202,7 +204,11 @@ License: CECILL-C
                   </label>
                 {/if}
               </div>
-              {#if !row.required}
+              {#if !allowDefault}
+                <p class="text-xs leading-5 text-muted-foreground">
+                  An object has no value until you give it one.
+                </p>
+              {:else if !row.required}
                 <div class="min-w-0 space-y-1.5">
                   <label class="block space-y-1.5">
                     <span class="text-xs font-medium text-foreground">

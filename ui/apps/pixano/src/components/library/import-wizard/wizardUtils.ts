@@ -16,6 +16,7 @@ import {
   validateRawFields,
   type RawFields,
 } from "./rawSchema";
+import { serverDetail, serverErrorCode } from "$lib/api/apiClient";
 import type {
   ImportEmbeddingsOffer,
   ImportPlanResponse,
@@ -43,7 +44,6 @@ export interface WizardFields {
   source: string; // staged upload path or a Hugging Face id — never shown as-is
   sourceLabel: string; // the uploaded folder's name (display + default dataset name)
   name: string;
-  mode: "create" | "overwrite";
   media: "embed" | "uri";
   episodes: string; // LeRobot: "0:4" or "1,3"
   maxFrames: string; // LeRobot: cap per episode
@@ -56,7 +56,6 @@ export const DEFAULT_FIELDS: WizardFields = {
   source: "",
   sourceLabel: "",
   name: "",
-  mode: "create",
   media: "embed",
   episodes: "",
   maxFrames: "",
@@ -111,10 +110,10 @@ export function parseEpisodeSelection(value: string): {
  * merged on top (top-level keys shallow-merge into objects, like the backend).
  */
 export function mergeSpec(fields: WizardFields, advancedJson: string): Record<string, unknown> {
-  const spec: Record<string, unknown> = {};
+  // Always said: the `dataset.yaml` of the source may ask for another mode, which would win.
+  const spec: Record<string, unknown> = { mode: "create" };
   const format = intentToFormat(fields.intent);
   if (format) spec.format = format;
-  if (fields.mode !== "create") spec.mode = fields.mode;
   if (fields.media !== "embed" && fields.intent !== "raw") spec.media = { mode: fields.media };
   const dataset: Record<string, unknown> = {};
   if (fields.name.trim()) dataset.name = fields.name.trim();
@@ -149,6 +148,26 @@ export function mergeSpec(fields: WizardFields, advancedJson: string): Record<st
   return spec;
 }
 
+/** The dataset that an import fills, as the person chose it. */
+export interface FillTarget {
+  id: string;
+  name: string;
+}
+
+/**
+ * The spec of the import that adds images to a dataset. It declares no schema: the import takes the
+ * one of the dataset, so the person is asked for no kind of annotation (UI-110, IO-151).
+ */
+export function fillSpec(target: FillTarget): Record<string, unknown> {
+  return { mode: "add", format: "pixano_jsonl", dataset: { name: target.name } };
+}
+
+/** What a person reads of a request that the server refused, and what to do of a name that is taken. */
+export function refusalText(error: unknown, fallback: string): string {
+  const text = serverDetail(error) ?? (error instanceof Error ? error.message : fallback);
+  return serverErrorCode(error) === "name_taken" ? `${text} Choose another name.` : text;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -164,6 +183,13 @@ export function parseAdvancedSpec(advancedJson: string): {
     const parsed: unknown = JSON.parse(text);
     if (!isPlainObject(parsed)) {
       return { value: null, error: "The spec must be a JSON object (it mirrors dataset.yaml)." };
+    }
+    if (parsed.mode === "overwrite") {
+      return {
+        value: null,
+        error:
+          "An import cannot replace a dataset. Remove the mode, and give this one another name.",
+      };
     }
     return { value: parsed, error: "" };
   } catch (err) {
@@ -308,22 +334,20 @@ export function isTerminalJob(status: string): boolean {
 /**
  * Merge a polled job into the tracked entries.
  *
- * Returns the new entries plus whether this update just crossed into a
- * SUCCESSFUL terminal state (the moment the library list must refresh).
+ * Returns the new entries plus whether the job just ended (the moment the
+ * library must refresh): an import that fails can have added records before.
  */
 export function applyJobUpdate(
   entries: ImportJobEntry[],
   job: IoJobResponse,
-): { entries: ImportJobEntry[]; completedNow: boolean } {
-  let completedNow = false;
+): { entries: ImportJobEntry[]; endedNow: boolean } {
+  let endedNow = false;
   const next = entries.map((entry) => {
     if (entry.jobId !== job.job_id) return entry;
-    if (!isTerminalJob(entry.job.status) && (job.status === "done" || job.status === "cancelled")) {
-      completedNow = true;
-    }
+    if (!isTerminalJob(entry.job.status) && isTerminalJob(job.status)) endedNow = true;
     return { ...entry, job };
   });
-  return { entries: next, completedNow };
+  return { entries: next, endedNow };
 }
 
 /** Entries the tray should render (not dismissed). */
@@ -334,6 +358,11 @@ export function visibleJobEntries(entries: ImportJobEntry[]): ImportJobEntry[] {
 /** Entries that still need polling. */
 export function activeJobEntries(entries: ImportJobEntry[]): ImportJobEntry[] {
   return entries.filter((entry) => !isTerminalJob(entry.job.status));
+}
+
+/** Whether an import that the tray follows is filling the dataset of this name. */
+export function isFilling(entries: ImportJobEntry[], datasetName: string): boolean {
+  return activeJobEntries(entries).some((entry) => entry.dataset === datasetName);
 }
 
 /** A short human label for a tray entry's state. */

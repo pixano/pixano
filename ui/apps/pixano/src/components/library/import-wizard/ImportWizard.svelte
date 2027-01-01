@@ -17,7 +17,7 @@ License: CECILL-C
     VideoCamera,
     X,
   } from "phosphor-svelte";
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
 
   import EmbeddingsChoice from "./EmbeddingsChoice.svelte";
   import IntentStep from "./IntentStep.svelte";
@@ -42,6 +42,7 @@ License: CECILL-C
   import {
     DEFAULT_FIELDS,
     embeddingsRequest,
+    fillSpec,
     groupFindings,
     mergeSpec,
     nextEmbeddingsChoice,
@@ -49,12 +50,16 @@ License: CECILL-C
     offersEmbeddingsChoice,
     offersStatisticsChoice,
     parseAdvancedSpec,
+    refusalText,
     setupValidationMessage,
     showsLerobotFields,
     statisticsRequest,
+    type FillTarget,
     type ImportIntent,
     type WizardFields,
   } from "./wizardUtils";
+  import { ApiError } from "$lib/api/apiClient";
+  import { getDatasetInfo } from "$lib/api/datasets";
   import {
     analyzeImportSource,
     getImportEmbeddingsOffer,
@@ -72,15 +77,24 @@ License: CECILL-C
   import { trackImportJob } from "$lib/stores/importJobsStore.svelte";
 
   interface Props {
+    /** The dataset of images that the import fills. Without one, the import makes a dataset. */
+    target?: FillTarget;
     onClose: () => void;
   }
-  let { onClose }: Props = $props();
+  let { target, onClose }: Props = $props();
+
+  const HTTP_NOT_FOUND = 404;
+  // What the wizard was opened for does not change while it is open.
+  const filling = untrack(() => target !== undefined);
 
   let open = $state(true);
   let step = $state<"setup" | "review">("setup");
-  let selectedIntent = $state<ImportIntent | null>(null);
+  let selectedIntent = $state<ImportIntent | null>(filling ? "raw" : null);
   let formats = $state<IoFormatResponse[] | null>(null);
-  let fields = $state<WizardFields>(structuredClone(DEFAULT_FIELDS));
+  let fields = $state<WizardFields>({
+    ...structuredClone(DEFAULT_FIELDS),
+    intent: filling ? "raw" : DEFAULT_FIELDS.intent,
+  });
   let sourceState = $state(createWizardSourceState());
   let sourceStep = $state<{ resetSource: (mode?: "upload" | "hub") => void } | null>(null);
   let bodyElement = $state<HTMLDivElement | null>(null);
@@ -115,12 +129,21 @@ License: CECILL-C
   const previouslyFocusedElement =
     typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
   const hasErrors = $derived(plan ? groupFindings(plan).errors.length > 0 : false);
+  const datasetName = $derived(target?.name ?? (fields.name.trim() || fields.sourceLabel.trim()));
+  const importSpec = $derived(target ? fillSpec(target) : mergeSpec(fields, advancedJson));
+  const uploadingMessage = filling
+    ? "Uploading the images."
+    : "Uploading source. Annotation setup remains available.";
   const setupMessage = $derived(
     !selectedIntent
       ? "Select a data format."
       : sourceState.status === "uploading"
-        ? "Uploading source. Annotation setup remains available."
-        : setupValidationMessage(fields, advancedJson),
+        ? uploadingMessage
+        : target
+          ? fields.source
+            ? ""
+            : "Choose a folder of images."
+          : setupValidationMessage(fields, advancedJson),
   );
   const canGoAnalyze = $derived(selectedIntent !== null && !setupMessage);
   const showsEmbeddingsChoice = $derived(
@@ -136,6 +159,7 @@ License: CECILL-C
     Object.values(plan?.inferred_schema?.views ?? {}).some((view) => view.base === "Video"),
   );
   const schemaSummary = $derived.by(() => {
+    if (target) return "Review shows what the import adds.";
     const schema = isRaw ? fields.raw : showLerobot ? fields.lerobot : null;
     if (!schema) return "Source schema available in Review.";
     const count = schema.entityAttrs.length;
@@ -266,18 +290,24 @@ License: CECILL-C
     void loadStatisticsOffer();
     const token = ++analyzeToken;
     try {
-      const result = await analyzeImportSource(
-        fields.source.trim(),
-        mergeSpec(fields, advancedJson),
-      );
+      // The plan does not say which dataset it is for (IO-150, target). Asked by its ID, another
+      // dataset that took the name is not taken for the one that the person chose.
+      if (target) await getDatasetInfo(target.id);
+      const result = await analyzeImportSource(fields.source.trim(), importSpec);
       if (token === analyzeToken) plan = result;
     } catch (err: unknown) {
       if (token === analyzeToken)
-        analyzeError =
-          err instanceof Error ? err.message : "Unexpected error analyzing the source.";
+        analyzeError = importRefusal(err, "Unexpected error analyzing the source.");
     } finally {
       if (token === analyzeToken) analyzing = false;
     }
+  }
+
+  /** Why the server refused. A dataset to fill that it does not find has left the library. */
+  function importRefusal(error: unknown, fallback: string): string {
+    return target && error instanceof ApiError && error.status === HTTP_NOT_FOUND
+      ? `The dataset “${target.name}” is no longer in the library, and nothing was imported. Close this window and choose a dataset in the Library.`
+      : refusalText(error, fallback);
   }
 
   async function editSetup() {
@@ -302,7 +332,7 @@ License: CECILL-C
       const started = await startIoImport({
         plan_id: plan.plan_id,
         source: fields.source.trim(),
-        spec: mergeSpec(fields, advancedJson),
+        spec: importSpec,
         ...embeddingsRequest(
           { compute: computeEmbeddings, model: embeddingsModel, decided: embeddingsDecided },
           embeddingsOffer,
@@ -313,13 +343,10 @@ License: CECILL-C
           statisticsOffer,
         ),
       });
-      trackImportJob(
-        started,
-        fields.name.trim() || fields.sourceLabel.trim() || started.dataset || fields.source.trim(),
-      );
+      trackImportJob(started, datasetName || started.dataset || fields.source.trim());
       open = false;
     } catch (err: unknown) {
-      startError = err instanceof Error ? err.message : "Unexpected error starting the import.";
+      startError = importRefusal(err, "Unexpected error starting the import.");
     } finally {
       starting = false;
     }
@@ -362,12 +389,14 @@ License: CECILL-C
             <span class="wizard-title-icon"><UploadSimple size={22} weight="regular" /></span>
             <div>
               <AlertDialog.Title class="wizard-title">
-                {step === "setup" ? "Import dataset" : "Review import"}
+                {step === "review" ? "Review import" : target ? "Add images" : "Import dataset"}
               </AlertDialog.Title>
               <AlertDialog.Description class="wizard-description">
-                {step === "setup"
-                  ? "Configure source and annotation schema."
-                  : "Validate the import plan and schema."}
+                {step === "review"
+                  ? "Validate the import plan and schema."
+                  : target
+                    ? `Fill “${target.name}” with existing images.`
+                    : "Configure source and annotation schema."}
               </AlertDialog.Description>
             </div>
           </div>
@@ -386,7 +415,7 @@ License: CECILL-C
             </button>
           </div>
         </header>
-        {#if step === "setup"}
+        {#if step === "setup" && !target}
           <nav class="wizard-section-nav" aria-label="Setup sections">
             <button type="button" onclick={() => focusSection("import-source")}>
               <Database size={16} />Source
@@ -406,6 +435,7 @@ License: CECILL-C
           <!-- Mounted through Review to retain uploads, editing state, and both scroll positions. -->
           <div
             class="wizard-setup"
+            class:is-filling={filling}
             class:is-hidden={step !== "setup"}
             bind:this={setupElement}
             onfocusin={(event) => {
@@ -420,16 +450,25 @@ License: CECILL-C
             >
               <div class="wizard-pane-heading">
                 <h2 id="import-source-title" tabindex="-1">Source</h2>
-                <p>Select the format and data location.</p>
+                <p>
+                  {target
+                    ? "Choose the folder that holds the images."
+                    : "Select the format and data location."}
+                </p>
               </div>
-              <IntentStep {formats} selected={selectedIntent} onSelect={handleIntentSelect} />
+              {#if !target}<IntentStep
+                  {formats}
+                  selected={selectedIntent}
+                  onSelect={handleIntentSelect}
+                />{/if}
               {#if selectedIntent}
                 <SourceStep
                   bind:this={sourceStep}
                   bind:fields
                   bind:sourceState
                   bind:notice={sourceNotice}
-                  onChangeTask={focusTask}
+                  {filling}
+                  onChangeTask={filling ? undefined : focusTask}
                 />
               {:else}
                 <div class="source-placeholder">
@@ -438,102 +477,104 @@ License: CECILL-C
                 </div>
               {/if}
             </section>
-            <section
-              id="import-annotations"
-              class="wizard-pane wizard-annotations"
-              aria-labelledby="import-annotations-title"
-              bind:this={annotationPane}
-            >
-              <div class="wizard-pane-heading">
-                <h2 id="import-annotations-title" tabindex="-1">Annotation setup</h2>
-                <p>Configure annotation tools and object attributes.</p>
-              </div>
-              {#if !selectedIntent}
-                <div class="annotation-placeholder">
-                  <div class="schema-illustration" aria-hidden="true">
-                    <div class="illustration-frame">
-                      <span class="illustration-object"></span>
-                      <span class="illustration-label">object</span>
+            {#if !target}
+              <section
+                id="import-annotations"
+                class="wizard-pane wizard-annotations"
+                aria-labelledby="import-annotations-title"
+                bind:this={annotationPane}
+              >
+                <div class="wizard-pane-heading">
+                  <h2 id="import-annotations-title" tabindex="-1">Annotation setup</h2>
+                  <p>Configure annotation tools and object attributes.</p>
+                </div>
+                {#if !selectedIntent}
+                  <div class="annotation-placeholder">
+                    <div class="schema-illustration" aria-hidden="true">
+                      <div class="illustration-frame">
+                        <span class="illustration-object"></span>
+                        <span class="illustration-label">object</span>
+                      </div>
+                      <div class="illustration-attributes">
+                        <span></span>
+                        <span></span>
+                        <span></span>
+                      </div>
                     </div>
-                    <div class="illustration-attributes">
-                      <span></span>
-                      <span></span>
-                      <span></span>
+                    <h3>Annotation schema</h3>
+                    <p>Select a format to configure annotation tools and attributes.</p>
+                    <span class="annotation-placeholder-note">
+                      Existing dataset schemas are preserved.
+                    </span>
+                  </div>
+                {:else if isRaw}
+                  <div id="import-task">
+                    <RawTaskStep selected={fields.raw.task} onSelect={handleTaskSelect} />
+                  </div>
+                  <RawSchemaBuilder bind:raw={fields.raw} />
+                {:else if showLerobot}
+                  <div class="included-task" aria-label="Annotation task">
+                    <span class="included-task-icon"><VideoCamera size={24} /></span>
+                    <div>
+                      <h3>Video annotation</h3>
+                      <p>Object annotations and tracks across episode frames.</p>
+                    </div>
+                    <span class="included-task-badge">LeRobot</span>
+                  </div>
+                  <LerobotSchemaBuilder bind:schema={fields.lerobot} />
+                {:else}
+                  <div class="imported-schema">
+                    <span class="included-task-icon"><Database size={24} /></span>
+                    <div>
+                      <h3>
+                        {selectedIntent === "auto" ? "Inferred schema" : "Source schema"}
+                      </h3>
+                      <p>
+                        {selectedIntent === "coco"
+                          ? "COCO categories map to object attributes; annotations are retained."
+                          : selectedIntent === "pixano_jsonl"
+                            ? "Views, object attributes, and annotations are preserved."
+                            : "The format and schema are detected from the source. Select Raw media for unannotated images or videos."}
+                      </p>
+                      <p class="imported-schema-next">
+                        <CheckCircle size={16} />Review shows the resolved schema.
+                      </p>
                     </div>
                   </div>
-                  <h3>Annotation schema</h3>
-                  <p>Select a format to configure annotation tools and attributes.</p>
-                  <span class="annotation-placeholder-note">
-                    Existing dataset schemas are preserved.
-                  </span>
-                </div>
-              {:else if isRaw}
-                <div id="import-task">
-                  <RawTaskStep selected={fields.raw.task} onSelect={handleTaskSelect} />
-                </div>
-                <RawSchemaBuilder bind:raw={fields.raw} />
-              {:else if showLerobot}
-                <div class="included-task" aria-label="Annotation task">
-                  <span class="included-task-icon"><VideoCamera size={24} /></span>
-                  <div>
-                    <h3>Video annotation</h3>
-                    <p>Object annotations and tracks across episode frames.</p>
-                  </div>
-                  <span class="included-task-badge">LeRobot</span>
-                </div>
-                <LerobotSchemaBuilder bind:schema={fields.lerobot} />
-              {:else}
-                <div class="imported-schema">
-                  <span class="included-task-icon"><Database size={24} /></span>
-                  <div>
-                    <h3>
-                      {selectedIntent === "auto" ? "Inferred schema" : "Source schema"}
-                    </h3>
-                    <p>
-                      {selectedIntent === "coco"
-                        ? "COCO categories map to object attributes; annotations are retained."
-                        : selectedIntent === "pixano_jsonl"
-                          ? "Views, object attributes, and annotations are preserved."
-                          : "The format and schema are detected from the source. Select Raw media for unannotated images or videos."}
-                    </p>
-                    <p class="imported-schema-next">
-                      <CheckCircle size={16} />Review shows the resolved schema.
-                    </p>
-                  </div>
-                </div>
-              {/if}
-              {#if selectedIntent}
-                <details class={WIZARD_DISCLOSURE_CLASS} open={!!advancedError}>
-                  <summary class={WIZARD_DISCLOSURE_SUMMARY_CLASS}>
-                    Advanced JSON{#if advancedJson.trim()}<span class="override-badge">
-                        Overrides active
-                      </span>{/if}
-                  </summary>
-                  <div class="advanced-content">
-                    <p>
-                      Import-spec overrides take precedence over form values. Review shows the
-                      resolved schema.
-                    </p>
-                    <label for="wizard-advanced" class="sr-only">Advanced import spec JSON</label>
-                    <textarea
-                      id="wizard-advanced"
-                      class="advanced-editor"
-                      placeholder={'{\n  "schema": {"record": {"attrs": {"weather": "str"}}}\n}'}
-                      bind:value={advancedJson}
-                      aria-invalid={!!advancedError}
-                      aria-describedby={advancedError ? "wizard-advanced-error" : undefined}
-                    ></textarea>
-                    {#if advancedError}<p
-                        id="wizard-advanced-error"
-                        class="text-destructive"
-                        role="alert"
-                      >
-                        {advancedError}
-                      </p>{/if}
-                  </div>
-                </details>
-              {/if}
-            </section>
+                {/if}
+                {#if selectedIntent}
+                  <details class={WIZARD_DISCLOSURE_CLASS} open={!!advancedError}>
+                    <summary class={WIZARD_DISCLOSURE_SUMMARY_CLASS}>
+                      Advanced JSON{#if advancedJson.trim()}<span class="override-badge">
+                          Overrides active
+                        </span>{/if}
+                    </summary>
+                    <div class="advanced-content">
+                      <p>
+                        Import-spec overrides take precedence over form values. Review shows the
+                        resolved schema.
+                      </p>
+                      <label for="wizard-advanced" class="sr-only">Advanced import spec JSON</label>
+                      <textarea
+                        id="wizard-advanced"
+                        class="advanced-editor"
+                        placeholder={'{\n  "schema": {"record": {"attrs": {"weather": "str"}}}\n}'}
+                        bind:value={advancedJson}
+                        aria-invalid={!!advancedError}
+                        aria-describedby={advancedError ? "wizard-advanced-error" : undefined}
+                      ></textarea>
+                      {#if advancedError}<p
+                          id="wizard-advanced-error"
+                          class="text-destructive"
+                          role="alert"
+                        >
+                          {advancedError}
+                        </p>{/if}
+                    </div>
+                  </details>
+                {/if}
+              </section>
+            {/if}
           </div>
           {#if step === "review"}
             <div
@@ -548,7 +589,7 @@ License: CECILL-C
                 {analyzeError}
                 {plan}
                 {referenceMode}
-                datasetName={fields.name.trim() || fields.sourceLabel.trim()}
+                {datasetName}
                 sourceLabel={fields.sourceLabel ||
                   (sourceState.mode === "hub" ? fields.source.trim() : "")}
               >
@@ -711,6 +752,9 @@ License: CECILL-C
     grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
     height: 100%;
     min-height: 0;
+  }
+  .wizard-setup.is-filling {
+    grid-template-columns: minmax(0, 1fr);
   }
   .wizard-setup.is-hidden {
     display: none;
