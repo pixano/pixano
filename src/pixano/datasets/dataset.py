@@ -928,7 +928,8 @@ class Dataset:
             schema = self.info.tables.get(table_name)
         if schema is None:
             return set()
-        return {column for column in ("blob", "raw_bytes", "playback_bytes") if column in schema.model_fields}
+        names = ("blob", "raw_bytes", "playback_bytes") if is_video(schema) else ("blob", "raw_bytes")
+        return {column for column in names if column in schema.model_fields}
 
     def open_tables(self, names: list[str] | None = None, exclude_embeddings: bool = True) -> dict[str, LanceTable]:
         """Open the dataset tables with LanceDB.

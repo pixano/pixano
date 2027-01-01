@@ -26,6 +26,7 @@ from pixano.api.models import (
     TextResponse,
     VideoItemResponse,
     VideoResponse,
+    serialize_row,
 )
 from pixano.api.routers._deps import PaginationParams, get_dataset_dep
 from pixano.datasets import Dataset
@@ -34,6 +35,7 @@ from pixano.datasets.utils import DatasetPaginationError
 from pixano.datasets.utils.errors import DatasetAccessError, TableMissingError
 from pixano.schemas import Video
 from pixano.schemas.schema_group import SchemaGroup
+from pixano.utils.python import quote_sql_string
 
 
 router = APIRouter(prefix="/datasets/{dataset_id}", tags=["Views"])
@@ -88,8 +90,8 @@ def _list_rows(
     where: str | None = None,
 ) -> tuple[list[Any], int]:
     combined_where = _combine_where(
-        f"record_id = '{record_id}'" if record_id else None,
-        f"logical_name = '{view_name}'" if view_name else None,
+        f"record_id = {quote_sql_string(record_id)}" if record_id else None,
+        f"logical_name = {quote_sql_string(view_name)}" if view_name else None,
         f"({where})" if where else None,
     )
 
@@ -140,7 +142,8 @@ def _byte_range(header: str, size: int) -> tuple[int, int] | None:
         The range, which starts at `size` or after it when the file has none of these bytes. None for a header that
         is not one range of bytes: it is ignored (API-104).
     """
-    asked = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", header.strip())
+    # Python reads a number of 4,300 digits at most.
+    asked = re.fullmatch(r"bytes=([0-9]{0,4300})-([0-9]{0,4300})", header.strip())
     if asked is None or asked.group() == "bytes=-":
         return None
     first, last = asked.groups()
@@ -437,7 +440,7 @@ def _nanoseconds(seconds: float) -> int:
 
 
 def _to_video_item(dataset_id: str, row: Any, has_a_copy: bool) -> VideoItemResponse:
-    own = {name: getattr(row, name) for name in type(row).model_fields if name not in Video.model_fields}
+    own = serialize_row(row, exclude_fields=set(Video.model_fields))
     return VideoItemResponse(
         **{
             **own,
@@ -760,12 +763,9 @@ def list_videos(
     pagination: PaginationParams = Depends(),
     record_id: str | None = None,
     view_name: str | None = None,
-    where: str | None = None,
 ) -> PaginatedResponse[VideoItemResponse]:
     """List video views with optional filtering, without the times of their images."""
-    rows, total = _list_rows(
-        dataset, VIDEO_TABLE, pagination=pagination, record_id=record_id, view_name=view_name, where=where
-    )
+    rows, total = _list_rows(dataset, VIDEO_TABLE, pagination=pagination, record_id=record_id, view_name=view_name)
     copied = dataset.videos_with_a_playback_copy(VIDEO_TABLE, [row.id for row in rows])
     return PaginatedResponse(
         items=[_to_video_item(dataset_id, row, row.id in copied) for row in rows],
@@ -821,12 +821,9 @@ def list_record_videos(
     dataset: Dataset = Depends(get_dataset_dep),
     pagination: PaginationParams = Depends(),
     view_name: str | None = None,
-    where: str | None = None,
 ) -> PaginatedResponse[VideoResponse]:
     """List videos belonging to a specific record."""
-    rows, total = _list_rows(
-        dataset, VIDEO_TABLE, pagination=pagination, record_id=record_id, view_name=view_name, where=where
-    )
+    rows, total = _list_rows(dataset, VIDEO_TABLE, pagination=pagination, record_id=record_id, view_name=view_name)
     copied = dataset.videos_with_a_playback_copy(VIDEO_TABLE, [row.id for row in rows])
     return PaginatedResponse(
         items=[_to_video_response(dataset_id, row, row.id in copied) for row in rows],

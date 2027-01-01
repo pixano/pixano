@@ -118,6 +118,7 @@ class TestTheBytes:
             ("bytes=-40", slice(-40, None)),
             ("bytes=-999999999", slice(None)),
             ("bytes=300000-999999999", slice(300_000, None)),
+            (f"bytes=300000-{2**63 - 1}", slice(300_000, None)),
         ],
     )
     def test_a_part_of_it(self, client: TestClient, parts_read: list[int], asked: str, part: slice) -> None:
@@ -132,7 +133,7 @@ class TestTheBytes:
         assert answer.headers["content-length"] == str(end - start)
         assert sum(parts_read) == end - start
 
-    @pytest.mark.parametrize("asked", ["bytes={size}-", "bytes={size}-999999999", "bytes=-0"])
+    @pytest.mark.parametrize("asked", ["bytes={size}-", "bytes={size}-999999999", f"bytes={2**63 - 1}-", "bytes=-0"])
     def test_a_part_after_its_end(self, client: TestClient, parts_read: list[int], asked: str) -> None:
         size = len(make_video())
 
@@ -270,6 +271,10 @@ class TestWhatAVideoIs:
         assert answer["items"][0]["timestamps_ns"] == IRREGULAR
         assert not parts_read
 
+    def test_a_list_takes_no_sql(self, client: TestClient) -> None:
+        for path in (VIDEOS, "/datasets/episodes/records/r1/videos"):
+            assert client.get(path, params={"where": "1 = 0"}).json() == client.get(path).json()
+
     def test_no_such_video(self, client: TestClient) -> None:
         answer = client.get(f"{VIDEOS}/missing")
 
@@ -332,3 +337,39 @@ def test_a_dataset_without_videos(tmp_path: Path) -> None:
 
     for path in ("videos", "videos/v", "videos/v/blob", "videos/v/preview", "records/r/videos"):
         assert client.get(f"/datasets/d/{path}").status_code == 404, path
+
+
+def test_a_record_whose_id_holds_a_quote_and_an_attribute_of_bytes(tmp_path: Path) -> None:
+    class Signed(Video):
+        signature: bytes = b""
+
+    info = DatasetInfo(id="d", name="d", record=Record, views={"it's": Signed})
+    dataset = create_dataset(tmp_path / "library" / "d", info)
+    row = video_row("v", Signed, record_id="r'0", logical_name="it's", signature=b"\xff")
+    dataset.add_records({"records": [Record(id="r'0")], "videos": [row]})
+    client = TestClient(deploy(Settings(data_dir=tmp_path)))
+
+    one = client.get("/datasets/d/videos/v").json()
+
+    assert one["record_id"] == "r'0" and "signature" not in one
+    assert client.get("/datasets/d/records/r'0/videos", params={"view_name": "it's"}).json()["items"] == [one]
+    [listed] = client.get("/datasets/d/videos", params={"record_id": "r'0"}).json()["items"]
+    assert listed == {name: value for name, value in one.items() if name != "timestamps_ns"}
+
+
+def test_an_attribute_of_another_table_can_have_the_name_of_the_copy(tmp_path: Path) -> None:
+    """It is read as any other, and an update that does not name it leaves it as it is (API-25)."""
+
+    class Counted(Record):
+        playback_bytes: int = 0
+
+    info = DatasetInfo(id="d", name="d", record=Counted, views={"image": Image})
+    dataset = create_dataset(tmp_path / "library" / "d", info)
+    dataset.add_records({"records": [Counted(id="r", playback_bytes=12345)]})
+    client = TestClient(deploy(Settings(data_dir=tmp_path)))
+
+    answer = client.put("/datasets/d/records/r", json={"comment": "seen"})
+
+    assert answer.status_code == 200
+    stored = open_dataset(dataset.path).get_data("records", ids="r")
+    assert (stored.comment, stored.playback_bytes) == ("seen", 12345)
