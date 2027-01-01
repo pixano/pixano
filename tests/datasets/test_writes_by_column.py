@@ -230,6 +230,10 @@ class TestAnArrayWithoutAValue:
             ("array_length(`embedding`['values']) = 0 OR id LIKE '%1'", ["1"]),
             ("coalesce(embedding, embedding) IS NULL", ["0"]),
             ("embedding.shape[1] IS NULL", ["0"]),
+            (
+                "coalesce(CASE WHEN id LIKE '%0' THEN embedding WHEN id LIKE '%1' THEN embedding END, NULL) IS NULL",
+                ["0"],
+            ),
             ("embedding.shape[1] = 2 AND embedding.values[2] > 1.5", ["1"]),
             ("id != 'embedding IS NULL'", ["0", "1"]),
             ("id = 'it''s' OR embedding IS NULL", ["0"]),
