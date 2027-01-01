@@ -389,6 +389,71 @@ class TestARepeatedImport:
         _folder(source, "c.jpg")
 
         dataset = _import(catalogue, source)
+class TestTheSizeOfAnImage:
+    """A repeated import never loses it: the boxes of a COCO export are in pixels."""
+
+    WEB = "https://media.example.com/a.png"
+    BY_ADDRESS = {"mode": "uri", "uri_prefix": "https://media.example.com"}
+
+    @staticmethod
+    def _add_line(catalogue: Catalogue, tmp_path: Path, view: Any, **fields: Any) -> tuple[str, int, int]:
+        split = tmp_path / "pets" / "train"
+        split.mkdir(parents=True, exist_ok=True)
+        line = {"id": "r", "views": {"image": view}}
+        (split / "metadata.jsonl").write_text(f'{{"$pixano": "jsonl/2"}}\n{json.dumps(line)}\n')
+        [image] = _import(catalogue, tmp_path / "pets", _spec(**fields)).get_data("images")
+        return image.uri, image.width, image.height
+
+    def test_it_is_kept_when_the_source_gives_it_no_more(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+
+        sized = self._add_line(catalogue, tmp_path, {"uri": self.WEB, "width": 640, "height": 480})
+
+        assert sized == (self.WEB, 640, 480)
+        assert self._add_line(catalogue, tmp_path, self.WEB) == sized
+        assert self._add_line(catalogue, tmp_path, {"uri": self.WEB, "width": 64}) == sized
+        assert self._add_line(catalogue, tmp_path, {"uri": self.WEB, "width": 6, "height": 4}) == (self.WEB, 6, 4)
+
+    def test_the_one_of_another_image_is_not_kept(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        self._add_line(catalogue, tmp_path, {"uri": self.WEB, "width": 640, "height": 480})
+
+        assert self._add_line(catalogue, tmp_path, f"{self.WEB}?v=2") == (f"{self.WEB}?v=2", 0, 0)
+
+    def test_it_is_read_when_the_source_holds_the_file(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Also for an image that was embedded, and becomes an address."""
+        create_dataset_of_images(catalogue, "pets")
+        _pictures(tmp_path / "pets" / "train", a=64)
+
+        assert self._add_line(catalogue, tmp_path, "a.png") == ("", 64, 8)
+        assert self._add_line(catalogue, tmp_path, "a.png", media=self.BY_ADDRESS) == (self.WEB, 64, 8)
+
+    def test_it_is_read_in_a_folder(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        create_dataset_of_images(catalogue, "pets")
+        source = _pictures(tmp_path / "pets", a=64)
+
+        for _ in range(2):
+            [image] = _import(catalogue, source, _spec(media=self.BY_ADDRESS)).get_data("images")
+            assert (image.uri, image.width, image.height) == (self.WEB, 64, 8)
+
+    @pytest.mark.parametrize("has_metadata", [True, False], ids=["metadata", "folders"])
+    def test_it_is_read_for_the_frames_of_a_video(
+        self, catalogue: Catalogue, tmp_path: Path, has_metadata: bool
+    ) -> None:
+        source = _pictures(tmp_path / "pets", train__clip__0=64, train__clip__1=65)
+        if has_metadata:
+            frames = [{"uri": f"clip/{number}.png"} for number in range(2)]
+            line = {"id": "r", "views": {"video": {"frames": frames, "fps": 1}}}
+            (source / "train" / "metadata.jsonl").write_text(f'{{"$pixano": "jsonl/2"}}\n{json.dumps(line)}\n')
+        options = {} if has_metadata else {"options": {"frames": "folders"}}
+        schema = {"views": {"video": "sequence_frames"}}
+
+        dataset = _import(catalogue, source, _spec("create", schema=schema, media=self.BY_ADDRESS, **options))
+
+        frames = dataset.get_data("sequence_frames")
+        assert [(bool(frame.uri), frame.width, frame.height) for frame in frames] == [(True, 64, 8), (True, 65, 8)]
+
+
 
         values = [(record.site, record.tags, record.vector) for record in dataset.get_data("records", limit=None)]
         assert values.count(("paris", ["rain", "night"], 1.5)) == 2

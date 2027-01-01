@@ -31,7 +31,15 @@ from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, VideoProbe, ffmpeg_available, ffprobe_available, probe_image, probe_video
+from ...media import (
+    MediaResolver,
+    ResolvedMedia,
+    VideoProbe,
+    ffmpeg_available,
+    ffprobe_available,
+    probe_image,
+    probe_video,
+)
 from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
@@ -825,10 +833,8 @@ class PixanoJsonlImporter(DatasetImporter):
             frame = frame_files[index]
             relative = frame.relative_to(context.base_dir).as_posix()
             resolved = context.resolver.resolve(relative, None)
-            width = height = 0
             image_format = frame.suffix.removeprefix(".").upper()
-            if resolved.raw_bytes:
-                width, height, image_format = probe_image(context.resolver.local_path(relative))
+            width, height, image_format = self._probed(context, relative, resolved) or (0, 0, image_format)
             rows.append(
                 view_cls(
                     id=stable_id(record_id, "view", view_name, index),
@@ -927,9 +933,9 @@ class PixanoJsonlImporter(DatasetImporter):
     ) -> LanceModel:
         resolved = context.resolver.resolve(uri, None)
         image_format = Path(uri).suffix.removeprefix(".").upper() or "UNKNOWN"
-        if resolved.raw_bytes and (width is None or height is None):
-            local = context.resolver.local_path(uri)
-            width, height, image_format = probe_image(local)
+        if width is None or height is None:
+            probed = self._probed(context, uri, resolved)
+            width, height, image_format = probed or (width, height, image_format)
         view_cls = context.info.views[view_name]
         return view_cls(
             id=stable_id(record_id, "view", view_name),
@@ -941,6 +947,19 @@ class PixanoJsonlImporter(DatasetImporter):
             height=height or 0,
             format=image_format,
         )
+
+    @staticmethod
+    def _probed(context: _LineContext, uri: str, resolved: ResolvedMedia) -> tuple[int, int, str] | None:
+        """The size and the format of an image, as its file says. None when the source has only its address.
+
+        A source can hold the file of an image that the dataset stores as an address.
+        """
+        try:
+            return probe_image(context.resolver.local_path(uri))
+        except MediaResolutionError:
+            if resolved.raw_bytes:
+                raise
+        return None
 
     def _video_row(self, context: _LineContext, record_id: str, view_name: str, payload: Any) -> LanceModel:
         resolved = context.resolver.resolve(payload.uri, None)
@@ -1005,10 +1024,8 @@ class PixanoJsonlImporter(DatasetImporter):
         rows: list[tuple[str, LanceModel]] = []
         for index, uri, timestamp in frames:
             resolved = context.resolver.resolve(uri, None)
-            width = height = 0
             image_format = Path(uri).suffix.removeprefix(".").upper()
-            if resolved.raw_bytes:
-                width, height, image_format = probe_image(context.resolver.local_path(uri))
+            width, height, image_format = self._probed(context, uri, resolved) or (0, 0, image_format)
             rows.append(
                 (
                     Path(uri).stem,

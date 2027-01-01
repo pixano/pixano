@@ -1739,7 +1739,8 @@ class Dataset:
                 engine's id ledger) used to resolve foreign keys without DB
                 lookups.
             keep_attributes: Whether a stored row keeps its value of each attribute, and a
-                record its status and its comment, when the new row was built without it.
+                record its status and its comment, when the new row was built without it. So
+                does an image keep its size, when the new row has its address and no size.
                 The default writes the default of the column over it.
 
         Returns:
@@ -1814,6 +1815,8 @@ class Dataset:
             if table_name in row_payloads:
                 rows = row_payloads[table_name]
                 self._stamp_upsert_timestamps(table, rows)
+                if keep_attributes:
+                    self._keep_known_sizes(table, rows)
                 self._upsert(table_name, table, self._with_stored_attributes(table, rows) if keep_attributes else rows)
                 self.wrote(table_name, rows)
                 counts[table_name] = len(rows)
@@ -2008,6 +2011,19 @@ class Dataset:
             if hasattr(row, "created_at"):
                 existing = stored_created_at.get(row.id)
                 row.created_at = existing if existing is not None else now
+
+    def _keep_known_sizes(self, table: LanceTable, rows: list[LanceModel]) -> None:
+        """Give the rows of images that have an address and no size the size that is stored with this address."""
+        if not {"uri", "width", "height"} <= canonical_base_schema_for_schema(type(rows[0])).model_fields.keys():
+            return
+        unsized = {row.id: row for row in rows if row.uri and not (row.width and row.height)}
+        ids = list(unsized)
+        for start in range(0, len(ids), IDS_PER_QUERY):
+            stored = table.search(None).select(["id", "uri", "width", "height"])
+            of_ids = f"id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
+            for known in stored.where(of_ids).limit(None).to_list():
+                if unsized[known["id"]].uri == known["uri"]:
+                    unsized[known["id"]].width, unsized[known["id"]].height = known["width"], known["height"]
 
     def _with_stored_attributes(self, table: LanceTable, rows: list[LanceModel]) -> list[LanceModel] | pa.Table:
         """Rows to write, where those that are stored already keep each attribute that they were built without.
