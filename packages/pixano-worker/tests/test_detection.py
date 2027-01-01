@@ -17,11 +17,14 @@ import pytest
 from PIL import Image as PILImage
 from pixano_inference.client import PixanoInferenceError
 from pixano_worker.kinds import MODEL_TASK_MARKER, DetectionKind, TransientError
-from pixano_worker.media import ResolvedMedia
+from pixano_worker.media import MediaResolver, ResolvedMedia
+from pixano_worker.reader import JobReader
 from pixano_worker.writer import JobWriter, ModelIdentity
 
-from pixano.datasets.io.testing import create_dataset
-from pixano.schemas import Entity
+from pixano.datasets.creation import create_dataset_of_images
+from pixano.datasets.entity_attributes import EntityAttribute
+from pixano.datasets.io.testing import catalogue_of, create_dataset
+from pixano.schemas import Entity, Image, Record
 
 
 WIDTH, HEIGHT = 200, 100
@@ -220,9 +223,6 @@ class TestFailures:
     ) -> None:
         """Such a view carries no bytes, and the first version
         of this fallback read only bytes — every image of voc_2007_uri went to quarantine."""
-        from pixano_worker.media import MediaResolver
-        from pixano_worker.reader import JobReader
-
         from pixano.datasets import Dataset
         from pixano.datasets.dataset_info import DatasetInfo
         from pixano.schemas import BBox, Entity, Image, Record
@@ -390,7 +390,7 @@ class TestAgainstRealLance:
         )
 
     @staticmethod
-    def _person_draws(scene, box_id: str, coords: list[float], name: str, **fields: Any) -> None:
+    def _person_draws(scene, box_id: str, coords: list[float], name: str | None, **fields: Any) -> None:
         """A box a person drew, with its object — in pixels and corners, as a hand import may be."""
         from pixano.schemas import BBox
 
@@ -413,7 +413,7 @@ class TestAgainstRealLance:
         )
 
     @staticmethod
-    def _boxes(scene) -> dict[str, tuple[str, str]]:
+    def _boxes(scene) -> dict[str, tuple[Any, str]]:
         """Each box's class and who wrote it."""
         classes = {entity.id: entity.category for entity in scene.get_data("entities", limit=None)}
         return {
@@ -440,6 +440,27 @@ class TestAgainstRealLance:
         self._detect(scene, [(self.SAME, "Car")])
 
         assert self._boxes(scene) == {"h1": ("car", "human")}
+
+    def test_a_dataset_that_a_person_made_with_a_category_takes_detections(
+        self, inference: _Inference, tmp_path
+    ) -> None:
+        """Its category is a text that may be null (DATA-80): the job writes the class there and adds no field, and
+        an object that nobody gave a category stands for every class."""
+        (tmp_path / "library").mkdir()
+        catalogue = catalogue_of(tmp_path / "library")
+        category = EntityAttribute(name="category", type="str")
+        scene: Any = catalogue.open(create_dataset_of_images(catalogue, "pets", attributes=[category]))
+        image = Image(id="v1", record_id="r1", logical_name="image", uri="v1.jpg", width=WIDTH, height=HEIGHT)
+        scene.add_records({"records": [Record(id="r1")], "images": [image]})
+        fields = list(scene.info.entity.model_fields)
+
+        chunks = list(KIND.plan(JobReader(lambda: scene, MediaResolver("/medias", "/medias")), PARAMS))
+        self._person_draws(scene, "h1", self.PERSON, None)
+        self._detect(scene, [(self.SAME, "car"), ([0.8, 0.1, 0.1, 0.1], "cat")])
+
+        assert [chunk.payload["view_ids"] for chunk in chunks] == [["v1"]]
+        assert sorted(self._boxes(scene).values(), key=str) == [("cat", "model"), (None, "human")]
+        assert list(scene.info.entity.model_fields) == fields
 
     def test_a_detection_of_another_class_is_written(self, scene) -> None:
         self._detect(scene, [])

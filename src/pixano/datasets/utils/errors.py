@@ -112,6 +112,12 @@ class NameTakenError(Exception):
         super().__init__(f"The library already holds a dataset named '{name}'.")
 
 
+class AttributeNameTakenError(Exception):
+    """An attribute cannot have its name: the entities have it already, or Pixano keeps it (DATA-80)."""
+
+    code = "attribute_name_taken"
+
+
 class LibraryMissingError(Exception):
     """The folder of the library is missing, so nothing may be written into it."""
 

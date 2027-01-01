@@ -198,12 +198,59 @@ builds on; add a `dataset.yaml` when you need custom attributes.
 | `--name`, `--workspace` | Override the yaml — or replace it entirely for a media-only folder. |
 | `--format` | Force a format (`pixano_jsonl`, `coco`, `lerobot`); the default, `auto`, detects it. |
 | `--mode` | `create` (default — fails if the dataset exists), `overwrite`, or `add`. |
-| `--media` | `embed` (default, self-contained) or `uri` (store datalake URIs verbatim). |
+| `--media` | `embed` (default, self-contained) or `uri` (store datalake URIs verbatim). In `uri`, a path is stored after the `media.uri_prefix` of the `dataset.yaml`. With an `http(s)` prefix, write the real name of the file: Pixano encodes characters such as `#` or a space. COCO images take their `coco_url` instead. |
 | `--dry-run` | Validate and print the plan without creating the dataset. |
 | `--yes`, `-y` | Skip the confirmation prompt — use this in scripts and CI. |
 | `--embeddings`, `--no-embeddings` | Queue, or not, the embeddings job of the dataset imported into, once the import is done. By default it is queued where the job can run — a job queue (`PIXANO_DATABASE_URL`) where `pixano-worker` runs it, and a model — unless `PIXANO_EMBEDDINGS_AFTER_IMPORT` is false or the source holds no still image. On a dataset that already has embeddings, as with `--mode add`, every model it holds is computed again too, one job per model, each over the whole dataset. |
 | `--embeddings-model` | The model the embeddings job runs, beside the models the dataset already holds; naming one asks for the job. Default: `PIXANO_EMBEDDINGS_MODEL`, used only for a dataset without embeddings. The command asks no inference: without either, it queues no embeddings. |
 | `--statistics`, `--no-statistics` | Queue, or not, the statistics job of the dataset's default statistics — how many objects, boxes and masks each record holds, the share of its image each object's boxes cover — once the import is done. By default it is queued where `pixano-worker` runs it, unless `PIXANO_STATISTICS_AFTER_IMPORT` is false; a dataset with nothing to count needs none. With `--mode add`, every default statistic is computed again over the whole dataset, and the import's rollback is refused once the job has run, as once the embeddings job has: pass `--no-statistics` and `--no-embeddings` to keep the rollback. |
+
+### Add to a dataset
+
+With `--mode add`, the records go into the dataset that has the name you give, even one that is still
+empty:
+
+```sh
+pixano data import /path/to/data_dir ./more_pets --name pets --mode add
+```
+
+Unless a `dataset.yaml` declares a schema, the import takes the one of the dataset: its views, its
+attributes and every annotation type. The folders of your source do not add a view. In a dataset whose
+one view is `image`, a source that holds `cats/` and `dogs/` gives two splits, `cats` and `dogs`, of images
+in that view. An `image/` folder is read as the view itself, in the split `default`, and the folders beside it
+are still splits, except that one named `default` has to be renamed. In a dataset with several views, the files
+of each view are read from the folder that has its name. The plan shows the schema, and for a source without metadata it counts the images, videos and texts
+that give no record. It is refused when one folder mixes kinds of files, such as a video or a `README.md`
+among images, and when `train/` or another split folder is beside the folder of a view. A COCO or LeRobot
+source keeps its own schema.
+
+To add files later, import them from a folder of their own, whose name no earlier source had, or with another
+`--namespace`. In the folder that you imported, a new file can change the rank of the others, which is a part of the
+identity of their records: they would be added a second time.
+
+An import of images, videos or texts without metadata, whose `dataset.yaml` declares no schema, replaces none that
+the dataset holds. It is refused if a file differs from the one whose place it would take, such as that of another
+source of the same name. An import that declares the schema of the dataset replaces it, under what people annotated.
+The plan compares some of the files. The import compares them all before it writes, so it can refuse a source that the
+plan accepted. Of a video cut into images, only the first image is compared.
+
+An import that was interrupted resumes only if the dataset still has the schema that the import began with.
+Otherwise, start it again: records that it wrote already are not added twice.
+
+To start from an empty dataset of images, make one with the REST API. Only `name` and `holds` are
+required:
+
+```sh
+curl -X POST http://localhost:7492/datasets -H 'content-type: application/json' -d '{
+  "name": "pets",
+  "holds": "images",
+  "description": "The pets of the street",
+  "attributes": [{"name": "category", "type": "str"}, {"name": "colours", "type": "str", "collection": true}]
+}'
+```
+
+The `attributes` are those of the objects you annotate. The `type` of each is `str`, `int`, `float` or
+`bool`, and `collection` makes it a list. An object that nobody gave a value holds `null`.
 
 ### The line format (JSONL v2)
 

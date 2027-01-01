@@ -4,17 +4,23 @@
 # License: CECILL-C
 # =====================================
 
+import json
 import shutil
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
 
+import PIL.Image
 import pytest
 
 from pixano.datasets.io import FORMATS, ImportSpec, SourceRef, analyze, ffmpeg_available, ffprobe_available
 from pixano.datasets.io.errors import MetadataError
-from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
+from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter, media_only
 from pixano.datasets.io.formats.pixano_jsonl.media_only import discover_layout, is_media_only_source
-from pixano.datasets.io.plan import PreflightReport
-from pixano.datasets.io.testing import DatasetImporterTestCase
+from pixano.datasets.io.media import probe_video
+from pixano.datasets.io.plan import AnalyzeLimits, PreflightReport
+from pixano.datasets.io.testing import DatasetImporterTestCase, import_dataset, open_dataset
+from pixano.schemas import BBox, Entity
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, IMAGE_PNG_ASSET_URL, VIDEO_MP4_ASSET_URL
 
 
@@ -85,6 +91,314 @@ class TestDiscovery:
         assert "view_folder_missing" in report.findings
         assert layout.total_records == 1  # the present view still imports
 
+    @pytest.mark.parametrize(
+        ("spec", "files", "left_out"),
+        [
+            ({"views": {"image": "image"}}, ["a.jpg", "b.jpg"], {}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "dogs/deep/b.jpg"], {}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "cats/clips/b.mp4"], {"files_of_no_view": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "README.md", "clip.mp4"], {"files_of_no_view": 2}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "dogs/b.jpg", "c.jpg"], {"files_outside_splits": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "c.jpg"], {"files_outside_views": 1}),
+            ({"views": {"image": "image"}}, ["image/a.jpg", "clips/b.mp4"], {"files_of_no_view": 1}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "b.jpg"], {"files_outside_splits": 1}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "default/b.jpg"], {}),
+            (
+                {"views": {"left": "image", "right": "image"}},
+                ["train/left/a.jpg", "train/right/a.jpg", "train/top/a.jpg", "train/b.jpg"],
+                {"files_outside_views": 2},
+            ),
+            (None, ["left/a.jpg", "right/a.jpg"], {}),
+        ],
+        ids=lambda value: "+".join(value) if isinstance(value, list) else None,
+    )
+    def test_each_file_gives_a_record_or_is_counted(
+        self, tmp_path: Path, spec: dict | None, files: list[str], left_out: dict[str, int]
+    ) -> None:
+        """IO-152."""
+        for file in files:
+            (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / file)
+
+        plan = analyze(tmp_path, _spec({"schema": spec} if spec else {}))
+
+        assert plan.report.is_valid, plan.report.findings
+        findings = {finding.code: finding.count for finding in plan.report.warnings}
+        assert {code: count for code, count in findings.items() if code.startswith("files_")} == left_out
+
+    def test_a_folder_beside_the_one_of_the_only_view_is_a_split(self, tmp_path: Path) -> None:
+        """IO-152: nothing beside the folder of the view changes how it is read, nor the ids of its records."""
+        _seed_images(tmp_path / "image", ("a", "b"))
+        alone = discover_layout(tmp_path, {"image": "image"}, PreflightReport())
+        _seed_images(tmp_path / "cats" / "image", ("a",))
+        _seed_images(tmp_path / "dogs" / "deep", ("a",))
+        (tmp_path / "default").mkdir()
+        shutil.copy(VIDEO_MP4_ASSET_URL, tmp_path / "default" / "clip.mp4")  # no file that the view takes
+        report = PreflightReport()
+
+        layout = discover_layout(tmp_path, {"image": "image"}, report)
+
+        assert report.is_valid
+        assert {code: finding.count for code, finding in report.findings.items()} == {"subdirs_treated_as_splits": 2}
+        assert [(split.name, len(split.records)) for split in layout.splits] == [
+            ("cats", 1),
+            ("default", 2),
+            ("dogs", 1),
+        ]
+        assert layout.splits[1] == alone.splits[0]
+
+    def test_an_interrupted_import_of_such_folders_resumes(self, tmp_path: Path) -> None:
+        for folder in ("image", "cats", "dogs"):
+            _seed_images(tmp_path / folder, ("a", "b"))
+        source, spec = SourceRef.from_string(str(tmp_path)), _spec({"schema": {"views": {"image": "image"}}})
+        importer = PixanoJsonlImporter()
+        plan = importer.analyze(source, spec, AnalyzeLimits())
+        records = [bundle.tables["records"][0].id for bundle in importer.iter_batches(source, spec, plan)]
+        assert len(set(records)) == 6
+
+        for done, bundle in enumerate(importer.iter_batches(source, spec, plan), start=1):
+            resumed = importer.iter_batches(source, spec, plan, bundle.cursor)
+            assert [other.tables["records"][0].id for other in resumed] == records[done:]
+
+    def test_the_frames_of_a_folder_are_not_said_to_be_left_out(self, tmp_path: Path) -> None:
+        _seed_frames(tmp_path / "clip1", ("0.jpg", "1.jpg"))
+
+        plan = analyze(tmp_path, _spec({"options": {"frames": "folders"}}))
+
+        assert (plan.totals.records, plan.report.findings) == (1, {})
+
+    @pytest.mark.parametrize(
+        ("views", "files", "code", "count"),
+        [
+            ({"image": "image"}, ["a.jpg", "clip.mp4", "notes.txt"], "mixed_media_kinds", 2),
+            ({"image": "image"}, ["cats/a.jpg", "cats/clip.mp4", "dogs/b.jpg"], "mixed_media_kinds", 1),
+            ({"image": "image", "text": "text"}, ["image/a.jpg", "image/b.txt", "text/a.txt"], "mixed_media_kinds", 1),
+            ({"image": "image"}, ["image/a.jpg", "train/b.jpg"], "ambiguous_media_layout", 1),
+            ({"image": "image"}, ["image/a.jpg", "default/b.jpg", "dogs/c.jpg"], "ambiguous_media_layout", 1),
+            ({"image": "image"}, ["image/a.jpg", "train/image/b.jpg"], "ambiguous_media_layout", 1),
+            (
+                {"left": "image", "right": "image"},
+                ["left/a.jpg", "right/a.jpg", "val/left/b.jpg"],
+                "ambiguous_media_layout",
+                1,
+            ),
+        ],
+        ids=lambda value: "+".join(value) if isinstance(value, (list, dict)) else None,
+    )
+    def test_a_declared_view_makes_no_guess_of_an_ambiguous_folder(
+        self, tmp_path: Path, views: dict[str, str], files: list[str], code: str, count: int
+    ) -> None:
+        """IO-37: an error, as when the views are inferred."""
+        for file in files:
+            (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+            if file.endswith(".txt"):
+                (tmp_path / file).write_text("text")
+            else:
+                shutil.copy(VIDEO_MP4_ASSET_URL if file.endswith(".mp4") else IMAGE_JPG_ASSET_URL, tmp_path / file)
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": views}}))
+
+        assert not plan.report.is_valid
+        assert {error.code: error.count for error in plan.report.errors} == {code: count}
+
+    @pytest.mark.parametrize(
+        "views", [{"image": "image"}, {"photo": "image"}, None], ids=["image", "photo", "inferred"]
+    )
+    @pytest.mark.parametrize(
+        ("files", "read"),
+        [
+            (["image/.cache/x.jpg", "train/a.jpg"], ["train/a.jpg"]),
+            (["image/a.jpg", "train/.cache/x.jpg"], ["image/a.jpg"]),
+            (["image/._a.jpg", "dogs/a.jpg"], ["dogs/a.jpg"]),
+            (["image/a.jpg", "image/._a.jpg", "image/.cache/a.jpg"], ["image/a.jpg"]),
+            (["image/b.jpg", "image/.t/a.jpg", "image/.t/a.png"], ["image/b.jpg"]),
+            (["train/a.jpg", "train/.thumbs/a.jpg", ".hidden.jpg"], ["train/a.jpg"]),
+            (["a.jpg", "._a.jpg", ".cache/x.mp4"], ["a.jpg"]),
+            (["image/a.jpg", ".b.jpg"], ["image/a.jpg"]),
+        ],
+        ids=lambda files: files[0],
+    )
+    def test_a_hidden_file_decides_nothing_and_is_counted(
+        self, tmp_path: Path, views: dict[str, str] | None, files: list[str], read: list[str]
+    ) -> None:
+        for file in files:
+            _seed_frames((tmp_path / "source" / file).parent, (Path(file).name,))
+        spec = _spec({} if views is None else {"schema": {"views": views}})
+
+        plan = analyze(tmp_path / "source", spec)
+        layout = discover_layout(tmp_path / "source", views, PreflightReport())
+
+        assert plan.report.is_valid
+        assert plan.report.findings["hidden_files"].count == len(files) - len(read)
+        found = [path for split in layout.splits for group in split.records for path in group.files.values()]
+        assert [path.relative_to(tmp_path / "source").as_posix() for path in found] == read
+        assert plan.totals.records == len(read)
+        (tmp_path / "data" / "library").mkdir(parents=True)
+        result = import_dataset(tmp_path / "source", tmp_path / "data", spec, plan=plan)
+        assert result.table_counts["images"] == len(read)
+
+    def test_two_folders_of_one_name_are_one_view_when_one_holds_hidden_files_alone(self, tmp_path: Path) -> None:
+        """The import reads the views that the plan inferred as if they were declared: both must agree."""
+        for file in ("Left Cam/._a.jpg", "left_cam/a.jpg", "right/a.jpg"):
+            _seed_frames((tmp_path / "source" / file).parent, (Path(file).name,))
+        (tmp_path / "data" / "library").mkdir(parents=True)
+
+        plan = analyze(tmp_path / "source", _spec({}))
+        result = import_dataset(tmp_path / "source", tmp_path / "data", _spec({}), plan=plan)
+
+        assert (plan.report.is_valid, result.table_counts) == (True, {"records": 1, "images": 2})
+
+    @pytest.mark.parametrize(
+        ("files", "views"),
+        [
+            pytest.param(
+                {
+                    "train/.cache/thumbnail.jpg": "tii5qtpC-vIoqKTRfPF9Tjsmscex7j",
+                    "train/cats/a.jpg": "tii5qtpC-6mMYnuaknogcSbMEiGORf1",
+                    "train/dogs/a.jpg": "tii5qtpC-3c8pZgBJSZTsA4FNUnkAxy",
+                    "val/b.jpg": "tii5qtpC-3ATNHRW6rkdJKwcSwNkqKM",
+                },
+                {"image": "image"},
+                id="beside a split with metadata",
+            ),
+            pytest.param(
+                {
+                    "train/.cache/thumbnail.jpg": "tii5qtpC-vIoqKTRfPF9Tjsmscex7j",
+                    "train/a.jpg": "tii5qtpC-6mMYnuaknogcSbMEiGORf1",
+                    "train/b.jpg": "tii5qtpC-4gkF27ujRIfh4F9nLQDr6H",
+                },
+                {"image": "image"},
+                id="splits",
+            ),
+            pytest.param(
+                {
+                    "image/.t.jpg": "tii5qtpC-1fdp79WCoOJz7Z6Fa1lp1W",
+                    "image/a.jpg": "tii5qtpC-5qzUNEVQevsITdtTqPilqN",
+                    "image/b.jpg": "tii5qtpC-2S0k6ZmZPJiYVIihvsJRcH",
+                },
+                None,
+                id="one view",
+            ),
+            pytest.param(
+                {
+                    "cats/.cache/thumbnail.jpg": "tii5qtpC-1AiTLusKBmPqAxJXINljUL",
+                    "cats/a.jpg": "tii5qtpC-5qzUNEVQevsITdtTqPilqN",
+                    "dogs/a.jpg": "tii5qtpC-5qzUNEVQevsITdtTqPilqN",
+                    "dogs/b.jpg": "tii5qtpC-2S0k6ZmZPJiYVIihvsJRcH",
+                },
+                None,
+                id="several views",
+            ),
+        ],
+    )
+    def test_the_ids_are_those_of_an_import_that_read_hidden_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], views: dict[str, str] | None
+    ) -> None:
+        """Repeated after an upgrade, an import adds no record and gives no annotation another image (IO-35, IO-54).
+
+        The ids are those that commit 59bd5fd9, which read the hidden files, gives to these sources.
+        """
+        source = tmp_path / "source"
+        for width, file in enumerate(files, start=100):  # the width of an image tells its file
+            (source / file).parent.mkdir(parents=True, exist_ok=True)
+            PIL.Image.new("RGB", (width, 50)).save(source / file)
+        if "val/b.jpg" in files:
+            (source / "val" / "metadata.jsonl").write_text(json.dumps({"views": {"image": "b.jpg"}}))
+        payload: dict = {"dataset": {"name": "pets", "workspace": "image"}, "ids": {"namespace": "pets"}}
+        payload["schema"] = {"annotations": ["bbox"], **({"views": views} if views else {})}
+        (tmp_path / "data" / "library").mkdir(parents=True)
+
+        with monkeypatch.context() as before:
+            before.setattr(media_only, "_is_hidden", lambda relative: False)
+            result = import_dataset(source, tmp_path / "data", _spec(payload))
+        dataset = open_dataset(result.dataset_path)
+        images = {image.width: image for image in dataset.get_data("images")}
+        assert {file: images[width].record_id for width, file in enumerate(files, start=100)} == files
+        annotated = images[101]
+        at = {"record_id": annotated.record_id, "view_id": annotated.id}
+        dataset.add_data("entities", [Entity(id="cat", record_id=annotated.record_id)])
+        box = BBox(id="box", entity_id="cat", coords=[0.1, 0.1, 0.2, 0.2], format="xywh", is_normalized=True, **at)
+        dataset.add_data("bboxes", [box])
+
+        visible = {record_id for file, record_id in files.items() if "/." not in file}
+        assert analyze(source, _spec(payload)).totals.records == len(visible)
+        import_dataset(source, tmp_path / "data", _spec({**payload, "mode": "add"}))
+
+        dataset = open_dataset(result.dataset_path)
+        assert {record.id for record in dataset.get_data("records")} == set(files.values())
+        assert {image.id: image.width for image in dataset.get_data("images")} == {
+            image.id: width for width, image in images.items()
+        }
+        (kept,) = dataset.get_data("bboxes")
+        assert (kept.record_id, kept.view_id) == (annotated.record_id, annotated.id)
+
+    def test_a_split_without_metadata_leaves_its_hidden_files_out(self, tmp_path: Path) -> None:
+        """Beside a split that has some, in a source that is not media-only."""
+        _seed_frames(tmp_path / "cats", ("a.jpg", "._a.jpg"))
+        (tmp_path / "birds").mkdir()
+        (tmp_path / "birds" / "metadata.jsonl").write_text("")
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
+
+        assert plan.splits == {"birds": 0, "cats": 1}
+        assert plan.report.findings["hidden_files"].count == 1
+
+    def test_a_source_of_hidden_files_alone_holds_nothing(self, tmp_path: Path) -> None:
+        _seed_frames(tmp_path / "image" / ".cache", ("x.jpg",))
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
+
+        assert (plan.report.is_valid, plan.totals.records) == (False, 0)
+
+    def test_an_empty_split_folder_beside_the_view_is_no_split(self, tmp_path: Path) -> None:
+        (tmp_path / "image").mkdir()
+        (tmp_path / "train" / ".cache").mkdir(parents=True)
+        shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "train" / ".cache" / "x.jpg")
+        shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "image" / "a.jpg")
+
+        plan = analyze(tmp_path, _spec({"schema": {"views": {"image": "image"}}}))
+
+        assert (plan.report.is_valid, plan.totals.records) == (True, 1)
+
+    @pytest.mark.parametrize("described", [False, True], ids=["no metadata", "metadata in another split"])
+    @pytest.mark.parametrize(
+        "files",
+        [["cats/a.jpg", "dogs/a.jpg"], ["train/image/a.jpg", "val/image/a.jpg"], ["cats#1/a.jpg", "cats#2/a b.jpg"]],
+    )
+    def test_a_uri_holds_the_path_of_the_file_in_its_source(
+        self, tmp_path: Path, files: list[str], described: bool
+    ) -> None:
+        """Two splits can hold files of one name (IO-23)."""
+        if described:
+            (tmp_path / "source" / "birds").mkdir(parents=True)
+            (tmp_path / "source" / "birds" / "metadata.jsonl").write_text("")
+        for file in files:
+            (tmp_path / "source" / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "source" / file)
+        (tmp_path / "data" / "library").mkdir(parents=True)
+        media = {"mode": "uri", "uri_prefix": "https://media.example.com/pets/"}
+
+        result = import_dataset(
+            tmp_path / "source", tmp_path / "data", _spec({"schema": {"views": {"image": "image"}}, "media": media})
+        )
+
+        images = open_dataset(result.dataset_path).get_data("images")
+        paths = [urlsplit(image.uri).path for image in images]
+        assert sorted(unquote(path) for path in paths) == [f"/pets/{file}" for file in files]
+
+    def test_a_folder_of_frames_beside_the_view_is_counted(self, tmp_path: Path) -> None:
+        """IO-152."""
+        _seed_frames(tmp_path / "video" / "clip1", ("0.jpg", "1.jpg"))
+        _seed_frames(tmp_path / "dogs" / "clip2", ("0.jpg", "1.jpg", "2.jpg"))
+
+        plan = analyze(
+            tmp_path, _spec({"options": {"frames": "folders"}, "schema": {"views": {"video": "sequence_frames"}}})
+        )
+
+        assert plan.report.is_valid, plan.report.findings
+        assert plan.totals.records == 1
+        assert plan.report.findings["files_outside_views"].count == 3
+
     def test_empty_folder_reports_no_media(self, tmp_path: Path):
         (tmp_path / "empty").mkdir()
         report = PreflightReport()
@@ -126,14 +440,15 @@ class TestDiscovery:
 
     def test_single_declared_view_with_odd_subdirs_warns(self, tmp_path: Path):
         """The legacy every-subdir-is-a-split behavior stays, but stops being silent."""
-        _seed_images(tmp_path / "day1", ("a",))
-        _seed_images(tmp_path / "day2", ("b",))
+        for folder in ("day1", "day2", "train"):
+            _seed_images(tmp_path / folder, ("a",))
         report = PreflightReport()
         layout = discover_layout(tmp_path, {"image": "image"}, report)
-        assert report.findings["subdirs_treated_as_splits"].severity == "warning"
+        finding = report.findings["subdirs_treated_as_splits"]
+        assert (finding.severity, finding.count) == ("warning", 2)  # `train` is a name of split
         assert report.is_valid  # a warning, not an error: the layout still imports
-        assert {split.name for split in layout.splits} == {"day1", "day2"}
-        assert layout.total_records == 2
+        assert {split.name for split in layout.splits} == {"day1", "day2", "train"}
+        assert layout.total_records == 3
 
     def test_flat_declared_view_duplicate_stems_are_reported(self, tmp_path: Path):
         """The legacy stem-keyed path detects a.jpg + a.png like inference does."""
@@ -247,6 +562,33 @@ class TestRawVideos:
         case.assert_idempotent_rerun(dataset, tmp_path / "data")
         frames = dataset.open_table("sequence_frames").search().select(["frame_index", "timestamp"]).to_list()
         assert all(row["timestamp"] >= 0 for row in frames)
+
+    @needs_ffmpeg
+    def test_the_size_estimate_reads_no_video_past_the_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """IO-18: it takes the videos that the analysis probed for a sample of them all."""
+        source = tmp_path / "vids"
+        for split in ("train", "val", "test"):
+            (source / split).mkdir(parents=True)
+            shutil.copy(VIDEO_MP4_ASSET_URL, source / split / f"{split}.mp4")
+        probed: list[Path] = []
+
+        def probe(path: Path) -> Any:
+            probed.append(path)
+            return probe_video(path)
+
+        monkeypatch.setattr("pixano.datasets.io.formats.pixano_jsonl.importer.probe_video", probe)
+        estimates = {}
+        for most in (0, 1, 32):
+            probed.clear()
+            plan = analyze(source, _spec({"dataset": {"name": "vids"}}), AnalyzeLimits(max_media_probes=most))
+            assert plan.report.is_valid and len(probed) == min(most, 3)
+            estimates[most] = plan.media_size_estimate_bytes
+
+        assert estimates[0] is None and estimates[1] == estimates[32] > 0
+        capped = analyze(source, _spec({"dataset": {"name": "vids"}, "options": {"max_frames_per_video": 4}}))
+        assert 0 < capped.media_size_estimate_bytes < estimates[32]
 
     @needs_ffmpeg
     def test_extract_resamples_at_requested_fps(self, tmp_path: Path):

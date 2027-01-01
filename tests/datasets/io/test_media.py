@@ -5,6 +5,7 @@
 # =====================================
 
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -87,6 +88,28 @@ class TestMediaResolver:
     def test_uri_prefix_rewrites_relative_paths(self):
         resolver = MediaResolver(MediaPolicy(mode="uri", uri_prefix="https://cdn.example.com/ds/"))
         assert resolver.resolve("images/0001.jpg").uri == "https://cdn.example.com/ds/images/0001.jpg"
+
+    @pytest.mark.parametrize(
+        "name", ["cats#1/a.jpg", "a?b/c d.jpg", "100%/a%20b.jpg", "é+&=/ñ.jpg", "a/b;c,d@e:f.jpg"]
+    )
+    def test_a_url_leads_back_to_the_file_that_it_was_made_from(self, name: str):
+        resolver = MediaResolver(MediaPolicy(mode="uri", uri_prefix="https://cdn.example.com/ds"))
+
+        url = urlsplit(resolver.resolve(name).uri)
+
+        assert (url.netloc, unquote(url.path), url.query, url.fragment) == ("cdn.example.com", f"/ds/{name}", "", "")
+        assert url.path.isascii() and " " not in url.path
+
+    @pytest.mark.parametrize("prefix", ["s3://bucket/ds", "/medias/ds"])
+    def test_a_name_is_kept_under_a_prefix_that_is_no_url(self, prefix: str):
+        """The key of an object, or the path of a file: nothing decodes it."""
+        resolver = MediaResolver(MediaPolicy(mode="uri", uri_prefix=prefix))
+        assert resolver.resolve("cats#1/a b.jpg").uri == f"{prefix}/cats#1/a b.jpg"
+
+    def test_a_remote_uri_is_kept_whatever_the_prefix(self):
+        resolver = MediaResolver(MediaPolicy(mode="uri", uri_prefix="https://cdn.example.com/ds"))
+        for uri in ("https://example.com/a%20b.jpg?token=1#x", "https://example.com/a b.jpg", "s3://bucket/a#1.jpg"):
+            assert resolver.resolve(uri).uri == uri
 
 
 class TestCreateVideoUsesProbe:

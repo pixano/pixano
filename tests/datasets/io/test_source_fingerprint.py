@@ -17,6 +17,7 @@ from pixano.datasets.io.formats.pixano_jsonl import PixanoJsonlImporter
 from pixano.datasets.io.source_fingerprint import local_source_fingerprint
 from pixano.datasets.io.testing import catalogue_of, import_dataset, import_engine, open_dataset
 from pixano.schemas import Video
+from tests.datasets.io._toy_importer import ToyImporter
 from tests.datasets.io.formats.test_lerobot_importer import make_v21_dataset
 
 
@@ -83,6 +84,19 @@ def test_insert_before_checkpoint_is_rejected_before_any_dataset_write(tmp_path:
     assert not (data_dir / "library").exists() or catalogue_of(data_dir / "library").list_datasets() == []
 
 
+def test_a_resume_says_that_the_importer_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Another version may record other things of the dataset: that one is not said to have changed (IO-62)."""
+    source, data_dir = tmp_path / "source", tmp_path / "data"
+    _write_records(source, ["one", "two"])
+    cursor = _interrupt(source, data_dir, _spec())
+    guard = state_dir(data_dir) / "sources" / "sourcejob.json"
+    began = json.loads(guard.read_text())
+    guard.write_text(json.dumps({**began, "importer_version": "1.0.0", "dataset_fingerprint": "of another release"}))
+
+    with pytest.raises(PlanMismatchError, match="importer changed.*version 1.0.0 of 'pixano_jsonl'.*restart"):
+        import_dataset(source, data_dir, _spec(), job_id="sourcejob", resume_cursor=cursor)
+
+
 def test_unchanged_source_resumes_without_gaps_or_duplicates(tmp_path: Path):
     source, data_dir = tmp_path / "source", tmp_path / "data"
     _write_records(source, ["one", "two", "three"])
@@ -126,6 +140,73 @@ def test_saved_plan_rejects_source_change_before_creating_target(tmp_path: Path)
     with pytest.raises(PlanMismatchError, match="source changed after analysis"):
         import_dataset(source, tmp_path / "data", _spec(), plan=plan)
     assert not (tmp_path / "data" / "library").exists()
+
+
+def test_saved_plan_rejects_another_version_of_its_importer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A release between the analysis and the import can read the source in another way, or refuse it (IO-19)."""
+    source = tmp_path / "source"
+    _write_records(source, ["one"])
+    plan = analyze(source, _spec())
+    monkeypatch.setattr(PixanoJsonlImporter, "importer_version", "99.0.0")
+
+    with pytest.raises(PlanMismatchError, match=f"version {plan.importer_version} .* version 99.0.0 .* Analyze again"):
+        import_dataset(source, tmp_path / "data", _spec(), plan=plan)
+    assert not (tmp_path / "data" / "library").exists()
+
+    result = import_dataset(source, tmp_path / "data", _spec(), plan=analyze(source, _spec()))
+    assert result.table_counts["records"] == 1
+
+
+def test_a_plan_names_its_importer_even_when_that_one_does_not(tmp_path: Path):
+    """The plan of a plug-in too is refused by another version, and by another importer of the same version."""
+
+    class Silent(ToyImporter):
+        importer_version = "2.0.0"
+
+        def analyze(self, source, spec, limits):
+            return super().analyze(source, spec, limits).model_copy(update={"format": "?", "importer_version": ""})
+
+    class Upgraded(Silent):
+        importer_version = "3.0.0"
+
+    class Other(Silent):
+        format_name = "other"
+
+    spec = ImportSpec.model_validate(
+        {"format": "toy", "dataset": {"name": "toys"}, "schema": {"views": {"image": "image"}}}
+    )
+    plan = analyze("anything", spec, importer=Silent(num_records=1))
+
+    assert (plan.format, plan.importer_version) == ("toy", "2.0.0")
+    for importer in (Upgraded(num_records=1), Other(num_records=1)):
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=importer)
+    # Saved by a release that kept what the plug-in said: nothing tells which importer made it.
+    for importer in (Silent(num_records=1), Other(num_records=1)):
+        with pytest.raises(PlanMismatchError, match="an unknown version of the importer 'toy'.* Analyze again"):
+            unversioned = plan.model_copy(update={"importer_version": ""})
+            import_dataset("anything", tmp_path / "data", spec, plan=unversioned, importer=importer)
+    assert not (tmp_path / "data" / "library").exists()
+    assert import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=Silent(num_records=1))
+
+
+def test_a_plug_in_with_an_empty_version_makes_plans_that_can_be_verified(tmp_path: Path):
+    """An empty version in a plan names no importer, that of such a plug-in included."""
+
+    class Unversioned(ToyImporter):
+        importer_version = ""
+
+    spec = ImportSpec.model_validate(
+        {"format": "toy", "dataset": {"name": "toys"}, "schema": {"views": {"image": "image"}}}
+    )
+    importer = Unversioned(num_records=1)
+    plan = analyze("anything", spec, importer=importer)
+
+    assert plan.importer_version == "0.0.0"
+    with pytest.raises(PlanMismatchError, match="an unknown version"):
+        unversioned = plan.model_copy(update={"importer_version": ""})
+        import_dataset("anything", tmp_path / "data", spec, plan=unversioned, importer=importer)
+    assert import_dataset("anything", tmp_path / "data", spec, plan=plan, importer=importer)
 
 
 @pytest.mark.parametrize("external", [False, True])

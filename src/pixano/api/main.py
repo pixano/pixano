@@ -5,15 +5,19 @@
 # =====================================
 
 import asyncio
+import json
 import logging
+import math
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio.to_thread
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from s3path import S3Path
 from starlette.middleware.gzip import GZipMiddleware
@@ -24,6 +28,7 @@ from pixano.api.routers import include_api_routers
 from pixano.api.settings import Settings, get_settings
 from pixano.api.startup import FIRST_CHECK_S, DatabaseStartup, stop_process
 from pixano.datasets.utils.errors import (
+    AttributeNameTakenError,
     DatasetBusyError,
     DatasetNotFoundError,
     DatasetSpecVersionError,
@@ -176,12 +181,22 @@ def create_app(settings: Settings | None = None, stop: Callable[[], None] = stop
 
     app.dependency_overrides[get_settings] = settings_of_the_app
 
+    @app.exception_handler(RequestValidationError)
+    async def wrong_request_handler(_request, error: RequestValidationError):
+        # The answer repeats what was sent. A request can spell half of a character, which has no UTF-8 form: the
+        # answer spells it too, where the one of FastAPI would be a 500.
+        # So with NaN, which JSON does not have.
+        errors = jsonable_encoder(error.errors(), custom_encoder={float: lambda x: x if math.isfinite(x) else str(x)})
+        content = json.dumps({"detail": errors}, allow_nan=False)
+        return Response(content, status_code=422, media_type="application/json")
+
     @app.exception_handler(DatasetBusyError)
     async def dataset_busy_handler(_request, error: DatasetBusyError):
         return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
 
+    @app.exception_handler(AttributeNameTakenError)
     @app.exception_handler(NameTakenError)
-    async def name_taken_handler(_request, error: NameTakenError):
+    async def name_taken_handler(_request, error: AttributeNameTakenError | NameTakenError):
         return JSONResponse(status_code=409, content={"detail": {"code": error.code, "message": str(error)}})
 
     @app.exception_handler(DatasetNotFoundError)

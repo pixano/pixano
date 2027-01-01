@@ -86,6 +86,15 @@ class TestImportSpec:
         with pytest.raises(SpecValidationError, match=str(spec_file)):
             ImportSpec.from_yaml(spec_file)
 
+    def test_fingerprint_tells_apart_the_defaults_that_json_does_not(self):
+        def fingerprint(default: float | None) -> str:
+            attributes = {"score": {"type": "float", "default": default}}
+            return ImportSpec.model_validate({"schema": {"entity": {"attrs": attributes}}}).fingerprint()
+
+        defaults = (float("inf"), float("-inf"), float("nan"), None)
+        assert len({fingerprint(default) for default in defaults}) == len(defaults)
+        assert fingerprint(float("nan")) == fingerprint(float("nan"))
+
     def test_fingerprint_changes_with_content(self):
         base = ImportSpec()
         other = ImportSpec.model_validate({"mode": "add"})

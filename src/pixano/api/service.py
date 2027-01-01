@@ -245,8 +245,7 @@ class BaseService:
         combined_where = " AND ".join(clauses) if clauses else None
 
         try:
-            lance_table = self.dataset.open_table(resolved_table)
-            total = lance_table.count_rows(combined_where) if combined_where else lance_table.count_rows()
+            total = self.dataset.count_rows_where(resolved_table, combined_where)
             rows = self.dataset.get_data(
                 table_name=resolved_table,
                 where=combined_where,

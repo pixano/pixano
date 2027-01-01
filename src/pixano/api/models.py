@@ -7,13 +7,14 @@
 """Lean API transport models derived from canonical Pixano schemas."""
 
 import base64
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from lancedb.pydantic import LanceModel
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_serializer
 
 from pixano.datasets import Dataset, DatasetFeaturesValues, DatasetInfo
 from pixano.datasets.dataset_schema import _serialize_table_schema
+from pixano.datasets.entity_attributes import EntityAttribute
 from pixano.db import ListedDataset
 from pixano.schemas import (
     BBox,
@@ -518,6 +519,21 @@ EmbeddingResponse = _create_transport_model("EmbeddingResponse", Embedding, excl
 TimeSeriesResponse = _create_transport_model("TimeSeriesResponse", TimeSeries)
 
 
+class DatasetCreate(BaseModel):
+    """The empty dataset that a person asks for (API-96)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(
+        description="What people call it, exact: 1 to 128 characters with no control character, unique in the library."
+    )
+    holds: Literal["images"] = Field(description="What it is for. A dataset of episodes cannot be made yet.")
+    description: str = ""
+    attributes: list[EntityAttribute] = Field(
+        default_factory=list, description="What its objects say of themselves. Each may be null."
+    )
+
+
 class DatasetInfoResponse(DatasetInfo):
     """What the library shows of a dataset: its description, with what the catalogue keeps beside it.
 
@@ -528,6 +544,7 @@ class DatasetInfoResponse(DatasetInfo):
     num_records: int
     preview: str = Field(default="", description="The mosaic of its images, a `data:` URL. Empty without one.")
     bookmarks: list[str] = Field(default_factory=list)
+    collection: None = Field(default=None, description="No dataset takes episodes yet: always null.")
     record_statistics: type[RecordStatistics] | None = Field(default=None, exclude=True)
     entity_statistics: type[EntityStatistics] | None = Field(default=None, exclude=True)
     statistics: list[ComputedStatistic] = Field(default_factory=list, exclude=True)
@@ -613,6 +630,7 @@ __all__ = [
     "ClassificationResponse",
     "ClassificationUpdate",
     "ConditionalDeleteResponse",
+    "DatasetCreate",
     "DatasetInfoResponse",
     "DatasetResponse",
     "EmbeddingCreate",

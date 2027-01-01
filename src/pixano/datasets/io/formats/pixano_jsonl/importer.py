@@ -14,10 +14,13 @@ two storage modes (§6): local paths embed, remote URIs pass through.
 from __future__ import annotations
 
 import tempfile
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
+import PIL.Image
+import PIL.ImageChops
 from lancedb.pydantic import LanceModel
 from pydantic import ValidationError
 
@@ -28,19 +31,30 @@ from pixano.schemas.table_names import FAMILIES_OF_EVERY_DATASET
 from ...errors import MediaResolutionError, MetadataError, PixanoDataError, SpecValidationError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_image, probe_video
+from ...media import (
+    MediaResolver,
+    ResolvedMedia,
+    VideoProbe,
+    ffmpeg_available,
+    ffprobe_available,
+    probe_image,
+    probe_video,
+)
 from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 from .media_only import (
-    classify_media,
     decode_video_frames,
     discover_layout,
     frame_folder_files,
     frames_fps,
     frames_mode,
     is_media_only_source,
+    ranked_media_files,
+    report_files_left_out,
+    report_hidden_files,
     thumbnail_data_url,
+    view_names_of,
 )
 from .parser import ParsedLine, parse_file, view_kinds_of
 from .sidecars import decode_index_png, decode_track_json
@@ -48,6 +62,8 @@ from .spec import HEADER_KEY, EntitySpec, LineModel, SidecarSpec
 
 
 METADATA_FILENAME = "metadata.jsonl"
+# How much two versions of ffmpeg, or the same on two machines, can differ in a colour of a frame, of 255.
+_ROUNDING = 16
 
 
 def _splits_of(source_dir: Path) -> list[Path]:
@@ -57,13 +73,13 @@ def _splits_of(source_dir: Path) -> list[Path]:
 class _LineContext:
     """Everything needed to turn parsed lines of one split into rows."""
 
-    def __init__(self, info: DatasetInfo, spec: ImportSpec, split_dir: Path, namespace: str):
+    def __init__(self, info: DatasetInfo, spec: ImportSpec, base_dir: Path, namespace: str):
         self.info = info
         self.spec = spec
-        self.split_dir = split_dir
+        self.base_dir = base_dir  # what the paths of the media are relative to
         self.namespace = namespace
         self.view_kinds = view_kinds_of(info)
-        self.resolver = MediaResolver(spec.media, base_dir=split_dir)
+        self.resolver = MediaResolver(spec.media, base_dir=base_dir)
         self.single_view = next(iter(self.view_kinds)) if len(self.view_kinds) == 1 else None
 
     def slot_schema(self, slot: str) -> type[LanceModel] | None:
@@ -74,7 +90,7 @@ class PixanoJsonlImporter(DatasetImporter):
     """Importer for the canonical JSONL v2 folder layout (spec §5/§7.1)."""
 
     format_name = "pixano_jsonl"
-    importer_version = "1.0.0"
+    importer_version = "1.1.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
     supports_resume = True
     deterministic_ids = True
 
@@ -102,6 +118,14 @@ class PixanoJsonlImporter(DatasetImporter):
     # ------------------------------------------------------------------
     # Schema resolution
     # ------------------------------------------------------------------
+
+    @property
+    def supplies_schema(self) -> bool:
+        """No: the views that it infers from the folders are a guess, for a dataset that is not there yet.
+
+        An importer that extends this one and overrides `resolve_info` has a schema of its own.
+        """
+        return type(self).resolve_info is not PixanoJsonlImporter.resolve_info
 
     def resolve_info(self, spec: ImportSpec, source: SourceRef | None = None) -> DatasetInfo:
         """Media-only sources infer their views from the folder layout; a user schema still wins."""
@@ -252,14 +276,14 @@ class PixanoJsonlImporter(DatasetImporter):
                 'options {"frames": "reference"}.',
             )
 
+        if plan.report.is_valid:
+            report_files_left_out(source.path, layout, plan.report)
         self._check_media_only_record_attrs(spec, source, plan.report)
-        self._probe_media_only_files(layout, limits, plan.report)
+        probed = self._probe_media_only_files(layout, limits, plan.report)
         max_frames = self._max_frames_per_video(spec)
-        estimate = 0
+        estimate = self._extract_size_estimate(layout, probed, max_frames, sampling_fps) if extracts_frames else 0
         for split in layout.splits:
             plan.splits[split.name] = len(split.records)
-            if extracts_frames and ffprobe_available():
-                estimate += self._extract_size_estimate(split, layout, max_frames, sampling_fps)
             for group in split.records:
                 if len(plan.previews) >= limits.max_previews:
                     continue
@@ -314,8 +338,9 @@ class PixanoJsonlImporter(DatasetImporter):
             )
 
     @staticmethod
-    def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> None:
-        """Bounded readability probes so bad media fails analyze, not mid-ingest."""
+    def _probe_media_only_files(layout: Any, limits: AnalyzeLimits, report: PreflightReport) -> dict[Path, VideoProbe]:
+        """Bounded readability probes so bad media fails analyze, not mid-ingest. Returns what the videos are."""
+        videos: dict[Path, VideoProbe] = {}
         window = 64 * 1024
         probes = 0
         can_probe_video = ffprobe_available()
@@ -323,7 +348,7 @@ class PixanoJsonlImporter(DatasetImporter):
             for group in split.records:
                 for view, media_file in sorted(group.files.items()):
                     if probes >= limits.max_media_probes:
-                        return
+                        return videos
                     kind = layout.view_kinds.get(view)
                     if kind == "text":
                         probes += 1
@@ -341,7 +366,7 @@ class PixanoJsonlImporter(DatasetImporter):
                     elif kind == "video" and can_probe_video:
                         probes += 1
                         try:
-                            probe = probe_video(media_file)
+                            probe = videos[media_file] = probe_video(media_file)
                         except PixanoDataError as error:
                             report.add(
                                 "unreadable_video",
@@ -370,33 +395,36 @@ class PixanoJsonlImporter(DatasetImporter):
                                 suggestion=f"'{media_file.name}/{frames[0].name}' cannot be read as an image "
                                 f"({error}); re-encode it or remove it.",
                             )
+        return videos
 
     @staticmethod
     def _max_frames_per_video(spec: ImportSpec) -> int:
         return int(spec.options.get("max_frames_per_video", 0) or 0)
 
     @staticmethod
-    def _extract_size_estimate(split: Any, layout: Any, max_frames: int, sampling_fps: float = 0.0) -> int:
-        """Rough JPEG bytes for frame extraction: probe one video per view, scale by count."""
+    def _extract_size_estimate(
+        layout: Any, probed: dict[Path, VideoProbe], max_frames: int, sampling_fps: float = 0.0
+    ) -> int:
+        """Rough JPEG bytes for frame extraction: the mean of the probed videos of each view, scaled by count.
+
+        Those past the limit of the analysis can differ: to read them all would take as long as the source is large.
+        """
         estimate = 0.0
-        for view, kind in layout.view_kinds.items():
-            if kind != "video":
-                continue
-            videos = [group.files[view] for group in split.records if view in group.files]
-            if not videos:
-                continue
-            try:
-                probe = probe_video(videos[0])
-            except PixanoDataError:
-                continue
-            frames = int(probe.duration * sampling_fps) if sampling_fps else probe.num_frames
-            if max_frames:
-                frames = min(frames, max_frames)
-            estimate += len(videos) * frames * probe.width * probe.height * 0.12
+        for view in layout.view_kinds:
+            groups = [group for split in layout.splits for group in split.records]
+            videos = [group.files[view] for group in groups if view in group.files]
+            sizes = []
+            for probe in (probed[video] for video in videos if video in probed):
+                frames = int(probe.duration * sampling_fps) if sampling_fps else probe.num_frames
+                sizes.append((min(frames, max_frames) if max_frames else frames) * probe.width * probe.height * 0.12)
+            if sizes:
+                estimate += len(videos) * sum(sizes) / len(sizes)
         return int(estimate)
 
-    def _media_only_files(self, context: _LineContext, report: PreflightReport, split_dir: Path) -> list[Path] | None:
-        """Metadata-less splits inside a mixed JSONL source (single image view only)."""
+    def _media_only_files(
+        self, context: _LineContext, report: PreflightReport, split_dir: Path
+    ) -> list[tuple[int, Path]] | None:
+        """Metadata-less splits inside a mixed JSONL source (single image view only): each image and its rank."""
         if context.single_view is None or context.view_kinds.get(context.single_view) != "image":
             report.add(
                 "media_only_needs_single_image_view",
@@ -405,7 +433,8 @@ class PixanoJsonlImporter(DatasetImporter):
                 "schema declares exactly one image view.",
             )
             return None
-        return sorted(p for p in split_dir.rglob("*") if p.is_file() and classify_media(p) == "image")
+        report_hidden_files(split_dir, report)
+        return ranked_media_files(split_dir, "image")
 
     _ANNOTATION_SLOT_OF_KIND = {
         "bbox": "bbox",
@@ -509,7 +538,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 and uri
                 and not uri.startswith(("http://", "https://", "s3://"))
             ):
-                candidate = context.split_dir / uri
+                candidate = context.base_dir / uri
                 if not candidate.is_file():
                     report.add(
                         "missing_media",
@@ -526,7 +555,7 @@ class PixanoJsonlImporter(DatasetImporter):
                         line.provenance,
                         suggestion="frame_pattern sequences need an explicit fps (nothing is inferred).",
                     )
-                if not sorted(context.split_dir.glob(payload.frame_pattern)):
+                if not sorted(context.base_dir.glob(payload.frame_pattern)):
                     report.add(
                         "missing_media",
                         line.provenance,
@@ -560,13 +589,14 @@ class PixanoJsonlImporter(DatasetImporter):
             if resume_split is not None:
                 if split_dir.name < resume_split:
                     continue
-            context = _LineContext(info, spec, split_dir, namespace)
             metadata_file = split_dir / METADATA_FILENAME
-
             if not metadata_file.is_file():
+                # Paths of the source, as in `_iter_media_only_source`. Those of a metadata.jsonl are of its split.
+                context = _LineContext(info, spec, source.path, namespace)
                 yield from self._iter_media_only(context, split_dir, resume_split, resume_line)
                 continue
 
+            context = _LineContext(info, spec, split_dir, namespace)
             report = PreflightReport()  # ingest runs the same parser; errors raise below
             for line in parse_file(metadata_file, split_dir.name, context.view_kinds, report):
                 if not report.is_valid:
@@ -581,6 +611,77 @@ class PixanoJsonlImporter(DatasetImporter):
                     provenance=line.provenance,
                 )
 
+    def files_read(self, source: SourceRef, spec: ImportSpec) -> dict[str, tuple[str, str]] | None:
+        """Those that no `metadata.jsonl` describes: a line gives its record an id, whatever the views."""
+        if source.path is None or type(self).iter_batches is not PixanoJsonlImporter.iter_batches:
+            return None
+        report = PreflightReport()
+        namespace = self.effective_namespace(spec, source)
+        given: dict[Path, tuple[str, str]] = {}
+        try:
+            if is_media_only_source(source.path):
+                folders = frames_mode(spec) == "folders"
+                if spec.declares_schema:
+                    views = view_kinds_of(self.resolve_info(spec, source))
+                else:
+                    # As `resolve_info` does: the layout names the views, and the source is read with them declared.
+                    views = discover_layout(source.path, None, report, folder_frames=folders).view_kinds
+                    views = {name: "sequence_frames" if folders else kind for name, kind in views.items()}
+                for split in discover_layout(source.path, views, report, folder_frames=folders).splits:
+                    for group in split.records:
+                        record_id = stable_id(namespace, split.name, group.key, group.ordinal)
+                        given.update({file: (record_id, view) for view, file in group.files.items()})
+            else:
+                context = _LineContext(self.resolve_info(spec, source), spec, source.path, namespace)
+                for split_dir in _splits_of(source.path):
+                    if not (split_dir / METADATA_FILENAME).is_file():
+                        for ordinal, file in self._media_only_files(context, report, split_dir) or []:
+                            record_id = stable_id(namespace, split_dir.name, file.stem, ordinal)
+                            given[file] = (record_id, str(context.single_view))
+        except PixanoDataError:
+            return None
+        if not report.is_valid:
+            return None
+        return {file.relative_to(source.path).as_posix(): of_file for file, of_file in given.items()}
+
+    def comparison_with(self, source: SourceRef, spec: ImportSpec, path: str) -> Callable[[dict[str, Any]], bool]:
+        """A video is asked for its first frame only, which tells the others."""
+        assert source.path is not None
+        resolver = MediaResolver(spec.media, base_dir=source.path)
+        file = source.path / path
+        frames = [f"{path}/{frame.name}" for frame in frame_folder_files(file)] if file.is_dir() else []
+
+        def is_stored(row: dict[str, Any]) -> bool:
+            if "content" in row:
+                return file.read_text(encoding="utf-8", errors="replace") == row["content"]
+            if frames and row["frame_index"] >= len(frames):
+                return True  # the import writes nothing in this row
+            if "frame_index" in row and not frames:  # those of a video are stored in each media mode
+                return not row["uri"] and self._is_first_frame(file, row["raw_bytes"], frames_fps(spec))
+            written = resolver.resolve(frames[row["frame_index"]] if frames else path)
+            return (written.uri, written.raw_bytes) == (row["uri"], row["raw_bytes"])
+
+        return is_stored
+
+    @staticmethod
+    def _is_first_frame(video: Path, stored: bytes, fps: float) -> bool:
+        """Whether a stored image shows the first frame of a video. Two versions of ffmpeg do not write one alike."""
+        with tempfile.TemporaryDirectory(prefix="pixano-first-frame-") as folder:
+            decoded = decode_video_frames(video, folder, fps=fps or None, frames=1)
+            if not decoded:
+                return False
+            with PIL.Image.open(decoded[0]) as first, PIL.Image.open(BytesIO(stored)) as other:
+                if first.size != other.size:
+                    return False
+                difference = PIL.ImageChops.difference(first.convert("RGB"), other.convert("RGB"))
+        return max(high for _, high in difference.getextrema()) <= _ROUNDING
+
+    def view_names(self, source: SourceRef, spec: ImportSpec) -> set[str]:
+        """Those of its folders, or of its kind of files. None for a source with metadata, whose lines name views."""
+        if source.path is None or not is_media_only_source(source.path):
+            return set()
+        return view_names_of(source.path, folder_frames=frames_mode(spec) == "folders")
+
     def _iter_media_only(
         self, context: _LineContext, split_dir: Path, resume_split: str | None, resume_line: int
     ) -> Iterator[BatchBundle]:
@@ -592,16 +693,15 @@ class PixanoJsonlImporter(DatasetImporter):
             )
         view_name = context.single_view
         assert view_name is not None
-        for ordinal, media_file in enumerate(media_files, start=1):
+        for ordinal, media_file in media_files:
             if resume_split == split_dir.name and ordinal <= resume_line:
                 continue
             record_id = stable_id(context.namespace, split_dir.name, media_file.stem, ordinal)
             record_cls = context.info.record
             assert record_cls is not None  # resolve_dataset_info always sets a record schema
             record = record_cls(id=record_id, split=split_dir.name)
-            image_row = self._image_row(
-                context, record_id, view_name, str(media_file.relative_to(split_dir)), None, None
-            )
+            path = media_file.relative_to(context.base_dir).as_posix()
+            image_row = self._image_row(context, record_id, view_name, path, None, None)
             yield BatchBundle(
                 tables={"records": [record], "images": [image_row]},
                 cursor={"split": split_dir.name, "line": ordinal},
@@ -628,7 +728,8 @@ class PixanoJsonlImporter(DatasetImporter):
         for split in layout.splits:
             if resume_split is not None and split.name < resume_split:
                 continue
-            context = _LineContext(info, spec, split.root, namespace)
+            # Paths are those of the source, not of the split: two splits can hold files of one name (IO-23).
+            context = _LineContext(info, spec, source.path, namespace)
             record_cls = info.record
             assert record_cls is not None  # resolve_dataset_info always sets a record schema
             for group in split.records:
@@ -637,7 +738,7 @@ class PixanoJsonlImporter(DatasetImporter):
                 record_id = stable_id(namespace, split.name, group.key, group.ordinal)
                 tables: dict[str, list[LanceModel]] = {"records": [record_cls(id=record_id, split=split.name)]}
                 for view_name, media_file in sorted(group.files.items()):
-                    relative = str(media_file.relative_to(split.root))
+                    relative = media_file.relative_to(source.path).as_posix()
                     kind = context.view_kinds[view_name]
                     if kind == "image":
                         rows = [self._image_row(context, record_id, view_name, relative, None, None)]
@@ -730,12 +831,10 @@ class PixanoJsonlImporter(DatasetImporter):
         rows: list[LanceModel] = []
         for index in indices:
             frame = frame_files[index]
-            relative = frame.relative_to(context.split_dir).as_posix()
+            relative = frame.relative_to(context.base_dir).as_posix()
             resolved = context.resolver.resolve(relative, None)
-            width = height = 0
             image_format = frame.suffix.removeprefix(".").upper()
-            if resolved.raw_bytes:
-                width, height, image_format = probe_image(context.resolver.local_path(relative))
+            width, height, image_format = self._probed(context, relative, resolved) or (0, 0, image_format)
             rows.append(
                 view_cls(
                     id=stable_id(record_id, "view", view_name, index),
@@ -834,9 +933,9 @@ class PixanoJsonlImporter(DatasetImporter):
     ) -> LanceModel:
         resolved = context.resolver.resolve(uri, None)
         image_format = Path(uri).suffix.removeprefix(".").upper() or "UNKNOWN"
-        if resolved.raw_bytes and (width is None or height is None):
-            local = context.resolver.local_path(uri)
-            width, height, image_format = probe_image(local)
+        if width is None or height is None:
+            probed = self._probed(context, uri, resolved)
+            width, height, image_format = probed or (width, height, image_format)
         view_cls = context.info.views[view_name]
         return view_cls(
             id=stable_id(record_id, "view", view_name),
@@ -848,6 +947,21 @@ class PixanoJsonlImporter(DatasetImporter):
             height=height or 0,
             format=image_format,
         )
+
+    @staticmethod
+    def _probed(context: _LineContext, uri: str, resolved: ResolvedMedia) -> tuple[int, int, str] | None:
+        """The size and the format of an image, as its file says. None when the source has only its address.
+
+        A source can hold the file of an image that the dataset stores as an address.
+        """
+        if resolved.uri == uri:
+            return None
+        try:
+            return probe_image(context.resolver.local_path(uri))
+        except MediaResolutionError:
+            if resolved.raw_bytes:
+                raise
+        return None
 
     def _video_row(self, context: _LineContext, record_id: str, view_name: str, payload: Any) -> LanceModel:
         resolved = context.resolver.resolve(payload.uri, None)
@@ -895,9 +1009,9 @@ class PixanoJsonlImporter(DatasetImporter):
         if payload.frame_pattern is not None:
             if payload.fps is None:
                 raise MetadataError("frame_pattern sequences need an explicit fps.")
-            frame_files = sorted(context.split_dir.glob(payload.frame_pattern))
+            frame_files = sorted(context.base_dir.glob(payload.frame_pattern))
             frames = [
-                (index, str(f.relative_to(context.split_dir)), index / payload.fps)
+                (index, str(f.relative_to(context.base_dir)), index / payload.fps)
                 for index, f in enumerate(frame_files)
             ]
         else:
@@ -912,10 +1026,8 @@ class PixanoJsonlImporter(DatasetImporter):
         rows: list[tuple[str, LanceModel]] = []
         for index, uri, timestamp in frames:
             resolved = context.resolver.resolve(uri, None)
-            width = height = 0
             image_format = Path(uri).suffix.removeprefix(".").upper()
-            if resolved.raw_bytes:
-                width, height, image_format = probe_image(context.resolver.local_path(uri))
+            width, height, image_format = self._probed(context, uri, resolved) or (0, 0, image_format)
             rows.append(
                 (
                     Path(uri).stem,
@@ -1279,7 +1391,7 @@ class PixanoJsonlImporter(DatasetImporter):
             raise MetadataError(
                 f"annotation_files sidecars need a sequence_frames view ('{sidecar.view}').", line.provenance
             )
-        sidecar_files = sorted(context.split_dir.glob(sidecar.pattern))
+        sidecar_files = sorted(context.base_dir.glob(sidecar.pattern))
         if sidecar.encoding == "index_png":
             self._build_mask_sidecar(context, line, record_id, sidecar, sidecar_files, frames_by_stem, add)
         else:
@@ -1366,9 +1478,16 @@ class PixanoJsonlImporter(DatasetImporter):
             for track_object in decode_track_json(sidecar_file).objects:
                 if track_object.track_id not in entities:
                     entity_id = stable_id(record_id, "ent", "track", track_object.track_id)
-                    attrs = {"category": track_object.category} if "category" in entity_cls.model_fields else {}
-                    entities[track_object.track_id] = entity_cls(id=entity_id, record_id=record_id, **attrs)
-                    add("entities", entities[track_object.track_id])
+                    category = entity_cls.model_fields.get("category")
+                    given = "category" in track_object.model_fields_set
+                    attrs = {}
+                    if category is not None and (given or category.is_required()):
+                        attrs["category"] = track_object.category
+                    entity = entity_cls(id=entity_id, record_id=record_id, **attrs)
+                    if not given:  # an import repeated leaves the one that a person gave
+                        entity.model_fields_set.discard("category")
+                    entities[track_object.track_id] = entity
+                    add("entities", entity)
                     appearances[track_object.track_id] = []
                 appearances[track_object.track_id].append(frame_index)
                 add(

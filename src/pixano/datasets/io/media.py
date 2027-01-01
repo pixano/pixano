@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import quote
 
 from .errors import MediaResolutionError
 from .plan import Provenance
@@ -178,7 +179,12 @@ class MediaResolver:
         if is_remote:
             return ResolvedMedia(uri=value)
         if self.policy.uri_prefix:
-            return ResolvedMedia(uri=f"{self.policy.uri_prefix.rstrip('/')}/{value.lstrip('/')}")
+            name = value.lstrip("/")
+            if self.policy.uri_prefix.lower().startswith(("http://", "https://")):
+                # A name can hold what ends the path of a URL: `cats#1/a.jpg` would ask the server for `/cats`. Under
+                # another prefix, such as a folder or `s3://`, the name is used as it is.
+                name = quote(name)
+            return ResolvedMedia(uri=f"{self.policy.uri_prefix.rstrip('/')}/{name}")
         raise MediaResolutionError(
             f"'{value}' is a local path, which browsers cannot fetch in media mode 'uri'. "
             "Use media mode 'embed' for local files, or provide uri_prefix / http(s) URIs.",

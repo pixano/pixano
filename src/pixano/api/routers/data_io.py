@@ -374,14 +374,21 @@ def delete_upload_session(upload_id: str, settings: Annotated[Settings, Depends(
 
 
 @router.post("/analyze", operation_id="analyze_import_source")
-def analyze_source(request: AnalyzeRequest, settings: Annotated[Settings, Depends(get_settings)]) -> dict[str, Any]:
-    """Analyze a source; returns the plan JSON (and a plan_id for later execution)."""
+def analyze_source(
+    request: AnalyzeRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    catalogue: Annotated[Catalogue, Depends(catalogue_dep)],
+) -> dict[str, Any]:
+    """Analyze a source; returns the plan JSON (and a plan_id for later execution).
+
+    An `add` import that declares no schema takes the one of its dataset, which the plan shows.
+    """
     store = _store(settings)
     if "importer" in request.spec or "info_py" in request.spec:
         raise HTTPException(status_code=400, detail="The REST API does not execute user Python (CLI-only options).")
     try:
         spec = ImportSpec.model_validate(_spec_payload_for_source(request.source, request.spec))
-        plan = analyze(request.source, spec)
+        plan = analyze(request.source, spec, catalogue=catalogue)
     except PixanoDataError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
     payload = plan.model_dump()
