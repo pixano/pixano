@@ -54,6 +54,7 @@ from pixano.datasets.dataset_info import LAYOUT_VERSION, DatasetInfo
 from pixano.datasets.description import Description
 from pixano.datasets.import_record import ImportRecord
 from pixano.datasets.locking import dataset_mutation_lock
+from pixano.datasets.pixel_values import PixelValueSpec, describe_mismatch, mismatched_pixel_values
 from pixano.datasets.utils.errors import (
     DatasetNotFoundError,
     DatasetSpecVersionError,
@@ -479,7 +480,16 @@ class ImportEngine:
 
         if spec.mode == "add":
             return self._run_add(
-                importer, source, spec, plan, job_id, name, sinks, started_at, resume_cursor=resume_cursor
+                importer,
+                source,
+                spec,
+                plan,
+                job_id,
+                name,
+                sinks,
+                started_at,
+                resume_cursor=resume_cursor,
+                declared_pixel_values=info.pixel_values,
             )
         return self._run_build(
             importer,
@@ -672,12 +682,18 @@ class ImportEngine:
         sinks: Sequence[ProgressSink],
         started_at: float,
         resume_cursor: Cursor | None = None,
+        declared_pixel_values: Mapping[str, PixelValueSpec] | None = None,
     ) -> ImportResult:
         entry = find_target(self.catalogue, name, "add")
         assert entry is not None
         require_library(self.library_dir)  # it holds the dataset: there is none to make
         with dataset_mutation_lock(self.catalogue.folder_of(entry)):
             dataset = self.catalogue.open(entry)
+            # Analyze reports it (IO-126); this also holds for a plan analyzed without the catalogue. Refused before
+            # the import writes anything, its record included: the dataset keeps its pixel values (DATA-62).
+            declared = declared_pixel_values or {}
+            if mismatched_pixel_values(dataset.info.pixel_values, declared):
+                raise SpecValidationError(describe_mismatch(dataset.info.pixel_values, declared))
             return self._run_add_locked(
                 importer, source, spec, plan, job_id, dataset, sinks, started_at, resume_cursor
             )

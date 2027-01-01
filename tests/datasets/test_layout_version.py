@@ -98,3 +98,22 @@ def test_an_overwrite_replaces_it(tmp_path: Path, other: ImportResult) -> None:
     assert count_stored(new.dataset_path, "records") == 5
     assert not other.dataset_path.exists()
     assert [listed.name for listed in catalogue_of(tmp_path / "library").list_datasets()] == ["new", "old"]
+
+
+@pytest.mark.parametrize(
+    "views",
+    [
+        {"image": {"kind": "image"}},
+        {"image": {"kind": "image", "pixel_values": {"modality": "depth", "dtype": "uint16"}}},
+    ],
+    ids=["no pixel values", "pixel values"],
+)
+def test_every_dataset_that_this_release_makes_is_at_version_7(tmp_path: Path, views: dict) -> None:
+    """Whether its views declare pixel values or not (DATA-62). One that the release before made is at 6."""
+    spec = ImportSpec.model_validate({"dataset": {"name": "made", "workspace": "image"}, "schema": {"views": views}})
+    made = import_dataset("unused-source", tmp_path, spec, importer=ToyImporter(num_records=2))
+
+    assert open_dataset(made.dataset_path).info.spec_version == LAYOUT_VERSION == 7
+    give_layout_version(made.dataset_path, 6)
+    with pytest.raises(DatasetSpecVersionError, match="at layout version 6, .* only version 7"):
+        open_dataset(made.dataset_path)

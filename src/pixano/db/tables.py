@@ -187,6 +187,10 @@ class ViewRow(_OfIncarnation, Base):
         name: What the rows of the view name it.
         position: Its place among the views.
         table_name: The table that holds it.
+        pixel_values: What the view declares of the numbers of its value images (DATA-62), every field
+            included, as JSON writes them: a whole number beyond ±(2⁵³ − 1) is the string of its digits
+            (DATA-66). None for a view that declares none. Written with the row, by the import that makes
+            the dataset: a change of the description that writes the row again keeps them.
     """
 
     __tablename__ = "dataset_views"
@@ -194,6 +198,7 @@ class ViewRow(_OfIncarnation, Base):
     name: Mapped[str] = mapped_column(primary_key=True)
     position: Mapped[int]
     table_name: Mapped[str]
+    pixel_values: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
 
 class EmbeddingSpaceRow(_OfIncarnation, Base):
