@@ -29,6 +29,7 @@ License: CECILL-C
   import { IconButton, Tooltip, TooltipContent } from "$lib/ui";
   import { cn } from "$lib/utils/styleUtils";
   import {
+    bufferAheadLimit,
     ensureFrameAvailable,
     getReadyAheadFrames,
     isFrameReady,
@@ -36,7 +37,11 @@ License: CECILL-C
     updateViewAndWait,
     waitForReadyAheadFrames,
   } from "$lib/utils/videoOperations";
-  import { homeShortcutIsTaken, resolveNextPlaybackFrame } from "$lib/utils/videoPlayback";
+  import {
+    bufferWatermarksOf,
+    homeShortcutIsTaken,
+    resolveNextPlaybackFrame,
+  } from "$lib/utils/videoPlayback";
 
   interface Props {
     resetHighlight: () => void;
@@ -47,31 +52,8 @@ License: CECILL-C
   let bufferingToken = 0;
   let shouldResumeAfterBuffering = false;
 
-  const LOW_BUFFER_SECONDS = 0.8;
-  const HIGH_BUFFER_SECONDS = 2.5;
-  const MIN_LOW_BUFFER_FRAMES = 2;
-  const MIN_HIGH_BUFFER_FRAMES = 8;
-  const MAX_LOW_BUFFER_FRAMES = 120;
-  const MAX_HIGH_BUFFER_FRAMES = 240;
   const BUFFERING_UI_DELAY_MS = 180;
   const BUFFERING_MIN_VISIBLE_MS = 180;
-
-  const getBufferWatermarks = (): { lowFrames: number; highFrames: number } => {
-    const frameDurationMs = Math.max(playbackState.value.videoSpeed, 1);
-    const lowFrames = Math.min(
-      MAX_LOW_BUFFER_FRAMES,
-      Math.max(MIN_LOW_BUFFER_FRAMES, Math.round((LOW_BUFFER_SECONDS * 1000) / frameDurationMs)),
-    );
-    const highFrames = Math.min(
-      MAX_HIGH_BUFFER_FRAMES,
-      Math.max(
-        MIN_HIGH_BUFFER_FRAMES,
-        lowFrames + 1,
-        Math.round((HIGH_BUFFER_SECONDS * 1000) / frameDurationMs),
-      ),
-    );
-    return { lowFrames, highFrames };
-  };
 
   $effect(() => {
     return () => {
@@ -167,7 +149,11 @@ License: CECILL-C
     primePlaybackPrefetch(current);
 
     const remaining = max - current;
-    const { lowFrames, highFrames } = getBufferWatermarks();
+    // Within what the browser can hold of the frames waited for (UI-104).
+    const { lowFrames, highFrames } = bufferWatermarksOf(
+      playbackState.value.videoSpeed,
+      bufferAheadLimit(),
+    );
     const effectiveLow = Math.min(lowFrames, remaining);
     const effectiveHigh = Math.min(highFrames, remaining);
 

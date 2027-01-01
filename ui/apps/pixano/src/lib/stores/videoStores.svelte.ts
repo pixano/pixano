@@ -4,9 +4,11 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
-import { reactiveDerived, reactiveStore } from "./reactiveStore.svelte";
+import { reactiveDerived, reactiveRawStore, reactiveStore } from "./reactiveStore.svelte";
 import { type LoadedImagesPerView } from "$lib/types/dataset";
 import { nextTimelineZoom, TIMELINE_ZOOM_MIN, timelineZoomMax } from "$lib/utils/timelineZoom";
+import type { ViewFramesSeen } from "$lib/utils/videoFrameBudget";
+import type { PixelType } from "$lib/valueImages/valueImage";
 
 // ─── Playback state ─────────────────────────────────────────────────────────
 
@@ -49,6 +51,22 @@ export const currentFrameIndex = reactiveStore<number>(0);
 export const currentItemId = reactiveStore<string>("");
 export const videoViewNames = reactiveStore<string[]>([]);
 
+/**
+ * What the decoded frames of a view of the video shown have shown, and the type of numbers that
+ * the view declares (DATA-62): by them a crop of a shape on a frame is drawn from the frame, or
+ * from its file (`frameCropKindOf`, UI-93).
+ */
+export interface ViewFramesSeenOfView {
+  readonly seen: ViewFramesSeen;
+  readonly declaredType: PixelType | null;
+}
+
+/**
+ * What the decoded frames of each view of the video shown have shown, by the view's logical name:
+ * set when a record opens, and each time that a decoded frame teaches something new of its view.
+ */
+export const viewFramesSeen = reactiveRawStore<Readonly<Record<string, ViewFramesSeenOfView>>>({});
+
 /** Zoom the timeline one step in (`1`) or out (`-1`), within the slider's range. */
 export function stepTimelineZoom(direction: 1 | -1): void {
   const current = timelineZoom.value[0] ?? TIMELINE_ZOOM_MIN;
@@ -70,4 +88,5 @@ export function resetVideoStores() {
   currentFrameIndex.value = 0;
   currentItemId.value = "";
   videoViewNames.value = [];
+  viewFramesSeen.value = {};
 }

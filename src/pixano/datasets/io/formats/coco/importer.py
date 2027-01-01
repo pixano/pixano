@@ -19,19 +19,29 @@ import json
 import sqlite3
 import tempfile
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator
 
 from lancedb.pydantic import LanceModel
 
 from pixano.datasets.dataset_info import DatasetInfo
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.schemas import CompressedRLE
 
-from ...errors import MetadataError
+from ...errors import MetadataError, PixanoDataError
 from ...ids import stable_id
 from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, SourceRef
-from ...media import MediaResolver, probe_image
-from ...plan import AnalyzeLimits, ImportPlan, Provenance, SamplePreview
+from ...media import (
+    MediaProbes,
+    MediaResolver,
+    probe_embedded_image,
+    probe_image,
+    read_embedded_image,
+    reads_and_checks,
+    warn_of_a_remote_array,
+)
+from ...plan import AnalyzeLimits, ImportPlan, PreflightReport, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
 from ...spec import ImportSpec, resolve_dataset_info
 
@@ -179,7 +189,7 @@ class CocoImporter(DatasetImporter):
     """Importer for COCO instances JSON (detection, segmentation, keypoints)."""
 
     format_name = "coco"
-    importer_version = "1.1.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
+    importer_version = "1.2.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
     supports_resume = True
     deterministic_ids = True
 
@@ -248,7 +258,12 @@ class CocoImporter(DatasetImporter):
             return plan
 
         total = 0
-        media_probes = 0
+        try:
+            pixel_values = spec.pixel_values_of(self.resolve_info(spec).pixel_values)
+        except PixanoDataError:
+            pixel_values = spec.pixel_values_of({})  # analyze reports a schema that does not resolve
+        # Queued as the images are read, and made once they all are (IO-145).
+        probes = MediaProbes(limits.max_media_probes)
         for split, json_path in annotation_files:
             categories = self._load_categories(json_path)
             provenance = Provenance(file=str(json_path))
@@ -289,27 +304,79 @@ class CocoImporter(DatasetImporter):
             split_count = 0
             for image in images:
                 split_count += 1
-                if spec.media.mode == "embed" and media_probes < limits.max_media_probes:
-                    media_probes += 1
-                    if self._locate_image(source.path, split, image.get("file_name", "")) is None:
-                        plan.report.add(
-                            "missing_media",
+                if spec.media.mode == "embed":
+                    declared = pixel_values.get("image")
+                    probes.image(
+                        "image",
+                        partial(
+                            self._probe_image,
+                            source.path,
+                            split,
+                            image,
+                            declared,
+                            plan.report,
+                            probes,
                             provenance,
-                            suggestion=f"Image file '{image.get('file_name')}' not found for split '{split}'.",
-                        )
+                            adding=spec.mode == "add",
+                        ),
+                    )
                 if spec.media.mode == "uri" and not image.get("coco_url"):
                     plan.report.add(
                         "missing_coco_url",
                         provenance,
                         suggestion="Media mode 'uri' needs a coco_url per image; use embed for local files.",
                     )
+                if spec.media.mode == "uri":
+                    url = str(image.get("coco_url") or "")
+                    warn_of_a_remote_array(url, "image", pixel_values.get("image"), plan.report, provenance)
                 if len(plan.previews) < limits.max_previews:
                     plan.previews.append(SamplePreview(record={"split": split, **image}))
             plan.splits[split] = split_count
             total += split_count
 
+        probes.run(pixel_values, plan.report, Provenance(file=str(source.path)))
         plan.totals.records = total
         return plan
+
+    def _probe_image(
+        self,
+        source_dir: Path,
+        split: str,
+        image: dict,
+        declared: PixelValueSpec | None,
+        report: PreflightReport,
+        probes: MediaProbes,
+        provenance: Provenance,
+        *,
+        adding: bool = False,
+    ) -> None:
+        """Probe an image that the import embeds: that it exists, and what IO-145 checks of it.
+
+        `adding` says that the import adds to a dataset, whose views keep their pixel values (IO-126).
+        """
+        file_name = str(image.get("file_name", ""))
+        local = self._locate_image(source_dir, split, file_name)
+        if local is None:
+            probes.spend()
+            report.add(
+                "missing_media",
+                provenance,
+                suggestion=f"Image file '{image.get('file_name')}' not found for split '{split}'.",
+            )
+            return
+        probe_embedded_image(
+            probes,
+            local,
+            file_name,
+            view="image",
+            declared=declared,
+            report=report,
+            provenance=provenance,
+            # A size of 0 is none: the import reads the file's (`_build_image`).
+            width=int(image.get("width", 0) or 0) or None,
+            height=int(image.get("height", 0) or 0) or None,
+            adding=adding,
+        )
 
     # ------------------------------------------------------------------
     # Ingest
@@ -327,6 +394,7 @@ class CocoImporter(DatasetImporter):
         info = self.resolve_info(spec)
         namespace = self.effective_namespace(spec, source)
         resolver = MediaResolver(spec.media, base_dir=source.path)
+        pixel_values = spec.pixel_values_of(info.pixel_values)
         resume_split = cursor.get("split") if cursor else None
         resume_ordinal = int(cursor.get("image_ordinal", 0)) if cursor else 0
 
@@ -348,7 +416,17 @@ class CocoImporter(DatasetImporter):
                 )
                 for ordinal, image, media in _prefetch_media(numbered, spec, source.path, split):
                     tables = self._build_image(
-                        info, spec, resolver, source.path, namespace, split, image, index, categories, media
+                        info,
+                        spec,
+                        resolver,
+                        source.path,
+                        namespace,
+                        split,
+                        image,
+                        index,
+                        categories,
+                        media,
+                        declared=pixel_values.get("image"),
                     )
                     yield BatchBundle(
                         tables=tables,
@@ -374,6 +452,7 @@ class CocoImporter(DatasetImporter):
         index: _AnnotationIndex,
         categories: dict[int, dict],
         media: bytes | None = None,
+        declared: PixelValueSpec | None = None,
     ) -> dict[str, list[LanceModel]]:
         tables: dict[str, list[LanceModel]] = {}
         image_id = str(image.get("id", ""))
@@ -394,7 +473,17 @@ class CocoImporter(DatasetImporter):
                 raise MetadataError(f"Image file '{file_name}' not found for split '{split}'.")
             resolved = resolver.resolve(str(local.relative_to(source_dir)))
             resolved_uri, raw_bytes = resolved.uri, resolved.raw_bytes
+        # Every .npy that the import embeds is read, every image of a view that declares pixel values, and
+        # every image of no size, as analyze probes them (IO-145): a value image takes the size of its file,
+        # and is refused when COCO gives another one.
+        if raw_bytes and reads_and_checks(file_name, declared, width or None, height or None):
+            header = read_embedded_image(
+                raw_bytes, file_name, declared=declared, width=width, height=height, adding=spec.mode == "add"
+            )
+            if not width or not height or header.is_value_image(declared.dtype if declared is not None else None):
+                width, height = header.width, header.height
         if not width or not height:
+            # Left at its URL, an image takes the size of a copy that the source holds (IO-146).
             local = self._locate_image(source_dir, split, file_name)
             if local is not None:
                 width, height, _ = probe_image(local)

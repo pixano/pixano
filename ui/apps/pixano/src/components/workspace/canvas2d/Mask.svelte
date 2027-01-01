@@ -15,7 +15,7 @@ License: CECILL-C
   import { UNLINKED_COLOR } from "$lib/coloring/colorByPalette";
   import type { AnnotationColorFn } from "$lib/coloring/colorResolver";
   import { ToolType, type SelectionTool } from "$lib/tools";
-  import type { Mask as DatasetMask, Reference } from "$lib/types/dataset";
+  import type { Mask as DatasetMask, LoadedImageElement, Reference } from "$lib/types/dataset";
   import type { Point2D } from "$lib/types/geometry";
   import { ShapeType, type SaveMaskShape, type Shape } from "$lib/types/shapeTypes";
   import {
@@ -36,7 +36,7 @@ License: CECILL-C
 
   interface Props {
     viewRef: Reference;
-    currentImage: HTMLImageElement | ImageBitmap;
+    currentImage: LoadedImageElement;
     masks?: DatasetMask[];
     previewMask?: SaveMaskShape | null;
     colorOf: AnnotationColorFn;
@@ -259,7 +259,7 @@ License: CECILL-C
 
   function ensureMaskBitmapCanvas(
     mask: DatasetMask,
-    fallbackImage: HTMLImageElement | ImageBitmap,
+    fallbackImage: LoadedImageElement,
   ): OffscreenCanvas | null {
     if (mask.ui.bitmapCanvas) return mask.ui.bitmapCanvas;
 
@@ -293,7 +293,7 @@ License: CECILL-C
     infra: CanvasInfra,
     masksToRender: DatasetMask[],
     preview: SaveMaskShape | null,
-    image: HTMLImageElement | ImageBitmap,
+    image: LoadedImageElement,
     colorById: ReadonlyMap<string, string>,
     cycle: number,
     forceNeutral: boolean,

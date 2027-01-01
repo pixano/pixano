@@ -6,6 +6,8 @@ License: CECILL-C
 
 export { default as Canvas2D } from "./Canvas2D.svelte";
 export { default as Thumbnail } from "./Thumbnail.svelte";
+export { default as ImageCrop } from "./ImageCrop.svelte";
+export { default as FrameCrop } from "./FrameCrop.svelte";
 export { default as BBox2D } from "./BBox2D.svelte";
 export { default as PolygonVertices } from "./PolygonVertices.svelte";
 export { default as Mask } from "./Mask.svelte";

@@ -15,7 +15,7 @@ License: CECILL-C
   } from "phosphor-svelte";
   import { onDestroy } from "svelte";
 
-  import { matchesUpload, preflightLayout } from "./layoutPreflight";
+  import { matchesUpload, preflightFolder } from "./layoutPreflight";
   import LayoutPreviewPanel from "./LayoutPreviewPanel.svelte";
   import { TASK_CARDS } from "./rawSchema";
   import RawVideoOptions from "./RawVideoOptions.svelte";
@@ -99,11 +99,17 @@ License: CECILL-C
     const token = uploadToken;
     let picked = splitFolderSelection(files);
     if (fields.intent === "raw") {
-      const layout = preflightLayout(picked.entries, fields.raw.task);
+      const task = fields.raw.task;
+      // Reads the headers of the arrays of each folder of them, up to the first that reads, as
+      // the import does (IO-143).
+      const layout = await preflightFolder(picked.entries, task);
+      if (token !== uploadToken) return;
       fields.raw.layout = layout;
       if (!layout.ok) return;
-      picked = filterSelection(picked, (name) =>
-        matchesUpload(name, fields.raw.task, layout.encoding),
+      const leftOut = new Set(layout.leftOutArrays);
+      picked = filterSelection(
+        picked,
+        (name, relPath) => matchesUpload(name, task, layout.encoding) && !leftOut.has(relPath),
       );
     }
     if (!picked.entries.length) {

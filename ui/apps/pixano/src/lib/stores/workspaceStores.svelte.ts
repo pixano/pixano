@@ -15,6 +15,7 @@ import {
 import { reactiveDerived } from "./reactiveStore.svelte";
 import { resetTrackingByDetectionSession } from "./trackingByDetectionStore.svelte";
 import { cancelTrackingSession } from "./trackingStore.svelte";
+import { resetValueImages } from "./valueImageStores.svelte";
 import { resetVideoStores } from "./videoStores.svelte";
 import {
   annotations,
@@ -166,7 +167,6 @@ export function resetWorkspaceStores() {
     redRange: [0, 255],
     greenRange: [0, 255],
     blueRange: [0, 255],
-    u16BitRange: [0, 65535],
   };
   imageSmoothing.value = true;
   brushSettings.value = { brushRadius: 20, lazyRadius: 10, friction: 0.15 };
@@ -180,6 +180,7 @@ export function resetWorkspaceStores() {
   resetTrackingByDetectionSession();
   resetEntityColorOrder();
   resetColorBy();
+  resetValueImages();
   clearAnnotationMappingCaches();
 }
 

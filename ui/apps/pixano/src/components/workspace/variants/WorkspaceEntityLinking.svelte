@@ -7,10 +7,12 @@ License: CECILL-C
 <script lang="ts">
   // Imports
   import { Canvas2D } from "$components/workspace/canvas2d";
+  import ValueImageNotices from "$components/workspace/ValueImageNotices.svelte";
   import { CircleNotch } from "phosphor-svelte";
   import { untrack } from "svelte";
 
   import TextAnnotator from "../textAnnotator/TextAnnotator.svelte";
+  import { clearRecordImages, showRecordImages } from "$lib/stores/valueImageStores.svelte";
   import {
     annotationColors,
     annotations,
@@ -91,6 +93,7 @@ License: CECILL-C
   const updateImages = async (clearExistingViews = false): Promise<void> => {
     const requestId = ++imageLoadRequestId;
     loaded = false;
+    clearRecordImages();
     if (clearExistingViews) {
       imagesPerView = {};
     }
@@ -106,30 +109,33 @@ License: CECILL-C
     const image_views = Object.fromEntries(
       Object.entries(selectedItem.views).filter(([, value]) => isImage(value)),
     ) as Record<string, Image>;
-    const nextImages = await loadImagesFromViews(image_views);
+    const recordImages = await loadImagesFromViews(image_views, {
+      sortKeys: true,
+      pixelValues: selectedItem.ui.pixelValues,
+    });
 
     if (requestId !== imageLoadRequestId) return;
-    imagesPerView = nextImages;
+    imagesPerView = showRecordImages(selectedItem.ui.datasetId, recordImages);
     loaded = true;
   };
 
-  // Reactive statement to update images when selectedItem changes or the 16 bit filters change
-  let prev16BitRange = $state<number[]>([0, 0]);
+  // Reactive statement to update images when selectedItem changes. A change of the range or of
+  // the palette of a value image paints it again from the numbers already loaded (UI-99).
   $effect(() => {
     const selectedItemId = selectedItem?.item?.id ?? "";
-    const next16BitRange = filters.value.u16BitRange;
-    const itemChanged = selectedItemId !== prevSelectedItemId;
-    const rangeChanged =
-      prev16BitRange[0] !== next16BitRange[0] || prev16BitRange[1] !== next16BitRange[1];
-
-    if (itemChanged || rangeChanged) {
+    if (selectedItemId !== prevSelectedItemId) {
       prevSelectedItemId = selectedItemId;
-      prev16BitRange = [...next16BitRange];
-      void updateImages(itemChanged).catch(() => {
+      void updateImages(true).catch(() => {
         console.error("Error loading the images.");
         loadError = true;
       });
     }
+  });
+
+  // The value images of the record go with the viewer, and so does a record still loading.
+  $effect(() => () => {
+    imageLoadRequestId += 1;
+    clearRecordImages();
   });
 
   // Reactive statement to update item objects when new shape is being edited and pre-annotation is not active
@@ -190,6 +196,7 @@ License: CECILL-C
     }}
   />
   <div class="overflow-hidden grow relative">
+    <ValueImageNotices />
     {#if loaded && hasImages}
       <Canvas2D
         {imagesPerView}

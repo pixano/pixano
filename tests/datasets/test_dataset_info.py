@@ -62,6 +62,7 @@ class TestDatasetInfo:
             "entity_statistics",
             "statistics",
             "views",
+            "pixel_values",
             "tables",
         }
 
@@ -94,4 +95,5 @@ class TestDatasetInfo:
 
 
 def test_a_new_one_is_at_the_layout_of_this_release():
-    assert DatasetInfo().spec_version == LAYOUT_VERSION == 6
+    """Version 7: the pixel values of the views, in the rows of the catalogue (DATA-51, DATA-62)."""
+    assert DatasetInfo().spec_version == LAYOUT_VERSION == 7

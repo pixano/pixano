@@ -9,6 +9,7 @@ License: CECILL-C
   import { CircleNotch, Warning, WarningCircle } from "phosphor-svelte";
   import type { Snippet } from "svelte";
 
+  import { pixelValueLines, readsBeforeConversion } from "./pixelValues";
   import { ANNOTATION_TOOLS, ATTR_TYPE_LABELS } from "./rawSchema";
   import { formatBytes, groupFindings, sampleLocation } from "./wizardUtils";
   import type { ImportPlanResponse, SchemaDescriptor } from "$lib/api/restTypes";
@@ -244,11 +245,36 @@ License: CECILL-C
           {#if views.length}
             <dl class="mt-3 space-y-2.5">
               {#each views as [name, descriptor] (name)}
+                {@const pixelValues = pixelValueLines(descriptor.pixel_values)}
                 <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
                   <dt class="break-words font-medium text-foreground">{name}</dt>
                   <dd class="text-muted-foreground">
                     {viewLabels[descriptor.base ?? ""] ?? readableName(descriptor.base ?? "View")}
                   </dd>
+                  {#if pixelValues.length}
+                    <dd class="basis-full rounded-lg bg-muted/40 px-3 py-2">
+                      <p
+                        class="text-[11px] font-medium uppercase tracking-wider text-muted-foreground/80"
+                      >
+                        Pixel values
+                      </p>
+                      <dl
+                        class="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs"
+                        aria-label="Pixel values of {name}"
+                      >
+                        {#each pixelValues as line (line.label)}
+                          <dt class="text-muted-foreground">{line.label}</dt>
+                          <dd class="break-words font-mono text-foreground">{line.value}</dd>
+                        {/each}
+                      </dl>
+                      {#if readsBeforeConversion(descriptor.pixel_values)}
+                        <p class="mt-1.5 text-xs text-muted-foreground">
+                          Ranges and invalid values are numbers as the files hold them, before the
+                          conversion.
+                        </p>
+                      {/if}
+                    </dd>
+                  {/if}
                 </div>
               {/each}
             </dl>

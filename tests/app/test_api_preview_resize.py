@@ -11,6 +11,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import PIL.Image
 import pytest
 from fastapi.testclient import TestClient
@@ -18,7 +19,10 @@ from fastapi.testclient import TestClient
 from pixano.api.settings import Settings, get_settings
 from pixano.datasets.dataset_info import DatasetInfo
 from pixano.datasets.io.testing import create_dataset
+from pixano.datasets.pixel_values import PixelValueSpec
 from pixano.features import Image, Record, Text
+from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
+from tests.datasets._today_pictures import sized_thumbnail
 from tests.fixtures.deployment import deploy
 
 
@@ -140,3 +144,103 @@ class TestViewPreviewDescriptors:
         assert descriptor["preview_url"] == ""
         assert descriptor["excerpt"] == TEXT_CONTENT[:160]
         assert len(descriptor["excerpt"]) == 160
+
+
+VALUE_DATASET_ID = "preview_value_dataset"
+VALUE_BASE = f"/datasets/{VALUE_DATASET_ID}"
+# The view `depth` declares uint16 numbers, shown on 0 to 400; the view `rgb` declares none.
+DEPTH = PixelValueSpec(modality="depth", dtype="uint16", default_display_range=(0, 400))
+# Four flat quadrants, whose grays a JPEG keeps: 100, 200, 300 and 500, of 300 × 200 pixels.
+QUADRANTS = (100, 200, 300, 500)
+
+
+def _quadrants(dtype: str) -> np.ndarray:
+    pixels = np.empty((200, 300), dtype=dtype)
+    pixels[:100, :150], pixels[:100, 150:], pixels[100:, :150], pixels[100:, 150:] = QUADRANTS
+    return pixels
+
+
+def _png16_bytes() -> bytes:
+    buffer = io.BytesIO()
+    PIL.Image.fromarray(_quadrants("uint16")).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _npy_bytes(pixels: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    np.save(buffer, pixels)
+    return buffer.getvalue()
+
+
+@pytest.fixture(scope="module")
+def value_client() -> TestClient:
+    tmp = Path(tempfile.mkdtemp())
+    target = tmp / "library" / VALUE_DATASET_ID
+    dataset = create_dataset(
+        target,
+        DatasetInfo(
+            id=VALUE_DATASET_ID,
+            name=VALUE_DATASET_ID,
+            description="d",
+            record=Record,
+            views={"depth": Image, "rgb": Image},
+            pixel_values={"depth": DEPTH},
+        ),
+    )
+    images = [
+        Image.from_bytes(record_id="r0", logical_name="depth", raw_bytes=_png16_bytes(), id="depth_png"),
+        Image.from_bytes(record_id="r0", logical_name="rgb", raw_bytes=_png16_bytes(), id="plain_png"),
+        Image.from_bytes(record_id="r1", logical_name="depth", raw_bytes=_npy_bytes(_quadrants("float32")), id="npy"),
+        Image.from_bytes(record_id="r1", logical_name="rgb", raw_bytes=IMAGE_JPG_ASSET_URL.read_bytes(), id="jpg"),
+        Image.from_bytes(record_id="r2", logical_name="depth", raw_bytes=_png_bytes(300, 200), id="photo"),
+    ]
+    dataset.add_records({"records": [Record(id=f"r{i}") for i in range(3)], "images": images})
+    models_dir = tmp / "models"
+    models_dir.mkdir()
+    settings = Settings(library_dir=str(target.parent), models_dir=str(models_dir))
+
+    app = deploy(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    return TestClient(app)
+
+
+def _quadrant_grays(content: bytes, size: int) -> list[int]:
+    """The gray of the center of each quadrant of a sized thumbnail."""
+    image = PIL.Image.open(io.BytesIO(content))
+    assert image.format == "JPEG" and max(image.size) == size
+    grays = np.asarray(image.convert("L")).astype(int)
+    height, width = grays.shape
+    return [int(grays[y * height // 4, x * width // 4]) for y, x in ((1, 1), (1, 3), (3, 1), (3, 3))]
+
+
+class TestPreviewOfValueImages:
+    """A sized thumbnail of a value image is painted in gray on the range of its view (DATA-61, DATA-63)."""
+
+    @pytest.mark.parametrize("size", [128, 256])
+    def test_on_the_display_range_that_its_view_declares(self, value_client: TestClient, size: int):
+        resp = value_client.get(f"{VALUE_BASE}/images/depth_png/preview", params={"size": size})
+        assert resp.status_code == 200 and resp.headers["content-type"] == "image/jpeg"
+        # 100, 200, 300 and 500 on 0 to 400.
+        assert _quadrant_grays(resp.content, size) == pytest.approx([64, 128, 191, 255], abs=2)
+
+    def test_on_its_automatic_range_in_a_view_that_declares_none(self, value_client: TestClient):
+        resp = value_client.get(f"{VALUE_BASE}/images/plain_png/preview", params={"size": 256})
+        # 100 to 500.
+        assert _quadrant_grays(resp.content, 256) == pytest.approx([0, 64, 128, 255], abs=2)
+
+    def test_a_file_of_another_type_on_its_automatic_range(self, value_client: TestClient):
+        resp = value_client.get(f"{VALUE_BASE}/images/npy/preview", params={"size": 256})
+        assert resp.status_code == 200
+        # A float32 file in the uint16 view: 100 to 500, not 0 to 400 (DATA-64).
+        assert _quadrant_grays(resp.content, 256) == pytest.approx([0, 64, 128, 255], abs=2)
+
+    @pytest.mark.parametrize("row_id", ["jpg", "photo"])
+    @pytest.mark.parametrize("size", [128, 256, 512])
+    def test_an_ordinary_image_keeps_its_thumbnail(self, value_client: TestClient, row_id: str, size: int):
+        blob = IMAGE_JPG_ASSET_URL.read_bytes() if row_id == "jpg" else _png_bytes(300, 200)
+        resp = value_client.get(f"{VALUE_BASE}/images/{row_id}/preview", params={"size": size})
+        assert resp.content == sized_thumbnail(blob, size)
+
+    def test_an_ordinary_image_of_the_first_dataset_keeps_its_thumbnail(self, client: TestClient):
+        resp = client.get(f"{BASE}/images/img_full/preview", params={"size": 256})
+        assert resp.content == sized_thumbnail(_png_bytes(800, 600), 256)

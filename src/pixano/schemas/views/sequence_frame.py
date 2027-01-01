@@ -6,17 +6,15 @@
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
-import PIL.Image
 import shortuuid
 
 from pixano.utils import issubclass_strict
 
-from .image import Image, _generate_preview
+from .image import Image, _image_fields
 
 
 class SequenceFrame(Image):
@@ -44,7 +42,8 @@ class SequenceFrame(Image):
         """Create a ``SequenceFrame`` from a URI (local path or remote URL).
 
         The file is opened to extract *width*, *height* and *format*, and a
-        64 x 64 PNG preview thumbnail is generated automatically.
+        64 x 64 PNG preview thumbnail is generated automatically. A `.npy`
+        is read as `Image.from_uri` reads it.
 
         Args:
             record_id: Record ID that owns this view.
@@ -63,28 +62,18 @@ class SequenceFrame(Image):
 
         parsed = urlparse(uri)
         if parsed.scheme in ("http", "https"):
-            data = urlopen(uri).read()  # noqa: S310
-            pil_image = PIL.Image.open(io.BytesIO(data))
+            source: Path | bytes = urlopen(uri).read()  # noqa: S310
         else:
-            pil_image = PIL.Image.open(Path(uri))
-
-        width = pil_image.width
-        height = pil_image.height
-        fmt = pil_image.format or ""
-        preview = _generate_preview(pil_image)
+            source = Path(uri)
 
         return cls(
             id=id,
             record_id=record_id,
             logical_name=logical_name,
             uri=uri,
-            width=width,
-            height=height,
-            format=fmt,
-            preview=preview,
-            preview_format="png",
             timestamp=timestamp,
             frame_index=frame_index,
+            **_image_fields(source),
         )
 
     @classmethod
@@ -101,7 +90,8 @@ class SequenceFrame(Image):
         """Create a ``SequenceFrame`` from raw bytes.
 
         The bytes are decoded to extract *width*, *height* and *format*, and a
-        64 x 64 PNG preview thumbnail is generated automatically.
+        64 x 64 PNG preview thumbnail is generated automatically. A `.npy` is
+        read as `Image.from_bytes` reads it.
 
         Args:
             record_id: Record ID that owns this view.
@@ -118,25 +108,14 @@ class SequenceFrame(Image):
         if id is None:
             id = shortuuid.uuid()
 
-        pil_image = PIL.Image.open(io.BytesIO(raw_bytes))
-
-        width = pil_image.width
-        height = pil_image.height
-        fmt = pil_image.format or ""
-        preview = _generate_preview(pil_image)
-
         return cls(
             id=id,
             record_id=record_id,
             logical_name=logical_name,
             raw_bytes=raw_bytes,
-            width=width,
-            height=height,
-            format=fmt,
-            preview=preview,
-            preview_format="png",
             timestamp=timestamp,
             frame_index=frame_index,
+            **_image_fields(raw_bytes),
         )
 
 
