@@ -31,6 +31,8 @@ from .engine import (
     ImportEngine,
     ImportResult,
     dataset_to_fill,
+    entry_to_fill,
+    find_target,
     importer_identity,
     is_same_folder,
     spec_to_read_with,
@@ -75,9 +77,9 @@ def analyze(
         spec: The import spec; defaults apply when omitted.
         limits: How much of the source is read.
         importer: Explicit importer instance (advanced; bypasses the registry).
-        catalogue: The catalogue of the library that the import goes to. An ``add`` import that declares no
-            schema takes the one of its dataset (IO-151): without a catalogue, the plan has the schema that
-            the source gives, which is not the one that the import will take.
+        catalogue: The catalogue of the library that the import goes to. The plan of an ``add`` import needs it:
+            it names its dataset by the ID (IO-150), and has its schema when the spec declares none (IO-151).
+            Without a catalogue, the import refuses the plan.
         info: The schema of the dataset, when the caller gives one: its name can be the one of the import.
 
     Returns:
@@ -90,13 +92,16 @@ def analyze(
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
+    name = name_of_import(source, spec, info)
+    # Before its schema is read: a dataset that takes the name meanwhile is not taken for this one.
+    target = entry_to_fill(catalogue, name, spec) if catalogue is not None else None
     read_with = _spec_to_read_with(source, spec, resolved, catalogue, info)
     limits = limits or AnalyzeLimits()
     probes, added = limits.max_media_probes, ""
     if catalogue is not None and read_with is not spec:
         # At most half of the media that an analysis reads are for this. The importer probes the others (IO-18).
         compared = limits.model_copy(update={"max_media_probes": probes // 2})
-        added = _why_added_already(catalogue, name_of_import(source, spec, info), resolved, source_ref, spec, compared)
+        added = _why_added_already(catalogue, name, resolved, source_ref, spec, compared)
         probes -= probes // 2 - compared.max_media_probes
     plan = resolved.analyze(source_ref, read_with, limits.model_copy(update={"max_media_probes": probes}))
     # A plug-in may leave them out, or name others.
@@ -124,6 +129,14 @@ def analyze(
             Provenance(file=source_ref.location()),
             suggestion="No records were found to import. Check the source layout — e.g. images directly "
             "in the folder or in per-view subfolders, and no stray metadata.jsonl in a raw-media folder.",
+        )
+    if target is not None:
+        plan.dataset_id = target.id
+    elif spec.mode == "add" and catalogue is not None:
+        plan.report.add(
+            "dataset_not_found",
+            Provenance(file=source_ref.location()),
+            suggestion=f"No dataset has the name '{name}'. Give the name of one that is in the library, or create it.",
         )
     return plan
 
@@ -221,6 +234,8 @@ def import_dataset(
     resolved = _resolve_importer(source_ref, spec, importer)
 
     if plan is None:
+        if spec.mode == "add":
+            find_target(engine.catalogue, name_of_import(source, spec, info), spec.mode)
         plan = analyze(source, spec, importer=resolved, catalogue=engine.catalogue, info=info)
     if not plan.report.is_valid:
         first = plan.report.errors[0]

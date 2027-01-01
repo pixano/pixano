@@ -129,9 +129,12 @@ License: CECILL-C
   const embeddings = $derived(embeddingsView(filterSchema.search, spaces, searchedSpace));
   const semanticAvailable = $derived(embeddings.searchReady);
   const ranked = $derived(semanticActive || similarTo !== "");
-  const isEmpty = $derived(selectedDataset.table_data.rows.length === 0);
+  const showsNoRecord = $derived(selectedDataset.table_data.rows.length === 0);
   const hasActiveQuery = $derived(
-    pagination.filters.length > 0 || pagination.q !== "" || similarTo !== "",
+    pagination.filters.length > 0 ||
+      pagination.q !== "" ||
+      pagination.where !== "" ||
+      similarTo !== "",
   );
 
   // The records holding a model's annotation still to review, for the Review entry, where this
@@ -168,6 +171,7 @@ License: CECILL-C
   let showConnectModal = $state(false);
   let showJobsModal = $state(false);
   let showAddImages = $state(false);
+  const filling = $derived(isFilling(importJobsStore.value, datasetName));
   const openAddImages = $derived(holdsImagesOnly ? () => (showAddImages = true) : undefined);
   let computeJob = $state<IoJobResponse | null>(null);
   let settingDefault = $state(false);
@@ -470,6 +474,7 @@ License: CECILL-C
       page: "1",
       filter: undefined,
       q: undefined,
+      where: undefined,
       semantic: undefined,
       similar_to: undefined,
     });
@@ -511,6 +516,7 @@ License: CECILL-C
         onReview={onOpenReview && firstRecordToReview ? openReview : undefined}
         onOpenJobs={() => (showJobsModal = true)}
         onAddImages={openAddImages}
+        {filling}
       />
     </div>
 
@@ -543,11 +549,13 @@ License: CECILL-C
             columns={Math.min(selectedDataset.table_data.columns.length, 6)}
           />
         {/if}
-      {:else if isEmpty}
+      {:else if showsNoRecord}
         <ExplorerEmptyState
           {hasActiveQuery}
-          onClear={hasActiveQuery ? handleClearAllForEmptyState : undefined}
-          filling={isFilling(importJobsStore.value, datasetName)}
+          total={selectedDataset.pagination.total_size}
+          onClear={handleClearAllForEmptyState}
+          onFirstPage={() => handlePageChange(1)}
+          {filling}
           onAddImages={openAddImages}
         />
       {:else if view === "grid"}

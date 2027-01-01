@@ -162,6 +162,11 @@ export function fillSpec(target: FillTarget): Record<string, unknown> {
   return { mode: "add", format: "pixano_jsonl", dataset: { name: target.name } };
 }
 
+/** Whether a plan is for the dataset that the person chose: another one may have taken its name. */
+export function isPlanFor(plan: ImportPlanResponse, target: FillTarget): boolean {
+  return plan.dataset_id === target.id;
+}
+
 /** What a person reads of a request that the server refused, and what to do of a name that is taken. */
 export function refusalText(error: unknown, fallback: string): string {
   const text = serverDetail(error) ?? (error instanceof Error ? error.message : fallback);

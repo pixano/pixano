@@ -48,8 +48,8 @@ const SHARED_EXCLUDED_FIELDS = new Set([
   // status sent as one. Sent back, it would be refused: the second edit of a model's row stored
   // with no status would ask to empty the status its first edit accepted it with, and a split of
   // a model's tracklet, whose clone is a person's row, would carry a status. Left out here, it is
-  // left out of every serializer built on the shared payload: entities, tracklets and annotations
-  // alike. The one status sent is an Accept taken here (`withUnsavedAccept`, `toAcceptMutation`).
+  // left out of every serializer built on the shared payload: tracklets and annotations alike. The
+  // one status sent is an Accept taken here (`withUnsavedAccept`, `toAcceptMutation`).
   REVIEW_STATUS_FIELD,
 ]);
 
@@ -112,15 +112,13 @@ function normalizeBasePayload(schema: Schema): Record<string, unknown> {
   return withoutUndefined(payload);
 }
 
+/**
+ * An entity holds its links and the attributes that its dataset declares, which a person names: one
+ * can have the name of a field of an annotation, such as `timestamp`, and is sent like the others.
+ */
 function serializeEntity(schema: Schema): Record<string, unknown> {
-  const payload = normalizeBasePayload(schema);
-  delete payload.view_id;
-  delete payload.frame_id;
-  delete payload.frame_index;
-  delete payload.entity_id;
-  delete payload.tracklet_id;
-  delete payload.entity_dynamic_state_id;
-  return payload;
+  const { item_id, ...data } = schema.data as Record<string, unknown>;
+  return withoutUndefined({ id: schema.id, ...data, record_id: item_id });
 }
 
 function serializeTracklet(schema: Schema): Record<string, unknown> {

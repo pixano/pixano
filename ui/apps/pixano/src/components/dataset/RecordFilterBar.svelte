@@ -97,6 +97,8 @@ License: CECILL-C
     onOpenJobs?: () => void;
     /** Add a folder of images to this dataset; none for a dataset that takes none this way. */
     onAddImages?: () => void;
+    /** Whether an import is filling the dataset: another one waits for its end. */
+    filling?: boolean;
   }
 
   let {
@@ -130,6 +132,7 @@ License: CECILL-C
     onReview,
     onOpenJobs,
     onAddImages,
+    filling = false,
   }: Props = $props();
 
   const columns = $derived(filterSchema.columns);
@@ -726,7 +729,9 @@ License: CECILL-C
         <button
           type="button"
           onclick={onAddImages}
-          class="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-xl border border-border bg-background text-xs font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-accent shadow-sm transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          disabled={filling}
+          title={filling ? "An import is filling this dataset. Add more once it ends." : undefined}
+          class="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-xl border border-border bg-background text-xs font-bold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-accent shadow-sm transition-colors shrink-0 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <UploadSimple size={15} />
           Add images

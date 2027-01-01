@@ -44,6 +44,7 @@ License: CECILL-C
     embeddingsRequest,
     fillSpec,
     groupFindings,
+    isPlanFor,
     mergeSpec,
     nextEmbeddingsChoice,
     nextStatisticsChoice,
@@ -59,7 +60,6 @@ License: CECILL-C
     type WizardFields,
   } from "./wizardUtils";
   import { ApiError } from "$lib/api/apiClient";
-  import { getDatasetInfo } from "$lib/api/datasets";
   import {
     analyzeImportSource,
     getImportEmbeddingsOffer,
@@ -290,11 +290,10 @@ License: CECILL-C
     void loadStatisticsOffer();
     const token = ++analyzeToken;
     try {
-      // The plan does not say which dataset it is for (IO-150, target). Asked by its ID, another
-      // dataset that took the name is not taken for the one that the person chose.
-      if (target) await getDatasetInfo(target.id);
       const result = await analyzeImportSource(fields.source.trim(), importSpec);
-      if (token === analyzeToken) plan = result;
+      if (token !== analyzeToken) return;
+      if (target && !isPlanFor(result, target)) analyzeError = leftTheLibrary(target);
+      else plan = result;
     } catch (err: unknown) {
       if (token === analyzeToken)
         analyzeError = importRefusal(err, "Unexpected error analyzing the source.");
@@ -303,10 +302,14 @@ License: CECILL-C
     }
   }
 
+  function leftTheLibrary(dataset: FillTarget): string {
+    return `The dataset “${dataset.name}” is no longer in the library, and nothing was imported. Close this window and choose a dataset in the Library.`;
+  }
+
   /** Why the server refused. A dataset to fill that it does not find has left the library. */
   function importRefusal(error: unknown, fallback: string): string {
     return target && error instanceof ApiError && error.status === HTTP_NOT_FOUND
-      ? `The dataset “${target.name}” is no longer in the library, and nothing was imported. Close this window and choose a dataset in the Library.`
+      ? leftTheLibrary(target)
       : refusalText(error, fallback);
   }
 

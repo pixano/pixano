@@ -338,10 +338,11 @@ export function toRawEntity(entity: EntityResponse, tableName = "entities"): Raw
     created_at,
     updated_at,
     table_info: tableInfo(normalizeTableName(tableName), "entities", BaseSchema.Entity),
+    // Its link to its record comes last: an attribute of the dataset can be named `item_id`.
     data: {
+      ...data,
       item_id: record_id,
       parent_id,
-      ...data,
     },
   };
 }

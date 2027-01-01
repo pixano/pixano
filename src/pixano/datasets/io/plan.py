@@ -145,6 +145,9 @@ class ImportPlan(BaseModel):
     importer_version: str = ""
     spec_fingerprint: str = ""
     source_fingerprint: str = ""
+    #: The ID of the dataset that an `add` import was analyzed against (IO-150). Empty for another import, and when no
+    #: dataset has the name that the import gives.
+    dataset_id: str = ""
     splits: dict[str, int | None] = Field(default_factory=dict)
     totals: PlanTotals = Field(default_factory=PlanTotals)
     inferred_schema: dict[str, Any] | None = None

@@ -474,6 +474,41 @@ def test_folders_of_images_bring_no_view_of_their_own(client: TestClient, tmp_pa
     assert (after["views"], after["entity"], after["id"]) == (before["views"], before["entity"], before["id"])
 
 
+def test_images_never_go_to_another_dataset_that_took_the_name(
+    client: TestClient, library: Path, source: Path
+) -> None:
+    """As a person reviews the plan, someone replaces the dataset by another of the same name (IO-150)."""
+    chosen = _create(client).json()["id"]
+    spec = {"dataset": {"name": "pets"}, "mode": "add"}
+    plan = client.post("/io/analyze", json={"source": str(source), "spec": spec, "save_plan": True}).json()
+    assert plan["dataset_id"] == chosen
+    catalogue = catalogue_of(library.parent)
+    import_dataset(source, library.parent, ImportSpec.model_validate({**spec, "mode": "overwrite"}))
+    other = catalogue.resolve("pets")
+    assert other.id != chosen
+
+    job = client.post("/io/imports", json={"plan_id": plan["plan_id"], "spec": spec}).json()
+    while job["status"] in ("pending", "running"):
+        time.sleep(0.05)
+        job = client.get(f"/io/jobs/{job['job_id']}").json()
+
+    assert (job["status"], job["error"]["type"]) == ("error", "PlanMismatchError")
+    assert "'pets'" in job["error"]["message"]
+    assert client.get(f"/datasets/{other.id}/info").json()["num_records"] == 1
+
+
+def test_a_plan_for_no_dataset_can_be_saved_and_starts_nothing(client: TestClient, source: Path) -> None:
+    spec = {"dataset": {"name": "pets"}, "mode": "add"}
+
+    plan = client.post("/io/analyze", json={"source": str(source), "spec": spec, "save_plan": True}).json()
+    started = client.post("/io/imports", json={"plan_id": plan["plan_id"], "spec": spec})
+
+    assert (plan["dataset_id"], list(plan["report"]["findings"])) == ("", ["dataset_not_found"])
+    assert started.status_code == 404
+    assert "'pets'" in started.json()["detail"]
+    assert client.get("/io/jobs").json() == []
+
+
 def test_another_process_finds_the_dataset_as_it_was_made(client: TestClient, library: Path) -> None:
     created = _create(client, attributes=[{"name": "tags", "type": "str", "collection": True}]).json()
 

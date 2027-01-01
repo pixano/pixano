@@ -19,16 +19,6 @@ export async function getDataset(datasetId: string): Promise<Dataset> {
   return toDataset(dataset);
 }
 
-/** What the library says of a dataset. Fails with a 404 once the library no longer holds it. */
-export async function getDatasetInfo(datasetId: string): Promise<DatasetInfo> {
-  const dto = await requestJson<DatasetInfoResponse>(
-    `/datasets/${datasetId}/info`,
-    {},
-    "getDatasetInfo",
-  );
-  return toDatasetInfo(dto);
-}
-
 /** Make an empty dataset of images. An import that adds to it then fills it. */
 export async function createDatasetOfImages(request: {
   name: string;

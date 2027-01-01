@@ -79,7 +79,7 @@ License: CECILL-C
   import { updateView } from "$lib/utils/videoOperations";
   import { getWorkspaceContext } from "$lib/workspace/context";
 
-  // ─── Hidden fields: internal plumbing excluded from Attributes tab ──────────
+  // ─── Hidden fields: internal plumbing of an annotation, not its attributes ──
   const HIDDEN_FIELDS = new Set([
     "item_id",
     "entity_id",
@@ -238,7 +238,7 @@ License: CECILL-C
     if (!isExpanded) return [];
     void entities.value;
     void annotations.value;
-    return createFeature(entity, manifest, "").filter((f) => !HIDDEN_FIELDS.has(f.name));
+    return createFeature(entity, manifest, "");
   });
 
   // ─── Per-annotation features map (Annotations tab, inside each ChildCard) ──
@@ -278,9 +278,7 @@ License: CECILL-C
         } else {
           const subentity = currentEntities.find((ent) => ent.id === ann.data.entity_id);
           if (subentity) {
-            subEntityFeats = createFeature(subentity, manifest, "").filter(
-              (f) => !HIDDEN_FIELDS.has(f.name),
-            );
+            subEntityFeats = createFeature(subentity, manifest, "");
             seenSubEntities.set(ann.data.entity_id, subEntityFeats);
           }
         }

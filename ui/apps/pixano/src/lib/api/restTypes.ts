@@ -262,6 +262,8 @@ export interface InferredSchemaResponse {
 export interface ImportPlanResponse {
   format: string;
   importer_version: string;
+  /** The dataset that an `add` import was analyzed against; empty when none has the name. */
+  dataset_id?: string;
   splits: Record<string, number>;
   totals: { records: number | null; media_bytes: number | null; estimated: boolean };
   inferred_schema?: InferredSchemaResponse | null;

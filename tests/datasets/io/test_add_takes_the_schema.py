@@ -318,6 +318,56 @@ class TestAnEmptyDatasetOfImages:
         assert record.spec_fingerprint == _spec().fingerprint()
 
 
+class TestTheDatasetOfThePlan:
+    """The plan of an `add` import carries the ID of its dataset, and the import goes to no other (IO-150)."""
+
+    def test_the_plan_carries_the_id_of_the_dataset_that_has_the_name(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        dataset_id = create_dataset_of_images(catalogue, "pets")
+        source = _folder(tmp_path / "source", "a.jpg")
+
+        assert _analyze(catalogue, source).dataset_id == dataset_id
+        assert _analyze(catalogue, source, _spec(schema={"views": {"image": "image"}})).dataset_id == dataset_id
+        assert _analyze(catalogue, source, _spec("create")).dataset_id == ""
+
+    def test_without_such_a_dataset_the_plan_says_so_beside_what_else_is_wrong(
+        self, catalogue: Catalogue, tmp_path: Path
+    ) -> None:
+        plan = _analyze(catalogue, _folder(tmp_path / "source", "a.jpg", "cats/b.jpg"))
+
+        assert plan.dataset_id == ""
+        assert [finding.code for finding in plan.report.errors] == ["ambiguous_media_layout", "dataset_not_found"]
+        assert "'pets'" in plan.report.findings["dataset_not_found"].suggestion
+
+    @pytest.mark.parametrize("fields", [{}, {"schema": {"views": {"image": "image"}}}])
+    def test_another_dataset_that_took_the_name_gets_nothing(
+        self, catalogue: Catalogue, tmp_path: Path, fields: dict[str, Any]
+    ) -> None:
+        """Of the same schema: nothing else tells the two apart."""
+        source, spec = _folder(tmp_path / "source", "a.jpg"), _spec(**fields)
+        create_dataset_of_images(catalogue, "pets")
+        plan = _analyze(catalogue, source, spec)
+        _import(catalogue, _folder(tmp_path / "other", "b.jpg"), _spec("overwrite"))
+        other = catalogue.open(catalogue.resolve("pets"))
+        assert other.id != plan.dataset_id
+        before = other.open_table("records").version
+
+        with pytest.raises(PlanMismatchError, match="'pets'.*Analyze again"):
+            _import(catalogue, source, spec, plan=plan, job_id="late")
+
+        assert other.open_table("records").version == before
+        assert catalogue.find_import(other.incarnation, "late") is None
+
+    def test_a_plan_that_names_no_dataset_is_refused(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """Python can analyze a source without the catalogue, which alone says which dataset has the name."""
+        source, spec = _folder(tmp_path / "source", "a.jpg"), _spec(schema={"views": {"image": "image"}})
+        create_dataset_of_images(catalogue, "pets")
+
+        with pytest.raises(PlanMismatchError, match="Analyze again"):
+            _import(catalogue, source, spec, plan=analyze(source, spec))
+
+
 class TestADatasetThatHoldsRecords:
     def test_it_keeps_its_views(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Two views, that the folders of the first import gave; the second source holds one of them."""
@@ -1517,7 +1567,7 @@ class TestARepeatedImport:
 def test_a_dataset_that_is_not_there_leaves_the_plan_to_the_source(catalogue: Catalogue, tmp_path: Path) -> None:
     plan = _analyze(catalogue, _folder(tmp_path / "source", "left/a.jpg", "right/a.jpg"))
 
-    assert plan.report.is_valid
+    assert [finding.code for finding in plan.report.errors] == ["dataset_not_found"]
     assert plan.inferred_schema is not None
     assert set(plan.inferred_schema["views"]) == {"left", "right"}
 
@@ -1583,7 +1633,7 @@ class TestThePlanIsWhatIsImported:
         assert plan.totals.records == 2
         create_dataset_of_images(catalogue, "pets")
 
-        with pytest.raises(PlanMismatchError, match="Analyze again"):
+        with pytest.raises(SpecValidationError, match="dataset_not_found"):
             _import(catalogue, source, plan=plan, job_id="reviewed")
 
         dataset = catalogue.open(catalogue.resolve("pets"))

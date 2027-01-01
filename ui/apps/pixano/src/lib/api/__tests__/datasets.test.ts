@@ -7,7 +7,7 @@ License: CECILL-C
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toDatasetInfo } from "../adapters";
-import { createDatasetOfImages, getDatasetInfo } from "../datasets";
+import { createDatasetOfImages } from "../datasets";
 import type { DatasetInfoResponse } from "../restTypes";
 
 const fetchMock = vi.fn();
@@ -57,14 +57,6 @@ describe("createDatasetOfImages", () => {
       attributes: [{ name: "category", type: "str", collection: false }],
     });
     expect(dataset).toMatchObject({ id: "d1", num_items: 0, holdsImagesOnly: true });
-  });
-});
-
-describe("getDatasetInfo", () => {
-  it("fails with a 404 once the dataset has left the library", async () => {
-    fetchMock.mockResolvedValueOnce(new Response("{}", { status: 404 }));
-    await expect(getDatasetInfo("d1")).rejects.toMatchObject({ status: 404 });
-    expect(fetchMock).toHaveBeenCalledWith("/datasets/d1/info", {});
   });
 });
 

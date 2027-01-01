@@ -20,6 +20,7 @@ import {
   intentToFormat,
   isFilling,
   isHubId,
+  isPlanFor,
   mergeSpec,
   nextEmbeddingsChoice,
   nextStatisticsChoice,
@@ -354,6 +355,21 @@ describe("fillSpec", () => {
       format: "pixano_jsonl",
       dataset: { name: "pets" },
     });
+  });
+});
+
+describe("isPlanFor", () => {
+  const chosen = { id: "d1", name: "pets" };
+  const plan = (dataset_id?: string) => ({ dataset_id }) as ImportPlanResponse;
+
+  it("holds for the dataset that the person chose, and for no other that has its name", () => {
+    expect(isPlanFor(plan("d1"), chosen)).toBe(true);
+    expect(isPlanFor(plan("d2"), chosen)).toBe(false);
+  });
+
+  it("does not hold for a plan that names no dataset", () => {
+    expect(isPlanFor(plan(""), chosen)).toBe(false);
+    expect(isPlanFor(plan(), chosen)).toBe(false);
   });
 });
 

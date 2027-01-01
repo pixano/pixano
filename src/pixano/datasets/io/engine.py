@@ -229,12 +229,11 @@ def importer_identity(importer: DatasetImporter) -> tuple[str, str]:
     return importer.format_name, importer.importer_version or DatasetImporter.importer_version
 
 
-def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> DatasetInfo | None:
-    """What the catalogue says of the dataset that an `add` import fills, by the name that the import gives.
+def entry_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> CatalogueEntry | None:
+    """The dataset that an `add` import fills, by the name that the import gives.
 
     Returns:
-        None for another import, and for a dataset that is not there or that this release does not open: the
-        import is refused when it starts (`find_target`), and its source can be analyzed all the same.
+        None for another import, and when no dataset has the name: the source can be analyzed all the same.
     """
     if spec.mode != "add":
         return None
@@ -242,7 +241,17 @@ def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> Datase
         checked_name(name)
     except ValueError:  # no dataset has it, and a database cannot even be asked for some
         return None
-    found = catalogue.find_by_name(name)
+    return catalogue.find_by_name(name)
+
+
+def dataset_to_fill(catalogue: Catalogue, name: str, spec: ImportSpec) -> DatasetInfo | None:
+    """What the catalogue says of the dataset that an `add` import fills, by the name that the import gives.
+
+    Returns:
+        None for another import, and for a dataset that is not there or that this release does not open: the
+        import is refused when it starts (`find_target`), and its source can be analyzed all the same.
+    """
+    found = entry_to_fill(catalogue, name, spec)
     listed = catalogue.describe(found.id) if found is not None and found.spec_version == LAYOUT_VERSION else None
     return None if listed is None else listed.info
 
@@ -786,6 +795,12 @@ class ImportEngine:
         # What undoes the import is written before its first row, and refused when the dataset was replaced since it
         # was found (IO-54).
         with dataset.write_lock():
+            # The name still finds a dataset, which may not be the one that the person chose (IO-150).
+            if resume_cursor is None and plan.dataset_id != dataset.id:
+                raise PlanMismatchError(
+                    f"The dataset '{dataset.info.name}' is not the one that the plan was made for: it was replaced "
+                    "since, or the plan names none. Nothing was imported. Analyze again before importing."
+                )
             if read_with is not spec:  # again, now that nobody else writes
                 _require_schema_of_plan(_schema_of(importer, source, read_with), plan)
                 # The plan may be older than the import that added this source.
