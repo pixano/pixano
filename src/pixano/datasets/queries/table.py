@@ -99,8 +99,8 @@ def where_as_read(where: str, schema: pa.Schema) -> str:
         column = names.get(word) or names.get(word.lower() if word[0] != "`" else "")
         if column is None or not _is_array(column.type):
             continue
-        # Before a bracket, it is a function. Before a text, it is its type.
-        if (word.lower(), after) == ("case", "when") or after[:1] in ("(", "'", '"'):
+        # Before a bracket, it is a function. Before a text, it is its type. `ARRAY[1, 2]` is a list.
+        if (word.lower(), after) in (("case", "when"), ("array", "[")) or after[:1] in ("(", "'", '"'):
             continue
         array = f"`{column.name}`"
         # LanceDB takes a CASE in a function only.

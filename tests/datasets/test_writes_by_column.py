@@ -299,7 +299,9 @@ class TestAnArrayWithoutAValue:
             (f"coalesce(case when {name} is null then true else {name}.shape[1] = 3 end, false)", ["e0"]),
         ]
 
-    @pytest.mark.parametrize("name", ["or", "null", "Is", "double", "bigint", "date", "case", "unsigned", "in"])
+    @pytest.mark.parametrize(
+        "name", ["or", "null", "Is", "double", "bigint", "date", "case", "unsigned", "in", "Array"]
+    )
     def test_an_array_can_have_the_name_of_a_word_of_sql(self, tmp_path: Path, name: str) -> None:
         """As in LanceDB, its place tells the column from the word. For `null`, only the backticks do."""
         pet = create_model("Pet", __base__=Entity, size=(float | None, None), **{name: (NDArrayFloat | None, None)})
@@ -318,6 +320,7 @@ class TestAnArrayWithoutAValue:
             ("date '2020-01-02' > date '2020-01-01'", ["e0", "e1"]),
             (f"id = '{name}' or id = \"{name}\"", []),
             ("coalesce(size, null) is null", ["e0"]),
+            ("array_contains(ARRAY['e0', 'e2'], id) and array_length(array[1, 2]) = 2", ["e0"]),
             (f"`{name}` IS NULL", ["e0"]),
             *([] if name == "null" else self._where_a_column_is(name)),
         ):
