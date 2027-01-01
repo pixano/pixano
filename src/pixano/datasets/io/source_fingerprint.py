@@ -72,6 +72,7 @@ def verify_import_source(
     importer_version: str,
     dataset_name: str,
     dataset_fingerprint: str,
+    adds: bool,
     resume: bool,
 ) -> None:
     """Bind a cursor to its original inputs, and to the layout of its rows, before the engine opens any dataset.
@@ -86,7 +87,9 @@ def verify_import_source(
         importer: The format that the importer reads.
         importer_version: The version of the importer.
         dataset_name: The name of the dataset, by which the import finds what it replaces or adds to.
-        dataset_fingerprint: That of the description that a new dataset gets. Empty for one that is there already.
+        dataset_fingerprint: That of the description that a new dataset gets, or of the schema that the import takes
+            from the dataset that it adds to. Empty for an import that adds with a schema of its own.
+        adds: Whether the import adds to a dataset that is there already.
         resume: Whether the import goes on from a cursor.
 
     Raises:
@@ -118,12 +121,30 @@ def verify_import_source(
                 f"Job '{job_id}' began at layout version {began}, and this release of Pixano opens only version "
                 f"{LAYOUT_VERSION}: the import cannot resume. Import it again with this release, from its source."
             )
+        began_with = (original.get("importer"), original.get("importer_version"))
+        if began_with != (importer, importer_version):  # first: another version records other things of its dataset
+            raise PlanMismatchError(
+                f"The importer changed since this import began (version {began_with[1]} of '{began_with[0]}', now "
+                f"version {importer_version} of '{importer}'); restart the import instead of resuming."
+            )
         if original.get("dataset_name", dataset_name) != dataset_name:
             raise PlanMismatchError(
                 f"This import began as the dataset '{original['dataset_name']}', not '{dataset_name}'. Resume it with "
                 "that name (`info`, in Python), or restart the import."
             )
-        if original.get("dataset_fingerprint", dataset_fingerprint) != dataset_fingerprint:
+        same_settings = original.get("spec_fingerprint") == spec_fingerprint  # which say whose schema an `add` takes
+        same_dataset = original.get("dataset_fingerprint", dataset_fingerprint) == dataset_fingerprint
+        if not same_dataset and (same_settings or not adds):
+            if adds and not original["dataset_fingerprint"]:
+                raise PlanMismatchError(
+                    f"An earlier release began this import, without the schema of the dataset '{dataset_name}': "
+                    "nothing more was written. Restart the import."
+                )
+            if adds:
+                raise PlanMismatchError(
+                    f"The dataset '{dataset_name}' was replaced, or got another schema, since this import began: "
+                    "nothing more was written. Restart the import."
+                )
             raise PlanMismatchError(
                 f"The dataset '{dataset_name}' is not described as when this import began: its texts, its views or "
                 "the schema of one of its tables differ. Resume it with the same description (`info`, in Python), "
@@ -131,7 +152,7 @@ def verify_import_source(
             )
         if original != expected:
             raise PlanMismatchError(
-                "The source, import settings, or importer changed after this job started; "
+                "The source or the import settings changed after this job started; "
                 "restart the import instead of resuming."
             )
         return

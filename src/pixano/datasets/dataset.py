@@ -22,7 +22,9 @@ import lancedb
 import numpy as np
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 import shortuuid
+from lancedb.common import VECTOR_COLUMN_NAME
 from lancedb.pydantic import LanceModel
 from lancedb.table import BlobFile, LanceTable
 from pydantic import create_model
@@ -31,6 +33,7 @@ from s3path import S3Path
 from pixano.datasets.contents import Contents, Incarnation, ShownImage, WrittenRows, make_preview
 from pixano.datasets.description import Description, Draft, Registration
 from pixano.datasets.queries import TableQueryBuilder
+from pixano.datasets.queries.table import as_stored, is_array, where_as_read
 from pixano.datasets.utils.errors import (
     DatasetAccessError,
     DatasetFilesMissingError,
@@ -52,8 +55,11 @@ from pixano.datasets.utils.storage import connect, create_video_table
 from pixano.schemas import (
     Conversation,
     Message,
+    PointCloudFrame,
     Record,
     SchemaGroup,
+    SequenceFrame,
+    TimeSeries,
     ViewEmbedding,
     build_record_embedding_schema,
     canonical_table_name_for_slot,
@@ -63,7 +69,7 @@ from pixano.schemas import (
     statistics_slot,
     validate_canonical_table_map,
 )
-from pixano.schemas.table_names import canonical_family_spec_for_slot
+from pixano.schemas.table_names import canonical_base_schema_for_schema, canonical_family_spec_for_slot
 from pixano.statistics.computed import ComputedStatistic
 from pixano.statistics.definitions import COLUMN_NAME_PATTERN, MAX_COLUMN_NAME_LENGTH, StatisticLevel
 from pixano.utils.python import IDS_PER_QUERY, to_sql_list, unique_list
@@ -84,6 +90,10 @@ from .locking import dataset_mutation_lock, dataset_write
 
 
 logger = logging.getLogger(__name__)
+
+#: The schemas whose rows have a time. A `timestamp` elsewhere is an attribute, which says what a dataset wants and
+#: may have no value (DATA-80).
+_SCHEMAS_WITH_A_TIME = (SequenceFrame, PointCloudFrame, TimeSeries)
 
 
 def _combine_where_clauses(*clauses: str | None) -> str | None:
@@ -206,6 +216,11 @@ class _Writing(NamedTuple):
 def _is_nested(query: Sequence[float] | Sequence[Sequence[float]]) -> bool:
     """Whether a search query is a list of vectors rather than one vector."""
     return len(query) > 0 and isinstance(query[0], (list, tuple, np.ndarray))
+
+
+def _is_text_or_whole_number(type: pa.DataType | None) -> bool:
+    """Whether a column holds what the standard filter columns do. A column that is missing holds nothing."""
+    return type is not None and (pa.types.is_string(type) or pa.types.is_integer(type))
 
 
 class Dataset:
@@ -804,7 +819,7 @@ class Dataset:
             arrow_schema = schema.to_arrow_schema()
             modified = False
             for i, field in enumerate(arrow_schema):
-                if field.name in ("blob", "raw_bytes") and field.type != pa.large_binary():
+                if field.name in ("blob", "raw_bytes") and pa.types.is_binary(field.type):
                     arrow_schema = arrow_schema.set(i, pa.field(field.name, pa.large_binary()))
                     modified = True
             if modified:
@@ -866,7 +881,7 @@ class Dataset:
             Number of matching rows.
         """
         table = self.open_table(table_name)
-        return table.count_rows(where)
+        return table.count_rows(where if where is None else where_as_read(where, table.schema))
 
     def get_splits_count(self) -> list[SplitStatusCount]:
         """Get record counts grouped by split and status.
@@ -929,7 +944,12 @@ class Dataset:
         if schema is None:
             return set()
         names = ("blob", "raw_bytes", "playback_bytes") if is_video(schema) else ("blob", "raw_bytes")
-        return {column for column in names if column in schema.model_fields}
+        return {
+            column
+            for column in names
+            # An attribute of the entities can have this name, and hold a text (DATA-80).
+            if column in schema.model_fields and schema.model_fields[column].annotation in (bytes, bytes | None)
+        }
 
     def open_tables(self, names: list[str] | None = None, exclude_embeddings: bool = True) -> dict[str, LanceTable]:
         """Open the dataset tables with LanceDB.
@@ -1535,7 +1555,7 @@ class Dataset:
             "total": int}``.
         """
         table = self.open_table(table_name)
-        total = table.count_rows(where) if where else table.count_rows()
+        total = self.count_rows_where(table_name, where or None)
 
         sortcol = sortcol or "id"
         descending = order == "desc"
@@ -1623,7 +1643,7 @@ class Dataset:
                 d.created_at = datetime.now()
             if hasattr(d, "updated_at"):
                 d.updated_at = d.created_at if hasattr(d, "created_at") else datetime.now()
-        table.add(data)
+        table.add(self.with_empty_arrays(table, data))
         self.wrote(actual_table_name, data)
 
         return data
@@ -1701,12 +1721,8 @@ class Dataset:
         # Determine insertion order
         ordered_tables = self._table_insert_order(list(normalized.keys()))
 
-        # Sort temporal batches (sequence frames) by timestamp for
-        # storage co-locality
         for table_name, rows in normalized.items():
-            schema_type = self.info.tables.get(table_name)
-            if schema_type is not None and "timestamp" in schema_type.model_fields:
-                normalized[table_name] = sorted(rows, key=lambda s: (getattr(s, "timestamp", 0),))
+            normalized[table_name] = self._in_time_order(table_name, rows)
 
         # Integrity checks: build pending_ids so that sibling tables in
         # the same batch can resolve each other's FKs
@@ -1742,7 +1758,7 @@ class Dataset:
                     if hasattr(row, "updated_at"):
                         row.updated_at = row.created_at if hasattr(row, "created_at") else datetime.now()
             table = self.open_table(table_name)
-            table.add(rows)
+            table.add(self.with_empty_arrays(table, rows))
             self.wrote(table_name, rows)
 
     @dataset_write
@@ -1751,6 +1767,7 @@ class Dataset:
         data: dict[str, LanceModel | list[LanceModel] | pa.RecordBatch | pa.Table],
         check_integrity: Literal["raise", "warn", "none"] = "raise",
         known_ids: dict[str, set[str]] | None = None,
+        keep_attributes: bool = False,
     ) -> dict[str, int]:
         """Upsert rows into multiple tables in a single call.
 
@@ -1774,6 +1791,10 @@ class Dataset:
             known_ids: Optional ``table → ids`` mapping (e.g. an import
                 engine's id ledger) used to resolve foreign keys without DB
                 lookups.
+            keep_attributes: Whether a stored row keeps its value of each attribute, and a
+                record its status and its comment, when the new row was built without it. So
+                does an image keep its size, when the new row has its address and no size.
+                The default writes the default of the column over it.
 
         Returns:
             Mapping of table name to number of rows upserted.
@@ -1798,11 +1819,8 @@ class Dataset:
 
         ordered_tables = self._table_insert_order([*row_payloads.keys(), *arrow_payloads.keys()])
 
-        # Sort temporal row batches by timestamp for storage co-locality.
         for table_name, rows in row_payloads.items():
-            schema_type = self.info.tables.get(table_name)
-            if schema_type is not None and "timestamp" in schema_type.model_fields:
-                row_payloads[table_name] = sorted(rows, key=lambda s: (getattr(s, "timestamp", 0),))
+            row_payloads[table_name] = self._in_time_order(table_name, rows)
 
         if check_integrity != "none":
             pending_ids: dict[str, set[str]] = {
@@ -1850,48 +1868,151 @@ class Dataset:
             if table_name in row_payloads:
                 rows = row_payloads[table_name]
                 self._stamp_upsert_timestamps(table, rows)
-                table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
-                    self._in_table_order(table, rows)
-                )
+                if keep_attributes:
+                    self._keep_known_sizes(table, rows)
+                self._upsert(table, self._with_stored_attributes(table, rows) if keep_attributes else rows)
                 self.wrote(table_name, rows)
                 counts[table_name] = len(rows)
             else:
                 arrow_table = self._with_timestamp_columns(table, arrow_payloads[table_name])
-                table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
-                    self._in_table_order(table, arrow_table)
-                )
+                self._upsert(table, arrow_table)
                 self.wrote(table_name, arrow_table)
                 counts[table_name] = arrow_table.num_rows
 
         return counts
 
+    def _upsert(self, table: LanceTable, data: list[LanceModel] | pa.Table) -> None:
+        """Write rows over those that have their ids, and add the others."""
+        data = self.with_empty_arrays(table, self._in_table_order(table, data))
+        data = self._as_plain_lists(table, data)
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(data)
+
+    @staticmethod
+    def with_empty_arrays(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
+        """Give LanceDB what it stores for an array (`NDArray`) that has no value: it refuses a null (`as_stored`).
+
+        Args:
+            table: The table that is written.
+            data: The rows.
+
+        Returns:
+            The rows as they came, or as an Arrow table when one of them has an array without a value.
+        """
+        arrays = [field.name for field in table.schema if field.nullable and is_array(field.type)]
+        if not isinstance(data, pa.Table):
+            if not any(getattr(row, name, data) is None for name in arrays for row in data):
+                return data
+            data = Dataset._as_arrow(data, list(type(data[0]).model_fields))
+        for name in set(arrays) & set(data.schema.names):
+            values = data.column(name)
+            if pa.types.is_null(values.type):  # no row has a value
+                values = pa.chunked_array([pa.nulls(len(values), table.schema.field(name).type)])
+            data = data.set_column(data.schema.get_field_index(name), name, as_stored(values))
+        return data
+
+    @staticmethod
+    def _as_plain_lists(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
+        """Have a merge take lists of decimal numbers as a plain write does, where it takes them for embeddings.
+
+        It refuses lists named `vector` that differ in length, hold a NaN or are all null, and a null among lists of a
+        fixed length (`Vector`). An attribute can be either (DATA-80). LanceDB does not look into a list view, which it
+        casts to the type of the table: no value changes. Vectors of a fixed length without a null are left alone.
+        """
+        vectors = [
+            field
+            for field in table.schema
+            if (pa.types.is_list(field.type) and field.name == VECTOR_COLUMN_NAME)
+            or pa.types.is_fixed_size_list(field.type)
+            if pa.types.is_floating(field.type.value_type)
+        ]
+        if not vectors or not data:
+            return data
+        if not isinstance(data, pa.Table):
+            data = Dataset._as_arrow(data, list(type(data[0]).model_fields))
+        for field in vectors:
+            position = data.schema.get_field_index(field.name)
+            if position < 0 or (pa.types.is_fixed_size_list(field.type) and not data.column(position).null_count):
+                continue
+            lists = pa.concat_arrays(data.column(position).cast(pa.list_(field.type.value_type)).chunks)
+            sizes = pc.fill_null(pc.list_value_length(lists), 0)
+            view = pa.ListViewArray.from_arrays(lists.offsets[:-1], sizes, lists.values, mask=lists.is_null())
+            data = data.set_column(position, field.name, view)
+        return data
+
     @staticmethod
     def _in_table_order(table: LanceTable, data: list[LanceModel] | pa.Table) -> list[LanceModel] | pa.Table:
-        """Give an upsert its columns in the order the table stores them.
+        """Give an upsert every column of the table, in the order the table stores them.
 
         A column added to a table lands at the end of the Lance schema, while the pydantic schema
-        may declare it elsewhere. Lance's ``merge_insert`` does not match columns by name once the ``id``
-        index covers fragments written in the other order: the upsert then fails, or corrupts
-        the match ("fragment id does not exist", "ambiguous merge insert"). Rows whose schema
+        may declare it elsewhere, and the rows of an import may lack a column of the table. Lance's
+        ``merge_insert`` does not match columns by name once the ``id`` index covers fragments
+        written in the other order: the upsert then fails, or corrupts the match ("fragment id does
+        not exist", "ambiguous merge insert"). It refuses rows that lack a column which cannot be
+        null, even for an id that it knows, and new rows that lack an array. Rows whose schema
         already matches the table are passed through untouched.
 
-        Only data holding exactly the table's columns is reordered. Rebuilding rows against
-        the table's schema would drop every field the table lacks and null every column the
-        rows lack: the write would be answered as stored, and lose them. Any other set of columns
-        reaches Lance as it came. Lance refuses a column that the table does not store, and rows
-        without a column that holds no null; it leaves alone one that can, when they do not carry it.
+        A column that the rows lack keeps the value that is stored for a known id, and is null for
+        a new one. Rows that name a column the table does not store reach Lance as they came, which
+        refuses them: rebuilding them against the table's schema would drop it, and the write would
+        be answered as stored. So does a new row that lacks a column which cannot be null.
         """
+        if not isinstance(data, pa.Table) and not data:
+            return data
         names = table.schema.names
-        if isinstance(data, pa.Table):
-            if data.schema.names == names or set(data.schema.names) != set(names):
+        fields = data.schema.names if isinstance(data, pa.Table) else list(type(data[0]).model_fields)
+        if fields != names and set(fields) <= set(names) and "id" in fields:
+            if not isinstance(data, pa.Table):
+                data = Dataset._as_arrow(data, [name for name in names if name in fields])
+            data = Dataset._with_stored_columns(table, data, [name for name in names if name not in fields])
+            if len(data.schema.names) == len(names):
+                data = data.select(names)
+        return data
+
+    @staticmethod
+    def _as_arrow(rows: list[LanceModel], columns: list[str]) -> pa.Table:
+        """These columns of the rows, with the types of their own class: Lance casts them to those of the table.
+
+        It refuses a value that the table cannot hold, where PyArrow, given the types of the table, stores 7 for 7.5.
+        """
+        types = type(rows[0]).to_arrow_schema()
+        schema = pa.schema([types.field(name) for name in columns])
+        return pa.Table.from_pylist([row.model_dump(include=set(columns)) for row in rows], schema=schema)
+
+    @staticmethod
+    def _with_stored_columns(table: LanceTable, data: pa.Table, columns: list[str]) -> pa.Table:
+        """Add columns to rows: the values that the table stores for their ids, and null for the ids it lacks.
+
+        The rows come back as they were when one of these columns cannot be null: Lance then says that they lack it.
+        """
+        if not columns:
+            return data
+        ids = data.column("id").to_pylist()
+        known = unique_list([id for id in ids if id is not None])
+        found = [
+            table.search(None)
+            .select(["id", *columns])
+            .where(f"id IN {to_sql_list(known[start : start + IDS_PER_QUERY])}")
+            .limit(None)
+            .to_arrow()
+            for start in range(0, len(known), IDS_PER_QUERY)
+        ]
+        stored = pa.concat_tables(found) if found else table.schema.empty_table()
+        position = {id: index for index, id in enumerate(stored.column("id").to_pylist())}
+        rows = pa.array([position.get(id) for id in ids], pa.int64())
+        whole = data
+        for name in columns:
+            field, values = table.schema.field(name), stored.column(name).take(rows)
+            if values.null_count and not field.nullable:
                 return data
-            return data.select(names)
-        if not data:
-            return data
-        fields = list(type(data[0]).model_fields)
-        if fields == names or set(fields) != set(names):
-            return data
-        return pa.Table.from_pylist([row.model_dump() for row in data], schema=table.schema)
+            whole = whole.append_column(field, values)
+        return whole
+
+    def _in_time_order(self, table_name: str, rows: list[LanceModel]) -> list[LanceModel]:
+        """Sort the rows of a table that has a time by it, so that it stores together what is read together."""
+        schema = self.info.tables.get(table_name)
+        if schema is None or not issubclass(schema, _SCHEMAS_WITH_A_TIME):
+            return rows
+        return sorted(rows, key=lambda row: getattr(row, "timestamp", 0))
 
     def _stamp_upsert_timestamps(self, table: LanceTable, rows: list[LanceModel]) -> None:
         """Stamp ``updated_at`` and preserve stored ``created_at`` for existing rows."""
@@ -1917,6 +2038,58 @@ class Dataset:
             if hasattr(row, "created_at"):
                 existing = stored_created_at.get(row.id)
                 row.created_at = existing if existing is not None else now
+
+    def _keep_known_sizes(self, table: LanceTable, rows: list[LanceModel]) -> None:
+        """Give the rows of images that have an address and no size the size that is stored with this address."""
+        if not {"uri", "width", "height"} <= canonical_base_schema_for_schema(type(rows[0])).model_fields.keys():
+            return
+        unsized = {row.id: row for row in rows if row.uri and not (row.width and row.height)}
+        ids = list(unsized)
+        for start in range(0, len(ids), IDS_PER_QUERY):
+            stored = table.search(None).select(["id", "uri", "width", "height"])
+            of_ids = f"id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}"
+            for known in stored.where(of_ids).limit(None).to_list():
+                if unsized[known["id"]].uri == known["uri"]:
+                    unsized[known["id"]].width, unsized[known["id"]].height = known["width"], known["height"]
+
+    def _with_stored_attributes(self, table: LanceTable, rows: list[LanceModel]) -> list[LanceModel] | pa.Table:
+        """Rows to write, where those that are stored already keep each attribute that they were built without.
+
+        It is kept as the table holds it: the class of the rows can give it another type.
+        """
+        base = canonical_base_schema_for_schema(type(rows[0]))
+        # A person sets the status and the comment of a record too.
+        attributes = type(rows[0]).model_fields.keys() - (set() if base is Record else base.model_fields.keys())
+        unset = {row.id: attributes - row.model_fields_set for row in rows if row.id}
+        columns = sorted(set().union(*unset.values()) & set(table.schema.names))
+        if not columns:
+            return rows
+        ids = list(unset)
+        found = [
+            table.search(None)
+            .select(["id", *columns])
+            .where(f"id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])}")
+            .limit(None)
+            .to_arrow()
+            for start in range(0, len(ids), IDS_PER_QUERY)
+        ]
+        stored = pa.concat_tables(found)
+        if not stored.num_rows:
+            return rows
+        position = {id: index for index, id in enumerate(stored.column("id").to_pylist())}
+        data = self._as_arrow(rows, list(type(rows[0]).model_fields))
+        for name in columns:
+            field = table.schema.field(name)
+            kept = [position.get(row.id) if name in unset.get(row.id, ()) else None for row in rows]
+            # The value that a row does not write may have no place in the table.
+            written = [index for index, of_table in enumerate(kept) if of_table is None]
+            values = data.column(name).take(pa.array(written, pa.int64())).cast(field.type)
+            both = pa.chunked_array([*values.chunks, *stored.column(name).chunks])
+            rank = iter(range(len(written)))
+            taken = [next(rank) if of_table is None else len(written) + of_table for of_table in kept]
+            column = both.take(pa.array(taken, pa.int64()))
+            data = data.set_column(data.schema.get_field_index(name), field, column)
+        return data
 
     def _with_timestamp_columns(self, table: LanceTable, arrow_table: pa.Table) -> pa.Table:
         """Append missing ``created_at``/``updated_at`` columns to an Arrow payload."""
@@ -1956,7 +2129,8 @@ class Dataset:
         """Create scalar indexes on the given columns of the given tables.
 
         Idempotent: columns that are already indexed or absent from a table's
-        schema are skipped. Indexes make ``merge_insert``, foreign-key lookups,
+        schema are skipped, and so is an attribute that has the name of a standard
+        filter column and another type (DATA-80). Indexes make ``merge_insert``, foreign-key lookups,
         export paging, and filtered pagination scale past full-table scans.
 
         Args:
@@ -1972,9 +2146,11 @@ class Dataset:
                 indexed_columns: set[str] = set()
                 for index in table.list_indices():
                     indexed_columns.update(getattr(index, "columns", None) or [])
-                schema_names = set(table.schema.names)
+                types = {field.name: field.type for field in table.schema}
                 for column in wanted:
-                    if column in schema_names and column not in indexed_columns:
+                    if column in self.FILTER_INDEX_COLUMNS and not _is_text_or_whole_number(types.get(column)):
+                        continue
+                    if column in types and column not in indexed_columns:
                         table.create_scalar_index(column, index_type=self.FILTER_INDEX_COLUMNS.get(column, "BTREE"))
 
     # ------------------------------------------------------------------
@@ -2147,9 +2323,7 @@ class Dataset:
                 d.updated_at = datetime.now()
             if d.id not in ids_found and hasattr(d, "created_at"):
                 d.created_at = d.updated_at if hasattr(d, "updated_at") else datetime.now()
-        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(
-            self._in_table_order(table, data)
-        )
+        self._upsert(table, data)
         self.wrote(actual_table_name, data)
 
         if not return_separately:

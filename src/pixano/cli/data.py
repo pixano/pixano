@@ -8,7 +8,7 @@
 
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -431,8 +431,11 @@ def import_command(
         info = load_info(info_py)
 
     try:
-        plan = analyze(resolved_source, spec, importer=importer)
-    except PixanoDataError as error:
+        # An `add` import reads its source with the schema of its dataset (IO-151), which the catalogue has. The
+        # library is not made ready to be written: the analysis writes nothing, and may be a dry run.
+        with _open_library(data_dir, to_import=False) if spec.mode == "add" else nullcontext() as catalogue:
+            plan = analyze(resolved_source, spec, importer=importer, catalogue=catalogue, info=info)
+    except (PixanoDataError, ProductionDatabaseError) as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(code=1) from None
 
@@ -447,7 +450,8 @@ def import_command(
         raise typer.Exit(code=0)
 
     with _open_library(data_dir) as catalogue:
-        if info is None and importer is not None:
+        # An importer without a schema of its own is given that of the dataset, by the import itself (IO-151).
+        if info is None and importer is not None and importer.supplies_schema:
             info = importer.resolve_info(spec, SourceRef.from_string(resolved_source))
         name = name_of_import(resolved_source, spec, info)
         _require_target(catalogue, name, spec.mode)

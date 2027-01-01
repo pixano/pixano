@@ -77,7 +77,7 @@ class LeRobotImporter(DatasetImporter):
     """Importer for LeRobot v2.1 and v3 datasets (local directories)."""
 
     format_name = "lerobot"
-    importer_version = "1.0.0"
+    importer_version = "1.1.0"  # bump it when imported rows change: a resume refuses another version (IO-62)
     supports_resume = True
     deterministic_ids = True
 

@@ -20,6 +20,7 @@ import subprocess
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
+from typing import Iterator
 
 from pixano.utils import to_snake_case
 
@@ -152,7 +153,7 @@ def is_media_only_source(source_dir: Path) -> bool:
     for subdir in _subdirs(source_dir):
         if (subdir / METADATA_FILENAME).is_file():
             return False
-    return any(classify_media(p) is not None for p in source_dir.rglob("*") if p.is_file())
+    return _has_media(source_dir)
 
 
 def discover_layout(
@@ -210,6 +211,22 @@ def discover_layout(
     return layout
 
 
+def view_names_of(source_dir: Path, *, folder_frames: bool = False) -> set[str]:
+    """The names that views can have got from a media-only source, as `_infer_layout` gives them.
+
+    Those of its folders, also where split folders came beside them since, or that of its kind of files without any.
+    """
+    names = {"video"} if folder_frames else set()
+    of_the_root = [d for d in _subdirs(source_dir) if _has_media(d)]
+    splits = [d for d in of_the_root if d.name.lower() in _SPLIT_DIR_NAMES]
+    for root in (source_dir, *splits):
+        folders = [d for d in _subdirs(root) if _has_media(d) and d not in splits]
+        names |= {name for folder in folders for name in (folder.name, to_snake_case(folder.name))}
+        if not folders and not (root == source_dir and splits):  # files beside folders are in no view
+            names |= {kind for file in _direct_media_files(root) if (kind := classify_media(file)) is not None}
+    return names
+
+
 def _media_path_bytes(path: Path) -> int:
     """Size of one grouped media path: a file's bytes, or a frame folder's summed frames."""
     if path.is_dir():
@@ -233,8 +250,10 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
         )
         return []
 
-    subdirs = _subdirs(source_dir)
+    subdirs = [d for d in _subdirs(source_dir) if _has_media(d)]  # another is neither a split nor a view
     split_named = bool(subdirs) and all(d.name.lower() in _SPLIT_DIR_NAMES for d in subdirs)
+    if _mixes_splits_and_views(source_dir, view_kinds, report):
+        return []
 
     if len(view_kinds) >= 2:
         matched = _match_view_dirs(source_dir, view_kinds, report)
@@ -267,33 +286,65 @@ def _declared_layout(source_dir: Path, view_kinds: dict[str, str], report: Prefl
     matched = _match_view_dirs(source_dir, view_kinds, report)
     if matched is None:
         return []
-    if view_name in matched:
-        # <source>/<view>/ at the root: one 'default' split (mirrors inference).
-        per_view = {view_name: _keyed_files(matched[view_name], file_kind, report)}
-        return [SplitLayout(name="default", root=source_dir, records=_group_by_key(per_view, report))]
+    splits = []
+    of_the_view = matched.get(view_name)
+    if of_the_view is not None and of_the_view in subdirs:
+        # <source>/<view>/ at the root: the split 'default', as when the views are inferred, whatever lies beside it.
+        per_view = {view_name: _keyed_files(of_the_view, file_kind, report)}
+        splits = [SplitLayout(name="default", root=source_dir, records=_group_by_key(per_view, report))]
+        subdirs = [d for d in subdirs if d != of_the_view and ranked_media_files(d, file_kind)]
     if subdirs:
-        # Legacy layout: every subdir is a split, scanned recursively.
         _warn_root_files(source_dir, report)
-        for subdir in subdirs:
-            if subdir.name.lower() not in _SPLIT_DIR_NAMES:
-                report.add(
-                    "subdirs_treated_as_splits",
-                    Provenance(file=str(subdir)),
-                    severity="warning",
-                    suggestion=f"Folder '{subdir.name}' becomes a split because the schema declares the single "
-                    f"view '{view_name}' and no folder matches it; use split names (train/val/test) or a "
-                    f"'{view_name}/' folder if this is not intended.",
-                )
-        return [_flat_split(d.name, d, view_name, file_kind, report) for d in subdirs]
-    return [_flat_split("default", source_dir, view_name, file_kind, report)]
+    for subdir in subdirs:
+        # Another folder is a split of its name, scanned recursively.
+        if splits and subdir.name == "default":
+            report.add(
+                "ambiguous_media_layout",
+                Provenance(file=str(subdir)),
+                suggestion=f"Folder 'default' sits beside the one of the view '{view_name}', whose files are in "
+                "the split 'default' already. Rename it.",
+            )
+            return []
+        if subdir.name.lower() not in _SPLIT_DIR_NAMES:
+            report.add(
+                "subdirs_treated_as_splits",
+                Provenance(file=str(subdir)),
+                severity="warning",
+                suggestion=f"Folder '{subdir.name}' becomes a split of its name, since the schema has one view, "
+                f"'{view_name}', which is not the name of the folder. If this is not intended, move its files into "
+                f"'{view_name}/'.",
+            )
+    splits += [_flat_split(d.name, d, view_name, file_kind, report) for d in subdirs]
+    # An interrupted import finds where it was by the order of the names.
+    return sorted(splits, key=lambda split: split.name) or [
+        _flat_split("default", source_dir, view_name, file_kind, report)
+    ]
+
+
+def _mixes_splits_and_views(source_dir: Path, view_kinds: dict[str, str], report: PreflightReport) -> bool:
+    """Whether split folders sit beside the folder of a view: an error, since either could be the layout (IO-37)."""
+    media_dirs = [d for d in _subdirs(source_dir) if _has_media(d)]
+    of_a_split = [d.name for d in media_dirs if d.name.lower() in _SPLIT_DIR_NAMES]
+    of_a_view = [d.name for d in media_dirs if {d.name, to_snake_case(d.name)} & set(view_kinds)]
+    if not of_a_split or not of_a_view:
+        return False
+    report.add(
+        "ambiguous_media_layout",
+        Provenance(file=str(source_dir)),
+        suggestion=f"Split folders ({', '.join(of_a_split)}) sit beside view folders ({', '.join(of_a_view)}). Put "
+        f"the view folders inside the splits, as in '{of_a_split[0]}/{of_a_view[0]}/', or import them apart.",
+    )
+    return True
 
 
 def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightReport) -> dict[str, Path] | None:
     """Resolve declared view names to subfolders (exact or snake_cased folder names).
 
-    A declared name claimed by more than one folder (e.g. ``Left Cam/`` and
+    A folder with nothing to read claims a name only when no other does: it makes no view when they are inferred. A
+    declared name claimed by more than one folder (e.g. ``Left Cam/`` and
     ``left_cam/`` both snake-casing to ``left_cam``) is reported as an error
-    and returns ``None`` — never a silent first-match pick.
+    and returns ``None`` — never a silent first-match pick. So is a folder that
+    claims two declared names: each view would get its files.
     """
     claims: dict[str, list[Path]] = {}
     for subdir in _subdirs(root):
@@ -304,6 +355,8 @@ def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightRe
     for name in view_kinds:
         candidates = claims.get(name, [])
         if len(candidates) > 1:
+            candidates = [d for d in candidates if _has_media(d)] or candidates
+        if len(candidates) > 1:
             folders = ", ".join(f"'{d.name}'" for d in sorted(candidates))
             report.add(
                 "view_name_collision",
@@ -312,7 +365,16 @@ def _match_view_dirs(root: Path, view_kinds: dict[str, str], report: PreflightRe
             )
             collided = True
             continue
-        if candidates:
+        if candidates and candidates[0] in matched.values():
+            names = ", ".join(repr(other) for other in view_kinds if candidates[0] in claims.get(other, []))
+            report.add(
+                "view_name_collision",
+                Provenance(file=str(candidates[0])),
+                suggestion=f"Folder '{candidates[0].name}' matches the declared views {names}. Declare only the one "
+                "that it holds, or name the view of each file in a metadata.jsonl.",
+            )
+            collided = True
+        elif candidates:
             matched[name] = candidates[0]
     return None if collided else matched
 
@@ -342,11 +404,9 @@ def _flat_split(
     split_name: str, split_root: Path, view_name: str, file_kind: str, report: PreflightReport
 ) -> SplitLayout:
     """A recursively scanned single-view split, keyed by stem (the legacy grouping)."""
-    files = _scan_files(split_root, file_kind)
-    _report_duplicate_stems(files, split_root, report)
-    records = [
-        RecordGroup(key=f.stem, ordinal=ordinal, files={view_name: f}) for ordinal, f in enumerate(files, start=1)
-    ]
+    ranked = ranked_media_files(split_root, file_kind)
+    _report_duplicate_stems([f for _, f in ranked], split_root, report)
+    records = [RecordGroup(key=f.stem, ordinal=ordinal, files={view_name: f}) for ordinal, f in ranked]
     return SplitLayout(name=split_name, root=split_root, records=records)
 
 
@@ -399,7 +459,7 @@ def _infer_split_views(
     if is_source_root:
         subdirs = [d for d in subdirs if d.name.lower() not in _SPLIT_DIR_NAMES]
     view_dirs = [d for d in subdirs if _has_media(d)]
-    direct = sorted(p for p in split_root.iterdir() if p.is_file() and classify_media(p) is not None)
+    direct = _direct_media_files(split_root)
 
     if view_dirs and direct:
         report.add(
@@ -425,8 +485,7 @@ def _infer_split_views(
     views: dict[str, tuple[str, dict[str, Path]]] = {}
     named_dirs: dict[str, Path] = {}
     for view_dir in sorted(view_dirs):
-        files = sorted(p for p in view_dir.rglob("*") if p.is_file() and classify_media(p) is not None)
-        kind = _sole_kind(files, view_dir, report)
+        kind = _sole_kind(media_files_of(view_dir), view_dir, report)
         if kind is None:
             return None
         name = to_snake_case(view_dir.name)
@@ -491,7 +550,7 @@ def _frames_split_views(
     split_root: Path, declared: dict[str, str] | None, report: PreflightReport
 ) -> dict[str, dict[str, Path]] | None:
     """One split's frame-folder views as {view: {video_name: folder}}, or None on a blocking problem."""
-    files = _split_media_files(split_root)
+    files = media_files_of(split_root)
     kinds = sorted({kind for f in files if (kind := classify_media(f)) is not None})
     if kinds and kinds != ["image"]:
         report.add(
@@ -576,15 +635,48 @@ def _video_folders_of(view_dir: Path) -> dict[str, Path]:
     return {d.name: d for d in _subdirs(view_dir) if frame_folder_files(d)}
 
 
-def _split_media_files(split_root: Path) -> list[Path]:
-    """Every media file under the split root, skipping dot segments (mirrors the client preflight)."""
-    return sorted(
-        p
-        for p in split_root.rglob("*")
-        if p.is_file()
-        and classify_media(p) is not None
-        and not any(part.startswith(".") for part in p.relative_to(split_root).parts)
-    )
+def _iter_media_files(root: Path, *, hidden: bool = False) -> Iterator[Path]:
+    """The media files under a folder that are hidden, or those that are not (mirrors the client preflight).
+
+    Whatever looks for the files of a source goes through here: a cache such as `image/.cache/` or a file such as
+    `._cat.jpg` would otherwise make a view, a split or a record that nobody sees in the folder.
+    """
+    for path in root.rglob("*"):
+        if classify_media(path) is None or not path.is_file():
+            continue
+        if _is_hidden(path.relative_to(root)) == hidden:
+            yield path
+
+
+def _is_hidden(relative: Path) -> bool:
+    return any(part.startswith(".") for part in relative.parts)
+
+
+def media_files_of(root: Path) -> list[Path]:
+    """Every media file under a folder, sorted, without the hidden ones."""
+    return sorted(_iter_media_files(root))
+
+
+def ranked_media_files(root: Path, file_kind: str) -> list[tuple[int, Path]]:
+    """The files of a kind under a folder, sorted, each with the rank that its record id is derived from (IO-35).
+
+    A hidden file gives no record and keeps its rank. An import made it a record before, and a dataset may hold it:
+    without its rank, the files after it would take the ids, and so the annotations, of other files of that dataset.
+    """
+    ranked = enumerate(_scan_files(root, file_kind), start=1)
+    return [(rank, path) for rank, path in ranked if not _is_hidden(path.relative_to(root))]
+
+
+def report_hidden_files(root: Path, report: PreflightReport) -> None:
+    """Count the hidden media files under a folder, which no import reads."""
+    for file in sorted(_iter_media_files(root, hidden=True)):
+        report.add(
+            "hidden_files",
+            Provenance(file=str(file)),
+            severity="warning",
+            suggestion="These files give no record: their name, or the one of a folder that holds them, starts with "
+            "a dot. Rename them to import them.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -597,20 +689,27 @@ def _subdirs(directory: Path) -> list[Path]:
 
 
 def _has_media(directory: Path) -> bool:
-    return any(classify_media(p) is not None for p in directory.rglob("*") if p.is_file())
+    return next(_iter_media_files(directory), None) is not None
+
+
+def _direct_media_files(directory: Path) -> list[Path]:
+    return sorted(p for p in directory.iterdir() if classify_media(p) and p.is_file() and not p.name.startswith("."))
 
 
 def _scan_files(root: Path, file_kind: str) -> list[Path]:
+    """The files of a kind under a folder, sorted, with the hidden ones: they count in the ranks."""
     suffixes = _KIND_SUFFIXES[file_kind]
-    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in suffixes)
+    return sorted(p for p in root.rglob("*") if p.suffix.lower() in suffixes and p.is_file())
 
 
 def _keyed_files(view_dir: Path, file_kind: str, report: PreflightReport) -> dict[str, Path]:
-    """View files keyed by their relative path without suffix (the stem-match key)."""
+    """View files keyed by their relative path without suffix (the stem-match key), with the hidden ones."""
     keyed: dict[str, Path] = {}
     for f in _scan_files(view_dir, file_kind):
         key = f.relative_to(view_dir).with_suffix("").as_posix()
         if key in keyed:
+            if _is_hidden(Path(key)):
+                continue
             report.add(
                 "duplicate_view_stem",
                 Provenance(file=str(f)),
@@ -623,16 +722,22 @@ def _keyed_files(view_dir: Path, file_kind: str, report: PreflightReport) -> dic
 
 
 def _group_by_key(per_view: dict[str, dict[str, Path]], report: PreflightReport) -> list[RecordGroup]:
-    """Stem-match files across views: one record per key, missing views warned."""
+    """Stem-match files across views: one record per key, missing views warned.
+
+    A key of hidden files gives no record and keeps its rank, as in `ranked_media_files`.
+    """
     if len(per_view) == 1:
         (view_name, keyed) = next(iter(per_view.items()))
         return [
             RecordGroup(key=key, ordinal=ordinal, files={view_name: keyed[key]})
             for ordinal, key in enumerate(sorted(keyed), start=1)
+            if not _is_hidden(Path(key))
         ]
     all_keys = sorted({key for keyed in per_view.values() for key in keyed})
     records = []
     for ordinal, key in enumerate(all_keys, start=1):
+        if _is_hidden(Path(key)):
+            continue
         files = {view_name: keyed[key] for view_name, keyed in per_view.items() if key in keyed}
         for view_name in per_view:
             if view_name not in files:
@@ -673,15 +778,55 @@ def _report_duplicate_stems(files: list[Path], where: Path, report: PreflightRep
         seen.add(f.stem)
 
 
-def _warn_root_files(source_dir: Path, report: PreflightReport) -> None:
-    for f in sorted(source_dir.iterdir()):
-        if f.is_file() and classify_media(f) is not None:
+def report_files_left_out(source_dir: Path, layout: MediaLayout, report: PreflightReport) -> None:
+    """Count each media file that gives no record, and that no other finding counts (IO-152).
+
+    One beside files of another kind that do give records is an error: its folder mixes kinds (IO-37). The schema says
+    what the views take, and not that the person knows what is left out.
+    """
+    report_hidden_files(source_dir, report)
+    taken = {path for split in layout.splits for group in split.records for path in group.files.values()}
+    kinds = {"image" if kind == "frames" else kind for kind in layout.view_kinds.values()}
+    kind_read_in = {path.parent: classify_media(path) for path in taken}
+    for file in media_files_of(source_dir):
+        if file in taken or file.parent in taken:  # a folder of frames is taken whole
+            continue
+        if file.parent == source_dir and "files_outside_splits" in report.findings:
+            continue
+        if kind_read_in.get(file.parent) not in (None, classify_media(file)):
             report.add(
-                "files_outside_splits",
-                Provenance(file=str(f)),
-                severity="warning",
-                suggestion="Media files at the source root are ignored when the source has split folders.",
+                "mixed_media_kinds",
+                Provenance(file=str(file)),
+                suggestion=f"These files are beside files of another kind ({kind_read_in[file.parent]}), which are "
+                "the ones that give records. Keep one kind per folder.",
             )
+        elif classify_media(file) not in kinds:
+            report.add(
+                "files_of_no_view",
+                Provenance(file=str(file)),
+                severity="warning",
+                suggestion="These files give no record: no view of the schema takes their kind. Its views take "
+                f"files of kind {', '.join(sorted(kinds))}.",
+            )
+        else:
+            report.add(
+                "files_outside_views",
+                Provenance(file=str(file)),
+                severity="warning",
+                suggestion="These files give no record: each view of the schema takes the files of its own kind in "
+                f"the folder that has its name ({', '.join(sorted(layout.view_kinds))}), and nothing else is read. "
+                "Move them into the right one, or import their folder apart.",
+            )
+
+
+def _warn_root_files(source_dir: Path, report: PreflightReport) -> None:
+    for f in _direct_media_files(source_dir):
+        report.add(
+            "files_outside_splits",
+            Provenance(file=str(f)),
+            severity="warning",
+            suggestion="Media files at the source root are ignored when the source has split folders.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -689,15 +834,17 @@ def _warn_root_files(source_dir: Path, report: PreflightReport) -> None:
 # ---------------------------------------------------------------------------
 
 
-def decode_video_frames(video: Path, tmp_dir: str, fps: float | None = None) -> list[Path]:
+def decode_video_frames(video: Path, tmp_dir: str, fps: float | None = None, frames: int | None = None) -> list[Path]:
     """Decode a video's frames to JPEG files.
 
     Without ``fps``, every encoded frame is decoded (LeRobot's passthrough
     recipe). With ``fps``, ffmpeg resamples onto a constant-rate grid — frame
     N of the output sits at media time ``N / fps``, which is exactly what
-    ingest stamps as the frame timestamp.
+    ingest stamps as the frame timestamp. ``frames`` stops after that many.
     """
     command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(video)]
+    if frames:
+        command += ["-frames:v", str(frames)]
     if fps:
         command += ["-vf", f"fps={fps}", "-q:v", "2", f"{tmp_dir}/%06d.jpg"]
     else:

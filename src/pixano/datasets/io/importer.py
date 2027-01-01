@@ -25,7 +25,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Iterator, Literal
 
 from pixano.datasets.dataset_info import DatasetInfo  # noqa: TC001
 
@@ -116,6 +116,15 @@ class DatasetImporter(ABC):
     supports_resume: ClassVar[bool] = False
     deterministic_ids: ClassVar[bool] = False
 
+    @property
+    def supplies_schema(self) -> bool:
+        """Whether this format has a schema of its own, which it supplies when the spec declares none (IO-8).
+
+        One that overrides `resolve_info` has. An `add` import of any other reads its source with the schema
+        of its dataset (IO-151).
+        """
+        return type(self).resolve_info is not DatasetImporter.resolve_info
+
     def probe(self, source: SourceRef) -> DetectResult | None:
         """Cheaply sniff whether this importer can read the source.
 
@@ -154,6 +163,40 @@ class DatasetImporter(ABC):
         from .spec import resolve_dataset_info
 
         return resolve_dataset_info(spec)
+
+    def files_read(self, source: SourceRef, spec: "ImportSpec") -> dict[str, tuple[str, str]] | None:
+        """The record and the view that each file of a source gives with this spec, where they depend on its views.
+
+        An `add` import compares them with what its dataset holds, to tell whether an earlier one read this source
+        with other views (IO-54), then the files themselves (`comparison_with`). When the spec declares no schema, the
+        views are those that the layout of the source gives. No media is read.
+
+        Returns:
+            For the path of each file or folder of frames, relative to the source: the id of its record and the name
+            of its view. None when the source cannot be read with this spec, or when the importer does not say.
+        """
+        return None
+
+    def comparison_with(self, source: SourceRef, spec: "ImportSpec", path: str) -> Callable[[dict[str, Any]], bool]:
+        """What tells whether the rows of a view hold already what an import with this spec would write in them.
+
+        An `add` import asks it for the files that `files_read` names, and that may replace another one.
+
+        Args:
+            source: The source.
+            spec: The spec of the import.
+            path: The path of the file or folder of frames, as `files_read` gives it.
+
+        Returns:
+            A function that takes the columns `uri`, `raw_bytes`, `content` and `frame_index` of a row, those that its
+            table has. It gets each frame stored for a folder of frames or a remote source, also one that the source
+            has no more, and the first one of a video.
+        """
+        return lambda row: True
+
+    def view_names(self, source: SourceRef, spec: "ImportSpec") -> set[str]:
+        """The names that the layout of a source can have given to views, when its spec declared none."""
+        return set()
 
     @abstractmethod
     def analyze(self, source: SourceRef, spec: "ImportSpec", limits: AnalyzeLimits) -> ImportPlan:

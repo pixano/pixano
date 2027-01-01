@@ -41,13 +41,15 @@ DEFAULT_LABEL_FIELD = "category"
 def label_field_of(schema: type[Entity]) -> str | None:
     """The field that holds an entity's class: a known label field, else the first text field.
 
+    A text that may be null, as the attribute that a person declares is (DATA-80), is a text field too.
+
     Returns:
         The field name, or None when the entities have no text field at all.
     """
     text_fields = [
         name
         for name, field in schema.model_fields.items()
-        if name not in ENTITY_SYSTEM_FIELDS and field.annotation is str
+        if name not in ENTITY_SYSTEM_FIELDS and field.annotation in (str, str | None)
     ]
     for candidate in LABEL_FIELD_PRIORITY:
         if candidate in text_fields:

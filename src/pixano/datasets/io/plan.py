@@ -148,6 +148,9 @@ class ImportPlan(BaseModel):
     splits: dict[str, int | None] = Field(default_factory=dict)
     totals: PlanTotals = Field(default_factory=PlanTotals)
     inferred_schema: dict[str, Any] | None = None
+    #: Of the schema as it was analyzed: the JSON of a saved plan has no word for a default that is infinite, or no
+    #: number, and gives null for each.
+    schema_fingerprint: str = ""
     report: PreflightReport = Field(default_factory=PreflightReport)
     previews: list[SamplePreview] = Field(default_factory=list)
     media_size_estimate_bytes: int | None = None

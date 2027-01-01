@@ -8,14 +8,19 @@ import gc
 import weakref
 from pathlib import Path
 
+import lancedb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
+from lancedb.pydantic import LanceModel, Vector
+from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io.testing import create_dataset, open_dataset
 from pixano.datasets.utils.errors import DatasetIntegrityError
 from pixano.db import Catalogue
-from pixano.schemas import BBox, Entity, Image, Record
+from pixano.schemas import BBox, Entity, Image, PointCloudFrame, Record, SequenceFrame, View
+from pixano.schemas.table_names import canonical_table_name_for_schema
 
 
 def _make_dataset(path: Path) -> Dataset:
@@ -87,6 +92,23 @@ class TestMergeRecords:
         assert record.created_at == record_created_at_before
         assert record.updated_at >= record_created_at_before
 
+    def test_more_than_100_mb_are_written_at_once(self, tmp_path: Path) -> None:
+        """LanceDB 0.29 refused them: a few dozen photos."""
+        dataset = _make_dataset(tmp_path / "ds")
+        dataset.merge_records(_payload())
+        dataset.create_scalar_indexes()  # as an import does at its end: LanceDB merges otherwise without them
+        of_record = {"record_id": "rec1", "logical_name": "image", "raw_bytes": bytes(55_000_000)}
+
+        dataset.merge_records(
+            {"images": [Image(id=id, **of_record) for id in ("img1", "img2")]}, check_integrity="none"
+        )
+
+        rows = dataset.open_table("images").to_arrow()
+        assert dict(zip(rows["id"].to_pylist(), pc.binary_length(rows["raw_bytes"]).to_pylist())) == {
+            "img1": 55_000_000,
+            "img2": 55_000_000,
+        }
+
     def test_dangling_fk_raises(self, tmp_path: Path):
         dataset = _make_dataset(tmp_path / "ds")
         payload = _payload()
@@ -143,6 +165,39 @@ class TestMergeRecords:
         # Re-merging the same Arrow payload stays idempotent.
         dataset.merge_records({"records": arrow_table}, check_integrity="none")
         assert dataset.open_table("records").count_rows() == 1
+
+
+class TestATimestamp:
+    """The rows of a table that has a time are stored by it. An attribute of this name is no time (DATA-80)."""
+
+    @pytest.mark.parametrize("write", ["add_records", "merge_records"])
+    def test_that_of_an_attribute_can_have_no_value(self, tmp_path: Path, write: str) -> None:
+        entity = create_model("Pet", __base__=Entity, timestamp=(float | None, None))
+        info = DatasetInfo(name="pets", record=Record, entity=entity, views={"image": Image})
+        dataset = create_dataset(tmp_path / "ds", info)
+        values = {"e0": 2.5, "e1": None, "e2": 1.5}
+        rows = [entity(id=id, record_id="r", timestamp=value) for id, value in values.items()]
+
+        getattr(dataset, write)({"records": Record(id="r"), "entities": rows})
+
+        stored = dataset.open_table("entities").to_arrow().to_pylist()
+        assert {row["id"]: row["timestamp"] for row in stored} == values
+
+    @pytest.mark.parametrize("schema", [SequenceFrame, PointCloudFrame])
+    def test_frames_are_stored_by_time(self, tmp_path: Path, schema: type[View]) -> None:
+        info = DatasetInfo(name="clips", record=Record, views={"clip": schema})
+        dataset = create_dataset(tmp_path / "ds", info)
+        size = {"width": 4, "height": 4, "format": "JPEG"} if schema is SequenceFrame else {}
+        frames: list[LanceModel] = [
+            schema(id=f"f{n}", record_id="r", logical_name="clip", uri="f", timestamp=2.0 - n, frame_index=n, **size)
+            for n in range(3)
+        ]
+        table = canonical_table_name_for_schema(schema)
+
+        dataset.add_records({"records": Record(id="r"), table: frames})
+
+        stored = dataset.open_table(table).to_arrow().to_pylist()
+        assert [row["id"] for row in stored] == ["f2", "f1", "f0"]
 
 
 class TestCreateScalarIndexes:
@@ -258,3 +313,65 @@ class TestFeaturesValuesBridges:
         assert constraints[0].name == "status"
         reopened = open_dataset(tmp_path / "ds")
         assert reopened.features_values.records["records"][0].values == ["new", "validated"]
+
+
+class TestAListNamedVector:
+    """LanceDB takes a column of this name for an embedding. An attribute can have it (DATA-80)."""
+
+    ROWS: dict[str, list[float] | None] = {"none": None, "one": [0.5], "empty": [], "nan": [float("nan"), 2.0]}
+
+    @pytest.fixture
+    def dataset(self, tmp_path: Path) -> Dataset:
+        entity = create_model("Thing", __base__=Entity, vector=(list[float] | None, None))
+        info = DatasetInfo(name="lists", record=Record, entity=entity, views={"image": Image})
+        dataset = create_dataset(tmp_path / "ds", info)
+        dataset.add_records({"records": [Record(id="rec1")]})
+        return dataset
+
+    @pytest.mark.parametrize("write", ["add_data", "add_records", "merge_records", "update_data", "arrow"])
+    @pytest.mark.parametrize("extended", [False, True], ids=["as made", "with a column added since"])
+    def test_every_write_stores_it_as_given(self, dataset: Dataset, write: str, extended: bool) -> None:
+        if extended:
+            dataset.ensure_entity_text_field("category")
+        rows = [dataset.info.entity(id=id, record_id="rec1", vector=value) for id, value in self.ROWS.items()]
+
+        if write in ("add_data", "update_data"):
+            getattr(dataset, write)("entities", rows)
+        elif write == "arrow":
+            schema = dataset.open_table("entities").schema
+            # A slice, as a reader of batches gives: its first list does not begin at the first number.
+            before = dataset.info.entity(id="before", record_id="rec1", vector=[9.0, 9.0])
+            table = pa.Table.from_pylist([row.model_dump() for row in [before, *rows]], schema=schema)
+            dataset.merge_records({"entities": table.slice(1)})
+        else:
+            getattr(dataset, write)({"entities": rows})
+
+        stored = {row.id: row.vector for row in dataset.get_data("entities", limit=None)}
+        assert repr(stored) == repr({id: self.ROWS[id] for id in stored}) and set(stored) == set(self.ROWS)
+
+    @pytest.mark.parametrize(("name", "length"), [("feat", 12), ("feat", 3), ("vector", 3), ("embedding", 3)])
+    def test_a_vector_of_a_fixed_length_can_have_no_value(self, tmp_path: Path, name: str, length: int) -> None:
+        pet = create_model("Pet", __base__=Entity, **{name: (Vector(length) | None, None)})
+        dataset = create_dataset(tmp_path / "ds", DatasetInfo(name="ds", record=Record, entity=pet))
+        value = [0.5 * number for number in range(length)]
+        rows = [pet(id="some", record_id="r", **{name: value}), pet(id="none", record_id="r")]
+        dataset.add_records({"records": Record(id="r"), "entities": rows})
+
+        # Rows that lack the column, as those of a source that does not give the attribute, then an edit.
+        lacking = [Entity(id=id, record_id="r", parent_id="p") for id in ("some", "none", "new")]
+        dataset.merge_records({"entities": lacking}, check_integrity="none")
+        dataset.update_data("entities", dataset.get_data("entities"), raise_or_warn="none")
+
+        stored = dataset.open_table("entities").to_arrow().to_pylist()
+        assert {row["id"]: (row["parent_id"], row[name]) for row in stored} == {
+            "some": ("p", value),
+            "none": ("p", None),
+            "new": ("p", None),
+        }
+
+    def test_an_embedding_is_still_checked(self, tmp_path: Path) -> None:
+        """Its vectors all have the length of its table."""
+        table = lancedb.connect(tmp_path).create_table("e", schema=pa.schema([("vector", pa.list_(pa.float32(), 2))]))
+        rows = pa.table({"vector": pa.array([[1.0]], pa.list_(pa.float32()))})
+
+        assert Dataset._as_plain_lists(table, rows) is rows

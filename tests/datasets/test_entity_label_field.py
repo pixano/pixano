@@ -10,6 +10,7 @@ from pathlib import Path
 from pydantic import create_model
 
 from pixano.datasets import Dataset, DatasetInfo
+from pixano.datasets.entity_attributes import EntityAttribute, with_attributes
 from pixano.datasets.io.testing import create_dataset, is_outdated, open_dataset
 from pixano.schemas import BBox, Entity, Image, Record, label_field_of
 
@@ -34,6 +35,20 @@ class TestLabelFieldOf:
     def test_else_the_first_text_field(self) -> None:
         schema = create_model("E", __base__=Entity, count=(int, 0), color=(str, ""))
         assert label_field_of(schema) == "color"
+
+    def test_a_text_that_may_be_null_is_a_text_field(self) -> None:
+        """The attribute that a person declares is one (DATA-80)."""
+        category = EntityAttribute(name="category", type="str")
+        colour = EntityAttribute(name="colour", type="str")
+        assert label_field_of(with_attributes(Entity, [colour, category])) == "category"
+        assert label_field_of(with_attributes(Entity, [colour])) == "colour"
+
+    def test_no_other_attribute_that_may_be_null_is(self) -> None:
+        others = [
+            EntityAttribute(name="category", type="int"),
+            EntityAttribute(name="label", type="str", collection=True),
+        ]
+        assert label_field_of(with_attributes(Entity, others)) is None
 
     def test_none_when_entities_hold_no_text(self) -> None:
         """nuScenes as imported, a dataset of plain images."""

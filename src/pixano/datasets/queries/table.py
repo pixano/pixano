@@ -12,6 +12,7 @@ import lancedb
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 from lancedb.db import LanceTable
 from lancedb.pydantic import LanceModel as _LanceModel
 from lancedb.query import LanceQueryBuilder
@@ -19,6 +20,102 @@ from typing_extensions import Self
 
 
 T = TypeVar("T", bound=_LanceModel)
+
+
+# What LanceDB stores for an array (`NDArray`) that has no value: the format of its files has no null for a structure.
+# No array is like this, since the shape of one has a dimension.
+_NO_ARRAY: dict[str, list] = {"values": [], "shape": []}
+
+
+def is_array(type_: pa.DataType) -> bool:
+    """Whether a column of this type holds arrays (`NDArray`)."""
+    if not pa.types.is_struct(type_) or {part.name for part in type_} != set(_NO_ARRAY):
+        return False
+    return all(pa.types.is_list(part.type) or pa.types.is_large_list(part.type) for part in type_)
+
+
+def as_read(rows: pa.Table) -> pa.Table:
+    """Rows of a table, with null for each array that has no value."""
+    for index, field in enumerate(rows.schema):
+        if is_array(field.type):
+            column = rows.column(index)
+            parts = [pc.list_value_length(pc.struct_field(column, name)) for name in _NO_ARRAY]
+            empty = pc.and_(*(pc.equal(part, 0) for part in parts))
+            if pc.any(empty).as_py():
+                kept = pc.if_else(empty, pa.scalar(None, pa.int64()), pa.array(range(len(column)), pa.int64()))
+                rows = rows.set_column(index, field.with_nullable(True), column.take(kept))
+    return rows
+
+
+def as_stored(column: pa.ChunkedArray) -> pa.ChunkedArray:
+    """A column to write whole: each null of an array is what LanceDB stores for it, since it takes no such null."""
+    if not column.null_count or not is_array(column.type):
+        return column
+    with_empty = pa.chunked_array([*column.chunks, pa.array([_NO_ARRAY], column.type)])
+    return with_empty.take(pc.if_else(column.is_null(), len(column), pa.array(range(len(column)), pa.int64())))
+
+
+# The words of a condition: a space or a comment, a text, a name in either kind of quotes, a name or a number, and any
+# other character.
+_WORD = re.compile(r"""(?P<gap>\s+|--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\d+|\w+|.""", re.DOTALL)
+
+# Those of a name.
+_QUOTES = '`"'
+
+# After one of these, a condition goes on with a value. After any other word, it does not.
+_SIGNS = frozenset("([,=<>!+-*/%|&^")
+_OPERATORS = frozenset("and or like ilike between in when then else from".split())
+# Where a value is expected, these are not a column, unless they are in quotes.
+_NOT_A_COLUMN = frozenset("not null true false current_date current_time current_timestamp".split())
+
+
+def where_as_read(where: str, schema: pa.Schema) -> str:
+    """A condition on the rows of a table, where an array that has no value is null, as in the rows read (`as_read`).
+
+    LanceDB tests what is stored. So the name of an array becomes an expression that is null for what stands for no
+    value, wherever the condition has it. Nothing else is changed.
+
+    A column can have the name of a type or of an operator, such as `double` or `or`. As for LanceDB, its place tells
+    it: where the condition expects a value.
+
+    Args:
+        where: The condition, as LanceDB reads it.
+        schema: The schema of the table.
+
+    Returns:
+        The condition to give to LanceDB.
+    """
+    # LanceDB takes the name of a column in any case, unless it is in backticks or double quotes.
+    names = {field.name.lower(): field for field in schema}
+    names |= {field.name: field for field in schema}
+    names |= {f"{quote}{field.name}{quote}": field for field in schema for quote in _QUOTES}
+    if not any(is_array(field.type) for field in schema):
+        return where
+    words = [match for match in _WORD.finditer(where) if match["gap"] is None]
+    said = [match[0] for match in words]
+    rewritten, done = [], 0
+    is_value_next = True
+    for at, word in enumerate(said):
+        is_value, after = is_value_next, "".join(said[at + 1 : at + 2]).lower()
+        is_value_next = word in _SIGNS or word.lower() in (("not",) if is_value else _OPERATORS)
+        if not is_value or word.lower() in _NOT_A_COLUMN:
+            continue
+        column = names.get(word) or names.get(word.lower() if word[0] not in _QUOTES else "")
+        if column is None or not is_array(column.type):
+            continue
+        # Before a bracket, it is a function. Before a text, it is its type. `ARRAY[1, 2]` is a list.
+        if (word.lower(), after) in (("case", "when"), ("array", "[")) or after[:1] in ("(", "'"):
+            continue
+        array = f"`{column.name}`"
+        # LanceDB takes a CASE in a function only. Without the NULL beside it, it takes no part of the array for null.
+        value = f"CASE WHEN {array}.shape[1] IS NOT NULL OR {array}.values[1] IS NOT NULL THEN {array} END"
+        rewritten += [where[done : words[at].start()], f"coalesce({value}, NULL)"]
+        done = words[at].end()
+        if after == "." and at + 2 < len(said):
+            # In a function, it takes a part of an expression in brackets only.
+            rewritten.append(f"['{said[at + 2].strip(_QUOTES)}']")
+            done = words[at + 2].end()
+    return "".join([*rewritten, where[done:]])
 
 
 class TableQueryBuilder:
@@ -125,7 +222,7 @@ class TableQueryBuilder:
         self._check_called("where")
         if not isinstance(where, str):
             raise ValueError("where must be a string.")
-        self._where = where
+        self._where = where_as_read(where, self.table.schema)
         return self
 
     def force_full_scan(self, force: bool = True) -> Self:
@@ -223,9 +320,9 @@ class TableQueryBuilder:
             return True
         try:
             schema_names = set(self.table.schema.names)
-            referenced = {
-                token for token in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", self._where) if token in schema_names
-            }
+            # A part of a column (`embedding.shape`) is read from the column.
+            named = {token.split(".")[0] for token in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", self._where)}
+            referenced = named & schema_names
             if not referenced:
                 return False
             indexed: set[str] = set()
@@ -241,6 +338,10 @@ class TableQueryBuilder:
         return query.to_arrow(blob_mode="bytes")
 
     def _execute(self) -> pa.Table:
+        """Run the query. An array that has no value is null (`as_read`)."""
+        return as_read(self._run())
+
+    def _run(self) -> pa.Table:
         """Builds the LanceQueryBuilder.
 
         If order_by or offset are set, the rows are fetched and sorted before building the query.

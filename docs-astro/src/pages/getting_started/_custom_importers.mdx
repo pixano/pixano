@@ -69,7 +69,7 @@ Three rules make everything downstream work:
 2. **Ids are deterministic.** Derive every id from the source identity with `stable_id(namespace, …)` chains (record ← split/file/line; children ← their parents). This is what makes `--mode add` re-runs idempotent, resume exactly-once, and rollback surgical.
 3. **The engine owns writes.** Yield `BatchBundle`s; the engine buffers, validates integrity, embeds media, stamps previews, and commits atomically. Your cursor values are persisted after each committed flush — resume re-enters `iter_batches` with the last one.
 
-If your format implies its own schema (like COCO's categories), override `resolve_info(spec, source)` to supply it — a user's explicit schema still wins.
+If your format implies its own schema (like COCO's categories), override `resolve_info(spec, source)` to supply it — a user's explicit schema still wins. If you do not override it, the `spec` that your importer gets in an `add` import declares the schema of the dataset it adds to, unless the user declared one.
 
 ## Testing
 

@@ -16,9 +16,10 @@ the export is traceable back to its source rows.
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote, unquote
 
 from pixano.datasets.dataset import Dataset
 from pixano.datasets.utils.errors import make_folder
@@ -117,6 +118,7 @@ class CocoExporter:
             for name in sorted(category_names)
         ]
         for split, payload in splits.items():
+            _decode_file_names(payload["images"])
             for annotation in payload["annotations"]:
                 annotation["category_id"] = category_ids.get(annotation.pop("_category"), 0)
             document = {
@@ -144,3 +146,23 @@ class CocoExporter:
             target.write_bytes(raw_bytes)
             return file_name
         return Path(str(image_row.uri)).name or f"{image_row.id}.bin"
+
+
+def _decode_file_names(images: list[dict[str, Any]]) -> None:
+    """Give the images of a split the names of their files, which an import encodes in an address (IO-23).
+
+    A name stays as it is in the address when the source wrote it, such as `get?file=a.jpg`, and when decoding it
+    would give a name that another image of the split has, encoded or not: a reader finds an image by its name.
+    """
+    of_a_path = {
+        i["file_name"] for i in images if not i.get("coco_url", "").lower().startswith(("http://", "https://"))
+    }
+    decoded = {}
+    for name in {image["file_name"] for image in images}:
+        is_encoded = name not in of_a_path and quote(unquote(name)) == name
+        decoded[name] = unquote(name) if is_encoded else name
+    claims = Counter(name for pair in decoded.items() for name in set(pair))
+    for image in images:
+        name = decoded[image["file_name"]]
+        if claims[name] == 1:
+            image["file_name"] = name

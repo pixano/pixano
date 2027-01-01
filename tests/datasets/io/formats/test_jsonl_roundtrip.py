@@ -327,7 +327,8 @@ class TestKindsAnExportDeclares:
         spec = ImportSpec.from_yaml(exported / "dataset.yaml")
 
         assert "undeclared_kind" in analyze(exported, spec).report.findings
-        unread = ImportPlan(format="pixano_jsonl")  # the plan of an analysis that did not reach the line
+        version = PixanoJsonlImporter.importer_version
+        unread = ImportPlan(format="pixano_jsonl", importer_version=version)  # its analysis did not reach the line
         with pytest.raises(MetadataError, match="no tracklet slot"):
             import_dataset(exported, tmp_path / "again", spec, plan=unread)
 

@@ -326,7 +326,10 @@ class RecordBundleReader:
             yield rows
 
             chunk_bytes = sum(
-                len(value) for row in rows for column in _BLOB_COLUMNS for value in [getattr(row, column, b"") or b""]
+                len(value)
+                for row in rows
+                for column in _BLOB_COLUMNS
+                if isinstance(value := getattr(row, column, None), (bytes, str))
             )
             if chunk_bytes > 0:
                 per_id = max(chunk_bytes // max(len(chunk), 1), 1)

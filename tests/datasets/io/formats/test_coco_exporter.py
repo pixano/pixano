@@ -5,15 +5,17 @@
 # =====================================
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
 from pixano.datasets import DatasetInfo
-from pixano.datasets.io import export_dataset
-from pixano.datasets.io.testing import create_dataset, open_dataset
+from pixano.datasets.io import ImportSpec, export_dataset
+from pixano.datasets.io.testing import create_dataset, import_dataset, open_dataset
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.schemas import BBox, Entity, Image, Record
+from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL
 from tests.datasets.io._review_fixture import build_review_dataset
 
 
@@ -108,3 +110,67 @@ class TestExportByReviewStatus:
 
         assert {"e_pending", "e_pending_only", "e_reimported", "e_parent", "e_related"} <= set(annotations)
         assert {"bbox", "segmentation"} <= set(annotations["e_mixed"])
+
+
+def test_a_file_name_is_that_of_the_file_and_the_address_is_kept(tmp_path: Path):
+    """An import encodes the name of the file in the address: the export gives it back as it was."""
+    (tmp_path / "source" / "cats#1").mkdir(parents=True)
+    shutil.copy(IMAGE_JPG_ASSET_URL, tmp_path / "source" / "cats#1" / "a b.jpg")
+    spec = {
+        "schema": {"views": {"image": "image"}},
+        "media": {"mode": "uri", "uri_prefix": "https://media.example.com"},
+    }
+    result = import_dataset(tmp_path / "source", tmp_path / "data", ImportSpec.model_validate(spec))
+
+    exported = export_dataset(open_dataset(result.dataset_path), tmp_path / "out", format="coco", media="uris")
+
+    (image,) = json.loads((exported / "instances_cats#1.json").read_text())["images"]
+    assert (image["file_name"], image["coco_url"]) == ("a b.jpg", "https://media.example.com/cats%231/a%20b.jpg")
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        {
+            "https://example.com/a%20b.jpg": "a b.jpg",
+            "HTTPS://example.com/a%231.jpg": "a#1.jpg",
+            "https://example.com/get?file=a.jpg": "get?file=a.jpg",
+            "https://example.com/get?file=b.jpg": "get?file=b.jpg",
+            "https://example.com/cats#1/a.jpg": "a.jpg",
+            "https://example.com/o/cats%2Fa.jpg": "cats%2Fa.jpg",
+            "s3://bucket/c%20d.jpg": "c%20d.jpg",
+        },
+        {
+            "https://example.com/get?file=a.jpg": "get?file=a.jpg",
+            "https://example.com/get%3Ffile%3Da.jpg": "get%3Ffile%3Da.jpg",
+            "https://example.com/a%20b.jpg": "a b.jpg",
+        },
+        {
+            "https://example.com/a%2523.jpg": "a%2523.jpg",
+            "https://example.com/a%23.jpg": "a%23.jpg",
+            "s3://bucket/a#.jpg": "a#.jpg",
+        },
+    ],
+    ids=["decoded", "decoded-as-another", "encoded-as-another"],
+)
+def test_images_of_two_names_never_get_one(tmp_path: Path, names: dict[str, str]):
+    """Only the name that an import encoded is decoded, and only when no other image of the split has it."""
+    dataset = create_dataset(
+        tmp_path / "dataset",
+        DatasetInfo(name="addresses", workspace=WorkspaceType.IMAGE, record=Record, views={"image": Image}),
+    )
+    # Another split has a JSON of its own, and so names of its own.
+    images = [("train", uri) for uri in names] + [("val", "https://example.com/get%3Ffile%3Da.jpg")]
+    dataset.add_data("records", [Record(id=f"r{index}", split=split) for index, (split, _) in enumerate(images)])
+    view = {"logical_name": "image", "width": 1, "height": 1, "format": "JPEG"}
+    dataset.add_data(
+        "images",
+        [Image(id=f"i{index}", record_id=f"r{index}", uri=uri, **view) for index, (_, uri) in enumerate(images)],
+    )
+
+    exported = export_dataset(dataset, tmp_path / "out", format="coco", media="uris")
+
+    images = json.loads((exported / "instances_train.json").read_text())["images"]
+    assert {image["coco_url"]: image["file_name"] for image in images} == names
+    (other,) = json.loads((exported / "instances_val.json").read_text())["images"]
+    assert other["file_name"] == "get?file=a.jpg"

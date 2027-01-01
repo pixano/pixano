@@ -75,11 +75,6 @@ def _combine_where(*clauses: str | None) -> str | None:
     return " AND ".join(filtered) if filtered else None
 
 
-def _count_rows(dataset: Dataset, table_name: str, where: str | None) -> int:
-    table = dataset.open_table(table_name)
-    return table.count_rows(where) if where else table.count_rows()
-
-
 def _list_rows(
     dataset: Dataset,
     table_name: str,
@@ -96,7 +91,7 @@ def _list_rows(
     )
 
     try:
-        total = _count_rows(dataset, table_name, combined_where)
+        total = dataset.count_rows_where(table_name, combined_where)
         rows = dataset.get_data(
             table_name=table_name,
             where=combined_where,
