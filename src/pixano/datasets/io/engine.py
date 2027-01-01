@@ -31,7 +31,6 @@ import json
 import logging
 import os
 import shutil
-import sys
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
@@ -789,7 +788,7 @@ class ImportEngine:
             if read_with is not spec:  # again, now that nobody else writes
                 _require_schema_of_plan(_schema_of(importer, source, read_with), plan)
                 # The plan may be older than the import that added this source.
-                every_file = AnalyzeLimits(max_media_probes=sys.maxsize)
+                every_file = AnalyzeLimits(max_media_probes=2**32 - 1)  # LanceDB takes no larger limit
                 if added := why_added_already(dataset, importer, source, spec, read_with, every_file):
                     raise PlanMismatchError(added)
             before = self.catalogue.find_import(dataset.incarnation, job_id)

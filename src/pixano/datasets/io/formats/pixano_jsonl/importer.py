@@ -954,6 +954,8 @@ class PixanoJsonlImporter(DatasetImporter):
 
         A source can hold the file of an image that the dataset stores as an address.
         """
+        if resolved.uri == uri:
+            return None
         try:
             return probe_image(context.resolver.local_path(uri))
         except MediaResolutionError:

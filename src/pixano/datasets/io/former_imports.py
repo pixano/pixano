@@ -27,7 +27,6 @@ from .spec import ImportSpec, kind_of_view
 _MEDIA_COLUMNS = ("record_id", "logical_name", "frame_index", "uri", "raw_bytes", "content")
 _MEDIA_PER_BATCH = 16
 _ROWS_PER_BATCH = 100_000
-_LARGEST_LIMIT = 2**32 - 1  # LanceDB refuses a larger one
 
 
 def _views_stored(dataset: Dataset, namespace: str) -> tuple[dict[str, str], dict[str, set[str]]]:
@@ -74,23 +73,25 @@ def _compare(
     ids = sorted({record_id for record_id, _ in paths})
     views = to_sql_list(sorted({view for _, view in paths}))
     comparisons: dict[str, Callable[[dict[str, Any]], bool]] = {}
-    folder = source.path  # a remote source has none
+    folder = source.path
     for name, schema in dataset.info.tables.items():
         if not is_view(schema):
             continue
         # An attribute of the images can have the name of a column of another medium.
         of_medium = canonical_base_schema_for_schema(schema).model_fields
         columns = [column for column in _MEDIA_COLUMNS if column in of_medium]
-        # The frames of a video are not files: only the first one is compared.
-        of_videos = is_sequence_frame(schema) and not (folder and any((folder / path).is_dir() for path in files))
+        # The frames of a video file are not files: only the first one is compared. A remote source does not say what
+        # its files are, so each frame is.
+        of_videos = (
+            folder is not None and is_sequence_frame(schema) and not any((folder / path).is_dir() for path in files)
+        )
         for start in range(0, len(ids), IDS_PER_QUERY):
             if limits.max_media_probes < 1:
                 return
             of_files = f"record_id IN {to_sql_list(ids[start : start + IDS_PER_QUERY])} AND logical_name IN {views}"
             of_files += " AND frame_index = 0" if of_videos else ""
             rows = dataset.open_table(name).search(None).select(columns).where(of_files)
-            left = min(limits.max_media_probes, _LARGEST_LIMIT)
-            for batch in rows.limit(left).to_batches(_MEDIA_PER_BATCH):
+            for batch in rows.limit(limits.max_media_probes).to_batches(_MEDIA_PER_BATCH):
                 limits.max_media_probes -= batch.num_rows
                 for row in batch.to_pylist():
                     path = paths.get((row["record_id"], row["logical_name"]))

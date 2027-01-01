@@ -25,6 +25,7 @@ from pixano.datasets.dataset_info import LAYOUT_VERSION
 from pixano.datasets.entity_attributes import EntityAttribute
 from pixano.datasets.io import (
     AnalyzeLimits,
+    BatchBundle,
     ImportPlan,
     ImportSpec,
     PlanMismatchError,
@@ -33,13 +34,14 @@ from pixano.datasets.io import (
     analyze,
     engine,
 )
+from pixano.datasets.io.errors import PixanoDataError
 from pixano.datasets.io.formats.pixano_jsonl.importer import PixanoJsonlImporter
 from pixano.datasets.io.ids import stable_id
 from pixano.datasets.io.testing import import_dataset, import_engine
 from pixano.datasets.utils.errors import DatasetSpecVersionError
 from pixano.db import Catalogue
 from pixano.features import NDArrayFloat
-from pixano.schemas import CompressedRLE, Entity, Image, Record
+from pixano.schemas import CompressedRLE, Entity, Image, Record, SequenceFrame
 from tests.assets.sample_data.metadata import IMAGE_JPG_ASSET_URL, VIDEO_MP4_ASSET_URL
 from tests.datasets.io._toy_importer import ToyImporter
 from tests.fixtures.datasets.older import give_layout_version
@@ -419,6 +421,28 @@ class TestTheSizeOfAnImage:
         self._add_line(catalogue, tmp_path, {"uri": self.WEB, "width": 640, "height": 480})
 
         assert self._add_line(catalogue, tmp_path, f"{self.WEB}?v=2") == (f"{self.WEB}?v=2", 0, 0)
+        alone = {"uri": f"{self.WEB}?v=3", "width": 64}
+        assert self._add_line(catalogue, tmp_path, alone) == (f"{self.WEB}?v=3", 64, 0)
+
+    @pytest.mark.parametrize("media", [{"mode": "embed"}, BY_ADDRESS], ids=["embed", "uri"])
+    def test_an_address_can_be_longer_than_the_path_of_a_file(
+        self, catalogue: Catalogue, tmp_path: Path, media: dict[str, str]
+    ) -> None:
+        """Such as a signed one: nothing looks for a file of that name."""
+        create_dataset_of_images(catalogue, "pets")
+        signed = f"{self.WEB}?token={'a' * 5000}"
+
+        assert self._add_line(catalogue, tmp_path, signed, media=media) == (signed, 0, 0)
+
+    def test_a_file_that_is_no_image_has_none(self, catalogue: Catalogue, tmp_path: Path) -> None:
+        """It is an error only when it is embedded."""
+        create_dataset_of_images(catalogue, "pets")
+        (tmp_path / "pets" / "train").mkdir(parents=True)
+        (tmp_path / "pets" / "train" / "a.png").write_text("text")
+
+        with pytest.raises(PixanoDataError, match="a.png"):
+            self._add_line(catalogue, tmp_path, "a.png")
+        assert self._add_line(catalogue, tmp_path, "a.png", media=self.BY_ADDRESS) == (self.WEB, 0, 0)
 
     def test_it_is_read_when_the_source_holds_the_file(self, catalogue: Catalogue, tmp_path: Path) -> None:
         """Also for an image that was embedded, and becomes an address."""
@@ -1210,6 +1234,21 @@ class TestARepeatedImport:
 
         assert media_read == {"compared": probes // 2, "fetched": probes // 2, "left": probes - probes // 2}
 
+    def test_the_images_of_another_view_do_not_count(
+        self, catalogue: Catalogue, tmp_path: Path, media_read: dict[str, int]
+    ) -> None:
+        """Those of `cats`, of which the source has no file any more: none is read in the place of one to compare."""
+        create_dataset_of_images(catalogue, "pets")
+        files = [f"{view}__{number}" for view in ("cats", "image") for number in range(8)]
+        source = _pictures(tmp_path / "batch", **dict.fromkeys(files, 20))
+        _import(catalogue, source, _spec(schema={"views": {"cats": "image", "image": "image"}}))
+        shutil.rmtree(source / "cats")
+        media_read.update(compared=0, fetched=0)
+
+        assert _analyze_reading(catalogue, source, 8).report.is_valid
+
+        assert media_read == {"compared": 4, "fetched": 4, "left": 4}
+
     @pytest.mark.parametrize("options", [{}, {"frames": "folders"}], ids=["images", "frames"])
     def test_a_folder_that_two_views_can_take_is_refused(
         self, catalogue: Catalogue, tmp_path: Path, options: dict[str, str]
@@ -1776,6 +1815,42 @@ class TestAnImporterOfAPlugIn:
 
         images = catalogue.open(catalogue.resolve("pets")).open_table("images").to_arrow()
         assert images.column("raw_bytes").to_pylist() == [b"red", b"red"]
+
+    def test_one_that_gives_the_frames_of_a_remote_video_replaces_none(self, catalogue: Catalogue) -> None:
+        """Nothing says whether it is the file of a video, whose first frame tells the others: each one is compared."""
+        id = stable_id("toy", "record", 0)
+
+        class Importer(ToyImporter):
+            """One frame for each byte."""
+
+            def files_read(self, source: SourceRef, spec: ImportSpec) -> dict[str, tuple[str, str]]:
+                return {"clip": (id, "clip")}
+
+            def comparison_with(self, source: SourceRef, spec: ImportSpec, path: str) -> Any:
+                return lambda row: row["raw_bytes"][0] == self.image_bytes[row["frame_index"]]
+
+            def iter_batches(self, *args: Any, **options: Any) -> Iterator[BatchBundle]:
+                clip = {"record_id": id, "logical_name": "clip"}
+                frames = [
+                    SequenceFrame(id=f"f{index}", raw_bytes=bytes([byte]), frame_index=index, timestamp=index, **clip)
+                    for index, byte in enumerate(self.image_bytes)
+                ]
+                yield BatchBundle(
+                    tables={"records": [Record(id=id)], "sequence_frames": frames}, cursor={"ordinal": 1}
+                )
+
+        def add(frames: bytes, **fields: Any) -> None:
+            spec = _spec(ids={"namespace": "toy"}, **fields)
+            importer = Importer(num_records=1, image_bytes=frames)
+            import_dataset("hub://org/repo", catalogue.library_dir.parent, spec, importer=importer)
+
+        add(b"abc", mode="create", schema={"views": {"clip": "sequence_frames"}})
+        add(b"abc")
+        with pytest.raises(SpecValidationError, match="source_added_with_other_views"):
+            add(b"abd")
+
+        stored = catalogue.open(catalogue.resolve("pets")).open_table("sequence_frames").to_arrow()
+        assert sorted(stored.column("raw_bytes").to_pylist()) == [b"a", b"b", b"c"]
 
     def test_one_that_extends_a_format_of_pixano_keeps_the_schema_it_supplies(
         self, catalogue: Catalogue, tmp_path: Path

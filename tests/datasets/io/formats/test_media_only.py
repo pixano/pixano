@@ -102,6 +102,7 @@ class TestDiscovery:
             ({"views": {"image": "image"}}, ["image/a.jpg", "c.jpg"], {"files_outside_views": 1}),
             ({"views": {"image": "image"}}, ["image/a.jpg", "clips/b.mp4"], {"files_of_no_view": 1}),
             ({"views": {"image": "image"}}, ["cats/a.jpg", "b.jpg"], {"files_outside_splits": 1}),
+            ({"views": {"image": "image"}}, ["cats/a.jpg", "default/b.jpg"], {}),
             (
                 {"views": {"left": "image", "right": "image"}},
                 ["train/left/a.jpg", "train/right/a.jpg", "train/top/a.jpg", "train/b.jpg"],
