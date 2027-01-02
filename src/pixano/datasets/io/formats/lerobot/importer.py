@@ -43,7 +43,7 @@ from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, Sour
 from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_video
 from ...plan import AnalyzeLimits, ImportPlan, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
-from ...spec import ImportSpec, resolve_dataset_info
+from ...spec import ANSWERED_OF_A_VIDEO, ImportSpec, resolve_dataset_info
 from .hub import materialize_files, materialize_meta
 from .layout import Episode, LeRobotLayout, camera_view_name, parse_episode_selection, parse_layout
 
@@ -60,7 +60,8 @@ def _validate_custom_attrs(
     protected = set(base.model_fields) | (reserved or set())
     if collisions := protected.intersection(attrs):
         raise SpecValidationError(
-            f"LeRobot {label} attrs cannot override source metadata: {', '.join(sorted(collisions))}."
+            f"LeRobot {label} attrs cannot override source metadata: {', '.join(sorted(collisions))}. "
+            "Give them another name."
         )
     for name in attrs:
         if (
@@ -177,7 +178,8 @@ class LeRobotImporter(DatasetImporter):
                 view = {"kind": declaration} if isinstance(declaration, str) else dict(declaration or {})
                 if view.get("kind", view_kind) != view_kind:
                     raise SpecValidationError(f"LeRobot view '{name}' must use kind '{view_kind}'.")
-                _validate_custom_attrs(f"view '{name}'", view.get("attrs", {}), view_base)
+                reserved = set(ANSWERED_OF_A_VIDEO) if view_base is Video else None
+                _validate_custom_attrs(f"view '{name}'", view.get("attrs", {}), view_base, reserved)
                 payload["schema"]["views"][name].update(view)
             _validate_custom_attrs("entity", spec.schema_.entity.get("attrs", {}), Entity)
             if spec.schema_.entity_dynamic_state is not None:

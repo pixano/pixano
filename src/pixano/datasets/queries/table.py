@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from lancedb.db import LanceTable
 from lancedb.pydantic import LanceModel as _LanceModel
+from lancedb.query import LanceQueryBuilder
 from typing_extensions import Self
 
 
@@ -331,6 +332,11 @@ class TableQueryBuilder:
         except Exception:  # pragma: no cover - lancedb introspection failure
             return False
 
+    @staticmethod
+    def _read(query: LanceQueryBuilder) -> pa.Table:
+        """Run a query. Who selects a column of blobs wants the bytes, not where Lance keeps them."""
+        return query.to_arrow(blob_mode="bytes")
+
     def _execute(self) -> pa.Table:
         """Run the query. An array that has no value is null (`as_read`)."""
         return as_read(self._run())
@@ -389,7 +395,7 @@ class TableQueryBuilder:
                 query = query.where(self._where)
             if self._offset:
                 query = query.offset(self._offset)
-            result = query.to_arrow()
+            result = self._read(query)
             if self._where is not None and self._limit is not None:
                 result = result.slice(0, self._limit)
             return result
@@ -410,7 +416,7 @@ class TableQueryBuilder:
                 query = self.table.search(None).select(columns).limit(fetch_limit)
                 if self._where is not None:
                     query = query.where(self._where)
-                arrow_table = query.to_arrow()
+                arrow_table = self._read(query)
                 return arrow_table.slice(offset, limit if limit is not None else max(arrow_table.num_rows - offset, 0))
             else:
                 # ORDER BY on a regular column — need to fetch all matching rows, sort, then slice
@@ -420,7 +426,7 @@ class TableQueryBuilder:
                 query = self.table.search(None).select(columns).limit(total)
                 if self._where is not None:
                     query = query.where(self._where)
-                arrow_table = query.to_arrow()  # noqa: F841
+                arrow_table = self._read(query)  # noqa: F841
 
                 def duckdb_format_column(column):
                     if "." in column:
@@ -469,7 +475,7 @@ class TableQueryBuilder:
             query = self.table.search(None).select(columns).limit(total)
             if self._where is not None:
                 query = query.where(self._where)
-            arrow_table = query.to_arrow()  # noqa: F841
+            arrow_table = self._read(query)  # noqa: F841
 
             def duckdb_format_column(column):
                 if "." in column:
@@ -530,7 +536,7 @@ class TableQueryBuilder:
         # Add back excluded blob columns with empty defaults for Pydantic validation
         if self._blob_columns:
             for blob_col in self._blob_columns:
-                if blob_col not in result.column_names:
+                if blob_col not in result.column_names and model.model_fields[blob_col].is_required():
                     null_col = pa.array([b""] * result.num_rows, type=pa.binary())
                     result = result.append_column(blob_col, null_col)
         return [model(**row) for row in result.to_pylist()]

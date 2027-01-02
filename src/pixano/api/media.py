@@ -27,6 +27,11 @@ FORMAT_TO_MIME: dict[str, str] = {
     "PDF": "application/pdf",
     "ply": "application/x-ply",
     "pcd": "application/x-pcd",
+    "mp4": "video/mp4",
+    "mov": "video/quicktime",
+    "webm": "video/webm",
+    "mkv": "video/x-matroska",
+    "avi": "video/x-msvideo",
 }
 
 MULTIPART_BOUNDARY = b"frame_boundary"
@@ -36,7 +41,7 @@ def media_type_from_format(media_format: str | None) -> str:
     """Map a media format string to a MIME type."""
     if not media_format:
         return "application/octet-stream"
-    return FORMAT_TO_MIME.get(media_format, "application/octet-stream")
+    return FORMAT_TO_MIME.get(media_format.lower(), "application/octet-stream")
 
 
 def iter_multipart_frames(frames: Iterable[tuple[int, bytes, str]]) -> Iterator[bytes]:

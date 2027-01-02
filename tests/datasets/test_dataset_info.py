@@ -94,4 +94,4 @@ class TestDatasetInfo:
 
 
 def test_a_new_one_is_at_the_layout_of_this_release():
-    assert DatasetInfo().spec_version == LAYOUT_VERSION == 6
+    assert DatasetInfo().spec_version == LAYOUT_VERSION == 7

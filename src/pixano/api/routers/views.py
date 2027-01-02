@@ -8,10 +8,13 @@
 
 import hashlib
 import io
-from typing import Annotated, Any
+import re
+from collections.abc import Iterator
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import PIL.Image
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 
 from pixano.api.media import MULTIPART_BOUNDARY, iter_multipart_frames, media_type_from_format
@@ -22,12 +25,18 @@ from pixano.api.models import (
     PointCloudResponse,
     SFrameResponse,
     TextResponse,
+    VideoItemResponse,
+    VideoResponse,
+    serialize_row,
 )
 from pixano.api.routers._deps import PaginationParams, get_dataset_dep
 from pixano.datasets import Dataset
+from pixano.datasets.dataset import VideoFile
 from pixano.datasets.utils import DatasetPaginationError
 from pixano.datasets.utils.errors import DatasetAccessError, TableMissingError
+from pixano.schemas import Video
 from pixano.schemas.schema_group import SchemaGroup
+from pixano.utils.python import quote_sql_string
 
 
 router = APIRouter(prefix="/datasets/{dataset_id}", tags=["Views"])
@@ -37,6 +46,10 @@ CALIBRATED_IMAGE_TABLE = "calibrated_images"
 TEXT_TABLE = "texts"
 SFRAME_TABLE = "sequence_frames"
 POINT_CLOUD_TABLE = "point_clouds"
+VIDEO_TABLE = "videos"
+
+#: How much of a video is read from Lance and sent at a time.
+VIDEO_BLOCK = 256 * 1024
 
 
 def _resolve_image_table(dataset: Dataset) -> str:
@@ -73,8 +86,8 @@ def _list_rows(
     where: str | None = None,
 ) -> tuple[list[Any], int]:
     combined_where = _combine_where(
-        f"record_id = '{record_id}'" if record_id else None,
-        f"logical_name = '{view_name}'" if view_name else None,
+        f"record_id = {quote_sql_string(record_id)}" if record_id else None,
+        f"logical_name = {quote_sql_string(view_name)}" if view_name else None,
         f"({where})" if where else None,
     )
 
@@ -116,6 +129,70 @@ def _stream_blob(dataset: Dataset, table_name: str, row_id: str) -> Response:
     blob_data, fmt = result
     # In-memory bytes: a plain Response avoids per-chunk threadpool hops.
     return Response(content=blob_data, media_type=media_type_from_format(fmt))
+
+
+def _byte_range(header: str, size: int) -> tuple[int, int] | None:
+    """The bytes that a `Range` asks for, from a first one to the one after the last.
+
+    Returns:
+        The range, which starts at `size` or after it when the file has none of these bytes. None for a header that
+        is not one range of bytes: it is ignored (API-104).
+    """
+    # Python reads a number of 4,300 digits at most.
+    asked = re.fullmatch(r"bytes=([0-9]{0,4300})-([0-9]{0,4300})", header.strip())
+    if asked is None or asked.group() == "bytes=-":
+        return None
+    first, last = asked.groups()
+    if not first:
+        return max(size - int(last), 0), size
+    if last and int(last) < int(first):
+        return None
+    return int(first), min(int(last) + 1, size) if last else size
+
+
+def _video_blocks(video: VideoFile, start: int, end: int) -> Iterator[bytes]:
+    """The bytes of a video, each block read when the one before it was sent: none is once the client has left."""
+    with video.file as file:
+        for offset in range(start, end, VIDEO_BLOCK):
+            yield file.read_range(offset, min(VIDEO_BLOCK, end - offset))
+
+
+def _stream_video(
+    dataset: Dataset,
+    video_id: str,
+    column: Literal["raw_bytes", "playback_bytes"],
+    range_header: str | None,
+    if_range: str | None,
+) -> Response:
+    """Answer a file that a video holds, or the part of it that the client asks for."""
+    try:
+        video = dataset.open_video_file(VIDEO_TABLE, video_id, column)
+    except DatasetAccessError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    if video is None:
+        what = "playback copy" if column == "playback_bytes" else "embedded blob"
+        raise HTTPException(status_code=404, detail=f"Resource '{video_id}' has no {what}.")
+
+    size = video.file.size()
+    etag = f'"{video.tag}"'
+    headers = {"Accept-Ranges": "bytes", "ETag": etag}
+    status_code, start, end = 200, 0, size
+    asked = _byte_range(range_header, size) if range_header and if_range in (None, etag) else None
+    if asked is not None:
+        start, end = asked
+        if start >= size:
+            raise HTTPException(
+                status_code=416,
+                detail=f"The video '{video_id}' has {size} bytes.",
+                headers={**headers, "Content-Range": f"bytes */{size}"},
+            )
+        status_code, headers["Content-Range"] = 206, f"bytes {start}-{end - 1}/{size}"
+    return StreamingResponse(
+        _video_blocks(video, start, end),
+        status_code=status_code,
+        media_type="video/mp4" if column == "playback_bytes" else media_type_from_format(video.format),
+        headers={**headers, "Content-Length": str(end - start)},
+    )
 
 
 PREVIEW_SIZES = (128, 256, 512)
@@ -352,6 +429,40 @@ def _list_point_cloud_responses(
         limit=pagination.limit,
         offset=pagination.offset,
     )
+
+
+def _nanoseconds(seconds: float) -> int:
+    return round(seconds * 1_000_000_000)
+
+
+def _to_video_item(dataset_id: str, row: Any, has_a_copy: bool) -> VideoItemResponse:
+    own = serialize_row(row, exclude_fields=set(Video.model_fields))
+    return VideoItemResponse(
+        **{
+            **own,
+            "id": row.id,
+            "record_id": row.record_id,
+            "logical_name": row.logical_name,
+            "created_at": str(getattr(row, "created_at", "") or ""),
+            "updated_at": str(getattr(row, "updated_at", "") or ""),
+            "src": row.uri or quote(f"/datasets/{dataset_id}/videos/{row.id}/{'playback' if has_a_copy else 'blob'}"),
+            "format": row.format,
+            "codec": row.codec,
+            "width": row.width,
+            "height": row.height,
+            "fps": row.fps,
+            "num_frames": row.num_frames,
+            "duration": row.duration,
+            "clock_domain": row.clock_domain,
+            "from_timestamp_ns": _nanoseconds(row.from_timestamp),
+            "to_timestamp_ns": None if row.to_timestamp is None else _nanoseconds(row.to_timestamp),
+        }
+    )
+
+
+def _to_video_response(dataset_id: str, row: Any, has_a_copy: bool) -> VideoResponse:
+    item = _to_video_item(dataset_id, row, has_a_copy)
+    return VideoResponse(**item.model_dump(), timestamps_ns=row.timestamps_ns)
 
 
 @router.get("/images", response_model=PaginatedResponse[CalibratedImageResponse], operation_id="list_images")
@@ -638,4 +749,81 @@ def list_record_point_clouds(
         record_id=record_id,
         view_name=view_name,
         where=where,
+    )
+
+
+@router.get("/videos", response_model=PaginatedResponse[VideoItemResponse], operation_id="list_videos")
+def list_videos(
+    dataset_id: str,
+    dataset: Dataset = Depends(get_dataset_dep),
+    pagination: PaginationParams = Depends(),
+    record_id: str | None = None,
+    view_name: str | None = None,
+) -> PaginatedResponse[VideoItemResponse]:
+    """List video views with optional filtering, without the times of their images."""
+    rows, total = _list_rows(dataset, VIDEO_TABLE, pagination=pagination, record_id=record_id, view_name=view_name)
+    copied = dataset.videos_with_a_playback_copy(VIDEO_TABLE, [row.id for row in rows])
+    return PaginatedResponse(
+        items=[_to_video_item(dataset_id, row, row.id in copied) for row in rows],
+        total=total,
+        limit=pagination.limit,
+        offset=pagination.offset,
+    )
+
+
+@router.get("/videos/{id}", response_model=VideoResponse, operation_id="get_video")
+def get_video(id: str, dataset_id: str, dataset: Dataset = Depends(get_dataset_dep)) -> VideoResponse:
+    """Fetch a single video view by ID."""
+    row = _get_row(dataset, VIDEO_TABLE, id)
+    return _to_video_response(dataset_id, row, bool(dataset.videos_with_a_playback_copy(VIDEO_TABLE, [id])))
+
+
+@router.get("/videos/{id}/blob", operation_id="get_video_blob")
+def get_video_blob(
+    id: str,
+    dataset: Dataset = Depends(get_dataset_dep),
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+    if_range: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Stream the bytes of a video, as it was given, or the range of them that is asked for."""
+    return _stream_video(dataset, id, "raw_bytes", range_header, if_range)
+
+
+@router.get("/videos/{id}/playback", operation_id="get_video_playback")
+def get_video_playback(
+    id: str,
+    dataset: Dataset = Depends(get_dataset_dep),
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+    if_range: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Stream the playback copy of a video, or the range of its bytes that is asked for."""
+    return _stream_video(dataset, id, "playback_bytes", range_header, if_range)
+
+
+@router.get("/videos/{id}/preview", operation_id="get_video_preview")
+def get_video_preview(id: str, dataset: Dataset = Depends(get_dataset_dep)) -> Response:
+    """Stream the poster of a video."""
+    return _stream_preview(dataset, VIDEO_TABLE, id)
+
+
+@router.get(
+    "/records/{record_id}/videos",
+    response_model=PaginatedResponse[VideoResponse],
+    operation_id="list_record_videos",
+)
+def list_record_videos(
+    record_id: str,
+    dataset_id: str,
+    dataset: Dataset = Depends(get_dataset_dep),
+    pagination: PaginationParams = Depends(),
+    view_name: str | None = None,
+) -> PaginatedResponse[VideoResponse]:
+    """List videos belonging to a specific record."""
+    rows, total = _list_rows(dataset, VIDEO_TABLE, pagination=pagination, record_id=record_id, view_name=view_name)
+    copied = dataset.videos_with_a_playback_copy(VIDEO_TABLE, [row.id for row in rows])
+    return PaginatedResponse(
+        items=[_to_video_response(dataset_id, row, row.id in copied) for row in rows],
+        total=total,
+        limit=pagination.limit,
+        offset=pagination.offset,
     )

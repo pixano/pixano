@@ -49,7 +49,7 @@ from pixano.db import DATABASE_FAILED, Catalogue, Database, ProductionDatabaseEr
 # connection sits in CONNECTING and nothing ever arrives. It only shows with a
 # real client — curl sends no Accept-Encoding by default, so the middleware
 # passes it through untouched and the stream appears to work.
-_GZIP_BYPASS_SUFFIXES = ("/blob", "/preview", "/events")
+_GZIP_BYPASS_SUFFIXES = ("/blob", "/playback", "/preview", "/events")
 _GZIP_BYPASS_SEGMENTS = ("/sframes/batch", "/media/")
 
 

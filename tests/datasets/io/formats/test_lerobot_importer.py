@@ -20,6 +20,7 @@ from pixano.datasets.io import (
     ImportSpec,
     MetadataError,
     SourceRef,
+    analyze,
     ffmpeg_available,
     ffprobe_available,
 )
@@ -672,6 +673,32 @@ class TestLeRobotCustomSchema:
         plan = importer.analyze(source, spec, AnalyzeLimits())
         assert not plan.report.is_valid
         assert message in plan.report.findings["invalid_schema"].suggestion
+
+    @needs_ffmpeg
+    @pytest.mark.parametrize("name", ["src", "from_timestamp_ns", "to_timestamp_ns", "created_at", "updated_at"])
+    def test_a_camera_kept_as_a_video_takes_no_name_that_the_api_answers(self, tmp_path: Path, name: str):
+        """Its value would be hidden (DATA-84). The camera need not say that it is a video (IO-156)."""
+        source = make_v21_dataset(tmp_path / "ds", episodes=1)
+        spec = {"schema": {"views": {"top": {"attrs": {name: "str"}}}}}
+
+        as_images, as_video = (
+            analyze(source, ImportSpec.model_validate({**spec, "options": {"frames": frames}})).report
+            for frames in ("extract", "reference")
+        )
+
+        assert as_images.is_valid
+        (error,) = as_video.errors
+
+        assert "view 'top'" in error.suggestion and f"{name}. Give them another name" in error.suggestion
+
+    def test_a_name_that_is_no_text_is_an_error_of_the_schema(self, tmp_path: Path):
+        """YAML reads `on: str` as a key `True`."""
+        source, spec_file = make_v21_dataset(tmp_path / "ds", episodes=1), tmp_path / "dataset.yaml"
+        spec_file.write_text("options: {frames: reference}\nschema: {views: {top: {kind: video, attrs: {on: str}}}}\n")
+
+        (error,) = analyze(source, ImportSpec.from_yaml(spec_file)).report.errors
+
+        assert error.code == "invalid_schema" and "attr 'True' is not a valid" in error.suggestion
 
     def test_schema_manifest_remains_an_exact_override(self, tmp_path: Path):
         from pixano.schemas import Image

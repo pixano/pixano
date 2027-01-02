@@ -46,6 +46,7 @@ from pixano.datasets.utils.errors import (
     TableMissingError,
     unless_library_lost,
 )
+from pixano.datasets.utils.storage import optimize
 from pixano.datasets.workspaces import WorkspaceType
 from pixano.db import Catalogue, ProductionDatabaseError
 
@@ -575,14 +576,14 @@ def optimize_dataset(
     data_dir: Path = typer.Argument(..., help="Pixano data directory."),
     dataset: str = typer.Argument(..., help="Dataset name or id in the library."),
 ) -> None:
-    """Index the standard filter columns and compact a dataset (fast filtered pagination)."""
+    """Index the standard filter columns and compact a dataset, its videos apart (fast filtered pagination)."""
     with _open_library(data_dir, "Nothing was changed", to_import=False) as catalogue:
         try:
             ds = catalogue.open(catalogue.resolve(dataset))
             with unless_library_lost(catalogue.library_dir), ds.write_lock():
                 ds.create_scalar_indexes()
                 for name in ds.info.tables:
-                    ds.open_table(name).optimize()
+                    optimize(ds.open_table(name))
         except (*_REFUSED, FileNotFoundError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(code=1) from None
