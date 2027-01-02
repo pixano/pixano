@@ -16,10 +16,10 @@ from typer.testing import CliRunner
 
 from pixano.cli import app as command_line
 from pixano.datasets import Dataset, DatasetInfo
-from pixano.datasets.io import ImportSpec
+from pixano.datasets.io import ImportSpec, SpecValidationError, analyze
 from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
 from pixano.schemas import BBox, Image, Record, Video
-from tests.fixtures.videos import make_video, needs_ffmpeg, video_row
+from tests.fixtures.videos import FPS, make_video, needs_ffmpeg, video_row
 
 
 pytestmark = needs_ffmpeg
@@ -220,3 +220,44 @@ class TestImport:
         dataset = open_dataset(done.dataset_path)
         assert self._stored(dataset) == sorted(make_video(seed) for seed in range(3))
         assert done.storage_mode == dataset.info.storage_mode == "embedded"
+
+    @staticmethod
+    def _with_attribute(how: str, name: str, **field: Any) -> dict[str, Any]:
+        """The schema of a view `front` of videos that have this attribute, declared one way or the other."""
+        field = field or {"type": "str", "collection": False, "required": False, "default": "00057"}
+        if how == "schema":
+            return {"schema": {"views": {"front": {"kind": "video", "attrs": {name: field}}}}}
+        videos = {"base": "Video", "name": "CustomVideo", "fields": {name: field}}
+        return {"schema": None, "schema_manifest": {"record": {"base": "Record", "fields": {}}, "views": {"front": videos}}}
+
+    @pytest.mark.parametrize("how", ["schema", "schema_manifest"])
+    @pytest.mark.parametrize("name", ["playback_bytes", "keyframe_distance", "fps", "model_dump", "src"])
+    def test_an_attribute_under_a_name_of_pixano_is_refused(self, tmp_path: Path, how: str, name: str) -> None:
+        """Its values would go in a column of Pixano's, and the videos would not be read again (DATA-84, IO-156)."""
+        source, data_dir = self._source(tmp_path / "source", range(1)), tmp_path / "data"
+        spec = self._spec(**self._with_attribute(how, name))
+
+        (finding,) = analyze(source, spec).report.errors
+
+        assert finding.code == "reserved_attribute"
+        assert f"view 'front': {name}" in finding.suggestion and "another name" in finding.suggestion
+        with pytest.raises(SpecValidationError, match=name):
+            import_dataset(source, data_dir, spec)
+        assert not list(data_dir.glob("library/*/*.lance"))
+
+    @pytest.mark.parametrize(
+        "how,name,field",
+        [
+            ("schema", "weather", {}),
+            ("schema_manifest", "weather", {}),
+            # As Pixano gives it to every video: no attribute of this dataset.
+            ("schema_manifest", "fps", {"type": "float", "collection": False, "required": True}),
+        ],
+    )
+    def test_the_other_attributes_are_kept(self, tmp_path: Path, how: str, name: str, field: dict[str, Any]) -> None:
+        source, spec = self._source(tmp_path / "source", range(1)), self._spec(**self._with_attribute(how, name, **field))
+
+        done = import_dataset(source, tmp_path / "data", spec)
+
+        (video,) = open_dataset(done.dataset_path).get_data("videos", limit=1)
+        assert getattr(video, name) == ("00057" if name == "weather" else FPS)

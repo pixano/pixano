@@ -455,6 +455,40 @@ def workspace_preset(workspace: WorkspaceType) -> DatasetInfo:
     raise SpecValidationError(f"No workspace preset for workspace '{workspace.value}'.")
 
 
+def reserved_video_attributes(spec: ImportSpec) -> dict[str, list[str]]:
+    """The attributes that a spec gives its videos under a name that Pixano keeps for itself (DATA-84).
+
+    A `schema_manifest` may also hold the columns that Pixano gives every video, as they are: they are no attributes.
+    What is no mapping is left to `resolve_dataset_info`, which says what is wrong with it.
+
+    Args:
+        spec: The import spec.
+
+    Returns:
+        The names, for each view that declares some.
+    """
+    from pixano.datasets.dataset_schema import _manifest_field_matches_base
+
+    manifest = spec.schema_manifest
+    if manifest is not None:
+        views, video, attrs = manifest.get("views"), ("base", "Video"), "fields"
+    else:
+        views, video, attrs = spec.schema_.views if spec.schema_ else None, ("kind", "video"), "attrs"
+    reserved: dict[str, list[str]] = {}
+    for view, declared in views.items() if isinstance(views, dict) else ():
+        if not isinstance(declared, dict) or video not in declared.items():
+            continue
+        names = declared.get(attrs)
+        for name, field in names.items() if isinstance(names, dict) else ():
+            own = Video.model_fields.get(name)
+            if manifest is not None and _manifest_field_matches_base(name, field, own):
+                continue
+            # `src` is the address of the video, which the API computes (API-106).
+            if own is not None or hasattr(Video, name) or name == "src":
+                reserved.setdefault(view, []).append(name)
+    return reserved
+
+
 def resolve_dataset_info(spec: ImportSpec) -> DatasetInfo:
     """Resolve the target `DatasetInfo` for a spec (spec §4).
 

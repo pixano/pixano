@@ -41,7 +41,7 @@ from .importer import DatasetImporter, SourceRef
 from .plan import AnalyzeLimits, ImportPlan, Provenance, fingerprint
 from .progress import ProgressSink
 from .registry import FORMATS
-from .spec import ExportSpec, ImportSpec
+from .spec import ExportSpec, ImportSpec, reserved_video_attributes
 
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,17 @@ def analyze(
     spec = spec or ImportSpec()
     source_ref = SourceRef.from_string(str(source))
     resolved = _resolve_importer(source_ref, spec, importer)
+    if reserved := reserved_video_attributes(spec):
+        # Before the importer reads the source with this schema, whatever the format (IO-156).
+        format_name, version = importer_identity(resolved)
+        plan = ImportPlan(format=format_name, importer_version=version, spec_fingerprint=spec.fingerprint())
+        named = "; ".join(f"view '{view}': {', '.join(names)}" for view, names in reserved.items())
+        plan.report.add(
+            "reserved_attribute",
+            Provenance(file=source_ref.location()),
+            suggestion=f"Pixano keeps these names for itself on a video ({named}). Give them another name.",
+        )
+        return plan
     read_with = _spec_to_read_with(source, spec, resolved, catalogue, info)
     limits = limits or AnalyzeLimits()
     probes, added = limits.max_media_probes, ""

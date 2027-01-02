@@ -20,6 +20,7 @@ from pixano.datasets.io import (
     ImportSpec,
     MetadataError,
     SourceRef,
+    analyze,
     ffmpeg_available,
     ffprobe_available,
 )
@@ -672,6 +673,17 @@ class TestLeRobotCustomSchema:
         plan = importer.analyze(source, spec, AnalyzeLimits())
         assert not plan.report.is_valid
         assert message in plan.report.findings["invalid_schema"].suggestion
+
+    @needs_ffmpeg
+    def test_a_camera_kept_as_a_video_takes_no_attribute_named_src(self, tmp_path: Path):
+        """The API computes the `src` of a video (DATA-84). The camera need not say that it is one (IO-156)."""
+        source = make_v21_dataset(tmp_path / "ds", episodes=1)
+        spec = {"schema": {"views": {"top": {"attrs": {"src": "str"}}}}}
+
+        assert analyze(source, ImportSpec.model_validate({**spec, "options": {"frames": "extract"}})).report.is_valid
+        (error,) = analyze(source, ImportSpec.model_validate({**spec, "options": {"frames": "reference"}})).report.errors
+
+        assert "view 'top'" in error.suggestion and "src. Give them another name" in error.suggestion
 
     def test_schema_manifest_remains_an_exact_override(self, tmp_path: Path):
         from pixano.schemas import Image
