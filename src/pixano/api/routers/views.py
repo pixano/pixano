@@ -11,6 +11,7 @@ import io
 import re
 from collections.abc import Iterator
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import PIL.Image
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -444,7 +445,7 @@ def _to_video_item(dataset_id: str, row: Any, has_a_copy: bool) -> VideoItemResp
             "logical_name": row.logical_name,
             "created_at": str(getattr(row, "created_at", "") or ""),
             "updated_at": str(getattr(row, "updated_at", "") or ""),
-            "src": row.uri or f"/datasets/{dataset_id}/videos/{row.id}/{'playback' if has_a_copy else 'blob'}",
+            "src": row.uri or quote(f"/datasets/{dataset_id}/videos/{row.id}/{'playback' if has_a_copy else 'blob'}"),
             "format": row.format,
             "codec": row.codec,
             "width": row.width,

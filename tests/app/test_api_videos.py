@@ -10,6 +10,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -373,3 +374,30 @@ def test_an_attribute_of_another_table_can_have_the_name_of_the_copy(tmp_path: P
     assert answer.status_code == 200
     stored = open_dataset(dataset.path).get_data("records", ids="r")
     assert (stored.comment, stored.playback_bytes) == ("seen", 12345)
+
+
+@pytest.mark.parametrize("id", ["take%41", "clip #1", "why?"])
+def test_the_addresses_of_a_video_lead_to_it_whatever_its_id(tmp_path: Path, id: str) -> None:
+    """In an address, `take%41` is the video `takeA`, and what follows a `#` or a `?` is not of the path."""
+    info = DatasetInfo(id="d", name="d", record=Record, views={"front": Video})
+    dataset = create_dataset(tmp_path / "library" / "d", info)
+    other = video_row("takeA", record_id="r1", raw_bytes=b"no", preview=b"no", preview_format="jpeg")
+    embedded = video_row(id, raw_bytes=b"original", preview=b"poster", preview_format="jpeg")
+    copied = video_row(f"{id} bis", logical_name="back", raw_bytes=b"original", playback_bytes=b"copy")
+    dataset.add_records({"records": [Record(id="r0"), Record(id="r1")], "videos": [other, embedded, copied]})
+    app = deploy(Settings(data_dir=tmp_path))
+
+    def get(address: str) -> httpx.Response:
+        """As a browser does it: `TestClient` decodes an address twice, and a server once."""
+
+        async def answer() -> httpx.Response:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+                return await client.get(address)
+
+        return asyncio.run(answer())
+
+    videos = get("/datasets/d/records/r0/videos").json()["items"]
+    records = get("/datasets/d/records?include=view_previews").json()["items"]
+
+    assert {video["id"]: get(video["src"]).content for video in videos} == {id: b"original", copied.id: b"copy"}
+    assert get(records[0]["view_previews"]["front"]["preview_url"]).content == b"poster"

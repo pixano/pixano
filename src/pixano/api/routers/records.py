@@ -7,6 +7,7 @@
 """Records router with optional explorer preview expansion."""
 
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -107,7 +108,7 @@ def _resolve_view_previews(
                 resource=resource,
                 id=row_id,
                 kind="image",
-                preview_url=f"/datasets/{dataset_id}/{resource}/{row_id}/preview",
+                preview_url=quote(f"/datasets/{dataset_id}/{resource}/{row_id}/preview"),
             )
 
     # Image-family views live in either the `images` table (plain Image) or the
