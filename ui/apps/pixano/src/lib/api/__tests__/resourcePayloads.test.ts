@@ -6,11 +6,11 @@ License: CECILL-C
 
 import { describe, expect, it } from "vitest";
 
-import { toRawAnnotation } from "../adapters";
+import { toRawAnnotation, toRawEntity } from "../adapters";
 import { normalizeTableName } from "../resourceNames";
 import { toAcceptMutation, toResourceMutation, type ResourceMutation } from "../resourcePayloads";
 import type { RecordComponentResponse } from "../restTypes";
-import { Annotation, BBox } from "$lib/types/dataset";
+import { Annotation, BBox, Entity } from "$lib/types/dataset";
 
 /** A model's box as the API returns it, already accepted. */
 const READ_BACK = {
@@ -41,6 +41,48 @@ describe("a legacy edit of an annotation", () => {
 
     expect(body).not.toHaveProperty("review_status");
     expect(body.coords).toEqual([0.3, 0.3, 0.2, 0.2]);
+  });
+});
+
+describe("an entity", () => {
+  // An attribute that a person declares can have the name of a field of an annotation. The
+  // serializer left these out, and the value that the person had entered was lost without a word.
+  const attributes = {
+    category: "cat",
+    timestamp: 123,
+    source_id: "s",
+    source_type: 4,
+    source_name: false,
+    source_metadata: ["a", "b"],
+    inference_metadata: "m",
+    review_status: "seen",
+    view_name: "left",
+    view_id: "v",
+    frame_id: "f",
+    frame_index: 7,
+    entity_id: "e",
+    tracklet_id: "t",
+    entity_dynamic_state_id: "d",
+    item_id: 12,
+    constructor: "c",
+    empty: null,
+  };
+  const read = () =>
+    new Entity(
+      toRawEntity({ id: "entity-1", record_id: "record-1", parent_id: "", ...attributes }),
+    );
+
+  it.each(["create", "update"] as const)("is sent with every attribute: %s", (op) => {
+    expect(toResourceMutation(op, read()).body).toEqual({
+      id: "entity-1",
+      record_id: "record-1",
+      parent_id: "",
+      ...attributes,
+    });
+  });
+
+  it("offers them all, and its links are none", () => {
+    expect(read().getDynamicFields()).toEqual(Object.keys(attributes));
   });
 });
 

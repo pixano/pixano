@@ -10,6 +10,8 @@ License: CECILL-C
 
   import ConnectToServerModal from "../inference/ConnectToServerModal.svelte";
   import JobsModal from "../jobs/JobsModal.svelte";
+  import ImportWizard from "../library/import-wizard/ImportWizard.svelte";
+  import { isFilling, type FillTarget } from "../library/import-wizard/wizardUtils";
   import DatasetOverview from "../overview/DatasetOverview.svelte";
   import DatasetPagination from "./DatasetPagination.svelte";
   import ExplorerEmptyState from "./ExplorerEmptyState.svelte";
@@ -32,6 +34,7 @@ License: CECILL-C
   import type { DatasetOverview as Overview, OverviewCard } from "$lib/api/overviewApi";
   import type { FilterSchemaResponse, IoJobResponse, NextRecordToReview } from "$lib/api/restTypes";
   import { DEFAULT_DATASET_GRID_SIZE, DEFAULT_DATASET_TABLE_SIZE } from "$lib/constants";
+  import { importJobsStore } from "$lib/stores/importJobsStore.svelte";
   import { jobsStore } from "$lib/stores/jobsStore.svelte";
   import type { SplitStatusCount } from "$lib/types/dataset";
   import { MultimodalImageNLPTask } from "$lib/types/inference";
@@ -61,6 +64,8 @@ License: CECILL-C
     selectedDataset: DatasetBrowser;
     /** The dataset's display name: `selectedDataset.name` holds its id. */
     datasetName: string;
+    /** Whether the dataset holds still images and no other media: a person can add images to it. */
+    holdsImagesOnly?: boolean;
     filterSchema: FilterSchemaResponse;
     splitCounts?: SplitStatusCount[];
     semanticActive?: boolean;
@@ -99,6 +104,7 @@ License: CECILL-C
   let {
     selectedDataset,
     datasetName,
+    holdsImagesOnly = false,
     filterSchema,
     splitCounts = [],
     semanticActive = false,
@@ -123,9 +129,12 @@ License: CECILL-C
   const embeddings = $derived(embeddingsView(filterSchema.search, spaces, searchedSpace));
   const semanticAvailable = $derived(embeddings.searchReady);
   const ranked = $derived(semanticActive || similarTo !== "");
-  const isEmpty = $derived(selectedDataset.table_data.rows.length === 0);
+  const showsNoRecord = $derived(selectedDataset.table_data.rows.length === 0);
   const hasActiveQuery = $derived(
-    pagination.filters.length > 0 || pagination.q !== "" || similarTo !== "",
+    pagination.filters.length > 0 ||
+      pagination.q !== "" ||
+      pagination.where !== "" ||
+      similarTo !== "",
   );
 
   // The records holding a model's annotation still to review, for the Review entry, where this
@@ -161,6 +170,16 @@ License: CECILL-C
   let computing = $state(false);
   let showConnectModal = $state(false);
   let showJobsModal = $state(false);
+  // The dataset that the person adds images to, as it was when they asked. Another dataset shown in
+  // place reuses this component: it closes the wizard, whose folder was not chosen for it (UI-110).
+  let addImagesTo = $state<FillTarget | null>(null);
+  $effect(() => {
+    if (addImagesTo && addImagesTo.id !== datasetId) addImagesTo = null;
+  });
+  const filling = $derived(isFilling(importJobsStore.value, datasetName));
+  const openAddImages = $derived(
+    holdsImagesOnly ? () => (addImagesTo = { id: datasetId, name: datasetName }) : undefined,
+  );
   let computeJob = $state<IoJobResponse | null>(null);
   let settingDefault = $state(false);
   // The force a computation was asked with while no inference was connected: kept for after.
@@ -462,6 +481,7 @@ License: CECILL-C
       page: "1",
       filter: undefined,
       q: undefined,
+      where: undefined,
       semantic: undefined,
       similar_to: undefined,
     });
@@ -502,6 +522,8 @@ License: CECILL-C
         {recordsToReview}
         onReview={onOpenReview && firstRecordToReview ? openReview : undefined}
         onOpenJobs={() => (showJobsModal = true)}
+        onAddImages={openAddImages}
+        {filling}
       />
     </div>
 
@@ -534,10 +556,14 @@ License: CECILL-C
             columns={Math.min(selectedDataset.table_data.columns.length, 6)}
           />
         {/if}
-      {:else if isEmpty}
+      {:else if showsNoRecord}
         <ExplorerEmptyState
           {hasActiveQuery}
-          onClear={hasActiveQuery ? handleClearAllForEmptyState : undefined}
+          total={selectedDataset.pagination.total_size}
+          onClear={handleClearAllForEmptyState}
+          onFirstPage={() => handlePageChange(1)}
+          {filling}
+          onAddImages={openAddImages}
         />
       {:else if view === "grid"}
         <RecordGrid
@@ -579,6 +605,10 @@ License: CECILL-C
 
 {#if showConnectModal}
   <ConnectToServerModal onClose={() => (showConnectModal = false)} onConnected={handleConnected} />
+{/if}
+
+{#if addImagesTo}
+  <ImportWizard target={addImagesTo} onClose={() => (addImagesTo = null)} />
 {/if}
 
 {#if showJobsModal}

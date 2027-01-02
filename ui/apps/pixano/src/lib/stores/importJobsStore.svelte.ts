@@ -39,9 +39,9 @@ async function pollActiveJobs() {
   for (const entry of activeJobEntries(importJobsStore.value)) {
     try {
       const job = await getIoJob(entry.jobId);
-      const { entries, completedNow } = applyJobUpdate(importJobsStore.value, job);
+      const { entries, endedNow } = applyJobUpdate(importJobsStore.value, job);
       importJobsStore.value = entries;
-      if (completedNow) await invalidateAll();
+      if (endedNow) await invalidateAll();
     } catch {
       // Transient poll failure (server restart, network): keep the entry, retry next tick.
     }

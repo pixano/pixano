@@ -9,15 +9,19 @@ import { describe, expect, it } from "vitest";
 import { preflightLayout } from "../layoutPreflight";
 import {
   canAnalyze,
+  datasetNameOf,
   DEFAULT_FIELDS,
   embeddingsRequest,
+  fillSpec,
   followUpLines,
   formatBytes,
   groupFindings,
   initialEmbeddingsChoice,
   initialStatisticsChoice,
   intentToFormat,
+  isFilling,
   isHubId,
+  isPlanFor,
   mergeSpec,
   nextEmbeddingsChoice,
   nextStatisticsChoice,
@@ -26,12 +30,15 @@ import {
   parseAdvancedSpec,
   parseEpisodeSelection,
   planHasImages,
+  refusalText,
   schemaSections,
   setupValidationMessage,
   showsLerobotFields,
   statisticsRequest,
+  type ImportJobEntry,
   type WizardFields,
 } from "../wizardUtils";
+import { ApiError } from "$lib/api/apiClient";
 import type {
   ImportEmbeddingsOffer,
   ImportPlanResponse,
@@ -75,13 +82,32 @@ describe("showsLerobotFields", () => {
   });
 });
 
+describe("datasetNameOf", () => {
+  const typed = { ...DEFAULT_FIELDS, name: "First", sourceLabel: "folder" };
+
+  it("is the name that the import is sent with", () => {
+    expect(datasetNameOf(mergeSpec(typed, ""))).toBe("First");
+    expect(datasetNameOf(mergeSpec({ ...typed, name: " " }, ""))).toBe("folder");
+    expect(datasetNameOf(fillSpec({ id: "x", name: "Animals" }))).toBe("Animals");
+  });
+
+  it("is the one of the Advanced JSON when that gives another", () => {
+    const advanced = '{"mode": "add", "dataset": {"name": "Animals"}}';
+    expect(datasetNameOf(mergeSpec(typed, advanced))).toBe("Animals");
+  });
+
+  it.each(['{"dataset": {"name": 3}}', '{"dataset": null}', '{"dataset": "Animals"}'])(
+    "is none for what the server refuses: %s",
+    (advanced) => expect(datasetNameOf(mergeSpec(typed, advanced))).toBe(""),
+  );
+});
+
 describe("mergeSpec", () => {
   it("builds the lerobot spec", () => {
     const spec = mergeSpec(
       fields({
         intent: "lerobot",
         name: "My DS",
-        mode: "overwrite",
         media: "uri",
         episodes: "0:4",
         maxFrames: "300",
@@ -89,8 +115,8 @@ describe("mergeSpec", () => {
       "",
     );
     expect(spec).toEqual({
+      mode: "create",
       format: "lerobot",
-      mode: "overwrite",
       media: { mode: "uri" },
       dataset: { name: "My DS" },
       options: { episodes: "0:4", max_frames_per_episode: 300 },
@@ -99,7 +125,7 @@ describe("mergeSpec", () => {
   });
 
   it("omits defaults entirely for auto-detect", () => {
-    expect(mergeSpec(fields({}), "")).toEqual({});
+    expect(mergeSpec(fields({}), "")).toEqual({ mode: "create" });
   });
 
   it.each(["lerobot", "auto"] as const)(
@@ -114,6 +140,7 @@ describe("mergeSpec", () => {
       ];
       base.lerobot.annotations = ["bbox", "tracklet"];
       expect(mergeSpec(base, "")).toEqual({
+        mode: "create",
         ...(intent === "lerobot" ? { format: "lerobot" } : {}),
         options: { episodes: "0:2" },
         schema: {
@@ -140,6 +167,7 @@ describe("mergeSpec", () => {
     ];
     const lerobotSpec = mergeSpec(base, "");
     expect(lerobotSpec).toEqual({
+      mode: "create",
       format: "lerobot",
       options: { max_frames_per_episode: 15 },
       schema: {
@@ -150,6 +178,7 @@ describe("mergeSpec", () => {
 
     base.intent = "raw";
     expect(mergeSpec(base, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "video" },
       options: { frames: "reference" },
@@ -169,7 +198,10 @@ describe("mergeSpec", () => {
       base.lerobot.entityAttrs = [
         { name: "category", type: "str", list: false, required: false, defaultValue: "cup" },
       ];
-      expect(mergeSpec(base, "")).toEqual(intent === "auto" ? {} : { format: intent });
+      expect(mergeSpec(base, "")).toEqual({
+        mode: "create",
+        ...(intent === "auto" ? {} : { format: intent }),
+      });
     },
   );
 
@@ -187,6 +219,7 @@ describe("mergeSpec", () => {
         }),
       ),
     ).toEqual({
+      mode: "create",
       format: "lerobot",
       schema: { entity: { attrs: { label: "str" } }, annotations: ["classification"] },
       options: { max_frames_per_episode: 5 },
@@ -208,6 +241,7 @@ describe("mergeSpec", () => {
     ];
     base.raw.annotations = ["bbox", "multi_path"];
     expect(mergeSpec(base, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "image" },
       schema: {
@@ -226,6 +260,7 @@ describe("mergeSpec", () => {
     extract.raw.fps = "10";
     extract.raw.annotations = ["bbox", "tracklet"];
     expect(mergeSpec(extract, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "video" },
       schema: { annotations: ["bbox", "tracklet"] },
@@ -237,6 +272,7 @@ describe("mergeSpec", () => {
     reference.raw.framesMode = "reference";
     reference.raw.annotations = ["bbox"];
     expect(mergeSpec(reference, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "video" },
       schema: { annotations: ["bbox", "tracklet"] },
@@ -255,6 +291,7 @@ describe("mergeSpec", () => {
       "video",
     );
     expect(mergeSpec(base, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "video" },
       schema: {
@@ -270,6 +307,7 @@ describe("mergeSpec", () => {
     vqa.raw.task = "image_vqa";
     vqa.raw.annotations = ["message"];
     expect(mergeSpec(vqa, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "image_vqa" },
       schema: { annotations: ["message"] },
@@ -283,6 +321,7 @@ describe("mergeSpec", () => {
       "image_text_entity_linking",
     );
     expect(mergeSpec(mel, "")).toEqual({
+      mode: "create",
       format: "pixano_jsonl",
       dataset: { workspace: "image_text_entity_linking" },
       schema: {
@@ -294,7 +333,7 @@ describe("mergeSpec", () => {
 
   it("ignores lerobot options outside lerobot intents and raw media mode", () => {
     const spec = mergeSpec(fields({ intent: "coco", episodes: "0:4", media: "uri" }), "");
-    expect(spec).toEqual({ format: "coco", media: { mode: "uri" } });
+    expect(spec).toEqual({ mode: "create", format: "coco", media: { mode: "uri" } });
     const raw = fields({ intent: "raw", media: "uri" });
     expect(mergeSpec(raw, "").media).toBeUndefined();
   });
@@ -321,6 +360,77 @@ describe("mergeSpec", () => {
     expect(spec.format).toBe("pixano_jsonl");
     expect(spec.dataset).toEqual({ name: "from_field", workspace: "image" });
     expect(spec.schema).toEqual({ annotations: ["bbox"] });
+  });
+
+  it("adds to a dataset only when the Advanced JSON asks for it", () => {
+    const coco = fields({ intent: "coco", name: "pets" });
+    expect(mergeSpec(coco, '{"mode": "add"}').mode).toBe("add");
+    expect(mergeSpec(coco, '{"mode": "overwrite"}').mode).toBe("create");
+  });
+});
+
+describe("fillSpec", () => {
+  it("adds to the dataset by its name, and declares no schema, annotation nor workspace", () => {
+    expect(fillSpec({ id: "d1", name: "pets" })).toEqual({
+      mode: "add",
+      format: "pixano_jsonl",
+      dataset: { name: "pets" },
+    });
+  });
+});
+
+describe("isPlanFor", () => {
+  const chosen = { id: "d1", name: "pets" };
+  const plan = (dataset_id?: string) => ({ dataset_id }) as ImportPlanResponse;
+
+  it("holds for the dataset that the person chose, and for no other that has its name", () => {
+    expect(isPlanFor(plan("d1"), chosen)).toBe(true);
+    expect(isPlanFor(plan("d2"), chosen)).toBe(false);
+  });
+
+  it("does not hold for a plan that names no dataset", () => {
+    expect(isPlanFor(plan(""), chosen)).toBe(false);
+    expect(isPlanFor(plan(), chosen)).toBe(false);
+  });
+});
+
+describe("refusalText", () => {
+  const refused = (status: number, detail: unknown) =>
+    new ApiError(`startIoImport failed with ${status}`, status, JSON.stringify({ detail }));
+
+  it("says what to do of a name that is taken", () => {
+    const error = refused(409, {
+      code: "name_taken",
+      message: "The library already holds a dataset named 'pets'.",
+    });
+    expect(refusalText(error, "?")).toBe(
+      "The library already holds a dataset named 'pets'. Choose another name.",
+    );
+  });
+
+  it("gives the server's words, else those of the error, else the fallback", () => {
+    expect(refusalText(refused(422, "The name must not be empty."), "?")).toBe(
+      "The name must not be empty.",
+    );
+    expect(refusalText(new Error("Failed to fetch"), "?")).toBe("Failed to fetch");
+    expect(refusalText("odd", "It could not start.")).toBe("It could not start.");
+  });
+});
+
+describe("isFilling", () => {
+  const entry = (dataset: string, status: string) =>
+    ({
+      jobId: dataset,
+      dataset,
+      job: { status },
+      cancelRequested: false,
+      dismissed: false,
+    }) as unknown as ImportJobEntry;
+
+  it("holds while an import into the dataset runs", () => {
+    expect(isFilling([entry("pets", "running")], "pets")).toBe(true);
+    expect(isFilling([entry("pets", "done")], "pets")).toBe(false);
+    expect(isFilling([entry("cars", "running")], "pets")).toBe(false);
   });
 });
 
@@ -360,6 +470,14 @@ describe("parseAdvancedSpec", () => {
     expect(parseAdvancedSpec("[1]").error).toContain("JSON object");
     expect(parseAdvancedSpec("{oops").error).toBeTruthy();
     expect(parseAdvancedSpec('{"a": 1}')).toEqual({ value: { a: 1 }, error: "" });
+  });
+
+  it("refuses to replace a dataset, and still lets an import add to one", () => {
+    expect(parseAdvancedSpec('{"mode": "overwrite"}').error).toContain("cannot replace a dataset");
+    expect(canAnalyze(fields({ intent: "coco", source: "/s" }), '{"mode": "overwrite"}')).toBe(
+      false,
+    );
+    expect(parseAdvancedSpec('{"mode": "add"}').error).toBe("");
   });
 });
 
@@ -520,7 +638,7 @@ describe("background job tracking", () => {
       ...overrides,
     }) as never;
 
-  it("applyJobUpdate flags completion exactly once", async () => {
+  it("applyJobUpdate flags the end exactly once", async () => {
     const { applyJobUpdate } = await import("../wizardUtils");
     const running = [makeEntry("running")];
     const first = applyJobUpdate(running, {
@@ -529,17 +647,17 @@ describe("background job tracking", () => {
       progress: {},
       error: {},
     } as never);
-    expect(first.completedNow).toBe(true);
+    expect(first.endedNow).toBe(true);
     const second = applyJobUpdate(first.entries, {
       job_id: "j1",
       status: "done",
       progress: {},
       error: {},
     } as never);
-    expect(second.completedNow).toBe(false); // already terminal: no second refresh
+    expect(second.endedNow).toBe(false); // already terminal: no second refresh
   });
 
-  it("errors are terminal but do not trigger a library refresh", async () => {
+  it("an import that fails refreshes the library too: it can have added records", async () => {
     const { applyJobUpdate, isTerminalJob } = await import("../wizardUtils");
     const result = applyJobUpdate([makeEntry("running")], {
       job_id: "j1",
@@ -547,7 +665,7 @@ describe("background job tracking", () => {
       progress: {},
       error: { message: "boom" },
     } as never);
-    expect(result.completedNow).toBe(false);
+    expect(result.endedNow).toBe(true);
     expect(isTerminalJob("error")).toBe(true);
   });
 

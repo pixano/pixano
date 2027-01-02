@@ -53,7 +53,7 @@ function buildDetectionBBox(
     updated_at: now,
     table_info: { name: table, group: "annotations", base_schema: BaseSchema.BBox },
     data: {
-      item_id: entity.data.item_id,
+      item_id: entity.data.record_id,
       view_name: viewName,
       view_id: frame.frameId,
       entity_id: entity.id,

@@ -34,6 +34,13 @@ export interface DatasetInfoResponse {
   views?: Record<string, SchemaDescriptor>;
 }
 
+/** An attribute that the objects of a new dataset take. An object that nobody gave a value holds none. */
+export interface EntityAttributeRequest {
+  name: string;
+  type: "str" | "int" | "float" | "bool";
+  collection: boolean;
+}
+
 export interface DatasetResponse {
   id: string;
   tables: Record<string, string>;
@@ -255,6 +262,8 @@ export interface InferredSchemaResponse {
 export interface ImportPlanResponse {
   format: string;
   importer_version: string;
+  /** The dataset that an `add` import was analyzed against; empty when none has the name. */
+  dataset_id?: string;
   splits: Record<string, number>;
   totals: { records: number | null; media_bytes: number | null; estimated: boolean };
   inferred_schema?: InferredSchemaResponse | null;

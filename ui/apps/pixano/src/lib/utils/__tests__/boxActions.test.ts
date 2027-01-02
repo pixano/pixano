@@ -61,7 +61,7 @@ function makeEntity(id: string): Entity {
     table_info: { name: "entities", group: "entities", base_schema: BaseSchema.Entity },
     created_at: NOW,
     updated_at: NOW,
-    data: { item_id: "item-1", parent_id: "" },
+    data: { record_id: "item-1", parent_id: "" },
   });
   entity.ui.childs = [];
   return entity;

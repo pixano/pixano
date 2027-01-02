@@ -273,6 +273,8 @@ export interface DatasetInfoType {
   bookmarks: string[];
   workspace: string;
   num_items: number;
+  /** It holds still images and no other media. */
+  holdsImagesOnly: boolean;
   isFiltered?: boolean;
 }
 
@@ -286,6 +288,7 @@ export class DatasetInfo implements DatasetInfoType {
   creation_date: string;
   bookmarks: string[];
   workspace: WorkspaceType;
+  holdsImagesOnly: boolean;
   isFiltered?: boolean;
 
   constructor(obj: DatasetInfoType) {
@@ -298,6 +301,7 @@ export class DatasetInfo implements DatasetInfoType {
     this.creation_date = obj.creation_date;
     this.bookmarks = obj.bookmarks;
     this.workspace = obj.workspace as WorkspaceType;
+    this.holdsImagesOnly = obj.holdsImagesOnly;
     this.isFiltered = obj.isFiltered;
   }
 }
@@ -423,7 +427,8 @@ export abstract class Annotation extends BaseData<AnnotationData> {
 // ─── Entity ────────────────────────────────────────────────────────────────────
 
 export interface EntityData {
-  item_id: string;
+  // The names of the columns, which no attribute of a dataset can take (DATA-80).
+  record_id: string;
   parent_id: string;
   [key: string]: unknown;
 }
@@ -442,7 +447,7 @@ export class Entity extends BaseData<EntityData> {
   }
 
   static nonFeaturesFields(): string[] {
-    return super.nonFeaturesFields().concat(["item_id", "parent_id"]);
+    return super.nonFeaturesFields().concat(["record_id", "parent_id"]);
   }
 
   static deepCreateInstanceArrayOrPlain(

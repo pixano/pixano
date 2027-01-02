@@ -19,6 +19,7 @@ License: CECILL-C
   import {
     getEntityProperties,
     getValidationSchemaAndFormInputs,
+    knownValues,
     mapFeatureList,
   } from "$lib/utils/featureMapping";
   import {
@@ -53,8 +54,7 @@ License: CECILL-C
   });
 
   const handleInputChange = (value: FeatureValues, propertyLabel: string, tname: string) => {
-    if (!(tname in objectProperties)) objectProperties[tname] = {};
-    objectProperties[tname][propertyLabel] = value;
+    objectProperties[tname] = { ...objectProperties[tname], [propertyLabel]: value };
   };
 
   $effect(() => {
@@ -171,12 +171,13 @@ License: CECILL-C
         {/if}
       </span>
       {#if feature.type === "str"}
+        {@const known = knownValues(itemMetas.value?.featuresList, "objects", feature.name)}
         <AutocompleteTextFeature
           value={findStringValue(feature.sch.name, feature.name)}
           onTextInputChange={(value) => handleInputChange(value, feature.name, feature.sch.name)}
-          featureList={mapFeatureList(itemMetas.value?.featuresList?.objects?.[feature.name])}
+          featureList={mapFeatureList(known)}
           autofocus={i === 0 && isAutofocusEnabled}
-          isInputEnabled={!itemMetas.value?.featuresList?.objects?.[feature.name]?.restricted}
+          isInputEnabled={!known?.restricted}
         />
       {:else}
         <Input

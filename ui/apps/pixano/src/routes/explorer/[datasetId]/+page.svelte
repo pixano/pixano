@@ -57,6 +57,7 @@ License: CECILL-C
   <DatasetExplorer
     selectedDataset={data.browserData}
     datasetName={data.dataset.name}
+    holdsImagesOnly={data.dataset.holdsImagesOnly}
     filterSchema={data.filterSchema}
     splitCounts={data.splitCounts ?? []}
     semanticActive={data.semantic?.active ?? false}

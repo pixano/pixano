@@ -5,8 +5,8 @@ License: CECILL-C
 -------------------------------------*/
 
 import { toDataset, toDatasetInfo } from "./adapters";
-import { apiFetch, requestJson } from "./apiClient";
-import type { DatasetInfoResponse, DatasetResponse } from "./restTypes";
+import { apiFetch, JSON_HEADERS, requestJson } from "./apiClient";
+import type { DatasetInfoResponse, DatasetResponse, EntityAttributeRequest } from "./restTypes";
 import type { Dataset, DatasetInfo, SplitStatusCount } from "$lib/types/dataset";
 
 export async function listDatasets(): Promise<DatasetInfo[]> {
@@ -17,6 +17,24 @@ export async function listDatasets(): Promise<DatasetInfo[]> {
 export async function getDataset(datasetId: string): Promise<Dataset> {
   const dataset = await requestJson<DatasetResponse>(`/datasets/${datasetId}`, {}, "getDataset");
   return toDataset(dataset);
+}
+
+/** Make an empty dataset of images. An import that adds to it then fills it. */
+export async function createDatasetOfImages(request: {
+  name: string;
+  description: string;
+  attributes: EntityAttributeRequest[];
+}): Promise<DatasetInfo> {
+  const dto = await requestJson<DatasetInfoResponse>(
+    "/datasets",
+    {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ ...request, holds: "images" }),
+    },
+    "createDatasetOfImages",
+  );
+  return toDatasetInfo(dto);
 }
 
 export async function getDatasetStats(

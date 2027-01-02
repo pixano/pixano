@@ -292,7 +292,7 @@ export const sortEntities = (a: Entity, b: Entity): number => {
     result = getFirstTrackFrame(a) - getFirstTrackFrame(b);
   }
   if (result === 0 && "name" in a.data && "name" in b.data) {
-    result = (a.data["name"] as string).localeCompare(b.data["name"] as string);
+    result = comparableName(a.data["name"]).localeCompare(comparableName(b.data["name"]));
   }
   if (result === 0) {
     result = a.id.localeCompare(b.id);

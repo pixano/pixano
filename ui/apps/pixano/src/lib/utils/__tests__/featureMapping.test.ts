@@ -7,9 +7,11 @@ License: CECILL-C
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  addNewInput,
   createFeature,
   getEntityProperties,
   getValidationSchemaAndFormInputs,
+  knownValues,
   mapFeatureList,
   mapShapeInputsToFeatures,
 } from "../featureMapping";
@@ -20,6 +22,7 @@ import {
   Entity,
   WorkspaceType,
   type FeatureList,
+  type FeaturesValues,
   type FieldInfo,
 } from "$lib/types/dataset";
 import type { WorkspaceManifest } from "$lib/workspace/manifest";
@@ -118,7 +121,7 @@ describe("schema attributes in annotation forms", () => {
       updated_at: "",
       table_info: { name: "entities", group: "entities", base_schema: BaseSchema.Entity },
       data: {
-        item_id: "record1",
+        record_id: "record1",
         parent_id: "",
         ...Object.fromEntries(Object.values(features.entities).map((f) => [f.name, f.value])),
       },
@@ -158,5 +161,44 @@ describe("schema attributes in annotation forms", () => {
     const values = getEntityProperties(inputs, {}, {});
     expect(values.entities.tags).toEqual(["robot"]);
     expect(values.entities.tags).not.toBe(tags);
+  });
+});
+
+describe("an attribute named as what every object of JavaScript inherits", () => {
+  const noValues = (): FeaturesValues => ({ main: {}, objects: {} });
+
+  it.each([
+    ["str", false, ""],
+    ["int", false, 0],
+    ["float", false, 0],
+    ["bool", false, false],
+    ["str", true, []],
+  ])("starts as any other does: %s, a list: %s", (type, collection, empty) => {
+    const schema = manifest({ constructor: { type, collection } as FieldInfo });
+    const inputs = getValidationSchemaAndFormInputs(schema, BaseSchema.BBox).inputs.filter(
+      (input) => input.sch.name === "entities",
+    );
+    // A state of Svelte ignores such a new key: the values are put back whole, never added in place.
+    const values = getEntityProperties(inputs, {}, { entities: Object.freeze({}) });
+
+    expect(values.entities).toEqual({ constructor: empty });
+    expect(validateEntityForm(inputs, values).success).toBe(true);
+  });
+
+  it("keeps the value that it already has", () => {
+    const schema = manifest({ constructor: { type: "str", collection: false } });
+    const { inputs } = getValidationSchemaAndFormInputs(schema, BaseSchema.BBox);
+    const values = getEntityProperties(inputs, {}, { entities: { constructor: "Renault" } });
+    expect(values.entities).toEqual({ constructor: "Renault" });
+  });
+
+  it("proposes no value, then the one that a person gave", () => {
+    const store = noValues();
+    expect(mapFeatureList(knownValues(store, "objects", "constructor"))).toEqual([]);
+
+    addNewInput(store, "objects", "constructor", "Renault");
+    addNewInput(store, "objects", "constructor", "Renault");
+
+    expect(knownValues(store, "objects", "constructor")?.values).toEqual(["Renault"]);
   });
 });

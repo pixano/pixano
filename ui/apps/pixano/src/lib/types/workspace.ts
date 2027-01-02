@@ -55,7 +55,8 @@ export type CheckboxFeature = OtherInput & {
 
 export type TextFeature = OtherInput & {
   type: "str";
-  value: string;
+  /** Null for an attribute that nobody gave a value (DATA-80). */
+  value: string | null;
   obj: Item | Entity | Annotation;
 };
 

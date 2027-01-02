@@ -89,6 +89,12 @@ function toDatasetSchemaEntry(
   };
 }
 
+/** Whether the dataset holds still images and no other media: a person can add images to it. */
+function holdsImagesOnly(dto: DatasetInfoResponse): boolean {
+  const views = Object.values(dto.views ?? {});
+  return views.length > 0 && views.every((view) => view.base === "Image");
+}
+
 export function toDatasetInfo(dto: DatasetInfoResponse): DatasetInfo {
   return {
     id: dto.id,
@@ -100,6 +106,7 @@ export function toDatasetInfo(dto: DatasetInfoResponse): DatasetInfo {
     bookmarks: dto.bookmarks,
     workspace: mapWorkspace(dto.workspace),
     num_items: dto.num_records,
+    holdsImagesOnly: holdsImagesOnly(dto),
   };
 }
 
@@ -332,7 +339,7 @@ export function toRawEntity(entity: EntityResponse, tableName = "entities"): Raw
     updated_at,
     table_info: tableInfo(normalizeTableName(tableName), "entities", BaseSchema.Entity),
     data: {
-      item_id: record_id,
+      record_id,
       parent_id,
       ...data,
     },

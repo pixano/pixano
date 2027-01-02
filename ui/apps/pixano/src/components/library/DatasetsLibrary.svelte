@@ -6,12 +6,13 @@ License: CECILL-C
 
 <script lang="ts">
   // Imports
-  import { ArrowRight, Database, UploadSimple } from "phosphor-svelte";
+  import { ArrowRight, Database, Plus, UploadSimple } from "phosphor-svelte";
   import { untrack } from "svelte";
 
   import DatasetPreviewCard from "../../components/dataset/DatasetPreviewCard.svelte";
   import { panTool } from "../workspace";
   import ImportWizard from "./import-wizard/ImportWizard.svelte";
+  import NewDatasetDialog from "./NewDatasetDialog.svelte";
   import { goto } from "$app/navigation";
   import { datasetFilter, datasetSortMode, datasetsStore } from "$lib/stores/appStores.svelte";
   import {
@@ -39,6 +40,7 @@ License: CECILL-C
    */
 
   let showImport = $state(false);
+  let showNewDataset = $state(false);
 
   const BOOKMARK_SECTIONS: {
     key: string;
@@ -131,6 +133,14 @@ License: CECILL-C
   />
 {/if}
 
+{#if showNewDataset}
+  <NewDatasetDialog
+    onClose={() => {
+      showNewDataset = false;
+    }}
+  />
+{/if}
+
 {#snippet datasetGrid(list: DatasetInfo[], emptyMessage: string)}
   {#if list.length > 0}
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
@@ -152,7 +162,7 @@ License: CECILL-C
 
 {#if allDatasets && allDatasets.length > 0}
   <div class="flex h-full min-h-0 flex-col gap-4">
-    <!-- Toolbar: search + sort + import -->
+    <!-- Toolbar: search + sort + import + new dataset -->
     <div class="flex shrink-0 items-center gap-4 flex-wrap pb-2 border-b border-border/50">
       <div class="relative flex items-center group">
         <input
@@ -207,12 +217,23 @@ License: CECILL-C
         onclick={() => {
           showImport = true;
         }}
-        class="ml-auto inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-primary text-primary-foreground
-          text-xs font-bold uppercase tracking-wider shadow-sm hover:bg-primary/90 active:scale-95
+        class="ml-auto inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl border border-border bg-background
+          text-foreground text-xs font-bold uppercase tracking-wider shadow-sm hover:bg-accent active:scale-95
           transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <UploadSimple weight="bold" size={14} />
-        Import
+        Import dataset
+      </button>
+      <button
+        onclick={() => {
+          showNewDataset = true;
+        }}
+        class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-primary text-primary-foreground
+          text-xs font-bold uppercase tracking-wider shadow-sm hover:bg-primary/90 active:scale-95
+          transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <Plus weight="bold" size={14} />
+        New dataset
       </button>
     </div>
 
@@ -265,20 +286,33 @@ License: CECILL-C
     <h2 class="text-2xl font-bold tracking-tight text-foreground">Your library is empty</h2>
 
     <p class="mt-3 text-sm text-muted-foreground max-w-md leading-relaxed">
-      Import a folder of images or videos to start your annotation workflow.
+      Create a dataset, then fill it with your images. Or import one that exists elsewhere.
     </p>
 
-    <button
-      onclick={() => {
-        showImport = true;
-      }}
-      class="mt-8 inline-flex items-center gap-2 h-11 px-6 rounded-xl bg-primary text-primary-foreground
-        text-sm font-bold uppercase tracking-widest shadow-sm hover:bg-primary/90 active:scale-95
-        transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <UploadSimple weight="bold" size={16} />
-      Import dataset
-    </button>
+    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+      <button
+        onclick={() => {
+          showNewDataset = true;
+        }}
+        class="inline-flex items-center gap-2 h-11 px-6 rounded-xl bg-primary text-primary-foreground
+          text-sm font-bold uppercase tracking-widest shadow-sm hover:bg-primary/90 active:scale-95
+          transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <Plus weight="bold" size={16} />
+        New dataset
+      </button>
+      <button
+        onclick={() => {
+          showImport = true;
+        }}
+        class="inline-flex items-center gap-2 h-11 px-6 rounded-xl border border-border bg-background text-foreground
+          text-sm font-bold uppercase tracking-widest shadow-sm hover:bg-accent active:scale-95
+          transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <UploadSimple weight="bold" size={16} />
+        Import dataset
+      </button>
+    </div>
 
     <a
       href="https://pixano.github.io/pixano/getting_started/"

@@ -186,15 +186,17 @@ class TestFillingADatasetMadeEmpty:
 
         shown = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "pets", "--dry-run")
 
-        assert shown.exit_code == 0, shown.output
+        assert shown.exit_code == 1, shown.output  # no dataset has the name: the plan says so (IO-150)
+        assert "dataset_not_found" in shown.output
         assert not (data_dir / "library").exists()
         assert not _catalogue(data_dir).is_library_set_up()
 
-    def test_a_dataset_that_is_not_there_is_still_the_reason_given(self, data_dir: Path, tmp_path: Path) -> None:
+    def test_a_dataset_that_is_not_there_is_an_error_of_the_plan(self, data_dir: Path, tmp_path: Path) -> None:
         refused = self._add(data_dir, self._folders_of_images(tmp_path), "--name", "cars", "--yes")
 
         assert refused.exit_code == 1
-        assert "Dataset 'cars' not found. Nothing was imported." in refused.output
+        assert "No dataset has the name 'cars'" in refused.output
+        assert "nothing was imported" in refused.output
 
 
 class TestTheNameOfADataset:
@@ -235,7 +237,7 @@ class TestTheNameOfADataset:
         result = self._import(data_dir, source, name, mode)
 
         assert result.exit_code == 1
-        assert reason in result.output and "Nothing was imported" in result.output
+        assert reason in result.output and "nothing was imported" in result.output.lower()
         assert len(JobStore.for_data_dir(data_dir).list_jobs()) == jobs
         assert len(_catalogue(data_dir).list_datasets()) == 1
 

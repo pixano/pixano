@@ -129,10 +129,12 @@ License: CECILL-C
 
   let { selectedItem, resize }: Props = $props();
 
+  // Another record starts at its first frame. The same one, read again when an import ends, stays where
+  // the person was.
+  const recordKey = $derived(`${selectedItem.ui.datasetId}/${selectedItem.item.id}`);
   $effect(() => {
-    if (selectedItem) {
-      currentFrameIndex.value = 0;
-    }
+    void recordKey; // track changes
+    currentFrameIndex.value = 0;
   });
 
   let inspectorMaxHeight = $state(250);
