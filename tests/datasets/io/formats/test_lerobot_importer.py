@@ -680,8 +680,13 @@ class TestLeRobotCustomSchema:
         source = make_v21_dataset(tmp_path / "ds", episodes=1)
         spec = {"schema": {"views": {"top": {"attrs": {"src": "str"}}}}}
 
-        assert analyze(source, ImportSpec.model_validate({**spec, "options": {"frames": "extract"}})).report.is_valid
-        (error,) = analyze(source, ImportSpec.model_validate({**spec, "options": {"frames": "reference"}})).report.errors
+        as_images, as_video = (
+            analyze(source, ImportSpec.model_validate({**spec, "options": {"frames": frames}})).report
+            for frames in ("extract", "reference")
+        )
+
+        assert as_images.is_valid
+        (error,) = as_video.errors
 
         assert "view 'top'" in error.suggestion and "src. Give them another name" in error.suggestion
 

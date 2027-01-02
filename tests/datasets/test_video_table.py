@@ -228,7 +228,8 @@ class TestImport:
         if how == "schema":
             return {"schema": {"views": {"front": {"kind": "video", "attrs": {name: field}}}}}
         videos = {"base": "Video", "name": "CustomVideo", "fields": {name: field}}
-        return {"schema": None, "schema_manifest": {"record": {"base": "Record", "fields": {}}, "views": {"front": videos}}}
+        manifest = {"record": {"base": "Record", "fields": {}}, "views": {"front": videos}}
+        return {"schema": None, "schema_manifest": manifest}
 
     @pytest.mark.parametrize("how", ["schema", "schema_manifest"])
     @pytest.mark.parametrize("name", ["playback_bytes", "keyframe_distance", "fps", "model_dump", "src"])
@@ -255,7 +256,8 @@ class TestImport:
         ],
     )
     def test_the_other_attributes_are_kept(self, tmp_path: Path, how: str, name: str, field: dict[str, Any]) -> None:
-        source, spec = self._source(tmp_path / "source", range(1)), self._spec(**self._with_attribute(how, name, **field))
+        source = self._source(tmp_path / "source", range(1))
+        spec = self._spec(**self._with_attribute(how, name, **field))
 
         done = import_dataset(source, tmp_path / "data", spec)
 
