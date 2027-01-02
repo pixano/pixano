@@ -66,7 +66,7 @@ License: CECILL-C
   {#if isEditing}
     {#if feature.type === "str"}
       <AutocompleteTextFeature
-        value={feature.value}
+        value={feature.value ?? ""}
         onTextInputChange={(value) => onTextInputChange(value, feature.name, feature.obj)}
         featureList={mapFeatureList(known)}
         isInputEnabled={!known?.restricted}

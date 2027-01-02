@@ -11,7 +11,7 @@ License: CECILL-C
   import ConnectToServerModal from "../inference/ConnectToServerModal.svelte";
   import JobsModal from "../jobs/JobsModal.svelte";
   import ImportWizard from "../library/import-wizard/ImportWizard.svelte";
-  import { isFilling } from "../library/import-wizard/wizardUtils";
+  import { isFilling, type FillTarget } from "../library/import-wizard/wizardUtils";
   import DatasetOverview from "../overview/DatasetOverview.svelte";
   import DatasetPagination from "./DatasetPagination.svelte";
   import ExplorerEmptyState from "./ExplorerEmptyState.svelte";
@@ -170,9 +170,16 @@ License: CECILL-C
   let computing = $state(false);
   let showConnectModal = $state(false);
   let showJobsModal = $state(false);
-  let showAddImages = $state(false);
+  // The dataset that the person adds images to, as it was when they asked. Another dataset shown in
+  // place reuses this component: it closes the wizard, whose folder was not chosen for it (UI-110).
+  let addImagesTo = $state<FillTarget | null>(null);
+  $effect(() => {
+    if (addImagesTo && addImagesTo.id !== datasetId) addImagesTo = null;
+  });
   const filling = $derived(isFilling(importJobsStore.value, datasetName));
-  const openAddImages = $derived(holdsImagesOnly ? () => (showAddImages = true) : undefined);
+  const openAddImages = $derived(
+    holdsImagesOnly ? () => (addImagesTo = { id: datasetId, name: datasetName }) : undefined,
+  );
   let computeJob = $state<IoJobResponse | null>(null);
   let settingDefault = $state(false);
   // The force a computation was asked with while no inference was connected: kept for after.
@@ -600,11 +607,8 @@ License: CECILL-C
   <ConnectToServerModal onClose={() => (showConnectModal = false)} onConnected={handleConnected} />
 {/if}
 
-{#if showAddImages}
-  <ImportWizard
-    target={{ id: datasetId, name: datasetName }}
-    onClose={() => (showAddImages = false)}
-  />
+{#if addImagesTo}
+  <ImportWizard target={addImagesTo} onClose={() => (addImagesTo = null)} />
 {/if}
 
 {#if showJobsModal}
