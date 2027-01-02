@@ -63,11 +63,13 @@ describe("an entity", () => {
     entity_id: "e",
     tracklet_id: "t",
     entity_dynamic_state_id: "d",
+    item_id: 12,
+    constructor: "c",
     empty: null,
   };
-  const read = (more: Record<string, unknown> = {}) =>
+  const read = () =>
     new Entity(
-      toRawEntity({ id: "entity-1", record_id: "record-1", parent_id: "", ...attributes, ...more }),
+      toRawEntity({ id: "entity-1", record_id: "record-1", parent_id: "", ...attributes }),
     );
 
   it.each(["create", "update"] as const)("is sent with every attribute: %s", (op) => {
@@ -79,10 +81,8 @@ describe("an entity", () => {
     });
   });
 
-  it("keeps its record when an attribute has the name that the app gives that link", () => {
-    const body = toResourceMutation("update", read({ item_id: null })).body;
-    expect(body).toMatchObject({ record_id: "record-1" });
-    expect(body).not.toHaveProperty("item_id");
+  it("offers them all, and its links are none", () => {
+    expect(read().getDynamicFields()).toEqual(Object.keys(attributes));
   });
 });
 

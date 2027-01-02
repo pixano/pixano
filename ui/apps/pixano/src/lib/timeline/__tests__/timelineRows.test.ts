@@ -471,7 +471,7 @@ describe("workspace annotations", () => {
       table_info: { name: "entities", group: "entities", base_schema: BaseSchema.Entity },
       created_at: NOW,
       updated_at: NOW,
-      data: { item_id: "item-1", parent_id: parentId },
+      data: { record_id: "item-1", parent_id: parentId },
     });
     const tracklet = new Tracklet({
       id: `${id}-track`,

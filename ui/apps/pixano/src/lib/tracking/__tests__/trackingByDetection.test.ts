@@ -302,7 +302,7 @@ describe("buildTrackingByDetectionRows", () => {
   it("creates one entity per track, one tracklet per run and one bbox per kept frame", () => {
     const rows = build("category");
     expect(rows.entities).toHaveLength(2);
-    expect(rows.entities[0].data).toMatchObject({ item_id: "item-1", category: "person" });
+    expect(rows.entities[0].data).toMatchObject({ record_id: "item-1", category: "person" });
     expect(rows.entities[1].data).not.toHaveProperty("category");
     expect(rows.classValues).toEqual(["person"]);
 

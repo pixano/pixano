@@ -117,8 +117,7 @@ function normalizeBasePayload(schema: Schema): Record<string, unknown> {
  * can have the name of a field of an annotation, such as `timestamp`, and is sent like the others.
  */
 function serializeEntity(schema: Schema): Record<string, unknown> {
-  const { item_id, ...data } = schema.data as Record<string, unknown>;
-  return withoutUndefined({ id: schema.id, ...data, record_id: item_id });
+  return withoutUndefined({ id: schema.id, ...schema.data });
 }
 
 function serializeTracklet(schema: Schema): Record<string, unknown> {

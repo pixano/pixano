@@ -48,7 +48,7 @@ const MAX_NESTED_ITEMS = 20;
 const FIELD_PREDICATE_REGEX = /^([a-zA-Z0-9_.-]+)(!=|>=|<=|:|=|>|<)(.+)$/;
 
 export const DEFAULT_IGNORED_ENTITY_DATA_KEYS: ReadonlySet<string> = new Set([
-  "item_id",
+  "record_id",
   "parent_id",
 ]);
 

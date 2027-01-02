@@ -148,6 +148,12 @@ export function mergeSpec(fields: WizardFields, advancedJson: string): Record<st
   return spec;
 }
 
+/** The name of the dataset that an import is for, which the Advanced JSON can give; "" without one. */
+export function datasetNameOf(spec: Record<string, unknown>): string {
+  const name = isPlainObject(spec.dataset) ? spec.dataset.name : "";
+  return typeof name === "string" ? name : "";
+}
+
 /** The dataset that an import fills, as the person chose it. */
 export interface FillTarget {
   id: string;

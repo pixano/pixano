@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { preflightLayout } from "../layoutPreflight";
 import {
   canAnalyze,
+  datasetNameOf,
   DEFAULT_FIELDS,
   embeddingsRequest,
   fillSpec,
@@ -79,6 +80,26 @@ describe("showsLerobotFields", () => {
     expect(showsLerobotFields(fields({ intent: "coco", source: "org/name" }))).toBe(false);
     expect(showsLerobotFields(fields({ intent: "auto", source: "/local/dir" }))).toBe(false);
   });
+});
+
+describe("datasetNameOf", () => {
+  const typed = { ...DEFAULT_FIELDS, name: "First", sourceLabel: "folder" };
+
+  it("is the name that the import is sent with", () => {
+    expect(datasetNameOf(mergeSpec(typed, ""))).toBe("First");
+    expect(datasetNameOf(mergeSpec({ ...typed, name: " " }, ""))).toBe("folder");
+    expect(datasetNameOf(fillSpec({ id: "x", name: "Animals" }))).toBe("Animals");
+  });
+
+  it("is the one of the Advanced JSON when that gives another", () => {
+    const advanced = '{"mode": "add", "dataset": {"name": "Animals"}}';
+    expect(datasetNameOf(mergeSpec(typed, advanced))).toBe("Animals");
+  });
+
+  it.each(['{"dataset": {"name": 3}}', '{"dataset": null}', '{"dataset": "Animals"}'])(
+    "is none for what the server refuses: %s",
+    (advanced) => expect(datasetNameOf(mergeSpec(typed, advanced))).toBe(""),
+  );
 });
 
 describe("mergeSpec", () => {

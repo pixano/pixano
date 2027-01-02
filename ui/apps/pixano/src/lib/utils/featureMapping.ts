@@ -89,6 +89,19 @@ export const mapShapeInputsToFeatures = (
   return features;
 };
 
+/**
+ * The values that the app proposes for an attribute, if it has some. Only its own are read: an
+ * attribute can be named `constructor`, which every object of JavaScript inherits.
+ */
+export const knownValues = (
+  store: FeaturesValues | undefined,
+  feature_class: keyof FeaturesValues,
+  feature: string,
+): FeatureList | undefined => {
+  const lists = store?.[feature_class] ?? {};
+  return Object.hasOwn(lists, feature) ? lists[feature] : undefined;
+};
+
 export const addNewInput = (
   store: FeaturesValues | undefined,
   feature_class: string,
@@ -98,10 +111,12 @@ export const addNewInput = (
   if (store) {
     // add new inputs to lists of available values
     if (feature_class === "objects" || feature_class === "main") {
-      if (!store[feature_class][feature]) {
-        store[feature_class][feature] = { restricted: false, values: [value] };
-      } else if (!store[feature_class][feature].values.includes(value)) {
-        store[feature_class][feature].values.push(value);
+      const known = knownValues(store, feature_class, feature);
+      if (!known) {
+        const added = { restricted: false, values: [value] };
+        store[feature_class] = { ...store[feature_class], [feature]: added };
+      } else if (!known.values.includes(value)) {
+        known.values.push(value);
       }
     }
   }
@@ -168,28 +183,31 @@ export const getEntityProperties = (
   objectProperties: EntityProperties,
 ) => {
   for (const feat of formInputs) {
-    if (!(feat.sch.name in objectProperties)) objectProperties[feat.sch.name] = {};
-    if (feat.name in objectProperties[feat.sch.name]) continue;
-    if (feat.sch.name in initialValues && feat.name in initialValues[feat.sch.name]) {
-      const value = initialValues[feat.sch.name][feat.name].value;
+    // A copy, put back whole: a state of Svelte ignores a new key that every object inherits, and an
+    // attribute can be named `constructor`.
+    const values = { ...objectProperties[feat.sch.name] };
+    if (Object.hasOwn(values, feat.name)) continue;
+    const initial = initialValues[feat.sch.name] ?? {};
+    if (Object.hasOwn(initial, feat.name)) {
+      const value = initial[feat.name].value;
       if (typeof value !== "object" || Array.isArray(value)) {
-        objectProperties[feat.sch.name][feat.name] = Array.isArray(value) ? [...value] : value;
+        values[feat.name] = Array.isArray(value) ? [...value] : value;
       }
     } else if (feat.default !== undefined) {
-      objectProperties[feat.sch.name][feat.name] = (
+      values[feat.name] = (
         Array.isArray(feat.default)
           ? [...(feat.default as Array<string | number | boolean>)]
           : feat.default
       ) as FeatureValues;
     } else {
-      if (feat.type === "collection") objectProperties[feat.sch.name][feat.name] = [];
-      if (feat.type === "bool") objectProperties[feat.sch.name][feat.name] = false;
-      if (feat.type === "str" || feat.type === "list")
-        objectProperties[feat.sch.name][feat.name] = "";
+      if (feat.type === "collection") values[feat.name] = [];
+      if (feat.type === "bool") values[feat.name] = false;
+      if (feat.type === "str" || feat.type === "list") values[feat.name] = "";
       if (!feat.required && (feat.type === "int" || feat.type === "float")) {
-        objectProperties[feat.sch.name][feat.name] = 0;
+        values[feat.name] = 0;
       }
     }
+    objectProperties[feat.sch.name] = values;
   }
   return objectProperties;
 };

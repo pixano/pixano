@@ -115,7 +115,7 @@ function makeEntity(id = "entity-1"): Entity {
     created_at: NOW,
     updated_at: NOW,
     data: {
-      item_id: "item-1",
+      record_id: "item-1",
       parent_id: "",
     },
   });

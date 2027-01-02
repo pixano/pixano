@@ -427,7 +427,8 @@ export abstract class Annotation extends BaseData<AnnotationData> {
 // ─── Entity ────────────────────────────────────────────────────────────────────
 
 export interface EntityData {
-  item_id: string;
+  // The names of the columns, which no attribute of a dataset can take (DATA-80).
+  record_id: string;
   parent_id: string;
   [key: string]: unknown;
 }
@@ -446,7 +447,7 @@ export class Entity extends BaseData<EntityData> {
   }
 
   static nonFeaturesFields(): string[] {
-    return super.nonFeaturesFields().concat(["item_id", "parent_id"]);
+    return super.nonFeaturesFields().concat(["record_id", "parent_id"]);
   }
 
   static deepCreateInstanceArrayOrPlain(

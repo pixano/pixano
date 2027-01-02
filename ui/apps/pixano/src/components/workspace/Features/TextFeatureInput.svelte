@@ -12,7 +12,7 @@ License: CECILL-C
   import { itemMetas } from "$lib/stores/workspaceStores.svelte";
   import type { NumberFeature, TextFeature } from "$lib/types/workspace";
   import { Annotation, Entity, Input, Item, type FeaturesValues } from "$lib/ui";
-  import { addNewInput, mapFeatureList } from "$lib/utils/featureMapping";
+  import { addNewInput, knownValues, mapFeatureList } from "$lib/utils/featureMapping";
   import { validateEntityForm } from "$lib/utils/featureValidationSchemas";
 
   interface Props {
@@ -28,6 +28,7 @@ License: CECILL-C
 
   let { feature, isEditing, saveInputChange, featureClass }: Props = $props();
 
+  const known = $derived(knownValues(itemMetas.value?.featuresList, featureClass, feature.name));
   let isSaved = $state(false);
   let error = $state("");
   $effect(() => {
@@ -67,8 +68,8 @@ License: CECILL-C
       <AutocompleteTextFeature
         value={feature.value}
         onTextInputChange={(value) => onTextInputChange(value, feature.name, feature.obj)}
-        featureList={mapFeatureList(itemMetas.value?.featuresList?.[featureClass]?.[feature.name])}
-        isInputEnabled={!itemMetas.value?.featuresList?.[featureClass]?.[feature.name]?.restricted}
+        featureList={mapFeatureList(known)}
+        isInputEnabled={!known?.restricted}
       />
     {:else}
       <Input

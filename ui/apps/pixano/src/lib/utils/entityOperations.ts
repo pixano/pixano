@@ -131,7 +131,7 @@ export const defineCreatedEntity = (
     updated_at: now,
     table_info: { name: table, group: "entities", base_schema: entitySchema.base_schema },
     data: {
-      item_id: shape.itemId,
+      record_id: shape.itemId,
       parent_id: "",
     },
   };
@@ -264,7 +264,7 @@ export const defineCreatedAnnotation = (
     source_metadata: PIXANO_SOURCE.metadata,
   };
   const baseData = {
-    item_id: entity.data.item_id,
+    item_id: entity.data.record_id,
     view_name: annotationViewRef.name,
     view_id: annotationViewRef.id,
     entity_id: entity.id,

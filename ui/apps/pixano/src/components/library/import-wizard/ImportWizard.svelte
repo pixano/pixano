@@ -40,6 +40,7 @@ License: CECILL-C
     WIZARD_SECONDARY_BUTTON_CLASS,
   } from "./wizardStyles";
   import {
+    datasetNameOf,
     DEFAULT_FIELDS,
     embeddingsRequest,
     fillSpec,
@@ -129,8 +130,8 @@ License: CECILL-C
   const previouslyFocusedElement =
     typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
   const hasErrors = $derived(plan ? groupFindings(plan).errors.length > 0 : false);
-  const datasetName = $derived(target?.name ?? (fields.name.trim() || fields.sourceLabel.trim()));
   const importSpec = $derived(target ? fillSpec(target) : mergeSpec(fields, advancedJson));
+  const datasetName = $derived(datasetNameOf(importSpec));
   const uploadingMessage = filling
     ? "Uploading the images."
     : "Uploading source. Annotation setup remains available.";
@@ -346,7 +347,7 @@ License: CECILL-C
           statisticsOffer,
         ),
       });
-      trackImportJob(started, datasetName || started.dataset || fields.source.trim());
+      trackImportJob(started, started.dataset || fields.source.trim());
       open = false;
     } catch (err: unknown) {
       startError = importRefusal(err, "Unexpected error starting the import.");
