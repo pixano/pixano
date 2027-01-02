@@ -14,9 +14,11 @@ import pyarrow as pa
 import pytest
 from typer.testing import CliRunner
 
+from pixano.api.models import VideoResponse
 from pixano.cli import app as command_line
 from pixano.datasets import Dataset, DatasetInfo
 from pixano.datasets.io import ImportSpec, SpecValidationError, analyze
+from pixano.datasets.io.spec import reserved_video_attributes
 from pixano.datasets.io.testing import create_dataset, import_dataset, import_engine, open_dataset
 from pixano.schemas import BBox, Image, Record, Video
 from tests.fixtures.videos import FPS, make_video, needs_ffmpeg, video_row
@@ -222,7 +224,7 @@ class TestImport:
         assert done.storage_mode == dataset.info.storage_mode == "embedded"
 
     @staticmethod
-    def _with_attribute(how: str, name: str, **field: Any) -> dict[str, Any]:
+    def _with_attribute(how: str, name: Any, **field: Any) -> dict[str, Any]:
         """The schema of a view `front` of videos that have this attribute, declared one way or the other."""
         field = field or {"type": "str", "collection": False, "required": False, "default": "00057"}
         if how == "schema":
@@ -232,7 +234,7 @@ class TestImport:
         return {"schema": None, "schema_manifest": manifest}
 
     @pytest.mark.parametrize("how", ["schema", "schema_manifest"])
-    @pytest.mark.parametrize("name", ["playback_bytes", "keyframe_distance", "fps", "model_dump", "src"])
+    @pytest.mark.parametrize("name", ["playback_bytes", "keyframe_distance", "fps", "model_dump", "src", "created_at"])
     def test_an_attribute_under_a_name_of_pixano_is_refused(self, tmp_path: Path, how: str, name: str) -> None:
         """Its values would go in a column of Pixano's, and the videos would not be read again (DATA-84, IO-156)."""
         source, data_dir = self._source(tmp_path / "source", range(1)), tmp_path / "data"
@@ -245,6 +247,21 @@ class TestImport:
         with pytest.raises(SpecValidationError, match=name):
             import_dataset(source, data_dir, spec)
         assert not list(data_dir.glob("library/*/*.lance"))
+
+    @pytest.mark.parametrize("how", ["schema", "schema_manifest"])
+    def test_no_attribute_hides_behind_a_field_of_the_answer(self, how: str) -> None:
+        """Every field that the API answers of a video is refused, those that it will have later too (API-106)."""
+        for name in VideoResponse.model_fields:
+            spec = self._spec(**self._with_attribute(how, name))
+            assert reserved_video_attributes(spec) == {"front": [name]}
+
+    def test_a_name_that_is_no_text_is_an_error_of_the_manifest(self, tmp_path: Path) -> None:
+        """YAML reads `on: ...` as a key `True`."""
+        spec = self._spec(**self._with_attribute("schema_manifest", True))
+
+        (finding,) = analyze(self._source(tmp_path / "source", range(1)), spec).report.errors
+
+        assert finding.code == "invalid_spec" and "must be strings" in finding.suggestion
 
     @pytest.mark.parametrize(
         "how,name,field",

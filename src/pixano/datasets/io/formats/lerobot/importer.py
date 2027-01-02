@@ -43,7 +43,7 @@ from ...importer import BatchBundle, Cursor, DatasetImporter, DetectResult, Sour
 from ...media import MediaResolver, ffmpeg_available, ffprobe_available, probe_video
 from ...plan import AnalyzeLimits, ImportPlan, Provenance, SamplePreview
 from ...registry import Capabilities, DataFormat
-from ...spec import ImportSpec, resolve_dataset_info
+from ...spec import ANSWERED_OF_A_VIDEO, ImportSpec, resolve_dataset_info
 from .hub import materialize_files, materialize_meta
 from .layout import Episode, LeRobotLayout, camera_view_name, parse_episode_selection, parse_layout
 
@@ -178,8 +178,8 @@ class LeRobotImporter(DatasetImporter):
                 view = {"kind": declaration} if isinstance(declaration, str) else dict(declaration or {})
                 if view.get("kind", view_kind) != view_kind:
                     raise SpecValidationError(f"LeRobot view '{name}' must use kind '{view_kind}'.")
-                computed = {"src"} if view_base is Video else None  # the address of a video, in the API (DATA-84)
-                _validate_custom_attrs(f"view '{name}'", view.get("attrs", {}), view_base, computed)
+                reserved = set(ANSWERED_OF_A_VIDEO) if view_base is Video else None
+                _validate_custom_attrs(f"view '{name}'", view.get("attrs", {}), view_base, reserved)
                 payload["schema"]["views"][name].update(view)
             _validate_custom_attrs("entity", spec.schema_.entity.get("attrs", {}), Entity)
             if spec.schema_.entity_dynamic_state is not None:

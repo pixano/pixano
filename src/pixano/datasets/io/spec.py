@@ -455,11 +455,15 @@ def workspace_preset(workspace: WorkspaceType) -> DatasetInfo:
     raise SpecValidationError(f"No workspace preset for workspace '{workspace.value}'.")
 
 
+#: What the API answers of a video beside its columns (API-106). No attribute takes these names either (DATA-84).
+ANSWERED_OF_A_VIDEO = frozenset({"src", "created_at", "updated_at", "from_timestamp_ns", "to_timestamp_ns"})
+
+
 def reserved_video_attributes(spec: ImportSpec) -> dict[str, list[str]]:
     """The attributes that a spec gives its videos under a name that Pixano keeps for itself (DATA-84).
 
     A `schema_manifest` may also hold the columns that Pixano gives every video, as they are: they are no attributes.
-    What is no mapping is left to `resolve_dataset_info`, which says what is wrong with it.
+    What is no mapping, and a name that is no text, as the `on` of a YAML file, are left to what compiles the schema.
 
     Args:
         spec: The import spec.
@@ -481,10 +485,9 @@ def reserved_video_attributes(spec: ImportSpec) -> dict[str, list[str]]:
         names = declared.get(attrs)
         for name, field in names.items() if isinstance(names, dict) else ():
             own = Video.model_fields.get(name)
-            if manifest is not None and _manifest_field_matches_base(name, field, own):
+            if not isinstance(name, str) or (manifest is not None and _manifest_field_matches_base(name, field, own)):
                 continue
-            # `src` is the address of the video, which the API computes (API-106).
-            if own is not None or hasattr(Video, name) or name == "src":
+            if own is not None or hasattr(Video, name) or name in ANSWERED_OF_A_VIDEO:
                 reserved.setdefault(view, []).append(name)
     return reserved
 
